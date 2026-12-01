@@ -1,0 +1,257 @@
+use std::sync::Arc;
+
+use agentrun_remote_reads::{ChunkStore, Engine, EngineSettings, RemoteSource, SparseCache};
+use tokio::runtime::Handle;
+
+use super::{FillSettings, FillSources, FillTarget, Fills, STAGING_DIR, StoreDirs};
+use crate::records::RecordVersion;
+use crate::records::backing::LogicalExtent;
+use crate::records::jobs::{Fate, HydrationJob, JobKind, JobObject};
+use crate::testkit::{MemorySource, content, copy, tenant};
+
+fn object_of(bytes: &[u8], extents: Vec<LogicalExtent>) -> JobObject {
+    let agentrun_artifact_format::ObjectName::Content(digest) = content(bytes) else {
+        unreachable!()
+    };
+    JobObject {
+        source: "manifest".into(),
+        blob: "memory".into(),
+        copy: copy(),
+        digest,
+        size: bytes.len() as u64,
+        extents,
+    }
+}
+
+fn job(key: &str, kind: JobKind, objects: Vec<JobObject>) -> HydrationJob {
+    HydrationJob {
+        version: RecordVersion::CURRENT,
+        key: key.into(),
+        kind,
+        tenant_id: tenant(),
+        objects,
+        hot: None,
+    }
+}
+
+fn fills(root: &std::path::Path, source: Arc<MemorySource>, verify_digest: bool) -> Arc<Fills> {
+    let cache: Arc<dyn ChunkStore> = Arc::new(SparseCache::new(&root.join("sparse")).unwrap());
+    Fills::new(
+        Arc::new(StoreDirs::new(vec![root.join("hydrated")], 95)),
+        Some(Arc::new(StoreDirs::new(vec![root.join("publication")], 95))),
+        FillSources {
+            engine: Engine::new(EngineSettings::default()),
+            cache: Some(cache),
+            sources: vec![source as Arc<dyn RemoteSource>],
+            peers: None,
+        },
+        FillSettings { verify_digest },
+        Handle::current(),
+    )
+}
+
+fn payload(len: usize, seed: u8) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_object_fills_whole_then_is_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload((9 << 20) + 123, 1);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let fills = fills(dir.path(), Arc::clone(&source), true);
+    let object = object_of(&bytes, Vec::new());
+    let outcome = fills
+        .fill(
+            job("rootfs-a", JobKind::Rootfs, vec![object.clone()]),
+            FillTarget::Hydration,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.objects[0].fate, Fate::Filled);
+    let stored = dir
+        .path()
+        .join("hydrated")
+        .join(content(&bytes).to_string());
+    assert_eq!(std::fs::read(&stored).unwrap(), bytes);
+    assert!(
+        std::fs::read_dir(dir.path().join("hydrated").join(STAGING_DIR))
+            .unwrap()
+            .next()
+            .is_none(),
+        "nothing is left staged"
+    );
+    let outcome = fills
+        .fill(
+            job("rootfs-a", JobKind::Rootfs, vec![object]),
+            FillTarget::Hydration,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.objects[0].fate, Fate::Held);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_staging_name_another_pass_holds_is_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload(100_000, 2);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let fills = fills(dir.path(), Arc::clone(&source), false);
+    let staging = dir.path().join("hydrated").join(STAGING_DIR);
+    std::fs::create_dir_all(&staging).unwrap();
+    let held = std::fs::File::create(staging.join(content(&bytes).to_string())).unwrap();
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    let outcome = fills
+        .fill(
+            job(
+                "rootfs-b",
+                JobKind::Rootfs,
+                vec![object_of(&bytes, Vec::new())],
+            ),
+            FillTarget::Hydration,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.objects[0].fate, Fate::Busy);
+    assert_eq!(
+        source.fetches.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "a busy pass fetches nothing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bytes_that_are_not_the_digest_are_discarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload(70_000, 3);
+    let forged = payload(70_000, 4);
+    let source = MemorySource::with([(content(&bytes), forged)]);
+    let fills = fills(dir.path(), source, true);
+    let outcome = fills
+        .fill(
+            job(
+                "rootfs-c",
+                JobKind::Rootfs,
+                vec![object_of(&bytes, Vec::new())],
+            ),
+            FillTarget::Hydration,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome.objects[0].fate, Fate::Failed { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        !dir.path()
+            .join("hydrated")
+            .join(content(&bytes).to_string())
+            .exists()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extents_are_warmed_into_the_sparse_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload(1 << 20, 5);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let fills = fills(dir.path(), Arc::clone(&source), false);
+    let object = object_of(
+        &bytes,
+        vec![LogicalExtent {
+            offset: 32 << 10,
+            length: 64 << 10,
+        }],
+    );
+    let outcome = fills
+        .fill(
+            job("hot-a", JobKind::Rootfs, vec![object]),
+            FillTarget::Hydration,
+        )
+        .await
+        .unwrap();
+    let Fate::Warmed { fetched_bytes } = outcome.objects[0].fate else {
+        panic!("{outcome:?}");
+    };
+    assert!(fetched_bytes >= 64 << 10);
+    assert!(
+        !dir.path()
+            .join("hydrated")
+            .join(content(&bytes).to_string())
+            .exists()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_publication_store_takes_complete_disk_objects_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = payload(5_000, 6);
+    let source = MemorySource::with([(content(&bytes), bytes.clone())]);
+    let fills = fills(dir.path(), source, false);
+    let whole = object_of(&bytes, Vec::new());
+    let partial = object_of(
+        &bytes,
+        vec![LogicalExtent {
+            offset: 0,
+            length: 10,
+        }],
+    );
+    for refused in [
+        job("p-1", JobKind::Memory, vec![whole.clone()]),
+        job("p-2", JobKind::Rootfs, vec![partial]),
+        job("p/3", JobKind::Rootfs, vec![whole.clone()]),
+    ] {
+        assert!(fills.fill(refused, FillTarget::Publication).await.is_err());
+    }
+    let outcome = fills
+        .fill(
+            job("p-4", JobKind::Rootfs, vec![whole]),
+            FillTarget::Publication,
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.objects[0].fate, Fate::Filled);
+    assert!(
+        dir.path()
+            .join("publication")
+            .join(content(&bytes).to_string())
+            .exists()
+    );
+    assert!(!fills.cancel(FillTarget::Publication, "p-4"));
+}
+
+#[test]
+fn an_object_goes_where_it_is_held_or_where_there_is_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    let store = StoreDirs::new(vec![b.clone(), a.clone()], 90);
+    assert_eq!(store.dirs(), &[a.clone(), b.clone()]);
+    assert_eq!(
+        store.place(10),
+        Some(a.clone()),
+        "with nothing measured, the first anyway"
+    );
+    store.note(&a, 95, 100);
+    store.note(&b, 10, 100);
+    assert_eq!(store.place(10), Some(b.clone()));
+    assert_eq!(
+        store.place(90),
+        Some(a.clone()),
+        "none has room: the first anyway"
+    );
+    let one = StoreDirs::new(vec![a.clone()], 90);
+    one.note(&a, 100, 100);
+    assert_eq!(
+        one.place(10),
+        Some(a.clone()),
+        "a store of one directory measures nothing"
+    );
+    assert_eq!(StoreDirs::new(Vec::new(), 90).place(1), None);
+    std::fs::create_dir_all(&b).unwrap();
+    let name = content(b"held");
+    std::fs::write(b.join(name.to_string()), b"held").unwrap();
+    assert_eq!(store.holder(&name, 4), Some(b.clone()));
+    assert_eq!(store.holder(&name, 5), None);
+}

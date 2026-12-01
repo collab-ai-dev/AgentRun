@@ -1,0 +1,183 @@
+[
+  {
+    "name": "a block size of 1000",
+    "document": {
+      "major": 2,
+      "minimum_reader_major": 2,
+      "subject": "6105d6cc76af400325e94d588ce511be5bfdbb73b437dc51eca43917d7a43e3d",
+      "logical_block_size": 1000,
+      "virtual_size": 1073741824,
+      "filesystem": {
+        "kind": "ext4",
+        "block_size": 4096,
+        "incompat_features": 706,
+        "ro_compat_features": 1131
+      },
+      "root": {
+        "kind": "disk"
+      },
+      "lowers": [
+        {
+          "media_type": "application/vnd.agentrun.layer.v1.tar",
+          "digest": "dac1d7cfa95021764849fd102524e141488c5e3a90f861dbb5a12d9ac8584f85",
+          "encoded_size": 4194304,
+          "payload": {
+            "offset": 512,
+            "length": 4193280
+          },
+          "layer_size": 1073741824,
+          "index": {
+            "offset": 4096,
+            "length": 4096
+          },
+          "index_entries": 256
+        }
+      ],
+      "writable_upper": "sparse_bitmap_wal",
+      "writable_upper_alignment": 4096,
+      "max_layer_depth": 16,
+      "producer": "agentrun-remote-image 1.0.0",
+      "bootstrap": [
+        {
+          "object": "dac1d7cfa95021764849fd102524e141488c5e3a90f861dbb5a12d9ac8584f85",
+          "extent": {
+            "offset": 0,
+            "length": 65536
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "no lower",
+    "document": {
+      "major": 2,
+      "minimum_reader_major": 2,
+      "subject": "6105d6cc76af400325e94d588ce511be5bfdbb73b437dc51eca43917d7a43e3d",
+      "logical_block_size": 4096,
+      "virtual_size": 1073741824,
+      "filesystem": {
+        "kind": "ext4",
+        "block_size": 4096,
+        "incompat_features": 706,
+        "ro_compat_features": 1131
+      },
+      "root": {
+        "kind": "disk"
+      },
+      "lowers": [],
+      "writable_upper": "sparse_bitmap_wal",
+      "writable_upper_alignment": 4096,
+      "max_layer_depth": 16,
+      "producer": "agentrun-remote-image 1.0.0",
+      "bootstrap": [
+        {
+          "object": "dac1d7cfa95021764849fd102524e141488c5e3a90f861dbb5a12d9ac8584f85",
+          "extent": {
+            "offset": 0,
+            "length": 65536
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "an index length that is not 16 per entry",
+    "document": {
+      "major": 2,
+      "minimum_reader_major": 2,
+      "subject": "6105d6cc76af400325e94d588ce511be5bfdbb73b437dc51eca43917d7a43e3d",
+      "logical_block_size": 4096,
+      "virtual_size": 1073741824,
+      "filesystem": {
+        "kind": "ext4",
+        "block_size": 4096,
+        "incompat_features": 706,
+        "ro_compat_features": 1131
+      },
+      "root": {
+        "kind": "disk"
+      },
+      "lowers": [
+        {
+          "media_type": "application/vnd.agentrun.layer.v1.tar",
+          "digest": "dac1d7cfa95021764849fd102524e141488c5e3a90f861dbb5a12d9ac8584f85",
+          "encoded_size": 4194304,
+          "payload": {
+            "offset": 512,
+            "length": 4193280
+          },
+          "layer_size": 1073741824,
+          "index": {
+            "offset": 4096,
+            "length": 4096
+          },
+          "index_entries": 255
+        }
+      ],
+      "writable_upper": "sparse_bitmap_wal",
+      "writable_upper_alignment": 4096,
+      "max_layer_depth": 16,
+      "producer": "agentrun-remote-image 1.0.0",
+      "bootstrap": [
+        {
+          "object": "dac1d7cfa95021764849fd102524e141488c5e3a90f861dbb5a12d9ac8584f85",
+          "extent": {
+            "offset": 0,
+            "length": 65536
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "an empty prefetch written",
+    "document": {
+      "major": 2,
+      "minimum_reader_major": 2,
+      "subject": "6105d6cc76af400325e94d588ce511be5bfdbb73b437dc51eca43917d7a43e3d",
+      "logical_block_size": 4096,
+      "virtual_size": 1073741824,
+      "filesystem": {
+        "kind": "ext4",
+        "block_size": 4096,
+        "incompat_features": 706,
+        "ro_compat_features": 1131
+      },
+      "root": {
+        "kind": "disk"
+      },
+      "lowers": [
+        {
+          "media_type": "application/vnd.agentrun.layer.v1.tar",
+          "digest": "dac1d7cfa95021764849fd102524e141488c5e3a90f861dbb5a12d9ac8584f85",
+          "encoded_size": 4194304,
+          "payload": {
+            "offset": 512,
+            "length": 4193280
+          },
+          "layer_size": 1073741824,
+          "index": {
+            "offset": 4096,
+            "length": 4096
+          },
+          "index_entries": 256
+        }
+      ],
+      "writable_upper": "sparse_bitmap_wal",
+      "writable_upper_alignment": 4096,
+      "max_layer_depth": 16,
+      "producer": "agentrun-remote-image 1.0.0",
+      "bootstrap": [
+        {
+          "object": "dac1d7cfa95021764849fd102524e141488c5e3a90f861dbb5a12d9ac8584f85",
+          "extent": {
+            "offset": 0,
+            "length": 65536
+          }
+        }
+      ],
+      "prefetch": []
+    }
+  }
+]

@@ -1,0 +1,252 @@
+# Archive and archived resume
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | The state machines of an archived pause, the archive commit, the kept copy, an archived resume, the settling of a pending restore, the cleanup of obsolete runs, and the exact replay of an archived resume |
+| Owner area | lifecycle |
+| Depends on | [lifecycle/README.md](README.md), [lifecycle/pause-resume.md](pause-resume.md), [control-plane/anchors.md](../control-plane/anchors.md), [control-plane/store.md](../control-plane/store.md), [artifacts/publication.md](../artifacts/publication.md) |
+
+## Summary
+
+An archive makes a paused sandbox's checkpoint durable in a durable origin and records it as the
+sandbox's archive in one control-store transaction. An archived resume writes the anchor's final
+owner before any node restores. Any node can then restore the sandbox from the origin.
+
+## Archived pause
+
+Cluster side:
+
+1. The API server writes the `pause` operation in the control store with a deadline
+(`pause_operation_ttl_secs`, 3600).
+
+2. It forwards the pause to the owner node and answers `202` once the node has journaled it.
+
+3. The node seals as a local pause does ([pause-resume.md](pause-resume.md#local-pause-on-the-node)),
+publishes the checkpoint through its remote process ([artifacts/publication.md](../artifacts/publication.md)),
+and calls `archives:commit` under its node credential.
+
+4. The control store applies **one transaction**: the artifact `ready` with its recovery binding,
+its objects indexed, the anchor `Archived`, and the operation completed.
+
+5. On a decoded `committed` only, the node commits locally: the row becomes `ended` and the
+checkpoint stays as a kept copy.
+
+A commit carries at most 4096 object digests. A larger closure is indexed first by
+`artifacts/{id}:index` batches.
+
+### Archive stages on the node
+
+The node's `archives` table holds one archive per paused sandbox. Each archive's calls run in a
+task of its own, with one call out at a time; no archive waits for another.
+
+| Stage | Meaning | Next |
+|---|---|---|
+| `due` | Waiting for the archive delay | `publishing` at `next_at` |
+| `publishing` | The checkpoint's objects go to the origin | `committing` when the publication ends |
+| `committing` | `archives:commit` may have been sent; the row is `archiving` | A decoded answer below |
+| `abandoning` | The attempt is being settled by `archives:abandon` | A fresh attempt, or the end of the archive |
+
+| Commit answer | The node does |
+|---|---|
+| `committed` | The row becomes `ended`; the checkpoint becomes a kept copy |
+| `superseded` | The archive ends; the row stays `paused` |
+| `deleted` | The node kills the sandbox |
+| `abandoned` | By the archive's owner (below): an archived pause's archive ends; the node's own archive arms a fresh attempt |
+| `expired` | The attempt passed its `commit_not_after`; settled through abandon |
+| `refused` (a handoff only) | The target could not hold the checkpoint. Settled through abandon: `committed` ends it as committed; `abandoned` ends the handoff `target_failed`: a running handoff's held VM runs again, a paused handoff's sandbox stays paused |
+
+A transport error is never an answer. The call is sent again with a backoff of 2 s doubling to
+300 s while the sandbox stays paused. The node leaves an archive only on a decoded `committed`,
+`superseded`, `deleted` or `abandoned`: a credential or version error read as a refusal could
+unarchive a checkpoint the store committed. An attempt carries a fixed `commit_not_after`
+(`publication_deadline_secs`, 1800, after the attempt starts). **Who owns the archive decides what a failure does:**
+
+| Owner | Who it is | An attempt that cannot commit (`abandoned`, an abandon answering `abandoned` after `expired`, a lost commit or a refusal) |
+|---|---|---|
+| An operation | An archived pause the API answered `202`, observed through its operation | Ends the archive: the sandbox stays a local pause, and the node tells the operation why with a best-effort `POST /internal/v1/archives:fail` naming `publication_failed`, `expired`, `resumed`, `not_converging` or `target_failed`. An operation nobody tells ends at its own deadline |
+| The node | The node's own archive after the tenant's archive delay; nobody observes it | Arms a fresh attempt, so the checkpoint never stays on the node for good |
+
+An expired attempt that is still publishing has its publication cancelled.
+
+### Authorization of a commit
+
+The control store accepts a commit only from the anchor's owner at its tenancy, or, with no
+anchor, from the node bound to the tag in the sandbox ID. A commit is idempotent by its artifact.
+Commit and abandon of one attempt exclude each other. Only the archive commit writes a recovery
+binding ([artifacts/README.md](../artifacts/README.md#recovery-binding)).
+
+### Disk pressure
+
+On a managed node, under high disk pressure the node's disk guard brings a delayed archive forward. It deletes the
+checkpoint of a paused sandbox whose archive target is `none`, which ends the sandbox with
+`end_reason: disk_pressure` ([node/disks/roots.md](../node/disks/roots.md#accounting-by-filesystem)). A tenant's read
+of such a sandbox answers `410 gone` while the ended row lasts, then `404`, as for any sandbox its node ended ([contracts/errors.md](../contracts/errors.md#rules)).
+
+A standalone node deletes no checkpoint: its tenant lists its checkpoints as snapshots and deletes them itself. At critical
+pressure a standalone node evicts refetchable bytes, refuses every admission that adds bytes (`disk_full`), and reports its
+pressure; nothing it holds as a paused sandbox goes.
+
+## Kept copy
+
+The node that archived a sandbox keeps the checkpoint as a refetchable copy. A restore uses it only
+when the restore names the tenancy that the anchor's resume write gave the target. A kept copy is
+never resumed as a local pause: run without the anchor's write, it would be an unassigned second
+run. It goes:
+
+- under disk pressure, once an origin holds its publication;
+
+- at `kept_copy_max_age_secs` (300) after the commit;
+
+- on a release notice from the control plane.
+
+A sweep looks at 64 kept copies at most each pass.
+
+## Archived resume
+
+The anchor is written before any node restores.
+
+1. The API server reads the archive's descriptor and checks it against the anchor.
+
+2. It ranks targets: calm host pressure first, then a node that holds a decoded memory image of the
+checkpoint or of its base, then the node the sandbox left. A restore of memory goes only to a
+node of the checkpoint's CPU template, VMM restore format and guest wire major. A resume of a
+filesystem-only pause boots, and goes to any node that holds its template and can realize its
+disk.
+
+3. It writes `Resume` on the anchor: `Active` at tenancy + 1, with `pending` holding the attempt
+operation, the lease (`restore_lease_secs`, 900) and `assigned_at`. The write is sent at most
+3 times while its answer is lost.
+
+4. It sends `restore` to the target, naming the tenancy, the lease, the target instance, and the
+request operation with its semantic digest.
+
+5. On ready it answers `200` with the record and the execution. It sends `Confirm` best effort,
+which releases the consumed archive.
+
+The steps after the anchor write run in a detached task. If the caller's wait
+(`archived_resume_timeout_secs`, 180) runs out, the caller receives `503 restoring` and the task
+goes on.
+
+### The target node
+
+| Step | Action | On failure |
+|---|---|---|
+| 1 | Check the tenant, the tenancy and the target instance | Refused, not applied |
+| 2 | Validate the effective network and its DNS servers; enter the restore registry | Refused |
+| 3 | Take the lock; **journal the restore** in one transaction that reads the restore refusals. The journal row holds the attempt operation, the request operation, the request's semantic digest and the tenancy. A refused tenancy or a passed lease is recorded `failed` with no effect. | — |
+| 4 | Resolve the checkpoint (a kept copy of this artifact before the origin); plan the restore | `not_applied`; the row is dropped |
+| 5 | Write a `restoring` row at the given tenancy | — |
+| 6 | Restore the VM; wait for the guest, bounded by the request | After the VM may exist: end the VM and record the attempt `failed`; an unprovable end quarantines the row and the attempt stays in doubt |
+| 7 | **Commit `running`**, the network active and an adopted kept copy, in one transaction. The execution is the derived execution of the attempt. | Recovery settles |
+
+**Admission of the restore**, after the journal, in this order:
+
+1. A terminal row an archive's commit left is cleared; a live row is a conflict.
+
+2. An `inherited` expiry already passed (`expires_at <= now`) is a conflict: applying the expiry is the control plane's.
+
+3. A lease already ended is a conflict; so is a lease that ends past `now + 3,600 + 30` s (the longest restore lease plus
+the clock allowance a node grants the control plane). A fence keeps its refusal only until that bound, so a longer lease
+could outlive the refusal kept for it; the same bound is the `keep_until` of every refusal a fence or a discard writes.
+
+4. The template must be registered on the node already; nothing is pulled (`infeasible`, the template as subject).
+
+5. `restart_application: true` needs a guest profile that allows a template start; every live mount must be a provider's
+volume.
+
+6. The restore's own deadline is `now + min(lifecycle.max_create_budget_secs, lease end - now)`.
+
+7. The checkpoint's template must equal the restore's `template_ref`.
+
+8. `activation: pause` plans nothing and adopts a paused row; `run` plans, then refuses a start the class or memory cannot
+take. Admission takes the room a migration held for the sandbox where there is one.
+
+9. After the mounts are armed the lease is checked again. The registry of running restores is checked before and after the
+resolve and at the start.
+
+`restore-status` reads the journal and writes nothing. `fence-restore` takes no sandbox lock: with
+no record of the attempt, it records a refusal of every restore of the sandbox at that tenancy or
+below, until the latest lease the node admits, and answers `fenced`.
+
+### Settling a pending restore
+
+A resume that finds a pending restore joins it and settles it from the target's status:
+
+| The target says | The resume does |
+|---|---|
+| Its roster shows the run restored at the exact owner and tenancy | Confirm |
+| `running` | Confirm |
+| `restoring` | Wait, with a backoff from 50 ms to 1 s |
+| `failed` | Revert; then try the next candidate at a higher tenancy |
+| `unknown`, attempt older than `restore_fence_after_ms` (2000) | Fence the target; act on the fence's answer |
+| `unknown`, younger | Wait |
+| Unreachable through the call deadline, contact stale, or its incarnation withdrawn | Pass over: revert the exact assignment by compare-and-set on owner, tenancy and operation; place elsewhere |
+| One failed call only | Ask again |
+
+At most `top_n` (3) targets are tried, never one that refused this request. A reader that only wants
+to reach the sandbox never fences and never writes the anchor; it answers `503 restoring`.
+Passing a target over says nothing about its VM: the archive and the tenancy high-water mark stay.
+
+### Obsolete runs
+
+Every API server replica checks the restored roster entries of its own fact streams once a second.
+Only positive evidence counts:
+
+- a higher tenancy on the anchor;
+
+- a tombstone at the run's tenancy;
+
+- an `Archived` anchor whose `reverted_owner` is that exact instance.
+
+The replica then calls `discard-superseded-run` with the exact instance, tenancy and execution. The
+node checks the tuple before it acts:
+
+1. Another instance: `stale`.
+
+2. It cancels a running restore of exactly that run, then takes the lock with kill access.
+
+3. No row, or an ended row: `already_ended`.
+
+4. The row's run is not the one named: `stale`.
+
+5. A row whose handoff archive runs: `stale`, since the handoff ends the row itself and keeps the checkpoint its target
+restores from; the discard is asked again later.
+
+6. Otherwise it records a restore refusal at the run's tenancy until the latest lease it admits, kills the run under an
+internal kill operation ([contracts/identity.md](../contracts/identity.md)), and answers `discarded`.
+
+Unreachability never proves that a VM ended, so silence never starts a cleanup.
+
+## Replay of an archived resume
+
+An exact replay of a completed archived resume answers the first outcome: `200` and the same
+execution. The mechanism holds no flight state in memory:
+
+1. The API server derives the request operation from the tenant and the idempotency key, and the
+semantic digest from the body.
+
+2. It resolves the owner. If the owner holds the sandbox, the API server sends the local resume
+with the request operation and digest.
+
+3. The owner node looks up its journal by request operation. A restore journaled under an attempt
+of that request operation answers from the journal: the run it restored, if the digest matches;
+`idempotency_conflict` if it does not.
+
+4. If the anchor is still pending under that request's attempt, the API server joins the settle
+above instead.
+
+Evidence of the defect this removes is in [decisions/register.md](../decisions/register.md#deviations-from-sandbox-lab).
+
+## Transition table
+
+| From, command | Fence | Commitment point | After success | Process death |
+|---|---|---|---|---|
+| `paused` (archive due), commit | Owner and tenancy, or the birth node's tag binding, checked in the store transaction | The store transaction | Node `ended` + kept copy; anchor `Archived` | Node before the answer: the commit is sent again; the store answers `committed` by artifact. Store unavailable: the sandbox stays paused and the call backs off. |
+| `archiving`, local resume | Abandon must answer first | Abandon's answer | `running` (abandoned) or `archived` error | A lost abandon answer is asked again |
+| anchor `Archived`, resume | Anchor compare-and-set at the expected artifact and tenancy | The anchor write; then the target's `running` commit | anchor `Active` pending → confirmed; target `running` | API server after the anchor write: the next resume or the admin worker settles the pending anchor. Target before its commit: the journal settles; a VM it cannot end is quarantined. |
+| target, fence-restore | None (the journal) | The refusal record | `fenced` | The refusal survives a control restart (shard). After a host reboot the target instance changes, and the restore request names its instance, so an old request is refused. |
+
+Release: an archive's checkpoint files on the source go when the kept copy goes. The consumed
+archive in the origin is released by the confirm, and collected by the collector
+([artifacts/collection.md](../artifacts/collection.md)).

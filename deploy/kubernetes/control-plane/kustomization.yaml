@@ -1,0 +1,13 @@
+# The control plane: the store (two replicas over PostgreSQL), the API servers, the admin worker
+# (two replicas; one holds the cell tenure) and the collector (dry_run as shipped).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: agentrun
+      app.kubernetes.io/component: control-plane
+resources:
+  - store.yaml
+  - api-server.yaml
+  - admin.yaml
+  - collector.yaml

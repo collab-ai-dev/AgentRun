@@ -1,0 +1,594 @@
+//! The remote process's unit: its start order, its runtimes, what it runs while it serves, and
+//! its stop. The `agentrund` binary composes it: it takes the descriptors systemd kept, sends
+//! `READY=1` when [`RemoteProcess::start`] says the socket is bound, and feeds the watchdog.
+//!
+//! Start order (the binary's share in brackets):
+//! 1. [take the kept descriptors];
+//! 2. the thread bound against `kernel.pid_max`, `kernel.threads-max` and every `pids.max` of
+//!    its cgroup and their ancestors ([`ThreadBound::check`]);
+//! 3. `<run_dir>/remote.lock`, a POSIX record lock: another holder refuses the start
+//!    ([`ProcessLock`]);
+//! 4. the descriptor limit raised to what it needs; an I/O flusher ([`raise_descriptor_limit`],
+//!    [`mark_io_flusher`]);
+//! 5. two runtimes: serving and background ([`Runtimes`]);
+//! 6. a live backing record of another channel major refuses the start;
+//! 7. the socket bound, mode 0600 ([`bind_socket`]) [and `READY=1`]; the channel answers from
+//!    then on, first as recovering;
+//! 8. the peer endpoint and the durable origin client;
+//! 9. every backing an earlier process left reopened, then serving.
+//!
+//! On a stop it ends its fetches (at most 2 s) and leaves every device started for the next
+//! process.
+
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentrun_identity::ObjectDigest;
+use agentrun_remote_reads::{Engine, Holder, PeerEndpoint};
+use serde::Deserialize;
+use snafu::ResultExt;
+use tokio::net::{TcpListener, UnixListener};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use crate::backing::{BackingKind, Recovered};
+use crate::bound::{BoundSettings, ThreadBound};
+use crate::channel::server::{ChannelServer, ChannelSettings};
+use crate::clock::{unix_millis, unix_secs};
+use crate::error::{IoSnafu, Result, StartSnafu};
+use crate::fill::StoreDirs;
+use crate::peer::{MemberView, PeerServer, ProviderAdmission};
+use crate::records::{self, FileStamp, Loaded};
+use crate::service::{RemoteService, ServiceParts};
+
+/// The lock file under the run directory.
+pub const LOCK_FILE: &str = "remote.lock";
+/// The channel's socket under the run directory.
+pub const SOCKET_FILE: &str = "remote.sock";
+/// Descriptors reserved for block devices.
+pub const BLOCK_DEVICE_SLOTS: u64 = 16_384;
+/// Descriptors for each sandbox the node admits.
+pub const DESCRIPTORS_PER_SANDBOX: u64 = 128;
+/// Descriptors besides.
+pub const DESCRIPTORS_BESIDES: u64 = 4_096;
+/// How often the shared state is probed.
+pub const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+/// How often discovery records are reloaded.
+pub const DISCOVERY_RELOAD: Duration = Duration::from_secs(2);
+/// How long a stop gives fetches.
+pub const STOP_FETCHES: Duration = Duration::from_secs(2);
+
+/// The unit's paths.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteUnit {
+    pub run_dir: PathBuf,
+    pub system_dir: PathBuf,
+}
+
+impl RemoteUnit {
+    /// The channel's socket.
+    pub fn socket(&self) -> PathBuf {
+        self.run_dir.join(SOCKET_FILE)
+    }
+
+    /// The lock.
+    pub fn lock_path(&self) -> PathBuf {
+        self.run_dir.join(LOCK_FILE)
+    }
+
+    /// The range identity's default path.
+    pub fn range_identity(&self) -> PathBuf {
+        self.system_dir.join("range-identity.key")
+    }
+}
+
+/// `<run_dir>/remote.lock`, held by a POSIX record lock for the process's life. The kernel drops
+/// a record lock as it closes a dead process's descriptor table, before any file's release.
+#[derive(Debug)]
+pub struct ProcessLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl ProcessLock {
+    /// Takes the lock; another holder refuses the start.
+    pub fn take(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).context(IoSnafu {
+                what: "create the run directory",
+                path: parent,
+            })?;
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .context(IoSnafu {
+                what: "open the lock",
+                path,
+            })?;
+        match rustix::fs::fcntl_lock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(ProcessLock {
+                _file: file,
+                path: path.to_path_buf(),
+            }),
+            Err(error) => StartSnafu {
+                reason: format!(
+                    "{} is held by another remote process: {error}",
+                    path.display()
+                ),
+            }
+            .fail(),
+        }
+    }
+
+    /// The lock's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+/// The descriptors the process needs: 16,384 for block devices, 128 per sandbox the node
+/// admits, and 4,096 besides.
+pub fn descriptor_need(max_sandboxes: u64) -> u64 {
+    BLOCK_DEVICE_SLOTS + DESCRIPTORS_PER_SANDBOX * max_sandboxes + DESCRIPTORS_BESIDES
+}
+
+/// Raises the descriptor limit to `need`; refused where the kernel refuses.
+pub fn raise_descriptor_limit(need: u64) -> Result<()> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let current = getrlimit(Resource::Nofile);
+    if current.current.is_none_or(|n| n >= need) {
+        return Ok(());
+    }
+    let maximum = match current.maximum {
+        Some(maximum) if maximum < need => Some(need),
+        other => other,
+    };
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: Some(need),
+            maximum,
+        },
+    )
+    .map_err(|error| {
+        StartSnafu {
+            reason: format!("the kernel refuses {need} descriptors: {error}"),
+        }
+        .build()
+    })
+}
+
+/// Marks the process an I/O flusher, so its writes are not throttled behind the page cache it
+/// would clean. Nothing off Linux.
+pub fn mark_io_flusher() -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::process::configure_io_flusher_behavior(true).map_err(|error| {
+            StartSnafu {
+                reason: format!("PR_SET_IO_FLUSHER is refused: {error}"),
+            }
+            .build()
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(())
+    }
+}
+
+/// The process's two runtimes: serving, and background (10 nice values lower on Linux).
+#[derive(Debug)]
+pub struct Runtimes {
+    pub serving: tokio::runtime::Runtime,
+    pub background: tokio::runtime::Runtime,
+}
+
+impl Runtimes {
+    /// Builds both runtimes of `settings`.
+    pub fn build(settings: &BoundSettings) -> Result<Self> {
+        let blocking = usize::try_from(settings.blocking_threads()?).unwrap_or(usize::MAX);
+        let serving = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(usize::try_from(settings.serving_threads.max(1)).unwrap_or(1))
+            .max_blocking_threads(blocking.max(1))
+            .thread_name("remote-serving")
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                StartSnafu {
+                    reason: format!("the serving runtime cannot start: {error}"),
+                }
+                .build()
+            })?;
+        let background = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(usize::try_from(settings.background_threads.max(1)).unwrap_or(1))
+            .thread_name("remote-background")
+            .on_thread_start(lower_priority)
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                StartSnafu {
+                    reason: format!("the background runtime cannot start: {error}"),
+                }
+                .build()
+            })?;
+        Ok(Runtimes {
+            serving,
+            background,
+        })
+    }
+}
+
+fn lower_priority() {
+    #[cfg(target_os = "linux")]
+    {
+        // A thread's nice value is its own on Linux.
+        let _ = rustix::process::setpriority_process(None, 10);
+    }
+}
+
+/// Binds the channel's socket at `path`, mode 0600, removing a stale one.
+pub fn bind_socket(path: &Path) -> Result<UnixListener> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).context(IoSnafu {
+                what: "remove the stale socket",
+                path,
+            });
+        }
+    }
+    let listener = UnixListener::bind(path).context(IoSnafu {
+        what: "bind the channel's socket",
+        path,
+    })?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).context(IoSnafu {
+        what: "restrict the channel's socket",
+        path,
+    })?;
+    Ok(listener)
+}
+
+#[derive(Deserialize)]
+struct VersionOnly {}
+
+/// Refuses the start where a live backing record of another channel major exists: two majors
+/// would serve one address space twice.
+pub fn refuse_other_major(system_dir: &Path) -> Result<()> {
+    for kind in [BackingKind::Memory, BackingKind::Rootfs] {
+        let Ok(dirs) = std::fs::read_dir(system_dir.join(kind.dir_name())) else {
+            continue;
+        };
+        for dir in dirs.flatten() {
+            let spec = dir.path().join(match kind {
+                BackingKind::Memory => records::backing::MEMORY_SPEC,
+                BackingKind::Rootfs => records::backing::ROOT_SPEC,
+            });
+            if let Loaded::OtherMajor(version) = records::load::<VersionOnly>(&spec) {
+                return StartSnafu {
+                    reason: format!(
+                        "{} is a live backing of channel major {}",
+                        dir.path().display(),
+                        version.major
+                    ),
+                }
+                .fail();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The discovery records the control process writes for this process, reloaded every 2 s.
+#[derive(Debug, Clone)]
+pub struct DiscoveryRecords {
+    /// `remote.range-members.json`.
+    pub members: PathBuf,
+    /// `remote.range-policy.json`.
+    pub policy: PathBuf,
+    /// `remote.range-hints.json`.
+    pub hints: PathBuf,
+}
+
+impl DiscoveryRecords {
+    /// The records under `run_dir`.
+    pub fn under(run_dir: &Path) -> Self {
+        DiscoveryRecords {
+            members: run_dir.join("remote.range-members.json"),
+            policy: run_dir.join("remote.range-policy.json"),
+            hints: run_dir.join("remote.range-hints.json"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Policy {
+    #[serde(default)]
+    draining: bool,
+}
+
+#[derive(Deserialize)]
+struct HintsRecord {
+    #[serde(default)]
+    manifests: std::collections::BTreeMap<String, Vec<HintEntry>>,
+    #[serde(default)]
+    roots: std::collections::BTreeMap<String, Vec<HintEntry>>,
+    #[serde(default)]
+    documents: std::collections::BTreeMap<String, Vec<HintEntry>>,
+}
+
+#[derive(Deserialize)]
+struct HintEntry {
+    endpoint: String,
+    node_instance: String,
+    #[serde(default)]
+    direct_addresses: Vec<std::net::SocketAddr>,
+    #[serde(default)]
+    read_permits: u32,
+    expires_at: u64,
+}
+
+fn parse_digest(text: &str) -> Option<ObjectDigest> {
+    ObjectDigest::parse(text)
+        .ok()
+        .or_else(|| ObjectDigest::parse(&format!("sha256:{text}")).ok())
+}
+
+/// Applies the hints record's bytes to `engine`'s discovery; answers the digests hinted.
+pub fn apply_hints(engine: &Engine, bytes: &[u8]) -> usize {
+    let Ok(record) = serde_json::from_slice::<HintsRecord>(bytes) else {
+        return 0;
+    };
+    let now = tokio::time::Instant::now();
+    let now_secs = unix_secs();
+    let mut applied = 0;
+    let mut discovery = engine.discovery().lock();
+    for (digest, entries) in record
+        .manifests
+        .iter()
+        .chain(&record.roots)
+        .chain(&record.documents)
+    {
+        let Some(digest) = parse_digest(digest) else {
+            continue;
+        };
+        let holders: Vec<Holder> = entries
+            .iter()
+            .filter(|h| h.expires_at > now_secs)
+            .filter_map(|h| {
+                let endpoint =
+                    PeerEndpoint::parse(&h.endpoint, &h.node_instance, h.direct_addresses.clone())
+                        .ok()?;
+                let ahead = Duration::from_secs((h.expires_at - now_secs).min(125));
+                Some(Holder {
+                    endpoint,
+                    weight: h.read_permits.max(1),
+                    expires: now + ahead,
+                })
+            })
+            .collect();
+        discovery.apply_hints(digest, holders, now);
+        applied += 1;
+    }
+    applied
+}
+
+/// What a remote process runs, beyond its service's parts.
+#[derive(Debug)]
+pub struct ProcessParts {
+    pub service: ServiceParts,
+    pub channel: ChannelSettings,
+    /// The provider and its listener, where the node serves its peers.
+    pub provider: Option<(Arc<PeerServer>, TcpListener)>,
+    /// The provider's members and admission, reloaded from the discovery records.
+    pub members: Option<Arc<MemberView>>,
+    pub admission: Option<ProviderAdmission>,
+    pub discovery: Option<DiscoveryRecords>,
+    /// The stores whose filesystems are measured, and how often.
+    pub measured: Vec<Arc<StoreDirs>>,
+    pub measure_every: Duration,
+}
+
+/// A running remote process.
+#[derive(Debug)]
+pub struct RemoteProcess {
+    service: Arc<RemoteService>,
+    server: Arc<ChannelServer>,
+    stop: CancellationToken,
+    tasks: Vec<JoinHandle<()>>,
+    recovered: Recovered,
+}
+
+impl RemoteProcess {
+    /// Starts serving on `listener`: the channel answers at once, first as recovering;
+    /// `bound` is called once the socket serves (the binary sends `READY=1`); then every
+    /// backing an earlier process left is reopened and the process serves.
+    pub async fn start(
+        parts: ProcessParts,
+        listener: UnixListener,
+        bound: impl FnOnce(),
+    ) -> Result<Self> {
+        let system_dir = parts.service.backings.paths().kind_dir(BackingKind::Memory);
+        if let Some(system) = system_dir.parent() {
+            refuse_other_major(system)?;
+        }
+        let engine = parts.service.engine.clone();
+        let service = RemoteService::new(parts.service);
+        let server = ChannelServer::new(Arc::clone(&service), parts.channel);
+        let stop = CancellationToken::new();
+        let mut tasks = Vec::new();
+        tasks.push(tokio::spawn(
+            Arc::clone(&server).serve(listener, stop.clone()),
+        ));
+        bound();
+        if let Some((provider, listener)) = parts.provider {
+            tasks.push(tokio::spawn(provider.serve(listener, stop.clone())));
+        }
+        let recovered = service.backings().recover().await;
+        tracing::info!(
+            reopened = recovered.reopened.len(),
+            ended = recovered.ended.len(),
+            removed = recovered.removed.len(),
+            left = recovered.left.len(),
+            "the backings of an earlier process are taken back"
+        );
+        service.set_serving();
+        tasks.push(tokio::spawn(probe(Arc::clone(&service), stop.clone())));
+        if !parts.measured.is_empty() {
+            tasks.push(tokio::spawn(measure(
+                parts.measured,
+                parts.measure_every,
+                stop.clone(),
+            )));
+        }
+        if let Some(records) = parts.discovery {
+            tasks.push(tokio::spawn(reload(
+                records,
+                parts.members,
+                parts.admission,
+                engine,
+                stop.clone(),
+            )));
+        }
+        Ok(RemoteProcess {
+            service,
+            server,
+            stop,
+            tasks,
+            recovered,
+        })
+    }
+
+    /// The service.
+    pub fn service(&self) -> &Arc<RemoteService> {
+        &self.service
+    }
+
+    /// The channel's server.
+    pub fn server(&self) -> &Arc<ChannelServer> {
+        &self.server
+    }
+
+    /// What the start's reopening came to.
+    pub fn recovered(&self) -> &Recovered {
+        &self.recovered
+    }
+
+    /// Stops: no connection is accepted, fetches get 2 s, and every backing leaves its devices
+    /// started for the next process.
+    pub async fn stop(self) {
+        self.stop.cancel();
+        for task in self.tasks {
+            let _ = tokio::time::timeout(STOP_FETCHES, task).await;
+        }
+        self.service.backings().leave_all().await;
+    }
+}
+
+async fn probe(service: Arc<RemoteService>, stop: CancellationToken) {
+    let mut every = tokio::time::interval(PROBE_INTERVAL);
+    every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = every.tick() => {}
+            () = stop.cancelled() => return,
+        }
+        // The probe takes the shared state's locks as a request would.
+        let _ = service.backings().serving();
+        let _ = service.held_manifests().len();
+        service.probe_answered(unix_millis());
+    }
+}
+
+async fn measure(stores: Vec<Arc<StoreDirs>>, every: Duration, stop: CancellationToken) {
+    let mut tick = tokio::time::interval(every.max(Duration::from_millis(100)));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = stop.cancelled() => return,
+        }
+        let stores = stores.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for store in &stores {
+                store.measure();
+            }
+        })
+        .await;
+    }
+}
+
+async fn reload(
+    records: DiscoveryRecords,
+    members: Option<Arc<MemberView>>,
+    admission: Option<ProviderAdmission>,
+    engine: Option<Arc<Engine>>,
+    stop: CancellationToken,
+) {
+    let mut stamps = [FileStamp::default(); 3];
+    let mut tick = tokio::time::interval(DISCOVERY_RELOAD);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = stop.cancelled() => return,
+        }
+        let paths = [
+            records.members.clone(),
+            records.policy.clone(),
+            records.hints.clone(),
+        ];
+        let read = tokio::task::spawn_blocking(move || {
+            paths
+                .iter()
+                .map(|path| (FileStamp::of(path), std::fs::read(path).ok()))
+                .collect::<Vec<_>>()
+        })
+        .await;
+        let Ok(read) = read else { continue };
+        for (index, (stamp, bytes)) in read.into_iter().enumerate() {
+            if stamps[index] == stamp {
+                continue;
+            }
+            stamps[index] = stamp;
+            let Some(bytes) = bytes else { continue };
+            match index {
+                0 => {
+                    if let Some(members) = &members {
+                        members.load_record(&bytes);
+                    }
+                }
+                1 => {
+                    if let (Some(admission), Ok(policy)) =
+                        (&admission, serde_json::from_slice::<Policy>(&bytes))
+                    {
+                        admission.set_draining(policy.draining);
+                    }
+                }
+                _ => {
+                    if let Some(engine) = &engine {
+                        apply_hints(engine, &bytes);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The thread bound of `settings`, checked against the host's limits.
+pub fn check_threads(settings: &BoundSettings) -> Result<ThreadBound> {
+    let bound = ThreadBound::of(settings)?;
+    bound.check(&crate::bound::host_thread_limits())?;
+    Ok(bound)
+}
+
+#[cfg(test)]
+#[path = "process.test.rs"]
+mod tests;

@@ -1,0 +1,481 @@
+//! What the store's integration tests share: a store on a SQLite file with a clock the test sets,
+//! the store API with its four roles, and builders of valid request bodies.
+
+#![allow(dead_code)]
+
+use std::sync::Arc;
+
+use agentrun_cp_store::backend::sqlite::SqliteDatabase;
+use agentrun_cp_store::backend::{Access, Database, ManualClock, Tx};
+use agentrun_cp_store::http::{self, AppState, Tokens};
+use agentrun_cp_store::logic::artifacts;
+use agentrun_cp_store::{CallBounds, Store};
+use agentrun_identity::{ArtifactId, NodeTag, OperationId, SandboxId, TenantId};
+use agentrun_internal_api::boundary;
+use agentrun_internal_api::models::{self, NodeInstanceKey};
+use agentrun_metrics::Registry;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+pub const TENANT: &str = "tenant01";
+pub const START_MS: i64 = 1_800_000_000_000;
+
+pub const API: &str = "api-server-token-0123456789";
+pub const ADMIN: &str = "admin-worker-token-0123456789";
+pub const COLLECTOR: &str = "collector-token-0123456789";
+pub const SCRAPER: &str = "scraper-token-0123456789";
+
+static REGISTRY: Registry = Registry::new();
+
+/// A store on a SQLite file in a temporary directory.
+pub struct Harness {
+    pub store: Store,
+    pub clock: Arc<ManualClock>,
+    pub app: axum::Router,
+    _dir: tempfile::TempDir,
+}
+
+impl Harness {
+    pub fn new() -> Self {
+        Self::with_bounds(CallBounds::default())
+    }
+
+    pub fn with_bounds(bounds: CallBounds) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(START_MS));
+        let db = SqliteDatabase::open(&dir.path().join("store.db"), clock.clone()).unwrap();
+        let store = Store::new(Database::Sqlite(db), bounds);
+        REGISTRY.register_collection(&agentrun_cp_store::metrics::METRICS);
+        let tokens = Tokens::new(
+            API.to_owned(),
+            ADMIN.to_owned(),
+            COLLECTOR.to_owned(),
+            SCRAPER.to_owned(),
+        )
+        .unwrap();
+        let app = http::router(AppState {
+            store: store.clone(),
+            tokens: Arc::new(tokens),
+            registry: &REGISTRY,
+        });
+        Harness {
+            store,
+            clock,
+            app,
+            _dir: dir,
+        }
+    }
+
+    /// Runs a write transaction on the calling thread.
+    pub fn write<T>(
+        &self,
+        body: impl Fn(&mut dyn Tx) -> agentrun_cp_store::error::Result<T>,
+    ) -> agentrun_cp_store::error::Result<T> {
+        self.store.call_blocking(Access::Write, &body)
+    }
+
+    /// Runs a read transaction on the calling thread.
+    pub fn read<T>(
+        &self,
+        body: impl Fn(&mut dyn Tx) -> agentrun_cp_store::error::Result<T>,
+    ) -> agentrun_cp_store::error::Result<T> {
+        self.store.call_blocking(Access::Read, &body)
+    }
+
+    /// Sends one request to the store API.
+    pub async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> Reply {
+        self.call_with(method, path, token, body, &[]).await
+    }
+
+    pub async fn call_with(
+        &self,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> Reply {
+        let mut request = Request::builder().method(method).uri(path);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        for (k, v) in headers {
+            request = request.header(*k, *v);
+        }
+        let request = match body {
+            Some(body) => request
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+            None => request.body(Body::empty()).unwrap(),
+        };
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let headers = response.headers().clone();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+        };
+        Reply {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    pub async fn get(&self, path: &str, token: &str) -> Reply {
+        self.call(Method::GET, path, Some(token), None).await
+    }
+
+    pub async fn post(&self, path: &str, token: &str, body: Value) -> Reply {
+        self.call(Method::POST, path, Some(token), Some(body)).await
+    }
+
+    pub async fn put(&self, path: &str, token: &str, body: Value) -> Reply {
+        self.call(Method::PUT, path, Some(token), Some(body)).await
+    }
+
+    pub async fn delete(&self, path: &str, token: &str) -> Reply {
+        self.call(Method::DELETE, path, Some(token), None).await
+    }
+}
+
+/// One answer of the store API.
+#[derive(Debug)]
+pub struct Reply {
+    pub status: StatusCode,
+    pub headers: axum::http::HeaderMap,
+    pub body: Value,
+}
+
+impl Reply {
+    /// Asserts the status and answers the body.
+    #[track_caller]
+    pub fn expect(&self, status: u16) -> &Value {
+        assert_eq!(self.status.as_u16(), status, "{:#}", self.body);
+        &self.body
+    }
+
+    /// Asserts an internal error body of `code`.
+    #[track_caller]
+    pub fn refused(&self, status: u16, code: &str) {
+        assert_eq!(self.status.as_u16(), status, "{:#}", self.body);
+        assert_eq!(self.body["code"], code, "{:#}", self.body);
+        assert!(self.body["message"].is_string());
+        assert!(self.body["request_id"].is_string());
+    }
+
+    /// Decodes the body as a model through its boundary.
+    #[track_caller]
+    pub fn model<T: agentrun_internal_api::validate::Validated + serde::de::DeserializeOwned>(
+        &self,
+    ) -> T {
+        boundary::from_value(self.body.clone()).unwrap_or_else(|e| panic!("{e:?}: {:#}", self.body))
+    }
+}
+
+/// An instance UUID.
+pub fn instance(n: u128) -> agentrun_identity::Uuid {
+    agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
+        0x0190_0000_0000_7000_8000_0000_0000_0000 + n,
+    ))
+}
+
+pub fn node(id: &str, n: u128) -> NodeInstanceKey {
+    NodeInstanceKey {
+        node_id: id.to_owned(),
+        instance_uid: instance(n),
+    }
+}
+
+pub fn node_json(node: &NodeInstanceKey) -> Value {
+    json!({"node_id": node.node_id, "instance_uid": node.instance_uid.to_string()})
+}
+
+/// A sandbox of [`TENANT`] born on the node of `tag`.
+pub fn sandbox(tag: &str, n: u128) -> String {
+    SandboxId::from_uuid(
+        TenantId::parse(TENANT).unwrap(),
+        agentrun_identity::Uuid::from_bytes(n.to_be_bytes()),
+        NodeTag::parse(tag).unwrap(),
+    )
+    .to_string()
+}
+
+pub fn digest(seed: &str) -> String {
+    use sha2_like::hash;
+    format!("sha256:{}", hash(seed))
+}
+
+/// Hex of a stable 32-byte value per seed.
+pub mod sha2_like {
+    pub fn hash(seed: &str) -> String {
+        let mut out = String::with_capacity(64);
+        let mut state: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in seed.bytes() {
+            state ^= u64::from(byte);
+            state = state.wrapping_mul(0x0100_0000_01b3);
+        }
+        for i in 0..4u64 {
+            let mut x = state ^ i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x ^= x >> 33;
+            out.push_str(&format!("{x:016x}"));
+        }
+        out
+    }
+}
+
+pub fn node_record(node: &NodeInstanceKey, tag: &str) -> Value {
+    json!({
+        "instance": node_json(node),
+        "node_tag": tag,
+        "control_address": format!("https://{}.cell:7001", node.node_id),
+        "data_plane_address": format!("https://{}.cell:7002", node.node_id),
+        "fact_address": null,
+        "admitted": true,
+        "beat_interval_secs": 5,
+        "last_contact_at": 0,
+        "updated_at": 0,
+        "catalog": {"revision": 1, "descriptors": []},
+        "capabilities": [],
+        "allocatable": {"cpu_millis": 8000},
+        "network": {
+            "egress_connect_v4": true,
+            "egress_connect_v6": false,
+            "nat64": false,
+            "native_guest_families": ["ipv4"],
+            "dns": true,
+            "mtu": 1500,
+            "probe_generation": 1,
+            "observed_at": 0,
+            "valid_until": 0
+        },
+        "cpu": {
+            "vendor": "test",
+            "family": "6",
+            "model": "1",
+            "current_template": "t1",
+            "qualified_templates": ["t1"]
+        },
+        "restore_format": null,
+        "remote_memory": [],
+        "rootfs": []
+    })
+}
+
+pub fn restore_spec() -> Value {
+    json!({
+        "template_ref": "tenant01/base",
+        "backend": "firecracker",
+        "cpu_template": "t1",
+        "resources": {"vcpus": 1, "mem_mib": 512, "disk_mib": 1024},
+        "class": "best_effort",
+        "limits": {"disk": null, "egress": null},
+        "labels": {},
+        "effective_lifecycle": {"ttl_secs": null},
+        "effective_network": {
+            "egress_mode": "native",
+            "policy_digest": digest("policy"),
+            "required_capabilities": [],
+            "adapter_profile_version": 1,
+            "inspection": "packet",
+            "policy": {"mandatory_epoch": 0, "restrictions": []},
+            "binding_revision": 1
+        },
+        "created_at": 1
+    })
+}
+
+/// A manifest of one blob, with its digest.
+pub fn manifest(artifact_id: &str, kind: &str, seed: &str) -> (Value, String) {
+    let tenant = artifact_id
+        .trim_start_matches("art1-")
+        .trim_start_matches("pub-")
+        .split('-')
+        .next()
+        .unwrap()
+        .to_owned();
+    let manifest = json!({
+        "version": 1,
+        "artifact_id": artifact_id,
+        "kind": kind,
+        "tenant_id": tenant,
+        "parent": null,
+        "blobs": [{
+            "name": "state",
+            "digest": sha2_like::hash(seed),
+            "size": 4096,
+            "media_type": "application/octet-stream"
+        }]
+    });
+    let model: models::ArtifactManifest = boundary::from_value(manifest.clone()).unwrap();
+    let d = artifacts::manifest_digest(&model).unwrap();
+    (manifest, d)
+}
+
+/// The recovery checkpoint of a sandbox at a tenancy taken by a pause operation.
+pub fn checkpoint_id(sandbox_id: &str, tenancy: u64, pause: agentrun_identity::Uuid) -> String {
+    ArtifactId::archive(
+        SandboxId::parse(sandbox_id).unwrap(),
+        tenancy,
+        OperationId::from_uuid(pause),
+    )
+    .to_string()
+}
+
+/// The replica round's operation.
+pub fn round_operation(sandbox_id: &str, tenancy: u64, round: u64) -> agentrun_identity::Uuid {
+    let op = OperationId::replica_round(SandboxId::parse(sandbox_id).unwrap(), tenancy, round);
+    op.uuid()
+}
+
+pub fn archive_artifact(artifact_id: &str, pause: agentrun_identity::Uuid, seed: &str) -> Value {
+    let (manifest, manifest_digest) = manifest(artifact_id, "snapshot", seed);
+    json!({
+        "artifact_id": artifact_id,
+        "pause_operation_id": pause.to_string(),
+        "manifest": manifest,
+        "manifest_digest": manifest_digest,
+        "compatibility_fingerprint": "fp",
+        "cpu_template": "t1",
+        "restore_format": {"family": "firecracker", "revision": 1},
+        "agent_wire": "1.0",
+        "memory_base": null,
+        "boot_fingerprint": digest("boot"),
+        "vcpus": 1,
+        "mem_mib": 512,
+        "disk_mib": 1024,
+        "durable_locations": [format!("origin://o1/roots/{}", digest(&format!("root-{seed}")))],
+        "memory_chain": null,
+        "rootfs_chain": null,
+        "object_digests": [digest(&format!("object-{seed}"))],
+        "object_count": 1
+    })
+}
+
+/// An archive commit body.
+pub struct Commit {
+    pub sandbox_id: String,
+    pub tenancy: u64,
+    pub pause: agentrun_identity::Uuid,
+    pub attempt: agentrun_identity::Uuid,
+    pub operation: Option<agentrun_identity::Uuid>,
+    pub commit_not_after: i64,
+}
+
+impl Commit {
+    pub fn new(sandbox_id: &str, tenancy: u64, n: u128) -> Self {
+        Commit {
+            sandbox_id: sandbox_id.to_owned(),
+            tenancy,
+            pause: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(0xfeed_0000 + n)),
+            attempt: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
+                0x0190_0000_0000_7000_8000_0000_0001_0000 + n,
+            )),
+            operation: None,
+            commit_not_after: START_MS + 1_800_000,
+        }
+    }
+
+    pub fn artifact_id(&self) -> String {
+        checkpoint_id(&self.sandbox_id, self.tenancy, self.pause)
+    }
+
+    pub fn request(&self) -> Value {
+        json!({
+            "sandbox_id": self.sandbox_id,
+            "operation_id": self.operation.map(|o| o.to_string()),
+            "tenancy": self.tenancy.to_string(),
+            "archive_attempt_id": self.attempt.to_string(),
+            "commit_not_after": self.commit_not_after,
+            "artifact": archive_artifact(&self.artifact_id(), self.pause, &format!("{}-{}", self.sandbox_id, self.tenancy)),
+            "resume_mode": "memory_restore",
+            "restore_spec": restore_spec(),
+            "expires_at": START_MS + 86_400_000
+        })
+    }
+
+    pub fn body(&self, caller: &NodeInstanceKey) -> Value {
+        json!({"caller": node_json(caller), "commit": self.request()})
+    }
+
+    pub fn abandon(&self, caller: &NodeInstanceKey) -> Value {
+        json!({
+            "caller": node_json(caller),
+            "abandon": {
+                "sandbox_id": self.sandbox_id,
+                "artifact_id": self.artifact_id(),
+                "tenancy": self.tenancy.to_string(),
+                "archive_attempt_id": self.attempt.to_string(),
+                "commit_not_after": self.commit_not_after
+            }
+        })
+    }
+}
+
+pub fn tenant_policy(tenant: &str, sharing: &str) -> Value {
+    json!({
+        "tenant_id": tenant,
+        "auth_epoch": 1,
+        "revoked": false,
+        "quota_mode": "approx",
+        "quota_limit": 100,
+        "quota_margin": 10,
+        "redis_degrade": "fail_closed",
+        "local_bucket_capacity": 10,
+        "local_refill_per_second": 1.5,
+        "archive_target": "object_storage",
+        "archive_after_secs": 600,
+        "artifact_sharing": sharing,
+        "fork_max": 4,
+        "sandbox_vcpus_max": 8,
+        "sandbox_mem_mib_max": 16384,
+        "default_class": "best_effort",
+        "max_class": "latency_sensitive",
+        "remote_memory": ["device"],
+        "rootfs": ["served"],
+        "virt": "any",
+        "updated_at": 0
+    })
+}
+
+/// Registers a tenant by name; answers its ID.
+pub async fn tenant(h: &Harness, name: &str) -> String {
+    let reply = h
+        .post("/internal/v1/tenants", API, json!({"name": name}))
+        .await;
+    assert!(
+        reply.status == StatusCode::CREATED || reply.status == StatusCode::OK,
+        "{:#}",
+        reply.body
+    );
+    reply.body["tenant_id"].as_str().unwrap().to_owned()
+}
+
+/// Registers a node incarnation with its tag.
+pub async fn register(h: &Harness, node: &NodeInstanceKey, tag: &str) {
+    h.post("/internal/v1/registry/nodes", API, node_record(node, tag))
+        .await
+        .expect(200);
+}
+
+/// A uuid for an operation.
+pub fn op(n: u128) -> agentrun_identity::Uuid {
+    agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
+        0x0000_0000_0000_8000_8000_0000_0000_0000 + n,
+    ))
+}

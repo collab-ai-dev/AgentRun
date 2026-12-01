@@ -1,0 +1,306 @@
+use std::io::Cursor;
+use std::time::Duration;
+
+use agentrun_guest_wire::operations::{
+    HookPoint, HookReason, ReclaimStep, RunHookRequest, SetOnlineMemoryRequest,
+    SetOnlineVcpusRequest,
+};
+use agentrun_guest_wire::{Hello, IdempotencyKey, Keepalive, ReclaimGuestRequest, RequestFrame};
+
+use super::*;
+
+fn connect(path: &Path, port: u32) -> (BufReader<UnixStream>, UnixStream) {
+    let stream = UnixStream::connect(path).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut writer = stream.try_clone().unwrap();
+    writer
+        .write_all(format!("CONNECT {port}\n").as_bytes())
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("OK "), "{line:?}");
+    (reader, writer)
+}
+
+fn send(writer: &mut UnixStream, frame: &HostFrame) {
+    writer.write_all(&encode_control(frame).unwrap()).unwrap();
+}
+
+fn recv(reader: &mut BufReader<UnixStream>) -> GuestFrame {
+    let mut payload = Vec::new();
+    read_frame(reader, &mut payload).unwrap();
+    decode_control(&payload).unwrap()
+}
+
+fn hello(seed: Option<&str>) -> HostFrame {
+    HostFrame::Hello(Hello {
+        wire: GuestWireVersion::CURRENT,
+        restore: seed.map(|id| RestoreSeed {
+            machine_id: id.to_string(),
+            wall_clock_unix_nanos: 1,
+        }),
+        reclaim_min_age_ms: None,
+    })
+}
+
+fn request(id: u64, request: AgentRequest) -> HostFrame {
+    HostFrame::Request(RequestFrame {
+        request_id: id,
+        idempotency_key: IdempotencyKey::try_from(format!("request-{id}")).unwrap(),
+        request,
+    })
+}
+
+fn probe(id: u64) -> HostFrame {
+    request(id, AgentRequest::Probe)
+}
+
+/// The hello's answer: `HelloAck`, then `Ready`.
+fn greeted(reader: &mut BufReader<UnixStream>) -> Ready {
+    assert!(matches!(recv(reader), GuestFrame::HelloAck(_)));
+    match recv(reader) {
+        GuestFrame::Ready(ready) => ready,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn served(behavior: AgentBehavior) -> (tempfile::TempDir, PathBuf, Arc<SimulatedGuest>, Server) {
+    let dir = tempfile::Builder::new().prefix("g").tempdir().unwrap();
+    let path = dir.path().join("v.sock");
+    let guest = SimulatedGuest::new(behavior, None);
+    let server = Server::vsock(&path, Arc::clone(&guest)).unwrap();
+    (dir, path, guest, server)
+}
+
+#[test]
+fn the_handshake_then_a_probe() {
+    let (_dir, path, guest, server) = served(AgentBehavior::Answers);
+    guest.set_running(true);
+    let (mut reader, mut writer) = connect(&path, AGENT_PORT);
+    send(&mut writer, &probe(1));
+    match recv(&mut reader) {
+        GuestFrame::Error(error) => {
+            assert_eq!(error.request_id, Some(1));
+            assert_eq!(error.error.code, AgentErrorCode::Conflict);
+        }
+        other => panic!("{other:?}"),
+    }
+    send(&mut writer, &hello(None));
+    match recv(&mut reader) {
+        GuestFrame::HelloAck(ack) => {
+            assert_eq!(ack.wire, GuestWireVersion::CURRENT);
+            assert_eq!(ack.agent, SIMULATED_AGENT);
+        }
+        other => panic!("{other:?}"),
+    }
+    match recv(&mut reader) {
+        GuestFrame::Ready(ready) => assert_eq!(ready.restored, None),
+        other => panic!("{other:?}"),
+    }
+    send(&mut writer, &HostFrame::Keepalive(Keepalive {}));
+    send(&mut writer, &probe(2));
+    assert_eq!(
+        recv(&mut reader),
+        GuestFrame::Response(Response {
+            request_id: 2,
+            response: AgentResponse::Alive
+        })
+    );
+    assert_eq!(guest.hellos(), 1);
+    server.stop();
+}
+
+#[test]
+fn a_restore_seed_is_taken_once_per_seed() {
+    let (_dir, path, guest, server) = served(AgentBehavior::Answers);
+    guest.set_running(true);
+    for _ in 0..2 {
+        let (mut reader, mut writer) = connect(&path, AGENT_PORT);
+        send(&mut writer, &hello(Some("aaaa")));
+        assert_eq!(greeted(&mut reader).restored.as_deref(), Some("aaaa"));
+    }
+    assert_eq!(guest.machine_id().as_deref(), Some("aaaa"));
+    assert_eq!(guest.seeds_taken(), 1);
+    let (mut reader, mut writer) = connect(&path, AGENT_PORT);
+    send(&mut writer, &hello(Some("bbbb")));
+    assert_eq!(greeted(&mut reader).restored.as_deref(), Some("bbbb"));
+    assert_eq!(guest.machine_id().as_deref(), Some("bbbb"));
+    assert_eq!(guest.seeds_taken(), 2);
+    server.stop();
+}
+
+#[test]
+fn another_major_is_answered_and_refused() {
+    let (_dir, path, guest, server) = served(AgentBehavior::Answers);
+    guest.set_running(true);
+    let (mut reader, mut writer) = connect(&path, AGENT_PORT);
+    send(
+        &mut writer,
+        &HostFrame::Hello(Hello {
+            wire: GuestWireVersion { major: 2, minor: 0 },
+            restore: None,
+            reclaim_min_age_ms: None,
+        }),
+    );
+    assert!(matches!(recv(&mut reader), GuestFrame::HelloAck(_)));
+    match recv(&mut reader) {
+        GuestFrame::Error(error) => assert_eq!(error.error.code, AgentErrorCode::Unsupported),
+        other => panic!("{other:?}"),
+    }
+    let mut payload = Vec::new();
+    assert!(
+        read_frame(&mut reader, &mut payload).is_err(),
+        "the agent closes"
+    );
+    server.stop();
+}
+
+#[test]
+fn a_stopped_guest_answers_once_it_runs() {
+    let (_dir, path, guest, server) = served(AgentBehavior::Answers);
+    let (mut reader, mut writer) = connect(&path, AGENT_PORT);
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    send(&mut writer, &hello(None));
+    let mut payload = Vec::new();
+    assert!(
+        read_frame(&mut reader, &mut payload).is_err(),
+        "no answer while stopped"
+    );
+    guest.set_running(true);
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    greeted(&mut reader);
+    server.stop();
+}
+
+#[test]
+fn an_agent_that_never_says_hello() {
+    let (_dir, path, guest, server) = served(AgentBehavior::NeverHello);
+    guest.set_running(true);
+    let (mut reader, mut writer) = connect(&path, AGENT_PORT);
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    send(&mut writer, &hello(None));
+    let mut payload = Vec::new();
+    assert!(read_frame(&mut reader, &mut payload).is_err());
+    assert_eq!(guest.hellos(), 0);
+    server.stop();
+}
+
+#[test]
+fn the_lifecycle_requests_of_a_guest_with_no_workload() {
+    let (_dir, path, guest, server) = served(AgentBehavior::Answers);
+    guest.set_running(true);
+    let (mut reader, mut writer) = connect(&path, AGENT_PORT);
+    send(&mut writer, &hello(None));
+    greeted(&mut reader);
+    let mut answer = |id, asked| {
+        send(&mut writer, &request(id, asked));
+        match recv(&mut reader) {
+            GuestFrame::Response(response) if response.request_id == id => Ok(response.response),
+            GuestFrame::Error(error) if error.request_id == Some(id) => Err(error.error.code),
+            other => panic!("{other:?}"),
+        }
+    };
+    let reclaimed = answer(
+        1,
+        AgentRequest::ReclaimGuest(ReclaimGuestRequest {
+            generation: 1,
+            steps: vec![ReclaimStep::Sync, ReclaimStep::DropCaches],
+            step_budget_ms: 1000,
+            trim_round: None,
+        }),
+    );
+    let Ok(AgentResponse::GuestReclaimed(reclaimed)) = reclaimed else {
+        panic!("{reclaimed:?}");
+    };
+    assert_eq!(reclaimed.steps.len(), 2);
+    let ran = answer(
+        2,
+        AgentRequest::RunHook(RunHookRequest {
+            point: HookPoint::BeforeCheckpoint,
+            reason: HookReason::Checkpoint,
+            wait_ms: 10,
+        }),
+    );
+    assert!(matches!(ran, Ok(AgentResponse::HookRan(ref ran)) if ran.outcome == HookOutcome::None));
+    let vcpus = answer(
+        3,
+        AgentRequest::SetOnlineVcpus(SetOnlineVcpusRequest { count: 2 }),
+    );
+    assert!(matches!(vcpus, Ok(AgentResponse::OnlineVcpusSet(ref set)) if set.online == 2));
+    let memory = answer(
+        4,
+        AgentRequest::SetOnlineMemory(SetOnlineMemoryRequest { plugged_mib: 512 }),
+    );
+    assert!(
+        matches!(memory, Ok(AgentResponse::OnlineMemorySet(ref set)) if set.plugged_mib == 512)
+    );
+    assert_eq!(
+        (guest.online_vcpus(), guest.plugged_mib()),
+        (Some(2), Some(512))
+    );
+    assert_eq!(
+        answer(5, AgentRequest::GetMetrics),
+        Err(AgentErrorCode::Unsupported)
+    );
+    server.stop();
+}
+
+#[test]
+fn a_forward_is_refused_and_another_port_closes() {
+    let (_dir, path, guest, server) = served(AgentBehavior::Answers);
+    guest.set_running(true);
+    let (mut reader, mut writer) = connect(&path, FORWARD_PORT);
+    writer.write_all(b"FORWARD 8080\n").unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "ERR guest_port_refused\n");
+    let (mut reader, mut writer) = connect(&path, FORWARD_PORT);
+    writer.write_all(b"FORWARD 0\n").unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "ERR invalid_prelude\n");
+
+    let mut stream = UnixStream::connect(&path).unwrap();
+    stream.write_all(b"CONNECT 9999\n").unwrap();
+    let mut rest = Vec::new();
+    stream.read_to_end(&mut rest).unwrap();
+    assert!(rest.is_empty());
+    server.stop();
+}
+
+#[test]
+fn stopping_the_server_ends_its_connections() {
+    let (_dir, path, guest, server) = served(AgentBehavior::Answers);
+    let (mut reader, _writer) = connect(&path, AGENT_PORT);
+    server.stop();
+    guest.end();
+    let mut payload = Vec::new();
+    assert!(read_frame(&mut reader, &mut payload).is_err());
+    // A second stop does nothing.
+    server.stop();
+}
+
+#[test]
+fn a_prelude_is_one_short_line() {
+    let mut long = Cursor::new(vec![b'a'; 100]);
+    assert_eq!(read_line(&mut long, 64).unwrap(), None);
+    let mut ok = Cursor::new(b"CONNECT 1024\nrest".to_vec());
+    assert_eq!(
+        read_line(&mut ok, 32).unwrap().as_deref(),
+        Some(&b"CONNECT 1024\n"[..])
+    );
+    let mut cut = Cursor::new(b"CONNECT".to_vec());
+    assert_eq!(read_line(&mut cut, 32).unwrap(), None);
+}

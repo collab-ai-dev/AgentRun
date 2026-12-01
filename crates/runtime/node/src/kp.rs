@@ -1,0 +1,150 @@
+//! Kill points: the boundaries of the node's operations where a test ends the control process.
+//!
+//! Each named boundary is one function of its own, `kp_<group><n>(operation)`, marked
+//! `#[inline(never)]`, whose body keeps its argument observable and does nothing else. A harness
+//! stops a debug build of the same source at the function with a debugger and sends `SIGKILL`.
+//! Every commit of a lifecycle step also passes [`before_commit`] and [`after_commit`], so a crash
+//! can be placed at every commit point of every operation. No fault hook is compiled outside the
+//! crate's own tests: there, a test arms a hook of its thread that ends the operation where it
+//! stands, as a `SIGKILL` would, by unwinding with [`Crash`] and running no further step.
+
+use agentrun_identity::OperationId;
+
+/// Where an operation stands when a kill point is reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Point {
+    /// A named boundary of the kill point table.
+    Named(&'static str),
+    /// Just before a commit of a step.
+    BeforeCommit,
+    /// Just after a commit of a step.
+    AfterCommit,
+}
+
+macro_rules! kill_points {
+    ($($(#[$meta:meta])* $name:ident => $label:literal;)*) => {
+        $(
+            $(#[$meta])*
+            #[inline(never)]
+            pub(crate) fn $name(operation: &OperationId) {
+                std::hint::black_box(operation);
+                reached(Point::Named($label), operation);
+            }
+        )*
+    };
+}
+
+kill_points! {
+    /// Create, before the admitting transaction.
+    kp_cr1 => "CR1";
+    /// Create, after the `creating` commit.
+    kp_cr2 => "CR2";
+    /// Create, after the driver's `create` returned.
+    kp_cr3 => "CR3";
+    /// Create, after the `running` commit.
+    kp_cr4 => "CR4";
+    /// Pause, after the shard commit of the accepted operation.
+    kp_p1 => "P1";
+    /// Pause, at the entry of the driver's `checkpoint`.
+    kp_p2 => "P2";
+    /// Pause, at the return of the driver's `checkpoint`.
+    kp_p3 => "P3";
+    /// Pause, after the node database commit of the seal.
+    kp_p4 => "P4";
+    /// Pause, after the seal's shard commit.
+    kp_p5 => "P5";
+    /// Snapshot, at the entry of the driver's `snapshot`.
+    kp_s1 => "S1";
+    /// Snapshot, at the return of the driver's `snapshot`.
+    kp_s2 => "S2";
+    /// Local resume, after the `resuming` commit.
+    kp_rs2 => "RS2";
+    /// Kill, after the `killing` commit.
+    kp_k1 => "K1";
+    /// Take, before the `running` and take commit.
+    kp_t1 => "T1";
+    /// Take, after the `running` and take commit.
+    kp_t2 => "T2";
+    /// Restore of a checkpoint not held locally, after its closure was fetched and before the
+    /// admitting transaction.
+    kp_rr1 => "RR1";
+    /// Frozen stock build, at the entry of the driver's `checkpoint`.
+    kp_fz1 => "FZ1";
+    /// Frozen stock build, at the return of the driver's `checkpoint`, before the seal commit.
+    kp_fz2 => "FZ2";
+    /// Take of frozen stock, after the resume journal's commit and before a VM starts.
+    kp_ft1 => "FT1";
+    /// Publication job, before the step its row owes is ordered of the remote process.
+    kp_pj1 => "PJ1";
+    /// Publication job, after the step answered and before the row records its outcome.
+    kp_pj2 => "PJ2";
+    /// Publication job, after the row recorded the step's outcome and before the remote process
+    /// is told to forget it.
+    kp_pj3 => "PJ3";
+}
+
+/// Just before a commit of a step of `operation`.
+#[inline(never)]
+pub(crate) fn before_commit(operation: &OperationId) {
+    std::hint::black_box(operation);
+    reached(Point::BeforeCommit, operation);
+}
+
+/// Just after a commit of a step of `operation`.
+#[inline(never)]
+pub(crate) fn after_commit(operation: &OperationId) {
+    std::hint::black_box(operation);
+    reached(Point::AfterCommit, operation);
+}
+
+/// The unwind payload of a crash a test placed at a kill point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Crash;
+
+#[cfg(not(test))]
+#[inline(always)]
+fn reached(_point: Point, _operation: &OperationId) {}
+
+#[cfg(test)]
+fn reached(point: Point, operation: &OperationId) {
+    if hook::crashes_at(point, operation) {
+        std::panic::resume_unwind(Box::new(Crash));
+    }
+}
+
+/// The hook a test arms on its own thread.
+#[cfg(test)]
+pub(crate) mod hook {
+    use std::cell::RefCell;
+
+    use agentrun_identity::OperationId;
+
+    use super::Point;
+
+    type Hook = Box<dyn FnMut(Point, &OperationId) -> bool>;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Arms `hook` on this thread: it sees every kill point the thread reaches, and a point it
+    /// answers `true` for crashes the operation there.
+    pub(crate) fn arm(hook: impl FnMut(Point, &OperationId) -> bool + 'static) {
+        HOOK.with(|cell| *cell.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Disarms this thread's hook.
+    pub(crate) fn disarm() {
+        HOOK.with(|cell| *cell.borrow_mut() = None);
+    }
+
+    pub(super) fn crashes_at(point: Point, operation: &OperationId) -> bool {
+        HOOK.with(|cell| {
+            let mut hook = cell.borrow_mut();
+            match hook.as_mut() {
+                Some(hook) => hook(point, operation),
+                None => false,
+            }
+        })
+    }
+}

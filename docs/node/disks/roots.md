@@ -1,0 +1,458 @@
+# Roots, filesystems and disk space
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | Root shapes and the drives a guest gets, overlay images and their transports, scratch disks, the image pool and decoded disks, laid-out disks, served bases, filesystem probes, data directories on several disks and how a node places on them, accounting by filesystem, the disk guard, and the pause reservation |
+| Owner area | storage |
+| Depends on | [node/disks/README.md](README.md), [node/disks/chains.md](chains.md), [node/ublk-devices.md](../ublk-devices.md), [node/admission-and-capacity.md](../admission-and-capacity.md) |
+
+## Root shapes
+
+| Shape | Guest disks | What the guest mounts | Profiles |
+|---|---|---|---|
+| Overlay root | One writable ext4 disk and 1 to 4 read-only EROFS layers, under an image of metadata when there are 2 or more | An overlay of the writable disk over the mounted EROFS; paths the manifest declares `direct` bind-mount from the writable disk | Linux, Android |
+| Whole disk | One opaque GPT disk | Its firmware boots the guest's own system; the host never mounts it | Windows, macOS |
+
+A Linux guest starts only on an overlay root, on every backend. A template registration that names
+a whole-disk root for a Linux profile is refused.
+
+## The drives a guest gets
+
+One module fixes the order, and every renderer of a device name asks it:
+
+1. The tools drive: read-only, drive 0 (`/dev/vda`), the boot device of a Linux guest
+([guest/boot-contract.md](../../guest/boot-contract.md#tools-drive)).
+
+2. The template's disk: the writable disk of an overlay root, or a whole disk. It is a local delta
+over an immutable base.
+
+3. The overlay root's images, as read-only drives, where their transport is `block`: the image the
+guest mounts, then each layer it names, base first.
+
+4. The scratch disks, in specification order: the only extra data disks a VM gets.
+
+Overlay images with transport `pmem` are not drives: the VMM attaches each as a read-only
+virtio-pmem device (the mounted image with id `lower`, the image at position `i` from 1 with id
+`layer_<i>`), and the guest mounts them for direct access (DAX), so every guest over an image shares
+the host pages of its file data. Every image of one root has one transport. `remote_block.lower_dax`
+(`auto`) attaches pmem where the node holds every image decoded and its VMM attaches pmem; `on`
+refuses a node whose VMM attaches none. A startup build is the exception: where a guest of the node maps its images
+directly, the build boots them as pmem devices or fails, and never as drives: it maps the decoded files, else the devices
+that serve the images where the VMM maps a served device as a pmem device, else it fills and decodes them first
+([control-plane/templates.md](../../control-plane/templates.md#startup-checkpoints)).
+
+Every drive tells the guest a block size of 4096 bytes. Every writable drive offers discard
+(`vmm.firecracker.discard_writable_drives`, `on`). The sandbox's disk ceiling applies to each
+writable drive by itself; the tools drive, the lowers and read-only data disks have none. A restore
+sets each ceiling again before its guest runs.
+
+## Scratch disks
+
+A scratch disk is a template's extra writable ext4 disk. The node keeps one formatted base image of
+each scratch disk shape in `scratch-bases/` of the first data directory; every VMM reads the bases in
+place, and each guest's scratch disk is a local delta over its base. A checkpoint that keeps scratch refuses a move to another node: scratch is not part
+of a checkpoint's portable state.
+
+## The image pool and decoded disks
+
+| Store | Holds | Named by |
+|---|---|---|
+| Image pool (`<artifact_root>/tools`) | The tools drives and other content-addressed flat images | SHA-256 of the bytes, checked at import |
+| Decoded store (`decoded/` of each data directory) | Flat files decoded from disk chains the node holds whole, for one host incarnation. Every image of a template is decoded in the template's home ([Data directories](#data-directories)). The node holds one decode of an assembly, in one shard: a decode that finds another shard published the assembly first takes that file and removes its own | The chain's assembly digest ([artifacts/formats.md](../../artifacts/formats.md#assembly-digest)) |
+| Assembled images (`materialized/bases/` of each data directory) | Images assembled from the durable origin, for one host boot | Their digest |
+
+At start the node removes, on a thread of its own, the decoded disks that an artifact root still holds
+from an earlier layout.
+
+An import copies the source's data extents into a private staging file, hashes it once, and
+publishes it read-only under its digest. A tools drive fetched from an origin is hashed against the
+digest its publication root names before import, because it is PID 1 of every guest booted from it.
+Other payloads a restore fetches are not hashed; their blocks carry CRC32C.
+
+A **realization** decodes a chain the node holds whole into a flat file: the pass selects an image
+whose every object is complete on the node, opens the chain through a broker that reads only
+complete local objects, decodes the mapped runs into a staging file (at most 120 s per chunk),
+publishes it read-only under its assembly digest (no read-back, no sync), and records it. A finished
+fill or a pull of a held template wakes the pass. A later boot of that image lays a delta over the
+file and starts no backing. `remote_block.serve_held_images = true` turns this off.
+
+**No copy shares extents.** Every file copy of the node (an import, a publication, an export, a
+handoff's image) copies data extents through `splice` or a buffer; it never clones and never calls
+`copy_file_range`, which a filesystem with reflinks answers by sharing extents under the source's
+inode locks. No start copies a file.
+
+### Laid-out disks
+
+A disk is **laid out** when its checkpoint directory holds its chain and its base on this node. The
+node judges a captured chain from the files' own record (the chain the headers name and the base they end
+on), never from a mark of this process or this boot. A **published** disk laid out here is judged by boot marks, extended
+attributes of the closure directory each holding the host's boot ID (read once):
+
+1. `user.agentrun.laid_out_boot`: the closure was laid out or verified in this boot. A closure without it is verified by its
+manifest digest when reused; failing to set it only costs that verification.
+
+2. `user.agentrun.disk_laid_out_boot`: set only once the disk's image link and imported delta are complete.
+
+3. `user.agentrun.disk_held_boot`: set with mark 2 where the layout made a hold of the layers above the image; removed when a
+later layout makes none.
+
+The disk is laid out only where mark 2 is this boot's, the closure's disk file is a regular file, and either mark 3 is absent
+or the closure's hold still yields a chain. A held disk whose hold is gone (a delta root removed from the configuration, its
+filesystem made again) is laid out again, and a restore refuses it rather than start the guest on the image alone, which would
+show it its base without the layers above.
+
+### Laying out a published disk
+
+A restore of a checkpoint whose disk is a published chain decides the disk from the publication root, from the start's
+allowed set of realizations (`assembled`, `served`) and from whether the closure's directory holds the disk laid out in this
+host boot. A restore lays a disk out only where it cannot be served:
+
+| The root names | The node serves disks | Allowed | Result |
+|---|---|---|---|
+| No disk chain | any | any | The disk is a file of the closure |
+| A chain whose disk is laid out in this boot | any | `assembled` | Assembled: the restore opens the laid-out image and its delta and writes nothing |
+| A chain that extends the delta a running handoff's rounds staged here, every layer held | any | `assembled` | Assembled with the staged delta: the restore imports only the stop's layers ([Handoff assembly](#handoff-assembly)) |
+| A device's chain (no disk file) | yes | `served` | Served device: a backing serves the chain, held whole or not |
+| A disk file stored as a chain | yes | `served` | Served file: a backing serves the chain; the closure holds a hole |
+| A device's chain or a disk file stored as a chain | no, or `served` not allowed | `assembled` | Assembled: the node lays the chain out as below, from the layers it holds or the origin's |
+| Anything else |  |  | Refused, with a subject placement can remember |
+
+**A laid-out disk is the image the chain's lowest layers are and one sealed delta of the layers above them.** No file of
+the disk's size is cloned or written, and every disk over one image shares the image's page cache.
+
+1. **The image.** The node takes, in this order: the image of that digest in a decoded store; an image it assembled this
+boot (`materialized/bases/`); an image it assembles now from the base layers and keeps; or an image of holes where the
+chain has no base of the disk's size.
+
+2. **The delta.** The node writes the layers above the image into one new delta, staged as
+`merging/.import.<pid>.<n>.cow` of the delta root, with the image (`drive-<i>.base`, raw) as its parent and default
+options. A write of whole 4 KiB blocks goes straight to the payload. A run that covers part of a block fills the rest
+of the block from what lies below the part, in this order: what the delta already holds of that block, a zero it owns,
+the image (which reads zero past its end). A run past the disk's end is no byte of the disk. The importer keeps two
+disjoint sets of block ranges, written and zero; the last write or zero of a block wins.
+
+3. **The seal.** The node seals the delta from those two sets, never from its allocation: allocation may include payload
+no layer wrote, so it is never an ownership record. The seal requires an empty map and disjoint, block-aligned runs.
+
+4. **The hold.** It indexes the delta, sets mode 0440, links the delta and its index into a hold named for the closure's
+directory, which owns the hold ([chains.md](chains.md#holds)), and removes the staged files. A hold names complete
+deltas only.
+
+5. **The name.** Last, the closure's `drive-<i>.img` becomes a link of the image, and the disk's boot mark is set. A layout
+whose mark cannot be set fails.
+
+A restore and a boot from the laid-out disk lay out the chain with the guest's writer over it, as they lay out a chain a
+capture sealed. A template publication over a device base imports the device chain above the version the same way.
+
+**The settling loop.** A served restore of a closure whose origin the node reads with its own credentials is noted. Once
+the node holds every layer of that disk, a background pass lays it out with `assembled` alone allowed, under the disk
+output's own lock and the maintenance ledger, and the next restore opens it. A pushed startup snapshot's disk is laid out the
+same way, first where its distribution asks for a flat disk. Disk pressure evicts closures laid out at a distribution's
+request after everything else, and the loop lays them out again once there is room.
+
+### Handoff assembly
+
+A running handoff's target assembles the guest's disk from the rounds' layers while the guest still runs on the source
+([lifecycle/migration.md](../../lifecycle/migration.md)):
+
+1. At the first round that names an image the target holds whole, at the disk's size, it begins one delta over that image,
+as in step 2 above, staged in the `merging/` of a delta root. It copies no byte of the image.
+
+2. Inside each round's fetch, it imports into the delta the layers above the image that the delta does not hold yet.
+
+3. The restore after the stop takes the delta only where the stop's chain extends it, imports only the layers above the
+rounds', and holds it as the closure's delta over the image. The closure's file links the image.
+
+The staged delta is a hint. A round whose chain does not extend it, a failed import, and a stop's chain that is not the
+rounds' each drop it, which removes what it staged. A delta a round is still writing counts as none: the restore then serves
+the disk where it can, rather than lay the chain out inside the stop. A closure takes the staged delta only while its hold
+can live in the staged delta's root and that root has room. A delta no restore takes goes once the handoff's deadline
+passes; one a previous control process left goes with its root's `merging/` at the next start.
+
+### Lower images
+
+A checkpoint that recorded its lowers as pmem restores on a node that does not hold a lower
+decoded: the node maps the served read-only device of that image as the pmem backing, and asks for
+the decode in the background. The VMM sizes a pmem backing by seeking to its end, so a block device
+serves as well as a file ([vmm/firecracker.md](../../vmm/firecracker.md#pmem-size)). A lower read
+that fails, or passes `remote_read.guest_read_deadline_secs`, ends the VM; a pause waits up to that
+deadline. A node that holds neither the decode nor the objects reads them through the device.
+
+A startup build whose guest maps its images directly boots them as pmem devices or fails: over the
+serving devices where its VMM maps a served device as pmem, otherwise over the images it fills and
+decodes first ([control-plane/templates.md](../../control-plane/templates.md)). No build serves a lower as
+a drive. The node sizes a block device with `BLKGETSIZE64`, never by a seek to its end: a seek takes the
+device's inode lock exclusively, which every open of the device shares. Evidence (sandbox-lab):
+historical measurement M-284: sizing by the ioctl took the open of a restore's memory layers from a p99
+of 61-157 ms to 0.2-0.5 ms in a burst of 1,000 restores of one checkpoint.
+
+## Served bases
+
+Where the node does not hold a chain whole, the base is a **served** read-only device of the remote
+process ([node/ublk-devices.md](../ublk-devices.md)):
+
+1. The control process freezes the chain manifest, grants each layer by name, and sends the remote
+process a root backing specification: the source, a held base file where one realizes the
+chain's lowest layers, the undecoded overlay images, and playback hints.
+
+2. The remote process joins the shared immutable device of that chain, which opens and checks the
+chain before it presents the device. A started device of the same shape is reused only after its
+previous members and descriptor leases are gone.
+
+3. The owner record names the device and its descriptor ([format.md](format.md#device-descriptor)).
+
+4. The VMM checks the binding and places a local writer above it. A hard link in the VM's chain
+directory retains that device incarnation while the VM lives; a pin retains it while a
+publication reads the cut. A capture into a hold keeps the device record, which retains no device.
+
+A guest read consults the local deltas first. An inherited read goes to the device's queue. The
+device reads, in order, the hydration store, the sparse cache, the publication store, configured
+origins, then the durable origin ([artifacts/remote-reads.md](../../artifacts/remote-reads.md#origins)).
+Decoded blocks go into one cache that every chain of the process shares
+(`remote.decoded_cache_mib`, 128 MiB): S3-FIFO in at most 64 shards on cache lines of their own (a small queue of a
+tenth, ghost keys, up to three more passes in the main queue), so one scan cannot flush it; it is aged every 60 s,
+and a block no chain read for two ages leaves it. At 128 MiB a second sandbox's same reads hit 94 % at 16 us (p50)
+against 19 % at 16 MiB and 1 % with none, at half the CPU (M-97). A
+request's pieces are served at once, at most 4, and a run of contiguous misses is one ranged read of
+their joined extent. A block that fails its CRC32C is read again alone. A guest's read waits at most
+`remote_read.guest_read_deadline_secs` (30). The device records each block it serves in order; the
+next cut stores that order as the chain's prefetch hint, and the next start plays the hint back at
+background priority (`remote_block.playback`, on).
+
+## Filesystems
+
+Production runs on **ext4**. XFS works, and no node needs reflink. Each data directory is a filesystem
+of any type that holds hard links: a VMM opens what it restores through a hard link in its own shard.
+**The artifact root must be on the first data directory's filesystem**: a restore of a snapshot this node
+published links its files, and such a VM goes to the first shard. The node refuses to start otherwise.
+Production names an ext4 filesystem made on its own disk for each data directory.
+
+Before a driver serves a delta root, it probes the root's filesystem, on every data directory, and refuses it unless:
+
+1. the filesystem's fragment size (`f_frsize`) divides the 4096-byte copy-on-write block;
+
+2. `statx` reports a direct I/O alignment (`STATX_DIOALIGN`) of at most 4096, and direct I/O works at it;
+
+3. `SEEK_DATA` and `SEEK_HOLE` find a written block of zeros, and only it;
+
+4. a punch (`FALLOC_FL_PUNCH_HOLE`) gives a block back;
+
+5. hard links work.
+
+With allocate-ahead it also probes the rebuild: it allocates a chunk ahead, **reads it into the page
+cache** (after which `SEEK_DATA` reports it as data), and checks that the rebuild, through
+`FS_IOC_FIEMAP` with `FIEMAP_FLAG_SYNC`, still finds it unowned ([format.md](format.md#ownership-map)).
+A failed probe refuses the node's start as a host prerequisite: a filesystem without `FS_IOC_FIEMAP` cannot start a node
+whose `local_cow.allocate_ahead_kib` is above 0, and allocate-ahead never turns itself off.
+
+## Data directories
+
+A node names a **system directory** (`node.system_dir`) and **one data directory on each disk** it uses
+(`node.data_dirs`; by default the system directory alone). Each data directory is a **shard**: it holds its
+delta root and every store whose files a VM links. **Multi-disk means one shard per disk; the node never
+stripes, never copies a template to another shard and never moves anything between shards.**
+
+| Directory | Holds |
+|---|---|
+| The system directory | The node store ([node/store.md](../store.md#databases)), the owner and range identity keys, each VMM's control directory `vms/<id>/` (its sockets, logs and owner manifest), the egress worker groups, the jail stock record, the records the control and remote processes share, and the empty memory bases. Any filesystem; its disk fails as the whole node |
+| Each data directory | `deltas/` (the delta root: `vms/`, `holds/`, `pins/`, `merging/`, `device-bases/`); `hydrated/` (where no hydration directory is named); `decoded/`; `materialized/` (closures laid out from the origin) and `materialized/bases/` (images assembled from it); `snapshots/` (startup snapshots and checkpoints); `flat-memory/`; `memory-parts/`; `retained-bases/` |
+| The first data directory only | `scratch-bases/` |
+| The artifact root | Tools drives, the realization index, toolkits, `published/`, custody, chain documents. On the first data directory's filesystem |
+
+The system directory may equal one data directory. The node checks at start, in order, and refuses to
+start on the first failure:
+
+1. The system directory and every data directory are absolute; at least one data directory remains.
+
+2. No data directory is inside another; the system directory equals a data directory or is inside none and holds none.
+
+3. On a managed node, the artifact root is under no node directory.
+
+4. Every per-VM socket path under the system directory fits `sun_path` (108 bytes).
+
+5. One data directory on each filesystem, and one hydration directory on each filesystem.
+
+6. A volume that holds guests holds a data directory, and a data directory's volume is `sellable` or `mixed`.
+
+7. With a real VMM backend, the artifact root is on the first data directory's filesystem.
+
+8. `capacity.disk.usage_refresh_secs` is 1 to 3,600.
+
+At start the node creates every node directory, claims each `decoded/` and the first shard's
+`scratch-bases/` for this host incarnation before the drivers start, and grants each VMM's ruleset read of
+the tools store, the scratch bases, and each shard's `decoded/` and `materialized/bases/`.
+
+### Where each thing goes
+
+| What | Goes to | At a bound |
+|---|---|---|
+| A template's images (layers, metadata image, disk) | Its **home** ([Template home](#template-home)); a layer several templates share is decoded in the home of the first that needs it and read in place by the others | A home past `refuse_above` is not chosen while another shard has room |
+| A startup build, a boot, a restore, a pause | The shard of the VM's ties: its holds, and **every file the launch hard-links into the VM's delta directory**: the root file it stands on (device base, decoded disk, snapshot image, closure image), a Firecracker restore's snapshot state file and a layered memory's base file; a Cloud Hypervisor restore also ties to its snapshot's hold. A hold is matched to its root through `holds/<name>`, a file by path or canonical path; a device path and a paged memory tie nothing. Without the state file, a restore whose disk and memory are devices was tied to nothing and placed by its backend ID, and on a node of two data directories its state file's link could fail across devices | Ties in two shards: refused (`split_roots`, a conflict). On a node of several shards, a tied shard past `refuse_above`: refused (`root_full`, retryable); nothing it lays out moves |
+| A VM tied to nothing | The shard that a hash of its backend ID ranks first among those with room (FNV-1a over the directory's path, a separator and the key); the first ranked where none has room | — |
+| A checkpoint | `snapshots/` of the VM's shard | — |
+| A flat memory image | The shard of the snapshot file it realizes; the first shard where none | — |
+| A closure laid out from the origin | The shard that holds it already; else its hold's shard; else beside the image its disk stands on while that shard has room; else the shard its name ranks first with room. A background layout goes beside its image while it has room, else to the least used shard | An image of another shard is copied |
+| An image assembled from the origin | The shard its name ranks first with room | — |
+| A filled memory part | The shard of the snapshot whose start maps it; a handoff's part beside the image it is laid over; else the least used shard | A restore in another shard links a copy |
+| A restore's memory base | A decoded memory image of the restore's own shard; else the empty base, or the device | — |
+| A hydrated object | `hydrated/` of the shard its digest ranks first with room | — |
+| A device base | The delta root its key ranks first with room; for a start that lays out a hold, the hold's root | — |
+
+A pooled VMM gets a `vms/<id>` in every root; the start that takes it keeps the one it uses. Nothing
+records a root: the node finds a VM by its `vms/<id>` and a hold by its name in each root. A closure hold is
+made once and never copied.
+
+### Template home
+
+A template gets a home shard once, as it arrives:
+
+1. On a node of one shard, the home is that shard.
+
+2. Where the realization index holds a decoded file of the template's disk, the home is that file's shard.
+The file's place is the record; nothing else stores the choice.
+
+3. Where the in-memory homing map holds the template, the home is its shard. An entry lasts 30 minutes, or
+until the disk is decoded.
+
+4. Otherwise, among the shards with room, the home is the shard with the lowest score: its snapshot bytes
+plus, for each template homed there and not yet decoded, the node's mean snapshot size. Ties go to the
+shard with fewer such templates. Where no shard has room, the least used shard.
+
+5. The choice enters the homing map.
+
+The snapshot bytes of each shard (allocated bytes of `snapshots/`, and their count) come from the
+measurement thread below, so the choice, which holds the homing map's lock, walks no directory
+([D-49](../../decisions/register.md#deviations-from-sandbox-lab)). After a restart the map is empty: a
+decoded disk answers step 2, and an undecoded template is homed again.
+
+### The disk measurement
+
+A thread of the control process measures each data directory's filesystem with one `statvfs` every
+`capacity.disk.usage_refresh_secs` (5), and sums each shard's snapshot bytes; the remote process measures
+its device-base and hydration directories the same way. Every placement reads the last measurement; a
+filesystem not yet measured has no room. A reading may be up to one period old, so a shard may fill past
+`refuse_above` between two readings; the disk guard's own reading judges it. A pause's reservation does not
+read the measurement: it measures its filesystems under the reservation's lock
+([The pause reservation](#the-pause-reservation)).
+
+### Copies across disks
+
+A hard link does not cross a filesystem. Where a pin or a capture keeps a base that a store of another disk
+holds, the node copies it:
+
+1. Try a hard link. Where the target exists and is on another device than the base, an earlier copy stands.
+
+2. On `EXDEV`, copy to a staged name beside the target, created new with mode 0600: set its length, copy
+each data extent found by `SEEK_DATA` and `SEEK_HOLE` through a 1 MiB buffer, set the source's mode, and
+rename it onto the target. A failure removes the staged name only. Nothing is synced.
+
+3. An empty memory base crosses a disk as a new inode of holes of the same size
+([node/memory/layers.md](../memory/layers.md#the-empty-base)); a memory base that holds data never does.
+
+Each copy is counted (`agentrun_node_base_copies_total`).
+
+Evidence (sandbox-lab): historical measurement M-285: in a cold burst of 1,000 creates over 20 templates homed
+on two disks, each disk read about 3,245 MiB (31 % and 36 % busy); with one data directory, one disk read
+1,259 MiB and the other 8 MiB.
+
+## Accounting by filesystem
+
+The node sells its guest volume, the sum of its data directories' filesystems, as the ledger's `disk` resource:
+a sandbox is charged its writable disk, running or paused, and its scratch disks while it runs or a
+checkpoint keeps them ([node/admission-and-capacity.md](../admission-and-capacity.md#what-a-node-sells)).
+The volume keeps out of what it sells only what nothing gives back: the host's reserve and the
+node's (`capacity.disk.node_reserve_mib`).
+
+The disk guard runs on the lifecycle sweep. It measures every filesystem that holds node data with
+one `statvfs` each, every delta root's among them, and acts on each filesystem by its own reading:
+
+| Watermark | Default | At or above it after eviction |
+|---|---|---|
+| `capacity.disk.evict_above` | 0.85 | The guard evicts refetchable bytes; the node reports elevated pressure |
+| `capacity.disk.high_above` | 0.90 | High pressure: best-effort starts are refused; idle warm stock ends; paused relief runs |
+| `capacity.disk.refuse_above` | 0.95 | Critical pressure: admissions that add bytes are refused (`disk_full`), and on one root, `root_full` |
+| `capacity.disk.evict_to` | 0.75 | The target eviction and relief work toward |
+
+A level is left only once the filesystem is 2 percent of itself below the watermark it was entered
+at, so a filesystem at a watermark does not flip refusals on every sweep. The node's disk pressure is
+the highest level it holds. The node judges the filesystems of its data directories together, by their
+summed size and room, since a new VM goes to any shard with room; it judges the system directory's
+filesystem alone where that filesystem holds no data directory
+([D-48](../../decisions/register.md#deviations-from-sandbox-lab)). A full shard refuses only what must go to
+it, as `root_full`. Eviction and paused relief act on each filesystem by its own reading.
+
+**Data kinds:**
+
+- **Refetchable:** scratch base images, flat memory images, sparse chunks, hydrated objects,
+laid-out closures, landed publications, checkpoints an origin holds, and registered templates the
+control plane no longer pushes, with their decoded disks.
+
+- **Authoritative:** a paused sandbox's checkpoint, an unpublished fork source, a live disk, and the
+published directory of a node without an origin.
+
+The guard evicts refetchable bytes only, in this order: redundant hydrated objects; scratch bases no
+sandbox or template uses and not handed out in the last 5 minutes; flat memory images; sparse
+chunks; other hydrated objects; laid-out closures; landed publications; refetchable checkpoints;
+then pulled templates that no target names and no living sandbox runs, least recently started
+first. No template goes while a publication runs. A template the node imported or was configured
+with is never evicted.
+
+### Paused relief
+
+At high or critical pressure on the filesystem of the checkpoints or of a delta root, as the
+reading enters that level, the guard frees what paused sandboxes hold **on that filesystem**, by
+what it is over `evict_to`, coldest pause first. A pause none of whose files is on a filesystem
+still short is left, however cold. A pass:
+
+1. brings forward the archives that wait out their tenants' delays (at most 16 a pass);
+
+2. deletes checkpoints only for what the archives do not cover (at most 4 a pass): a checkpoint
+qualifies when its sandbox is paused with no archive, its archive target is `none`, and no other
+sandbox names it. The sandbox ends with `end_reason: disk_pressure`.
+
+A pass counts a checkpoint as what its deletion frees at once: the allocated bytes of the files that
+no other name links, and of the sealed deltas only it holds. A standalone node runs step 1 only, which finds nothing to
+bring forward, and deletes nothing. The bounds per pass are design goals, not measured.
+
+### The pause reservation
+
+A pause reserves what it will write before it touches its guest, and **reserves the guest's memory once, on the filesystem its driver
+writes it to**, which the driver states before the guest stops:
+
+| The capture writes the memory as | The memory is reserved on |
+|---|---|
+| A layer of the guest's memory chain: every Firecracker pause, and a Cloud Hypervisor pause in anonymous memory mode of a private guest | The VM's delta root |
+| An image, or the rest of a running handoff's rounds: a Cloud Hypervisor pause in full mode or of a guest whose memory is not private | The VM's data directory |
+| Nothing: a pause of the disks alone | No filesystem |
+
+Besides the memory, the VM's data directory reserves 64 MiB for the VMM's state and the checkpoint's small files, and the delta root reserves the maps
+the seals write (one byte per 4096-byte block of the root and scratch disks, plus 1 MiB) and **the folds of the pause's hold**, bounded from the
+bytes the deltas they fold occupy before the stop. No capture writes two copies of the memory: the VMM writes the guest's pages into the layer,
+and the seal copies what its runs need into the same file. What the guest writes to its disks between the reservation and its stop, and a memory
+chain's fold past the engine's bound, are left to the room above the watermark; a full disk fails the pause with no loss (both VMMs give back
+the pages they did not write).
+
+A pause measures its filesystems when it reserves, under the reservation's lock; it does not read the
+background measurement. A reservation fits when the filesystem's measured use, the reservations still held on it and this
+one stay at or below `refuse_above`. A pause that does not fit first removes idle flat memory images
+on the short filesystem, as many bytes as it is short of, and asks once more. A pause that still
+does not fit is refused as capacity, with its guest running and its operation `not_applied`. The
+memory encode after the answer reserves nothing.
+
+**The reservation is given back once the capture returns**, all but the VM's data directory's 64 MiB, which the pause holds until its commit ends: by
+then the capture's writes (the memory, the seals and the folds) are in each filesystem's own measured use, and the seal writes only small files after
+it. Holding the whole reservation to the commit would count those writes twice and refuse other pauses for room taken once.
+
+### Host bytes per sandbox
+
+Each sweep samples the host bytes of up to 64 running sandboxes in turn: the files of each VM's run
+and delta directories, each counted only for the blocks it holds of its own (from its extent map,
+read without writeback), so a writer counts what its guest wrote and a shared base counts nothing.
+The sample is reported per sandbox and never charged or refused.
+
+The sparse cache and the hydration store are swept to their budgets every 60 s, least recently used
+first: unset, the sparse cache's budget is a tenth of its filesystem up to 32 GiB, the hydration
+store's a quarter up to 1 TiB. A sweep skips what a reader holds; the hydration store never gives up
+an object a running guest or a decode reads. A host reset discards the hydration store, the
+published directory, the decoded store of each data directory, the assembled images and the scratch bases.

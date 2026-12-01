@@ -1,0 +1,204 @@
+use std::sync::Arc;
+
+use agentrun_internal_api::boundary;
+use serde_json::json;
+
+use super::*;
+use crate::backend::sqlite::SqliteDatabase;
+use crate::backend::{Access, Database, ManualClock};
+use crate::call::run;
+
+const TENANT: &str = "tenant01";
+
+fn setup() -> Database {
+    let db = Database::Sqlite(
+        SqliteDatabase::open_in_memory(Arc::new(ManualClock::new(1_000))).unwrap(),
+    );
+    run(&db, Access::Write, &|tx| {
+        tx.insert(&Row::new(
+            Table::Tenants,
+            vec![
+                Value::text(TENANT),
+                Value::text("one"),
+                Value::Int(1),
+                Value::Int(0),
+            ],
+        )?)
+    })
+    .unwrap();
+    db
+}
+
+fn document(cidr: &str) -> NetworkPolicyDocument {
+    boundary::from_value(json!({
+        "allow": {"mode": "rules", "rules": [{"transport": "any", "cidrs": [cidr]}]},
+        "deny": []
+    }))
+    .unwrap()
+}
+
+fn publish_as(
+    db: &Database,
+    policy: &str,
+    version: &str,
+    doc: &NetworkPolicyDocument,
+) -> Result<NetworkPolicyRecord> {
+    run(db, Access::Write, &|tx| {
+        publish(tx, TENANT, policy, version, doc)
+    })
+}
+
+fn sync_as(
+    db: &Database,
+    cursor: Option<NetworkPolicyCursor>,
+    limit: u64,
+    required: Vec<NetworkPolicyReference>,
+) -> NetworkPolicySyncResponse {
+    let request = NetworkPolicySyncRequest {
+        tenant_id: TENANT.to_owned(),
+        cursor,
+        limit,
+        required,
+    };
+    run(db, Access::Read, &|tx| sync(tx, &request)).unwrap()
+}
+
+#[test]
+fn equal_documents_have_one_digest() {
+    let a: NetworkPolicyDocument = boundary::from_value(json!({
+        "allow": {"mode": "rules", "rules": [{"transport": "any", "cidrs": ["10.0.0.0/8", "192.168.0.0/16"]}]},
+        "deny": []
+    }))
+    .unwrap();
+    let b: NetworkPolicyDocument = boundary::from_value(json!({
+        "allow": {"mode": "rules", "rules": [{"transport": "any", "cidrs": ["192.168.0.0/16", "10.0.0.0/8"]}]},
+        "deny": []
+    }))
+    .unwrap();
+    assert_eq!(digest_of(&a).unwrap(), digest_of(&b).unwrap());
+    assert_ne!(
+        digest_of(&a).unwrap(),
+        digest_of(&document("10.0.0.0/8")).unwrap()
+    );
+    assert!(digest_of(&a).unwrap().starts_with("sha256:"));
+}
+
+#[test]
+fn a_version_is_immutable_and_its_content_is_retained() {
+    let db = setup();
+    let doc = document("10.0.0.0/8");
+    let first = publish_as(&db, "egress", "v1", &doc).unwrap();
+    assert_eq!(first.metadata.state, NetworkPolicyVersionState::Active);
+    assert_eq!(first.metadata.revision, 1);
+    let again = publish_as(&db, "egress", "v1", &doc).unwrap();
+    assert_eq!(again, first, "the same content again answers the version");
+    let other = publish_as(&db, "egress", "v1", &document("11.0.0.0/8")).unwrap_err();
+    assert_eq!(other.refusal(), Some(Refusal::LifecycleConflict));
+    let read_back = run(&db, Access::Read, &|tx| read(tx, TENANT, "egress", "v1")).unwrap();
+    assert_eq!(read_back, first);
+    let content = run(&db, Access::Read, &|tx| {
+        object(tx, TENANT, &first.metadata.content_digest)
+    })
+    .unwrap();
+    assert_eq!(content, doc);
+    let missing = run(&db, Access::Read, &|tx| read(tx, TENANT, "egress", "v9")).unwrap_err();
+    assert_eq!(missing.refusal(), Some(Refusal::NotFound));
+    let stranger = run(&db, Access::Write, &|tx| {
+        publish(tx, "tenant99", "egress", "v1", &doc)
+    })
+    .unwrap_err();
+    assert_eq!(stranger.refusal(), Some(Refusal::NotFound));
+}
+
+#[test]
+fn retire_and_revoke_move_forward_only() {
+    let db = setup();
+    publish_as(&db, "egress", "v1", &document("10.0.0.0/8")).unwrap();
+    let retired = run(&db, Access::Write, &|tx| retire(tx, TENANT, "egress", "v1")).unwrap();
+    assert_eq!(retired.metadata.state, NetworkPolicyVersionState::Retired);
+    assert_eq!(retired.metadata.revision, 2);
+    let again = run(&db, Access::Write, &|tx| retire(tx, TENANT, "egress", "v1")).unwrap();
+    assert_eq!(again.metadata.revision, 2);
+    let revoked = run(&db, Access::Write, &|tx| revoke(tx, TENANT, "egress", "v1")).unwrap();
+    assert_eq!(revoked.metadata.state, NetworkPolicyVersionState::Revoked);
+    let back = run(&db, Access::Write, &|tx| retire(tx, TENANT, "egress", "v1")).unwrap();
+    assert_eq!(back.metadata.state, NetworkPolicyVersionState::Revoked);
+}
+
+#[test]
+fn a_sync_pages_a_baseline_then_follows_the_changes() {
+    let db = setup();
+    for i in 0..5 {
+        publish_as(
+            &db,
+            "egress",
+            &format!("v{i}"),
+            &document(&format!("10.{i}.0.0/16")),
+        )
+        .unwrap();
+    }
+    let first = sync_as(&db, None, 2, Vec::new());
+    assert!(first.reset);
+    assert!(first.has_more);
+    assert_eq!(first.cursor.mode, NetworkPolicySyncMode::Baseline);
+    assert_eq!(first.cursor.watermark, 5);
+    assert_eq!(first.changes.len(), 2);
+    // A publication during the baseline lies beyond its watermark.
+    publish_as(&db, "egress", "late", &document("10.9.0.0/16")).unwrap();
+    let second = sync_as(&db, Some(first.cursor.clone()), 2, Vec::new());
+    assert!(!second.reset);
+    assert!(second.has_more);
+    let third = sync_as(&db, Some(second.cursor.clone()), 2, Vec::new());
+    assert!(!third.has_more);
+    assert_eq!(third.changes.len(), 1);
+    assert_eq!(third.cursor.mode, NetworkPolicySyncMode::Changes);
+    assert_eq!(third.cursor.after, 5);
+    let changes = sync_as(&db, Some(third.cursor.clone()), 10, Vec::new());
+    assert_eq!(changes.changes.len(), 1);
+    assert_eq!(changes.changes[0].reference.version, "late");
+    assert_eq!(changes.cursor.after, 6);
+    let idle = sync_as(&db, Some(changes.cursor.clone()), 10, Vec::new());
+    assert!(idle.changes.is_empty());
+    assert!(!idle.has_more);
+}
+
+#[test]
+fn a_cursor_of_another_scope_restarts_the_baseline_and_required_versions_are_answered() {
+    let db = setup();
+    publish_as(&db, "egress", "v1", &document("10.0.0.0/8")).unwrap();
+    publish_as(&db, "egress", "v2", &document("11.0.0.0/8")).unwrap();
+    run(&db, Access::Write, &|tx| revoke(tx, TENANT, "egress", "v2")).unwrap();
+    let cursor = NetworkPolicyCursor {
+        tenant_id: TENANT.to_owned(),
+        epoch: agentrun_identity::Uuid::default(),
+        mode: NetworkPolicySyncMode::Changes,
+        after: 1,
+        watermark: 1,
+    };
+    let reference = |v: &str| NetworkPolicyReference {
+        policy_id: "egress".to_owned(),
+        version: v.to_owned(),
+    };
+    let answer = sync_as(
+        &db,
+        Some(cursor),
+        10,
+        vec![reference("v1"), reference("v2"), reference("v3")],
+    );
+    assert!(answer.reset);
+    assert_eq!(
+        answer.required.len(),
+        1,
+        "a revoked or absent version is not served"
+    );
+    assert_eq!(answer.required[0].metadata.reference.version, "v1");
+}
+
+#[test]
+fn a_tenant_with_no_catalog_syncs_empty() {
+    let db = setup();
+    let answer = sync_as(&db, None, 10, Vec::new());
+    assert!(answer.reset);
+    assert!(answer.changes.is_empty());
+    assert_eq!(answer.cursor.mode, NetworkPolicySyncMode::Changes);
+}

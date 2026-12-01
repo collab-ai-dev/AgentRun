@@ -1,0 +1,555 @@
+openapi: 3.1.0
+info:
+  title: AgentRun E2B-compatible API
+  version: 1.0.0
+  description: |
+    The subset of the public E2B REST API that the E2B facade serves, in the shapes the E2B Python SDK release 2.26.0
+    sends and reads. An API server mounts it under its configured path prefix on its public listener; an SDK points
+    `E2B_API_URL` at the public endpoint plus that prefix. Every request object refuses unknown fields; every answer
+    object is open to added fields. Every error answers the `Error` body, whose `code` is the HTTP status. A rate-checked
+    answer carries `RateLimit-Limit`, `RateLimit-Remaining` and `RateLimit-Reset`; `Retry-After` is sent on 429 and 503
+    only. Every route of the 2.26.0 client that this document does not name (and every other method of a named path)
+    answers 501 with `{"code": 501, "message": "<METHOD> <path> is not served by this deployment"}`, after
+    authentication and without spending rate budget. A sandbox ID that does not parse, and another tenant's sandbox,
+    answer 404.
+security:
+  - {e2bApiKey: []}
+paths:
+  /sandboxes:
+    post:
+      operationId: createSandbox
+      summary: Create a sandbox from a template and answer once its SDK daemon is ready
+      description: |
+        Runs the native create (it waits for ready), then issues a data-plane ticket for the daemon's port 49983 that
+        lives 86,400 s. A retry creates another sandbox. If the ticket issue fails, the sandbox is killed and the issue's
+        error answers.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NewSandbox"}
+      responses:
+        "201":
+          description: Ready.
+          headers:
+            RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
+            RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
+            RateLimit-Reset: {$ref: "#/components/headers/RateLimitReset"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /v2/sandboxes:
+    get:
+      operationId: listSandboxes
+      summary: List running and paused sandboxes, best effort
+      description: |
+        A list that skips a node that does not answer within the list deadline; a sandbox created within one heartbeat
+        may be missing. Archived sandboxes are listed as paused. A parameter this route does not name answers 400.
+      parameters:
+        - name: metadata
+          in: query
+          required: false
+          description: |
+            Label filters, as the SDK sends them: the value is split on `&`, each pair on its first `=` (a pair with no
+            `=` has an empty value), then the key and the value are each form-decoded twice. An empty key or a key
+            holding `=` is refused. Repeated parameters add up; at most 16 labels filter; a key given two values is
+            refused; every label must match.
+          schema: {type: string, maxLength: 65536}
+        - name: state
+          in: query
+          required: false
+          style: form
+          explode: true
+          description: "`running` or `paused`, repeated or comma-separated."
+          schema:
+            type: array
+            items: {type: string, minLength: 1, maxLength: 64}
+        - name: limit
+          in: query
+          required: false
+          schema: {type: integer, minimum: 1, maximum: 100, default: 100}
+        - name: nextToken
+          in: query
+          required: false
+          description: The `X-Next-Token` of the previous page.
+          schema: {type: string, minLength: 1, maxLength: 8192}
+      responses:
+        "200":
+          description: One page of sandboxes.
+          headers:
+            X-Next-Token: {$ref: "#/components/headers/NextToken"}
+            RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
+            RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
+            RateLimit-Reset: {$ref: "#/components/headers/RateLimitReset"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ListedSandboxes"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /sandboxes/{sandboxID}:
+    get:
+      operationId: getSandbox
+      summary: Read one sandbox, with a fresh data-plane ticket
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+      responses:
+        "200":
+          description: The sandbox.
+          headers:
+            RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
+            RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
+            RateLimit-Reset: {$ref: "#/components/headers/RateLimitReset"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SandboxDetail"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+    delete:
+      operationId: killSandbox
+      summary: Kill a sandbox; a second kill answers 404
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+      responses:
+        "204":
+          description: Killed.
+          headers:
+            RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
+            RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
+            RateLimit-Reset: {$ref: "#/components/headers/RateLimitReset"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /sandboxes/{sandboxID}/pause:
+    post:
+      operationId: pauseSandbox
+      summary: Pause a sandbox
+      description: |
+        `memory: false` takes a filesystem-only pause, whose resume boots. An archived pause is waited for up to 50 s,
+        then 503. A second pause of a sandbox its node holds paused answers 204; of an archived sandbox, 409.
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/PauseSandbox"}
+      responses:
+        "204":
+          description: Paused.
+          headers:
+            RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
+            RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
+            RateLimit-Reset: {$ref: "#/components/headers/RateLimitReset"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /sandboxes/{sandboxID}/connect:
+    post:
+      operationId: connectSandbox
+      summary: Resume a sandbox where it is paused, extend its deadline, and answer a fresh data-plane ticket
+      description: |
+        A sandbox that is pausing or archiving is waited for up to 50 s, then 503. A paused sandbox is resumed,
+        whatever its auto-resume setting. The deadline moves to now plus `timeout` only where that is later; extending
+        rewrites the sandbox's TTL, so a later resume restarts with it. Safe to repeat.
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/ConnectSandbox"}
+      responses:
+        "200":
+          description: The sandbox was running.
+          headers:
+            RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
+            RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
+            RateLimit-Reset: {$ref: "#/components/headers/RateLimitReset"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "201":
+          description: The sandbox was resumed.
+          headers:
+            RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
+            RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
+            RateLimit-Reset: {$ref: "#/components/headers/RateLimitReset"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sandbox"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /sandboxes/{sandboxID}/timeout:
+    post:
+      operationId: setSandboxTimeout
+      summary: Move a running sandbox's deadline to now plus the timeout, sooner or later
+      description: The sandbox's TTL becomes the timeout, so a later resume restarts with it. A paused sandbox answers 404.
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SandboxTimeout"}
+      responses:
+        "204":
+          description: The deadline moved.
+          headers:
+            RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
+            RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
+            RateLimit-Reset: {$ref: "#/components/headers/RateLimitReset"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "413": {$ref: "#/components/responses/PayloadTooLarge"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+  /sandboxes/{sandboxID}/metrics:
+    get:
+      operationId: getSandboxMetrics
+      summary: One sample of the SDK daemon's figures, taken at the call
+      description: |
+        Always one element; there is no history. `start` and `end` must parse as integers and are ignored. A parameter
+        this route does not name answers 400. A paused sandbox answers 409; a daemon that reports no figures answers
+        503 with `Retry-After: 1`.
+      parameters:
+        - {$ref: "#/components/parameters/SandboxId"}
+        - name: start
+          in: query
+          required: false
+          schema: {type: integer, format: int64}
+        - name: end
+          in: query
+          required: false
+          schema: {type: integer, format: int64}
+      responses:
+        "200":
+          description: One sample.
+          headers:
+            RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
+            RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
+            RateLimit-Reset: {$ref: "#/components/headers/RateLimitReset"}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/SandboxMetrics"}
+        "400": {$ref: "#/components/responses/BadRequest"}
+        "401": {$ref: "#/components/responses/Unauthenticated"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "429": {$ref: "#/components/responses/TooManyRequests"}
+        "500": {$ref: "#/components/responses/ServerError"}
+        "503": {$ref: "#/components/responses/Unavailable"}
+components:
+  securitySchemes:
+    e2bApiKey:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: |
+        `e2b_` followed by 64 lower-case hexadecimal digits: one key per tenant, which authorizes exactly what the
+        tenant's bearer token authorizes, under the same credential epoch. A missing or unknown key answers 401; a
+        stale epoch or a revoked tenant 403.
+  parameters:
+    SandboxId:
+      name: sandboxID
+      in: path
+      required: true
+      description: A sandbox ID; one that does not parse answers 404.
+      schema: {type: string, minLength: 1, maxLength: 256}
+  headers:
+    NextToken:
+      description: The cursor of the next page; absent on the last page.
+      schema: {type: string}
+    RetryAfter:
+      description: Whole seconds, at least 1.
+      schema: {type: integer, format: int64, minimum: 1}
+    RateLimitLimit:
+      description: The burst this replica allows.
+      schema: {type: integer, format: int64, minimum: 0}
+    RateLimitRemaining:
+      description: The requests left in the burst.
+      schema: {type: integer, format: int64, minimum: 0}
+    RateLimitReset:
+      description: Whole seconds until the budget is full again.
+      schema: {type: integer, format: int64, minimum: 0}
+  responses:
+    BadRequest:
+      description: A field rule, an unparsable body or query, or a field the facade does not serve.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Unauthenticated:
+      description: No key, or a key that is not configured.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Forbidden:
+      description: A revoked tenant or a rotated credential epoch.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    NotFound:
+      description: No such sandbox or template for this tenant, an ended sandbox, or a paused one where a running one is needed.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Conflict:
+      description: The sandbox's state does not accept the call.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    PayloadTooLarge:
+      description: A body above 65,536 bytes.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    TooManyRequests:
+      description: The tenant's quota or rate, or its own create queue is full.
+      headers:
+        Retry-After: {$ref: "#/components/headers/RetryAfter"}
+        RateLimit-Limit: {$ref: "#/components/headers/RateLimitLimit"}
+        RateLimit-Remaining: {$ref: "#/components/headers/RateLimitRemaining"}
+        RateLimit-Reset: {$ref: "#/components/headers/RateLimitReset"}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    ServerError:
+      description: An outcome that cannot be proven, a guest that did not become ready, or a defect.
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+    Unavailable:
+      description: A retryable unavailability.
+      headers:
+        Retry-After: {$ref: "#/components/headers/RetryAfter"}
+      content:
+        application/json:
+          schema: {$ref: "#/components/schemas/Error"}
+  schemas:
+    ConnectSandbox:
+      type: object
+      additionalProperties: false
+      required: [timeout]
+      properties:
+        timeout:
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+          description: Seconds from now; 0 changes nothing. At most 604,800 where it extends.
+    EnvVars:
+      type: object
+      maxProperties: 128
+      additionalProperties: {type: string, maxLength: 32768}
+      description: |
+        The sandbox environment: names of `[A-Za-z_][A-Za-z0-9_]*` and at most 256 bytes, values of at most 32,768
+        bytes, 131,072 bytes in all. Reserved names are refused. An empty map is absent, so the template's defaults
+        apply.
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: {type: integer, minimum: 400, maximum: 599, description: The HTTP status.}
+        message: {type: string}
+    ListedSandbox:
+      type: object
+      required: [templateID, sandboxID, clientID, startedAt, endAt, cpuCount, memoryMB, diskSizeMB, metadata, state, envdVersion]
+      properties:
+        templateID: {type: string, description: The template version's artifact ID.}
+        sandboxID: {type: string}
+        clientID: {type: string, description: Always empty.}
+        startedAt: {type: string, description: "The sandbox's creation time, RFC 3339 in UTC."}
+        endAt:
+          type: string
+          description: "RFC 3339 in UTC: the running deadline; the last change time when paused; `9999-12-31T23:59:59Z` for none."
+        cpuCount: {type: integer, minimum: 1, maximum: 4294967295}
+        memoryMB: {type: integer, minimum: 1, description: MiB.}
+        diskSizeMB: {type: integer, minimum: 1, description: The writable disk in MiB.}
+        metadata: {$ref: "#/components/schemas/SandboxMetadata"}
+        state: {$ref: "#/components/schemas/SandboxState"}
+        envdVersion: {type: string, description: The SDK daemon release of the tools the sandbox runs.}
+    ListedSandboxes:
+      type: array
+      items: {$ref: "#/components/schemas/ListedSandbox"}
+    NewSandbox:
+      type: object
+      additionalProperties: false
+      required: [templateID]
+      properties:
+        templateID:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: |
+            `name`, `owner/name`, or either with `:N` (N at least 1) naming a version. A bare name is the caller's own
+            template. Anything else is refused.
+        timeout:
+          type: integer
+          minimum: 1
+          maximum: 604800
+          default: 15
+          description: The TTL in seconds.
+        autoPause: {type: boolean, default: false, description: Pause at the deadline instead of killing.}
+        autoPauseMemory:
+          type: boolean
+          default: true
+          description: With `autoPause`, false takes a filesystem-only pause at the deadline.
+        autoResume: {$ref: "#/components/schemas/SandboxAutoResumeConfig"}
+        secure: {type: boolean, description: Accepted and ignored; the daemon always requires its credential.}
+        allow_internet_access: {type: boolean, description: False closes egress as a deny of `0.0.0.0/0` does.}
+        network: {$ref: "#/components/schemas/SandboxNetworkConfig"}
+        metadata: {$ref: "#/components/schemas/SandboxMetadata"}
+        envVars: {$ref: "#/components/schemas/EnvVars"}
+        mcp: {type: object, description: Not served; refused.}
+        volumeMounts:
+          type: array
+          maxItems: 16
+          items: {$ref: "#/components/schemas/SandboxVolumeMount"}
+    PauseSandbox:
+      type: object
+      additionalProperties: false
+      properties:
+        memory: {type: boolean, default: true, description: False takes a filesystem-only pause.}
+    Sandbox:
+      type: object
+      required: [templateID, sandboxID, clientID, envdVersion, envdAccessToken, domain]
+      description: A sandbox the SDK connects to. `trafficAccessToken` is never set.
+      properties:
+        templateID: {type: string, description: The template version's artifact ID.}
+        sandboxID: {type: string}
+        alias: {type: string, description: The `templateID` as the create sent it.}
+        clientID: {type: string, description: Always empty.}
+        envdVersion: {type: string, description: The SDK daemon release.}
+        envdAccessToken: {type: string, description: A data-plane ticket for port 49983; it expires after 24 h.}
+        domain: {type: string, description: The SDK domain.}
+    SandboxAutoResumeConfig:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled: {type: boolean, description: Whether traffic resumes the paused sandbox.}
+    SandboxDetail:
+      type: object
+      required: [templateID, sandboxID, clientID, startedAt, endAt, cpuCount, memoryMB, diskSizeMB, metadata, state, envdVersion, envdAccessToken, domain, lifecycle]
+      properties:
+        templateID: {type: string, description: The template version's artifact ID.}
+        sandboxID: {type: string}
+        clientID: {type: string, description: Always empty.}
+        startedAt: {type: string, description: RFC 3339 in UTC.}
+        endAt: {type: string, description: RFC 3339 in UTC.}
+        cpuCount: {type: integer, minimum: 1, maximum: 4294967295}
+        memoryMB: {type: integer, minimum: 1}
+        diskSizeMB: {type: integer, minimum: 1}
+        metadata: {$ref: "#/components/schemas/SandboxMetadata"}
+        state: {$ref: "#/components/schemas/SandboxState"}
+        envdVersion: {type: string}
+        envdAccessToken: {type: string, description: A fresh data-plane ticket for port 49983.}
+        domain: {type: string}
+        lifecycle: {$ref: "#/components/schemas/SandboxLifecycle"}
+    SandboxLifecycle:
+      type: object
+      required: [autoResume, onTimeout]
+      properties:
+        autoResume: {type: boolean}
+        onTimeout: {$ref: "#/components/schemas/SandboxOnTimeout"}
+    SandboxMetadata:
+      type: object
+      maxProperties: 128
+      additionalProperties: {type: string, maxLength: 4096}
+      description: The sandbox's labels. An empty map is absent.
+    SandboxMetric:
+      type: object
+      required: [timestamp, timestampUnix, cpuCount, cpuUsedPct, memUsed, memTotal, memCache, diskUsed, diskTotal]
+      properties:
+        timestamp: {type: string, description: "RFC 3339 in UTC with `Z`, whole seconds."}
+        timestampUnix: {type: integer, minimum: 0, description: The same second.}
+        cpuCount: {type: integer, minimum: 0, maximum: 4294967295}
+        cpuUsedPct: {type: number, format: double, minimum: 0}
+        memUsed: {type: integer, minimum: 0}
+        memTotal: {type: integer, minimum: 0}
+        memCache: {type: integer, minimum: 0, description: 0 where the daemon did not report it.}
+        diskUsed: {type: integer, minimum: 0, description: 0 where the daemon did not report it.}
+        diskTotal: {type: integer, minimum: 0, description: 0 where the daemon did not report it.}
+    SandboxMetrics:
+      type: array
+      minItems: 1
+      maxItems: 1
+      items: {$ref: "#/components/schemas/SandboxMetric"}
+    SandboxNetworkConfig:
+      type: object
+      additionalProperties: false
+      properties:
+        allowOut:
+          type: array
+          maxItems: 256
+          description: Addresses, CIDRs and domain patterns. A domain needs a deny of `0.0.0.0/0`.
+          items: {type: string, minLength: 1, maxLength: 255}
+        denyOut:
+          type: array
+          maxItems: 256
+          description: Addresses and CIDRs; a domain is refused.
+          items: {type: string, minLength: 1, maxLength: 255}
+        allowPublicTraffic: {type: boolean, description: Accepted and ignored.}
+        maskRequestHost: {type: string, description: Not served; refused.}
+        rules: {type: object, description: Not served; refused.}
+    SandboxOnTimeout: {type: string, enum: [kill, pause]}
+    SandboxState: {type: string, enum: [running, paused]}
+    SandboxTimeout:
+      type: object
+      additionalProperties: false
+      required: [timeout]
+      properties:
+        timeout:
+          type: integer
+          minimum: 1
+          maximum: 4294967295
+          description: Seconds from now; at most 604,800.
+    SandboxVolumeMount:
+      type: object
+      additionalProperties: false
+      required: [name, path]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          description: "`<provider>://<volume>[/<subpath>][?secret=<ref>&access=<access>&cache=<bool>]`."
+        path: {type: string, minLength: 2, maxLength: 4096, description: The guest path.}

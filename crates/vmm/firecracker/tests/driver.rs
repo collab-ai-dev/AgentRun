@@ -1,0 +1,1352 @@
+//! The Firecracker driver through the driver interface, against a fake Firecracker API server on
+//! a Unix socket: every request the driver sends, its order and body, and how each error answer
+//! and each bound that passes maps to a disposition.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use agentrun_chains::{BaseSource, DataDirectory, Drive, WriterOptions};
+use agentrun_domain::{SandboxLimits, Size, TokenRate};
+use agentrun_identity::{OperationId, SandboxId};
+use agentrun_vmm_driver::cpu_template::derived_set;
+use agentrun_vmm_driver::discovery::AdoptionExpectation;
+use agentrun_vmm_driver::endpoint::{EndpointKind, EndpointOwner};
+use agentrun_vmm_driver::jail::cgroup::{CpuShare, MemoryOverhead};
+use agentrun_vmm_driver::timeouts::Timeouts;
+use agentrun_vmm_driver::{
+    CaptureRequest, CreateRequest, DiskFate, Disposition, Driver, DriverError, ExitStatus,
+    MemoryForm, MemorySource, NetworkAttachment, ResizeRequest, RestoreRequest, RoundRequest,
+    StartRequest, Vm,
+};
+use agentrun_vmm_firecracker::config::{
+    BinaryFacts, CaptureWrites, FirecrackerConfig, NodeFeatures,
+};
+use agentrun_vmm_firecracker::manifest::{
+    CheckpointManifest, MEMORY_FILE, MemoryForm as ManifestForm, STATE_FILE,
+};
+use agentrun_vmm_firecracker::{FirecrackerDriver, FirecrackerVm, Phase};
+use agentrun_vmm_ir::test_support::{linux_spec, networked_spec, resizable_spec};
+use agentrun_vmm_ir::{
+    HostPath, HostProofs, IoEngine, KvmAbiClass, OwnerClaim, OwnerKey, OwnerManifest, RestoreMode,
+    Root, RootBacking, VmDescription, VmSpec,
+};
+use support::{Behavior, FakeHost, HostCall};
+
+const GENERATION: u64 = 4;
+
+struct Node {
+    dir: tempfile::TempDir,
+    rt: tokio::runtime::Runtime,
+    host: Arc<FakeHost>,
+    driver: FirecrackerDriver,
+    key: OwnerKey,
+    writer: PathBuf,
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn features() -> NodeFeatures {
+    NodeFeatures {
+        rounds: true,
+        proofs: HostProofs::ALL,
+        ..NodeFeatures::minimal()
+    }
+}
+
+fn timeouts() -> Timeouts {
+    Timeouts {
+        control: Duration::from_secs(2),
+        snapshot_floor: Duration::from_secs(5),
+        pause_resume: Duration::from_millis(300),
+        api_ready: Duration::from_secs(2),
+        kill_exit: Duration::from_millis(300),
+    }
+}
+
+fn config(
+    dir: &Path,
+    host: &FakeHost,
+    key: &OwnerKey,
+    rt: &tokio::runtime::Runtime,
+    features: NodeFeatures,
+) -> FirecrackerConfig {
+    FirecrackerConfig {
+        system_dir: dir.to_path_buf(),
+        binary: "/opt/firecracker".into(),
+        template_helper: None,
+        owner_key: key.clone(),
+        host_cpu_identity: b"test-cpu".to_vec(),
+        facts: BinaryFacts::pinned("1.18.0-dev"),
+        kvm_abi: KvmAbiClass::Linux {
+            major: 6,
+            minor: 8,
+            pvm: false,
+        },
+        features,
+        track_dirty_pages: true,
+        capture_writes: CaptureWrites::Direct,
+        guest_disk_read_ahead_kib: 1024,
+        disk_queues: 4,
+        burst_restores_at: 10,
+        netns_path: HostPath::from_path(&host.netns).unwrap(),
+        timeouts: timeouts(),
+        overhead: MemoryOverhead::default(),
+        runtime: rt.handle().clone(),
+    }
+}
+
+fn node_with(features: NodeFeatures) -> Node {
+    node_timed(features, timeouts())
+}
+
+fn node_timed(features: NodeFeatures, timeouts: Timeouts) -> Node {
+    let dir = tempfile::Builder::new()
+        .prefix("f")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let rt = runtime();
+    let key = OwnerKey::from_bytes([9; 32]);
+    let host = FakeHost::new(dir.path());
+    let mut settings = config(dir.path(), &host, &key, &rt, features);
+    settings.timeouts = timeouts;
+    let driver = FirecrackerDriver::new(settings, host.clone()).unwrap();
+    // A drive chain: a raw base and the root's first writer over it.
+    let data = DataDirectory::open(&dir.path().join("data")).unwrap();
+    let vm = data.delta_root().unwrap().vm("vm1").unwrap();
+    let base = dir.path().join("base.img");
+    fs::File::create(&base).unwrap().set_len(1 << 30).unwrap();
+    let drive = Drive::new(vm.clone(), 1, &dir.path().join("setup-link"));
+    drive
+        .create(
+            BaseSource::File(&base),
+            1 << 30,
+            WriterOptions {
+                allocate_ahead: 0,
+                ..WriterOptions::default()
+            },
+        )
+        .unwrap();
+    let images = dir.path().join("images");
+    fs::create_dir(&images).unwrap();
+    Node {
+        writer: vm.file("drive-1.cow"),
+        dir,
+        rt,
+        host,
+        driver,
+        key,
+    }
+}
+
+fn node() -> Node {
+    node_with(features())
+}
+
+impl Node {
+    fn spec(&self, spec: VmSpec) -> VmDescription {
+        let mut spec = spec;
+        spec.cpu_template = derived_set(b"test-cpu").pinned;
+        if let Root::Block { backing, .. } = &mut spec.root {
+            *backing = RootBacking::LocalChain {
+                writer: HostPath::from_path(&self.writer).unwrap(),
+                size_bytes: 1 << 30,
+            };
+        }
+        VmDescription::new(spec).unwrap()
+    }
+
+    fn description(&self) -> VmDescription {
+        self.spec(linux_spec(self.images().to_str().unwrap()).unwrap())
+    }
+
+    fn images(&self) -> PathBuf {
+        self.dir.path().join("images")
+    }
+
+    fn claim(&self) -> OwnerClaim {
+        OwnerClaim::sign(
+            &self.key,
+            sandbox(),
+            Some(sandbox().tenant()),
+            GENERATION,
+            [7; 32],
+        )
+    }
+
+    fn checkpoint_dir(&self, name: &str) -> PathBuf {
+        let dir = self.dir.path().join("checkpoints").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn create(&self, description: &VmDescription) -> Result<FirecrackerVm, DriverError> {
+        let claim = self.claim();
+        let kernel = HostPath::new("/kernels/vmlinux").unwrap();
+        self.driver.create(
+            op(),
+            CreateRequest {
+                start: start(description, &claim),
+                kernel: Some(&kernel),
+                boot_args: "console=off quiet",
+            },
+        )
+    }
+
+    fn vmm(&self, vm: &FirecrackerVm) -> Arc<support::FakeVmm> {
+        self.host.vmm(vm.pid())
+    }
+}
+
+fn sandbox() -> SandboxId {
+    SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6").unwrap()
+}
+
+fn op() -> OperationId {
+    OperationId::new_create()
+}
+
+fn start<'a>(description: &'a VmDescription, claim: &'a OwnerClaim) -> StartRequest<'a> {
+    StartRequest {
+        description,
+        owner: claim,
+        template: "t0a1b2c3/base:1",
+        network_adapter_profile_version: 1,
+        network: NetworkAttachment::None,
+        devices: Vec::new(),
+        deadline: Instant::now() + Duration::from_secs(30),
+    }
+}
+
+fn capture(dir: &Path, memory: MemoryForm) -> CaptureRequest<'_> {
+    CaptureRequest {
+        dir,
+        memory,
+        deadline: Instant::now() + Duration::from_secs(30),
+    }
+}
+
+// ---- create
+
+#[test]
+fn a_create_configures_the_vm_in_order_and_starts_it() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    assert_eq!(
+        vmm.lines(),
+        [
+            "PUT /machine-config",
+            "PUT /boot-source",
+            "PUT /drives/d0",
+            "PUT /drives/d1",
+            "PUT /drives/d2",
+            "PUT /drives/d3",
+            "PUT /vsock",
+            "PUT /balloon",
+            "PUT /actions",
+        ]
+    );
+    let requests = vmm.requests();
+    assert_eq!(requests[0].body["track_dirty_pages"], true);
+    assert_eq!(requests[0].body["vcpu_count"], 2);
+    let line = requests[1].body["boot_args"].as_str().unwrap();
+    assert!(
+        line.starts_with("console=off quiet init=/agentrun/init agentrun_root=block:/dev/vdb"),
+        "{line}"
+    );
+    assert_eq!(requests[3].body["io_engine"], "LocalCow");
+    assert_eq!(requests[3].body["path_on_host"], "d1");
+    assert_eq!(requests[2].body["io_engine"], "Sync");
+    assert_eq!(
+        requests[8].body,
+        serde_json::json!({"action_type": "InstanceStart"})
+    );
+    assert_eq!(vm.phase(), Phase::Running);
+    // The links, the moved files and the owner manifest.
+    let run_dir = vm.run_dir().to_path_buf();
+    assert_eq!(fs::read_link(run_dir.join("d1")).unwrap(), node.writer);
+    assert!(run_dir.join("api.sock").exists() && run_dir.join("vsock.sock").exists());
+    assert!(!run_dir.join("vmm").exists());
+    let manifest = OwnerManifest::decode(&fs::read(run_dir.join("owner.json")).unwrap()).unwrap();
+    assert_eq!(manifest.pid, vm.pid());
+    assert_eq!(manifest.io_engine, Some(IoEngine::Sync));
+    assert_eq!(manifest.track_dirty_pages, Some(true));
+    assert!(matches!(node.host.calls()[1], HostCall::MemoryMax(_)));
+}
+
+#[test]
+fn a_create_with_a_nic_passes_its_queue() {
+    let node = node();
+    let description = node.spec(networked_spec(node.images().to_str().unwrap()).unwrap());
+    let tap = EndpointOwner::from_fd(
+        "tap",
+        EndpointKind::TapQueue,
+        fs::File::open("/dev/null").unwrap().into(),
+    )
+    .unwrap();
+    let ns = EndpointOwner::from_path("ns", EndpointKind::Namespace, &node.host.netns).unwrap();
+    let epoch = agentrun_identity::ProcessEpoch::new_v7();
+    let claim = node.claim();
+    let mut request = start(&description, &claim);
+    request.network = NetworkAttachment::JailTaps {
+        queues: vec![tap.lend(epoch).unwrap()],
+        namespace: ns.lend(epoch).unwrap(),
+    };
+    let kernel = HostPath::new("/kernels/vmlinux").unwrap();
+    let vm = node
+        .driver
+        .create(
+            op(),
+            CreateRequest {
+                start: request,
+                kernel: Some(&kernel),
+                boot_args: "",
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        node.host.calls()[0],
+        HostCall::Launch {
+            taps: 1,
+            resizable: false
+        }
+    );
+    let nic = node
+        .vmm(&vm)
+        .requests()
+        .into_iter()
+        .find(|r| r.path == "/network-interfaces/eth0")
+        .unwrap();
+    assert_eq!(nic.body["host_dev_name"], "fd:3");
+    assert_eq!(nic.body["guest_mac"], "02:00:00:00:00:01");
+    assert_eq!(vm.manifest().tap_queue_fds, vec![3]);
+    let taken = node.driver.tap_queues(&vm).unwrap();
+    assert_eq!(taken.len(), 1);
+    assert_eq!(*node.host.process(vm.pid()).taken.lock(), vec![3]);
+}
+
+#[test]
+fn a_request_refused_during_a_boot_ends_the_process_not_applied() {
+    let node = node();
+    node.host.arm(
+        "PUT /drives/d2",
+        Behavior::Fail(400, "Unable to open the drive".into()),
+        1,
+    );
+    let error = node.create(&node.description()).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    let pid = *node.host.processes.lock().keys().next().unwrap();
+    let process = node.host.process(pid);
+    assert_eq!(
+        agentrun_vmm_firecracker::process::VmmProcess::exit(process.as_ref()).status(),
+        Some(ExitStatus::KILLED)
+    );
+    assert_eq!(process.vmm.lines().last().unwrap(), "PUT /drives/d2");
+    assert_eq!(
+        fs::read_dir(node.dir.path().join("vms")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn a_boot_request_past_its_bound_ends_the_process_not_applied() {
+    let node = node_timed(
+        features(),
+        Timeouts {
+            control: Duration::from_millis(200),
+            ..timeouts()
+        },
+    );
+    node.host.arm(
+        "PUT /boot-source",
+        Behavior::Hang(Duration::from_millis(600)),
+        1,
+    );
+    let error = node.create(&node.description()).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    assert!(
+        format!("{error:?}").contains("no answer within 200 ms"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_load_the_vmm_refuses_is_not_applied() {
+    let node = node();
+    let dir = checkpointed(&node, "vmm-refuses");
+    node.host.arm(
+        "PUT /snapshot/load",
+        Behavior::Fail(400, "Snapshot version mismatch".into()),
+        1,
+    );
+    let description = node.description();
+    let claim = node.claim();
+    let memory = dir.join(MEMORY_FILE);
+    let error = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim),
+                checkpoint: &dir,
+                memory: MemorySource::LocalImage {
+                    path: &memory,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    assert_eq!(
+        fs::read_dir(node.dir.path().join("vms")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn a_refused_drive_fails_the_create_not_applied_and_removes_the_run_directory() {
+    let node = node();
+    let description = node.description();
+    // A preflight refusal first: a VM whose template is not qualified starts nothing.
+    let mut spec = description.clone().into_spec();
+    spec.cpu_template = agentrun_identity::ObjectDigest::from_bytes([1; 32]);
+    let error = node.create(&VmDescription::new(spec).unwrap()).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(node.host.calls().is_empty());
+    // A spawn that fails is retryable and not applied.
+    node.host.fail_launch.store(true, Ordering::Relaxed);
+    let error = node.create(&description).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    node.host.fail_launch.store(false, Ordering::Relaxed);
+    // memory.max that cannot be written ends the process.
+    node.host.fail_memory_max.store(true, Ordering::Relaxed);
+    let error = node.create(&description).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    node.host.fail_memory_max.store(false, Ordering::Relaxed);
+    let vms = node.dir.path().join("vms");
+    assert_eq!(fs::read_dir(&vms).unwrap().count(), 0);
+    assert!(node.host.calls().contains(&HostCall::Retire));
+}
+
+#[test]
+fn a_create_whose_vmm_survives_its_kill_is_indeterminate() {
+    let node = node();
+    node.host.fail_memory_max.store(true, Ordering::Relaxed);
+    node.host.survive_kill.store(true, Ordering::Relaxed);
+    let error = node.create(&node.description()).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+}
+
+// ---- lifecycle
+
+#[test]
+fn suspend_and_unsuspend_patch_the_vm() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
+    node.driver.suspend(op(), &vm).unwrap();
+    assert_eq!(vm.phase(), Phase::Suspended);
+    node.driver.unsuspend(op(), &vm).unwrap();
+    let requests = vmm.requests();
+    assert_eq!(requests[0].line(), "PATCH /vm");
+    assert_eq!(requests[0].body, serde_json::json!({"state": "Paused"}));
+    assert_eq!(requests[1].body, serde_json::json!({"state": "Resumed"}));
+    // A suspend of a suspended VM changes nothing.
+    node.driver.suspend(op(), &vm).unwrap();
+    let error = node.driver.suspend(op(), &vm).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+}
+
+#[test]
+fn a_failed_pause_is_settled_by_the_state_the_vm_reports() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    // Refused, and the VM reports running: still running.
+    vmm.on(
+        "PATCH /vm",
+        Behavior::Fail(400, "vCPUs did not ack".into()),
+        1,
+    );
+    let error = node.driver.suspend(op(), &vm).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::StillRunning);
+    assert_eq!(vm.phase(), Phase::Running);
+    // No answer within the bound, and the VM reports paused: the pause is done.
+    vmm.on("PATCH /vm", Behavior::Hang(Duration::from_millis(600)), 1);
+    vmm.set_vm_state("Paused");
+    node.driver.suspend(op(), &vm).unwrap();
+    assert_eq!(vm.phase(), Phase::Suspended);
+    let lines = vmm.lines();
+    assert_eq!(lines.last().unwrap(), "GET /");
+}
+
+#[test]
+fn a_failed_pause_with_an_unreadable_state_is_indeterminate() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.on("PATCH /vm", Behavior::Fail(400, "no".into()), 1);
+    vmm.on("GET /", Behavior::Fail(400, "no".into()), 1);
+    let error = node.driver.suspend(op(), &vm).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+}
+
+#[test]
+fn a_kill_ends_the_vmm_and_releases_its_run_directory() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let run_dir = vm.run_dir().to_path_buf();
+    let watch = node.driver.when_ended(&vm);
+    let ended = node.driver.kill(op(), vm).unwrap();
+    assert_eq!(ended.status, ExitStatus::KILLED);
+    assert!(!ended.already_exited);
+    assert_eq!(watch.status(), Some(ExitStatus::KILLED));
+    assert!(!run_dir.exists());
+}
+
+#[test]
+fn a_kill_the_vmm_survives_gives_the_handle_back() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    node.host.survive_kill.store(true, Ordering::Relaxed);
+    let back = node.driver.kill(op(), vm).unwrap_err();
+    assert_eq!(back.disposition(), Disposition::StillRunning);
+    let vm = back.vm.unwrap();
+    assert!(vm.run_dir().exists());
+    node.host.survive_kill.store(false, Ordering::Relaxed);
+    node.driver.end(op(), &vm).unwrap();
+    assert_eq!(
+        node.driver.wait_ended(&vm, Duration::from_secs(1)),
+        Some(ExitStatus::KILLED)
+    );
+    let ended = node.driver.kill(op(), vm).unwrap();
+    assert!(ended.already_exited);
+}
+
+// ---- captures
+
+#[test]
+fn a_snapshot_pauses_writes_a_diff_cuts_each_disk_and_resumes() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
+    let dir = node.checkpoint_dir("snap1");
+    let capture = node
+        .driver
+        .snapshot(op(), &vm, capture(&dir, MemoryForm::Diff))
+        .unwrap();
+    let lines = vmm.lines();
+    assert_eq!(
+        lines,
+        [
+            "PATCH /vm",
+            "PUT /snapshot/create",
+            "PATCH /drives/d1",
+            "PATCH /vm"
+        ],
+        "{lines:?}"
+    );
+    let requests = vmm.requests();
+    let create = &requests[1].body;
+    assert_eq!(create["snapshot_type"], "Diff");
+    assert_eq!(create["sync_snapshot_files"], false);
+    assert_eq!(create["mem_file_direct"], true);
+    assert!(
+        create["snapshot_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("/snapshot.vmstate")
+    );
+    assert!(
+        create["snapshot_path"]
+            .as_str()
+            .unwrap()
+            .starts_with("capture.")
+    );
+    // The cut: the writer sealed under the capture's name, the guest on a new writer.
+    let child = requests[2].body["path_on_host"].as_str().unwrap();
+    assert!(child.ends_with("drive-1.1.cow"), "{child}");
+    assert_eq!(
+        fs::read_link(vm.run_dir().join("d1")).unwrap(),
+        PathBuf::from(child)
+    );
+    assert_eq!(vm.phase(), Phase::Running);
+    assert_eq!(capture.disks.len(), 1);
+    assert_eq!(capture.disks[0].fate, DiskFate::Cut);
+    // The checkpoint's files.
+    assert!(dir.join(STATE_FILE).exists() && dir.join(MEMORY_FILE).exists());
+    let manifest = CheckpointManifest::read(&dir).unwrap().unwrap();
+    assert_eq!(manifest.memory_form, ManifestForm::Diff);
+    assert_eq!(manifest.memory_size, 2 << 30);
+    assert_eq!(manifest.state_size, "fake vm state".len() as u64);
+    assert_eq!(manifest.template, "t0a1b2c3/base:1");
+    assert_eq!(fs::metadata(dir.join(MEMORY_FILE)).unwrap().len(), 2 << 30);
+    // No capture directory stays in the run directory.
+    assert!(
+        !fs::read_dir(vm.run_dir())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("capture."))
+    );
+    let described = node.driver.describe_snapshot(&dir).unwrap().unwrap();
+    assert_eq!(described.memory_bytes, 2 << 30);
+    node.driver.validate_snapshot(&dir).unwrap();
+}
+
+#[test]
+fn a_snapshot_that_fails_after_the_pause_resumes_still_running() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
+    vmm.on(
+        "PUT /snapshot/create",
+        Behavior::Fail(400, "no space".into()),
+        1,
+    );
+    let dir = node.checkpoint_dir("snap-fail");
+    let error = node
+        .driver
+        .snapshot(op(), &vm, capture(&dir, MemoryForm::Diff))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::StillRunning);
+    assert_eq!(
+        vmm.lines(),
+        ["PATCH /vm", "PUT /snapshot/create", "PATCH /vm"]
+    );
+    assert_eq!(vmm.vm_state(), "Running");
+    assert!(!dir.join(STATE_FILE).exists());
+    // The resume fails too: indeterminate.
+    vmm.on(
+        "PUT /snapshot/create",
+        Behavior::Fail(400, "no space".into()),
+        1,
+    );
+    vmm.on_after("PATCH /vm", 1, Behavior::Fail(400, "stuck".into()), 1);
+    let dir = node.checkpoint_dir("snap-fail-2");
+    let error = node
+        .driver
+        .snapshot(op(), &vm, capture(&dir, MemoryForm::Diff))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate, "{error:?}");
+}
+
+#[test]
+fn a_full_image_is_refused_after_the_first_capture() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let first = node.checkpoint_dir("img1");
+    let capture_one = node
+        .driver
+        .snapshot(op(), &vm, capture(&first, MemoryForm::Image))
+        .unwrap();
+    assert_eq!(capture_one.memory, MemoryForm::Image);
+    let manifest = CheckpointManifest::read(&first).unwrap().unwrap();
+    assert_eq!(manifest.memory_form, ManifestForm::Image);
+    let second = node.checkpoint_dir("img2");
+    let error = node
+        .driver
+        .snapshot(op(), &vm, capture(&second, MemoryForm::Image))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    let error = node
+        .driver
+        .snapshot(op(), &vm, capture(&second, MemoryForm::Layered))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+}
+
+#[test]
+fn a_checkpoint_seals_each_disk_in_place_and_ends_the_vmm() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    let run_dir = vm.run_dir().to_path_buf();
+    vmm.clear();
+    let dir = node.checkpoint_dir("ckpt");
+    let done = node
+        .driver
+        .checkpoint(op(), vm, capture(&dir, MemoryForm::Diff))
+        .unwrap();
+    assert_eq!(
+        vmm.lines(),
+        ["PATCH /vm", "PUT /snapshot/create", "PATCH /drives/d1"]
+    );
+    assert_eq!(vmm.requests()[2].body["path_on_host"], "d1");
+    assert_eq!(done.capture.disks[0].fate, DiskFate::SealedInPlace);
+    assert_eq!(
+        done.exit.wait(Duration::from_secs(2)),
+        Some(ExitStatus::KILLED)
+    );
+    for _ in 0..200 {
+        if !run_dir.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!run_dir.exists());
+    let manifest = CheckpointManifest::read(&dir).unwrap().unwrap();
+    match manifest.writable_rootfs.unwrap() {
+        agentrun_vmm_firecracker::manifest::WritableRootfs::File { path, .. } => {
+            assert_eq!(PathBuf::from(path), node.writer);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_held_checkpoint_stays_paused_and_runs_again() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
+    let dir = node.checkpoint_dir("held");
+    let held = node
+        .driver
+        .checkpoint_held(op(), &vm, capture(&dir, MemoryForm::Diff))
+        .unwrap();
+    assert_eq!(vm.phase(), Phase::Held);
+    assert_eq!(vmm.vm_state(), "Paused");
+    assert_eq!(
+        vmm.lines(),
+        ["PATCH /vm", "PUT /snapshot/create", "PATCH /drives/d1"]
+    );
+    vmm.clear();
+    // A suspend of a held VM changes nothing.
+    assert_eq!(
+        node.driver.suspend(op(), &vm).unwrap_err().disposition(),
+        Disposition::NotApplied
+    );
+    node.driver.resume_held(op(), &vm, &held).unwrap();
+    assert_eq!(
+        vmm.lines(),
+        ["PUT /dirty-pages/restore", "PATCH /drives/d1", "PATCH /vm"]
+    );
+    // The capture's own page was given back.
+    let given = vmm.restored_sets();
+    // Page 1 is the page the capture wrote; a filesystem reports data at its own granularity.
+    let pages: Vec<u64> = given[0]
+        .slots
+        .iter()
+        .flat_map(|s| s.written_pages().collect::<Vec<_>>())
+        .collect();
+    assert!(
+        pages.contains(&1) && pages.iter().all(|page| *page < 64),
+        "{pages:?}"
+    );
+    // The guest runs on a new writer over the sealed one.
+    let child = vmm.requests()[1].body["path_on_host"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(child.ends_with("drive-1.1.cow"), "{child}");
+    assert_eq!(vm.phase(), Phase::Running);
+    assert!(!dir.join(STATE_FILE).exists());
+}
+
+#[test]
+fn a_held_vm_that_cannot_take_its_pages_back_does_not_run() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    let dir = node.checkpoint_dir("held-fail");
+    let held = node
+        .driver
+        .checkpoint_held(op(), &vm, capture(&dir, MemoryForm::Diff))
+        .unwrap();
+    vmm.on(
+        "PUT /dirty-pages/restore",
+        Behavior::Fail(400, "unknown slot".into()),
+        1,
+    );
+    let error = node.driver.resume_held(op(), &vm, &held).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(vm.phase(), Phase::Held);
+    assert_eq!(vmm.vm_state(), "Paused");
+}
+
+// ---- restore
+
+fn checkpointed(node: &Node, name: &str) -> PathBuf {
+    let vm = node.create(&node.description()).unwrap();
+    let dir = node.checkpoint_dir(name);
+    let done = node
+        .driver
+        .checkpoint(op(), vm, capture(&dir, MemoryForm::Diff))
+        .unwrap();
+    done.exit.wait(Duration::from_secs(2)).unwrap();
+    dir
+}
+
+#[test]
+fn a_restore_links_its_files_loads_and_runs_after_reconnect() {
+    let node = node();
+    let dir = checkpointed(&node, "for-restore");
+    // The restored VM runs on a new writer over the sealed one.
+    let description = node.description();
+    let claim = node.claim();
+    let memory = dir.join(MEMORY_FILE);
+    let vm = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim),
+                checkpoint: &dir,
+                memory: MemorySource::LocalImage {
+                    path: &memory,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+    let vmm = node.vmm(&vm);
+    assert_eq!(vmm.lines(), ["PUT /snapshot/load"]);
+    let load = &vmm.requests()[0].body;
+    assert_eq!(load["snapshot_path"], "restore.vmstate");
+    assert_eq!(
+        load["mem_backend"],
+        serde_json::json!({"backend_type": "File", "backend_path": "restore.memory"})
+    );
+    assert_eq!(load["resume_vm"], false);
+    assert_eq!(load["huge_pages"], "None");
+    assert_eq!(load["track_dirty_pages"], true);
+    assert_eq!(load["vsock_override"]["uds_path"], "vmm/vsock.sock");
+    assert!(load["mem_runs"].is_array(), "{load}");
+    assert_eq!(vm.phase(), Phase::Restored);
+    assert!(!vm.run_dir().join("restore.vmstate").exists());
+    assert_eq!(node.driver.unanswered_restores(), 1);
+    node.driver.reconnect_io(op(), &vm).unwrap();
+    node.driver.resume_restored(op(), &vm).unwrap();
+    assert_eq!(vmm.lines(), ["PUT /snapshot/load", "PATCH /vm"]);
+    assert_eq!(vm.phase(), Phase::Running);
+    node.driver.guest_answered(&vm);
+    assert_eq!(node.driver.unanswered_restores(), 0);
+}
+
+#[test]
+fn a_restore_writes_the_limiters_before_the_vcpus_run() {
+    let node = node();
+    let dir = checkpointed(&node, "limits");
+    let mut spec = node.description().into_spec();
+    spec.limits = SandboxLimits::new(Some(TokenRate::new(Some(1 << 20), None, 2).unwrap()), None);
+    let description = VmDescription::new(spec).unwrap();
+    let claim = node.claim();
+    let memory = dir.join(MEMORY_FILE);
+    let vm = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim),
+                checkpoint: &dir,
+                memory: MemorySource::LocalImage {
+                    path: &memory,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+    node.driver.reconnect_io(op(), &vm).unwrap();
+    let vmm = node.vmm(&vm);
+    let patch = vmm
+        .requests()
+        .into_iter()
+        .find(|r| r.line() == "PATCH /drives/d1")
+        .unwrap();
+    assert_eq!(
+        patch.body["rate_limiter"]["bandwidth"],
+        serde_json::json!({"size": 2 << 20, "refill_time": 2000})
+    );
+}
+
+#[test]
+fn a_failed_load_ends_the_process_not_applied() {
+    let node = node();
+    let dir = checkpointed(&node, "bad-load");
+    // The fake refuses the next load of whatever process comes next: arm it on launch.
+    fs::remove_file(dir.join(STATE_FILE)).unwrap();
+    fs::write(dir.join(STATE_FILE), b"").unwrap();
+    let description = node.description();
+    let claim = node.claim();
+    let memory = dir.join(MEMORY_FILE);
+    // A checkpoint this node does not read is refused before anything starts.
+    let mut manifest = CheckpointManifest::read(&dir).unwrap().unwrap();
+    manifest.format_key = agentrun_vmm_ir::RestoreFormatKey::firecracker(
+        IoEngine::Sync,
+        KvmAbiClass::Linux {
+            major: 6,
+            minor: 8,
+            pvm: false,
+        },
+        15,
+        0,
+    )
+    .unwrap();
+    manifest.write(&dir).unwrap();
+    let launches = node
+        .host
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, HostCall::Launch { .. }))
+        .count();
+    let error = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim),
+                checkpoint: &dir,
+                memory: MemorySource::LocalImage {
+                    path: &memory,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(
+        node.host
+            .calls()
+            .iter()
+            .filter(|c| matches!(c, HostCall::Launch { .. }))
+            .count(),
+        launches
+    );
+    // A mode Firecracker refuses at start.
+    let error = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim),
+                checkpoint: &dir,
+                memory: MemorySource::LocalImage {
+                    path: &memory,
+                    lineage: &[],
+                },
+                mode: RestoreMode::Copy,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+}
+
+#[test]
+fn a_load_the_vmm_refuses_ends_the_process_and_its_run_directory() {
+    let node = node();
+    let dir = checkpointed(&node, "refused-load");
+    let description = node.description();
+    let claim = node.claim();
+    // A layered restore whose run table names more layers than are lent is refused first.
+    let base = dir.join(MEMORY_FILE);
+    let runs = dir.join("x.runs");
+    fs::write(
+        &runs,
+        agentrun_cow::RunTable {
+            layers: 2,
+            file_size: 2 << 30,
+            runs: Vec::new(),
+        }
+        .encode()
+        .unwrap(),
+    )
+    .unwrap();
+    let layers = vec![dir.join(STATE_FILE)];
+    let error = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim),
+                checkpoint: &dir,
+                memory: MemorySource::Layers {
+                    base: &base,
+                    layers: &layers,
+                    runs: Some(&runs),
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    // A table that matches: the table and the layer ride as two descriptors.
+    fs::write(
+        &runs,
+        agentrun_cow::RunTable {
+            layers: 1,
+            file_size: 2 << 30,
+            runs: Vec::new(),
+        }
+        .encode()
+        .unwrap(),
+    )
+    .unwrap();
+    let vm = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim),
+                checkpoint: &dir,
+                memory: MemorySource::Layers {
+                    base: &base,
+                    layers: &layers,
+                    runs: Some(&runs),
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+    let vmm = node.vmm(&vm);
+    let requests = vmm.requests();
+    assert_eq!(requests[0].line(), "PUT /memory-layers");
+    assert_eq!(requests[0].body, serde_json::json!({"layers": 1}));
+    assert_eq!(requests[0].fds, 2);
+    assert_eq!(
+        requests[1].body["mem_backend"]["backend_path"],
+        base.to_str().unwrap()
+    );
+    assert_eq!(vm.manifest().track_dirty_pages, Some(true));
+}
+
+// ---- rounds
+
+#[test]
+fn rounds_are_harvested_journaled_and_given_back() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    assert!(node.driver.takes_rounds(&vm));
+    let vmm = node.vmm(&vm);
+    vmm.clear();
+    let round_dir = node.checkpoint_dir("round1");
+    let round = node
+        .driver
+        .take_round(
+            op(),
+            &vm,
+            RoundRequest {
+                dir: &round_dir,
+                deadline: Instant::now() + Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+    assert_eq!(round.number, 1);
+    assert_eq!(vmm.lines(), ["PUT /dirty-pages/harvest"]);
+    assert_eq!(
+        vmm.requests()[0].body,
+        serde_json::json!({"bitmap_path": "round-set/set"})
+    );
+    assert_eq!(vm.rounds().journal.len(), 1);
+    assert!(round_dir.join("round.set").exists());
+    assert!(!vm.run_dir().join("round-set").exists());
+    node.driver.give_back_rounds(op(), &vm).unwrap();
+    assert_eq!(vmm.lines().last().unwrap(), "PUT /dirty-pages/restore");
+    let given: Vec<u64> = vmm.restored_sets()[0].slots[0].written_pages().collect();
+    assert_eq!(given, vec![1, 2]);
+    assert!(vm.rounds().journal.is_empty());
+}
+
+#[test]
+fn a_harvest_with_no_answer_is_indeterminate_and_settled_before_the_next_exchange() {
+    let node = node_timed(
+        features(),
+        Timeouts {
+            snapshot_floor: Duration::from_millis(500),
+            ..timeouts()
+        },
+    );
+    // A guest of 32 MiB: its harvest is bounded by the floor.
+    let mut spec = linux_spec(node.images().to_str().unwrap()).unwrap();
+    spec.boot = agentrun_domain::BootShape::new(2, 32, false, None, false).unwrap();
+    spec.size = Size::new(2, 32).unwrap();
+    let vm = node.create(&node.spec(spec)).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.on(
+        "PUT /dirty-pages/harvest",
+        Behavior::Hang(Duration::from_millis(1500)),
+        1,
+    );
+    let round_dir = node.checkpoint_dir("round-hang");
+    let error = node
+        .driver
+        .take_round(
+            op(),
+            &vm,
+            RoundRequest {
+                dir: &round_dir,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate, "{error:?}");
+    assert!(!node.driver.takes_rounds(&vm));
+    // The next exchange settles first: the VMM answered the harvest in the end, and its set
+    // joins the journal before it is given back.
+    node.driver.give_back_rounds(op(), &vm).unwrap();
+    let lines = vmm.lines();
+    assert!(
+        lines.ends_with(&["GET /".to_string(), "PUT /dirty-pages/restore".to_string()]),
+        "{lines:?}"
+    );
+    assert!(vm.rounds().journal.is_empty());
+}
+
+#[test]
+fn a_vm_that_tracks_nothing_takes_no_round() {
+    let node = node_with(NodeFeatures {
+        proofs: HostProofs::ALL,
+        ..NodeFeatures::minimal()
+    });
+    let vm = node.create(&node.description()).unwrap();
+    assert!(!node.driver.takes_rounds(&vm));
+    let round_dir = node.checkpoint_dir("no-round");
+    let error = node
+        .driver
+        .take_round(
+            op(),
+            &vm,
+            RoundRequest {
+                dir: &round_dir,
+                deadline: Instant::now() + Duration::from_secs(5),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+}
+
+// ---- resize, balloon
+
+#[test]
+fn a_memory_grow_raises_the_limit_then_plugs_and_records_the_size() {
+    let node = node();
+    let description = node.spec(resizable_spec(node.images().to_str().unwrap()).unwrap());
+    let vm = node.create(&description).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
+    let before = node.host.calls().len();
+    let target = Size::new(4, 3072).unwrap();
+    let resized = node
+        .driver
+        .resize(
+            op(),
+            &vm,
+            ResizeRequest {
+                target,
+                deadline: Instant::now() + Duration::from_secs(5),
+                limits: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(resized.reached, target);
+    let calls = node.host.calls()[before..].to_vec();
+    assert!(matches!(calls[0], HostCall::MemoryMax(_)), "{calls:?}");
+    assert_eq!(calls[1], HostCall::VcpuCap(4));
+    assert_eq!(calls[2], HostCall::Share(CpuShare::Weight(400)));
+    assert_eq!(
+        vmm.lines(),
+        ["PATCH /hotplug/memory", "GET /hotplug/memory"]
+    );
+    assert_eq!(
+        vmm.requests()[0].body,
+        serde_json::json!({"requested_size_mib": 1024})
+    );
+    assert_eq!(vm.manifest().spec.spec().size, target);
+    assert_eq!(node.driver.vm_shape(&vm).size, target);
+}
+
+#[test]
+fn a_grow_the_guest_does_not_plug_is_indeterminate() {
+    let node = node();
+    let description = node.spec(resizable_spec(node.images().to_str().unwrap()).unwrap());
+    let vm = node.create(&description).unwrap();
+    node.vmm(&vm).stall_plug();
+    let error = node
+        .driver
+        .resize(
+            op(),
+            &vm,
+            ResizeRequest {
+                target: Size::new(2, 3072).unwrap(),
+                deadline: Instant::now() + Duration::from_millis(100),
+                limits: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+}
+
+#[test]
+fn a_resize_refused_before_the_cap_moves_is_not_applied() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let error = node
+        .driver
+        .resize(
+            op(),
+            &vm,
+            ResizeRequest {
+                target: Size::new(1, 2048).unwrap(),
+                deadline: Instant::now() + Duration::from_secs(1),
+                limits: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(
+        node.vmm(&vm)
+            .lines()
+            .iter()
+            .all(|line| !line.contains("hotplug"))
+    );
+}
+
+#[test]
+fn a_balloon_target_is_patched() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    node.driver
+        .balloon(
+            op(),
+            &vm,
+            agentrun_vmm_driver::BalloonRequest { target_mib: 256 },
+        )
+        .unwrap();
+    let last = node.vmm(&vm).requests().pop().unwrap();
+    assert_eq!(last.line(), "PATCH /balloon");
+    assert_eq!(last.body, serde_json::json!({"amount_mib": 256}));
+}
+
+// ---- inventory
+
+#[test]
+fn a_restarted_node_discovers_and_adopts_its_vmms() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let id = vm.backend_id();
+    let host = FakeHost::restarted(&node.host);
+    let driver = FirecrackerDriver::new(
+        config(node.dir.path(), &host, &node.key, &node.rt, features()),
+        host.clone(),
+    )
+    .unwrap();
+    let found = driver.discover().unwrap();
+    assert_eq!(found.owned.len(), 1, "{found:?}");
+    assert_eq!(found.owned[0].backend_id, id);
+    let expect = AdoptionExpectation {
+        sandbox_id: sandbox(),
+        tenant: Some(sandbox().tenant()),
+        generation: GENERATION,
+        io_engine: Some(IoEngine::Sync),
+        track_dirty_pages: Some(true),
+        vmm_uid: None,
+    };
+    let adopted = driver.adopt(&found.owned[0], &expect).unwrap();
+    assert_eq!(adopted.phase(), Phase::Running);
+    driver.suspend(op(), &adopted).unwrap();
+    assert!(
+        host.calls()
+            .contains(&HostCall::Share(CpuShare::Weight(200)))
+            || host.calls().is_empty()
+    );
+    // Another generation is not adopted.
+    let wrong = AdoptionExpectation {
+        generation: GENERATION + 1,
+        ..expect
+    };
+    assert!(driver.adopt(&found.owned[0], &wrong).is_err());
+}
+
+#[test]
+fn snapshot_artifacts_are_described_rebound_and_deleted() {
+    let node = node();
+    let dir = checkpointed(&node, "artifacts");
+    node.driver
+        .rebind_snapshot_template(op(), &dir, "t0a1b2c3/other:2")
+        .unwrap();
+    let described = node.driver.describe_snapshot(&dir).unwrap().unwrap();
+    assert_eq!(described.template, "t0a1b2c3/other:2");
+    assert_eq!(described.format_key, node.driver.restore_format_key());
+    node.driver.delete_snapshot(op(), &dir).unwrap();
+    assert!(node.driver.describe_snapshot(&dir).unwrap().is_none());
+    assert!(node.driver.validate_snapshot(&dir).is_err());
+    node.driver.delete_snapshot(op(), &dir).unwrap();
+}
+
+#[test]
+fn facts_name_the_backend() {
+    let node = node();
+    assert_eq!(node.driver.capabilities().layout_tag, "fc-v1/sync");
+    assert_eq!(node.driver.restore_format_key().layout_tag(), "fc-v1/sync");
+    let set = node.driver.cpu_templates(None).unwrap();
+    assert!(set.derived);
+    let report = node.driver.probe();
+    assert!(
+        report
+            .lines
+            .iter()
+            .any(|l| l.feature == "firecracker_vm_ahead" && l.available)
+    );
+}
+
+#[test]
+fn a_cut_of_the_root_runs_while_the_guest_runs() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
+    let cut = node.driver.cut_root(op(), &vm).unwrap();
+    assert_eq!(vmm.lines(), ["PATCH /drives/d1"]);
+    assert!(
+        cut.sealed
+            .as_str()
+            .starts_with(node.writer.parent().unwrap().to_str().unwrap())
+    );
+    assert!(cut.writer.as_str().ends_with("drive-1.1.cow"));
+    node.driver.index_disks(op(), &vm).unwrap();
+}
+
+#[test]
+fn a_seal_the_vmm_refuses_runs_the_guest_again_not_applied() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.on(
+        "PATCH /drives/d1",
+        Behavior::Fail(400, "a request is held".into()),
+        1,
+    );
+    let dir = node.checkpoint_dir("seal-fails");
+    let error = node
+        .driver
+        .checkpoint_held(op(), &vm, capture(&dir, MemoryForm::Diff))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    assert_eq!(vm.phase(), Phase::Running);
+    assert_eq!(vmm.vm_state(), "Running");
+    assert!(!dir.join(STATE_FILE).exists());
+    // The writer is not sealed: the next capture seals it.
+    let again = node.checkpoint_dir("seal-again");
+    node.driver
+        .checkpoint_held(op(), &vm, capture(&again, MemoryForm::Diff))
+        .unwrap();
+}

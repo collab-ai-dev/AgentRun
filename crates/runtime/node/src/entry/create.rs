@@ -1,0 +1,1353 @@
+//! Create by boot and create by restore, on the node.
+//!
+//! A create is one phase: the caller states a budget and gets a ready sandbox or a typed error.
+//! Nothing durable is written before the start is planned and admitted; the admitting
+//! transaction reads the cancel records, takes the start's room under the ledger and writes the
+//! `creating` (or `restoring`) row; the commitment point is the `running` commit. A start that
+//! fails once its VM may exist kills it, and ends the row where the kill is proven, quarantining
+//! it otherwise.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use agentrun_domain::BootShape;
+use agentrun_identity::{
+    ArtifactId, BackendId, ExecutionGeneration, ExecutionId, OperationId, Tenancy,
+};
+use agentrun_launch::{
+    Charge, GateEntry, Refusal, RefusalCode, RefusalSubject, SandboxDemand, StartAttempt,
+    StartKind as PlanStart, check_start,
+};
+use agentrun_node_store::{
+    ChargeClass, LifecycleRecord, NodeState, RowDraft, SandboxEntry, SandboxRecord, Section,
+    ServedFrom, StartKind, StartRecord, WriterUse,
+};
+use agentrun_vmm_driver::validate::check_description;
+use agentrun_vmm_driver::{
+    CreateRequest as DriverCreate, Driver, NetworkAttachment, StartRequest, Vm,
+};
+use agentrun_vmm_ir::{HostProofs, VmDescription};
+use snafu::ResultExt;
+
+use crate::engine::{
+    Access, AttemptGuard, CheckpointRecord, Core, Engine, Entered, LiveVm, RestorePlace,
+    RootfsSection, StartGuard, TimingSection, decode, section,
+};
+use crate::entry::admit::{close_admission, network_section, open_admission};
+use crate::entry::warm::WarmSpec;
+use crate::entry::{
+    CreateOutcome, CreateRequest, StartOptions, StartSource, ended_draft, running_deadline,
+};
+use crate::error::{AmbiguousSnafu, EngineError, Result, StaleInstanceSnafu, StoreSnafu};
+use crate::kp;
+use crate::restore::{RestoreFailure, RestoreInput, guest_failure, restore_vm};
+use crate::subsystems::{GuestTarget, MountRefusal, MountedLive, ResolvedTemplate};
+
+/// What the admitting transaction found.
+enum Admit {
+    Admitted(Arc<SandboxEntry>),
+    Cancelled,
+    Exists,
+    Refused(Refusal),
+}
+
+/// A start admitted: its row, how it began, and what it binds beside its request.
+struct Admitted<'a> {
+    entry: Arc<SandboxEntry>,
+    operation: OperationId,
+    admitted_at: Instant,
+    options: &'a StartOptions,
+}
+
+/// How a start that may have a VM failed.
+enum StartFailed<V> {
+    /// No VM of the start runs.
+    NotStarted(EngineError),
+    /// A VM may run.
+    InDoubt {
+        vm: Option<LiveVm<V>>,
+        error: EngineError,
+    },
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// Creates a sandbox by a boot of a template or a restore of a checkpoint, and answers it
+    /// ready.
+    pub fn create(&self, request: CreateRequest) -> Result<CreateOutcome> {
+        self.create_with(&request, None, None, &StartOptions::default())
+    }
+
+    /// Creates a sandbox that binds `options` beside its request: live mounts set up through
+    /// the mount plane and mounted by the guest, and native egress admitted under the request's
+    /// network.
+    pub fn create_with_options(
+        &self,
+        request: CreateRequest,
+        options: StartOptions,
+    ) -> Result<CreateOutcome> {
+        self.create_with(&request, None, None, &options)
+    }
+
+    /// Creates a sandbox that redeems the ready offer of `offer` (its placement operation): the
+    /// admitting transaction moves the offer's room into the start's room in flight, with no
+    /// check of the ceiling, and refuses a charge other than the offer's.
+    pub fn create_with_offer(
+        &self,
+        request: CreateRequest,
+        offer: OperationId,
+    ) -> Result<CreateOutcome> {
+        self.create_with(&request, None, Some(offer), &StartOptions::default())
+    }
+
+    /// A create, a build of warm stock where `warm` names its key, or a create that redeems the
+    /// ready offer of `offer`.
+    pub(crate) fn create_with(
+        &self,
+        request: &CreateRequest,
+        warm: Option<&WarmSpec>,
+        offer: Option<OperationId>,
+        options: &StartOptions,
+    ) -> Result<CreateOutcome> {
+        let core = &self.core;
+        core.check_alive()?;
+        let received = Instant::now();
+        if let Some(target) = request.target_instance
+            && target != core.identity.instance()
+        {
+            return StaleInstanceSnafu.fail();
+        }
+        if request.budget.is_zero() || request.budget > core.settings.max_create_budget {
+            return Err(EngineError::invalid(
+                "the budget is above 0 and at most the node's longest create budget",
+            ));
+        }
+        if let Some(not_after) = request.not_after_ms
+            && core.now_ms() > not_after
+        {
+            return Err(EngineError::refused(Refusal::new(
+                RefusalCode::RequestDeadlineExceeded,
+                "the attempt's not_after passed at its receipt",
+            )));
+        }
+        if core.gate.in_inventory() {
+            return Err(EngineError::recovering("its inventory"));
+        }
+        let sandbox = request.sandbox_id;
+        let deadline = received + request.budget;
+        let attempt = match core.attempts.enter(sandbox, deadline) {
+            Entered::Mine(attempt) => attempt,
+            Entered::Joined(join) => {
+                join.wait(deadline);
+                return match self.dedup(request, options)? {
+                    Some(outcome) => Ok(outcome),
+                    None => Err(EngineError::recovering(format!(
+                        "the attempt of {sandbox} still runs"
+                    ))),
+                };
+            }
+        };
+        let _lock = core.lock(sandbox, Access::Mutate)?;
+        if let Some(outcome) = self.dedup(request, options)? {
+            return Ok(outcome);
+        }
+        let _activity = core.store.activity().begin();
+        let created = match &request.source {
+            StartSource::Template { reference } => {
+                self.create_boot(request, reference, &attempt, received, warm, offer, options)
+            }
+            StartSource::Checkpoint { artifact_id } => self.create_restore(
+                request,
+                *artifact_id,
+                &attempt,
+                received,
+                warm,
+                offer,
+                options,
+            ),
+        };
+        if created.is_err() && !options.is_empty() {
+            // A start that left no run gives back what it bound; a quarantined one keeps it
+            // until its kill.
+            let settled = core
+                .row_any(&sandbox)
+                .ok()
+                .flatten()
+                .is_none_or(|entry| entry.state == NodeState::Ended);
+            if settled {
+                let operation = request
+                    .placement_operation_id
+                    .unwrap_or_else(OperationId::new_create);
+                self.release_bound(sandbox, &operation);
+            }
+        }
+        created
+    }
+
+    /// Gives back the live mounts and the admission a start that left no run bound.
+    fn release_bound(&self, sandbox: agentrun_identity::SandboxId, operation: &OperationId) {
+        let core = &self.core;
+        if let Err(error) = close_admission(core, operation, sandbox) {
+            tracing::warn!(%sandbox, %error, "a failed start's admission was not closed");
+        }
+        if let Err(error) = core.mounts.release(sandbox) {
+            tracing::warn!(%sandbox, %error, "a failed start's mounts were not released");
+        }
+    }
+
+    /// Step 6, for live mounts: each provider is registered and has room.
+    fn admit_mounts(
+        &self,
+        sandbox: agentrun_identity::SandboxId,
+        options: &StartOptions,
+    ) -> Result<()> {
+        self.core
+            .mounts
+            .admit_live(sandbox, &options.mounts)
+            .map_err(|refusal| mount_refusal(&options.mounts, refusal))
+    }
+
+    /// Step 11, for live mounts: their rows, their servers, armed for the run.
+    fn set_up_mounts(&self, admitted: &Admitted<'_>) -> Result<MountedLive> {
+        if admitted.options.mounts.is_empty() {
+            return Ok(MountedLive::default());
+        }
+        let entry = &admitted.entry;
+        self.core
+            .mounts
+            .set_up_live(
+                entry.sandbox_id,
+                admitted.operation,
+                entry.record.tenancy,
+                entry.record.execution_generation,
+            )
+            .map_err(|error| Core::<D>::subsystem("mount plane", "set up live mounts", error))
+    }
+
+    /// Steps 15 and 17 beyond the handover: the run's egress admitted under its network (withheld
+    /// for stock that does not run under its own), then the guest's live mounts.
+    #[allow(clippy::result_large_err)]
+    fn bind_start(
+        &self,
+        admitted: &Admitted<'_>,
+        live: LiveVm<D::Vm>,
+        mounted: &MountedLive,
+        warm: Option<&WarmSpec>,
+        deadline: Instant,
+    ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {
+        let core = &self.core;
+        let sandbox = admitted.entry.sandbox_id;
+        let options = admitted.options;
+        if let Some(binding) = &options.network
+            && warm.is_none_or(|warm| warm.network_open)
+            && let Err(error) = open_admission(
+                core,
+                &admitted.operation,
+                sandbox,
+                live.generation.0,
+                binding,
+                &mounted.forwards,
+            )
+        {
+            return Err(self.end_failed(admitted, live, error));
+        }
+        if !mounted.guest.is_empty() {
+            let Some(target) = target_of(core, &admitted.entry, &live) else {
+                return Err(self.end_failed(
+                    admitted,
+                    live,
+                    EngineError::invalid("a started row names no execution"),
+                ));
+            };
+            if let Err(error) = core.guest.mount_live(&target, &mounted.guest, deadline) {
+                let error = guest_failure(sandbox, error);
+                return Err(self.end_failed(admitted, live, error));
+            }
+            if let Err(error) = core.mounts.activate(sandbox) {
+                let error = Core::<D>::subsystem("mount plane", "activate live mounts", error);
+                return Err(self.end_failed(admitted, live, error));
+            }
+        }
+        Ok(live)
+    }
+
+    /// A row for this ID answers from the row: a `running` or `warm` row of the same create is
+    /// a replay; a row in any other state is a conflict.
+    fn dedup(
+        &self,
+        request: &CreateRequest,
+        options: &StartOptions,
+    ) -> Result<Option<CreateOutcome>> {
+        let Some(entry) = self.core.row_any(&request.sandbox_id)? else {
+            return Ok(None);
+        };
+        // An archived resume clears the terminal row an archive's commit left.
+        if options.archived.is_some() && entry.state == NodeState::Ended {
+            return Ok(None);
+        }
+        let same = entry.record.create_digest == Some(request.digest)
+            || (request.placement_operation_id.is_some()
+                && entry.placement_operation_id == request.placement_operation_id);
+        if (matches!(entry.state, NodeState::Running | NodeState::Warm)
+            || crate::entry::warm::is_frozen_stock(&entry))
+            && same
+        {
+            let served_from = entry.record.served_from.unwrap_or(ServedFrom::Template);
+            return Ok(Some(CreateOutcome {
+                sandbox: self.view(entry),
+                served_from,
+                replayed: true,
+            }));
+        }
+        if !same {
+            return Err(EngineError::IdempotencyConflict {
+                operation: request
+                    .placement_operation_id
+                    .unwrap_or_else(OperationId::new_create),
+                location: snafu::location!(),
+            });
+        }
+        Err(EngineError::conflict(
+            entry.sandbox_id,
+            entry.state,
+            "create",
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_boot(
+        &self,
+        request: &CreateRequest,
+        reference: &str,
+        attempt: &AttemptGuard,
+        received: Instant,
+        warm: Option<&WarmSpec>,
+        offer: Option<OperationId>,
+        options: &StartOptions,
+    ) -> Result<CreateOutcome> {
+        let core = &self.core;
+        let sandbox = request.sandbox_id;
+        let operation = request
+            .placement_operation_id
+            .unwrap_or_else(OperationId::new_create);
+        let template = core.assembly.resolve_template(reference).map_err(|error| {
+            EngineError::refused(
+                Refusal::new(
+                    RefusalCode::NodeInfeasible,
+                    format!("the template is not held here: {error}"),
+                )
+                .with_subject(RefusalSubject::Template(reference.to_owned())),
+            )
+        })?;
+        let size = request.size.unwrap_or(template.spec.size);
+        let boot = BootShape::at_create(size, request.vcpus_resize, request.mem_resize)
+            .map_err(|error| EngineError::invalid(error.to_string()))?;
+        let disk_mib = SandboxDemand::root_disk_mib(template.disk_mib, request.disk_mib)
+            .map_err(|error| EngineError::invalid(error.to_string()))?;
+        let mut spec = template.spec.clone();
+        spec.boot = boot;
+        spec.size = size;
+        spec.cpu_template = core.cpu_templates.pinned;
+        spec.limits = request.limits;
+        spec.priority = request.class;
+        let preflight = VmDescription::new(spec.clone())
+            .map_err(|error| EngineError::invalid(error.to_string()))?;
+        check_description(&preflight, core.driver.capabilities(), &HostProofs::ALL).map_err(
+            |error| EngineError::Unsupported {
+                what: error.to_string(),
+                location: snafu::location!(),
+            },
+        )?;
+        self.admit_mounts(sandbox, options)?;
+
+        let now = core.now_ms();
+        let record = new_record(
+            core,
+            request,
+            size,
+            boot,
+            disk_mib,
+            StartRecord {
+                kind: StartKind::Boot,
+                template_version: Some(template.reference.clone()),
+                checkpoint: None,
+                source_policy: None,
+            },
+            &template_facts(&template),
+            now,
+            received,
+        )?;
+        let _building = self.reserve_warm(request, &record, warm)?;
+        let mut guard = StartGuard::new(core);
+        guard.hold_lease(
+            core.plan_launch(PlanStart::Boot, size.mem_mib())
+                .map_err(EngineError::refused)?,
+        );
+        guard.hold_reservation(
+            core.reserve_memory(request.class, size.mem_mib())
+                .map_err(EngineError::refused)?,
+        );
+        kp::kp_cr1(&operation);
+        let draft = RowDraft {
+            sandbox_id: sandbox,
+            placement_operation_id: request.placement_operation_id,
+            take_operation_id: None,
+            state: NodeState::Creating,
+            updated_at_ms: now,
+            record,
+        };
+        let admitted = self.admit(request, draft, operation, offer, options)?;
+        kp::kp_cr2(&operation);
+        let generation = admitted.entry.record.execution_generation;
+        let mounted = match self.set_up_mounts(&admitted) {
+            Ok(mounted) => mounted,
+            Err(error) => {
+                self.unwind_unborn(&admitted)?;
+                return Err(error);
+            }
+        };
+
+        let laid = match core
+            .assembly
+            .lay_out_boot(sandbox, generation, &template, spec)
+            .map_err(|error| Core::<D>::subsystem("start assembly", "lay out a boot", error))
+            .and_then(|spec| {
+                VmDescription::new(spec).map_err(|error| EngineError::invalid(error.to_string()))
+            }) {
+            Ok(description) => description,
+            Err(error) => {
+                self.unwind_unborn(&admitted)?;
+                return Err(error);
+            }
+        };
+        let claim = match core
+            .identity
+            .sign_claim(sandbox, Some(sandbox.tenant()), generation.0)
+        {
+            Ok(claim) => claim,
+            Err(error) => {
+                self.unwind_unborn(&admitted)?;
+                return Err(error);
+            }
+        };
+        let vmm_at = Instant::now();
+        let created = core.driver.create(
+            operation,
+            DriverCreate {
+                start: StartRequest {
+                    description: &laid,
+                    owner: &claim,
+                    template: &template.reference,
+                    network_adapter_profile_version: template.network_adapter_profile_version,
+                    network: NetworkAttachment::None,
+                    devices: Vec::new(),
+                    deadline: attempt.deadline(),
+                },
+                kernel: template.kernel.as_ref(),
+                boot_args: &template.boot_args,
+            },
+        );
+        let vm = match created {
+            Ok(vm) => vm,
+            Err(error) => {
+                let disposition = error.disposition();
+                let error = EngineError::Driver {
+                    operation: "create",
+                    source: error,
+                    location: snafu::location!(),
+                };
+                return Err(match disposition {
+                    agentrun_error::Disposition::NotApplied => {
+                        self.unwind_unborn(&admitted)?;
+                        error
+                    }
+                    agentrun_error::Disposition::Gone => {
+                        self.unwind_unborn(&admitted)?;
+                        AmbiguousSnafu {
+                            what: format!("the create of {sandbox}: its VMM was gone"),
+                            create: true,
+                        }
+                        .build()
+                    }
+                    _ => {
+                        self.quarantine_start(
+                            &admitted,
+                            None,
+                            "the VMM's create failed with the VM possibly applied",
+                        )?;
+                        AmbiguousSnafu {
+                            what: format!("the create of {sandbox}"),
+                            create: true,
+                        }
+                        .build()
+                    }
+                });
+            }
+        };
+        kp::kp_cr3(&operation);
+        let (lease, reservation) = guard.hand_over();
+        core.launched(sandbox, generation, &vm, lease, reservation);
+        let live = LiveVm {
+            backend_id: vm.backend_id(),
+            generation,
+            vm,
+        };
+        let guest_at = Instant::now();
+        let started = self.finish_start(&admitted, live, attempt, None, warm, &mounted);
+        let live = match started {
+            Ok(live) => live,
+            Err(failure) => return Err(self.fail_start(&admitted, failure)?),
+        };
+        let timing = TimingSection {
+            admit_ms: millis(admitted.admitted_at.saturating_duration_since(received)),
+            vmm_ms: millis(guest_at.saturating_duration_since(vmm_at)),
+            guest_ms: millis(guest_at.elapsed()),
+            total_ms: millis(received.elapsed()),
+        };
+        self.commit_ready(&admitted, live, ServedFrom::Template, timing, warm)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_restore(
+        &self,
+        request: &CreateRequest,
+        artifact_id: ArtifactId,
+        attempt: &AttemptGuard,
+        received: Instant,
+        warm: Option<&WarmSpec>,
+        offer: Option<OperationId>,
+        options: &StartOptions,
+    ) -> Result<CreateOutcome> {
+        let core = &self.core;
+        let sandbox = request.sandbox_id;
+        let operation = request
+            .placement_operation_id
+            .unwrap_or_else(OperationId::new_create);
+        let _place = RestorePlace::enter(&core.restore_gate, GateEntry::Restore)
+            .map_err(EngineError::refused)?;
+        let checkpoint = load_checkpoint(core, &artifact_id)?;
+        let directory = std::path::PathBuf::from(&checkpoint.directory);
+        if crate::restore::describe(core, &directory).is_none() {
+            return Err(EngineError::ArtifactUnavailable {
+                what: format!("the files of checkpoint {artifact_id} are gone"),
+                location: snafu::location!(),
+            });
+        }
+        let disk_mib = SandboxDemand::root_disk_mib(checkpoint.disk_mib, request.disk_mib)
+            .map_err(|error| EngineError::invalid(error.to_string()))?;
+        self.admit_mounts(sandbox, options)?;
+        let now = core.now_ms();
+        let facts = TemplateFacts {
+            identity: None,
+            before_checkpoint: checkpoint.before_checkpoint,
+            after_restore: checkpoint.after_restore,
+            agent_wire: checkpoint.agent_wire,
+        };
+        let mut record = new_record(
+            core,
+            request,
+            checkpoint.size,
+            checkpoint.boot_shape,
+            disk_mib,
+            StartRecord {
+                kind: StartKind::Restore,
+                template_version: checkpoint.template.clone(),
+                checkpoint: Some(artifact_id),
+                source_policy: None,
+            },
+            &facts,
+            now,
+            received,
+        )?;
+        record.cpu_template = checkpoint.cpu_template.clone();
+        if let Some(lease) = &options.archived {
+            record.tenancy = lease.tenancy;
+        }
+        // A build of stock restored from a checkpoint owes its `after_restore` hook to the take.
+        record.after_restore_owed = warm.is_some() && checkpoint.after_restore;
+        let _building = self.reserve_warm(request, &record, warm)?;
+        let mut guard = StartGuard::new(core);
+        guard.hold_lease(
+            core.plan_launch(PlanStart::Restore, checkpoint.size.mem_mib())
+                .map_err(EngineError::refused)?,
+        );
+        guard.hold_reservation(
+            core.reserve_memory(request.class, checkpoint.size.mem_mib())
+                .map_err(EngineError::refused)?,
+        );
+        kp::kp_cr1(&operation);
+        let draft = RowDraft {
+            sandbox_id: sandbox,
+            placement_operation_id: request.placement_operation_id,
+            take_operation_id: None,
+            state: NodeState::Restoring,
+            updated_at_ms: now,
+            record,
+        };
+        let admitted = self.admit(request, draft, operation, offer, options)?;
+        kp::kp_cr2(&operation);
+        let mounted = match self.set_up_mounts(&admitted) {
+            Ok(mounted) => mounted,
+            Err(error) => {
+                self.unwind_unborn(&admitted)?;
+                return Err(error);
+            }
+        };
+        let entry = &admitted.entry;
+        let execution = entry
+            .record
+            .execution_id
+            .unwrap_or_else(ExecutionId::new_v7);
+        let template = checkpoint.template.clone().unwrap_or_default();
+        let vmm_at = Instant::now();
+        let input = RestoreInput {
+            sandbox,
+            tenant: sandbox.tenant(),
+            tenancy: entry.record.tenancy,
+            operation,
+            checkpoint: &directory,
+            template: &template,
+            generation: entry.record.execution_generation,
+            execution,
+            deadline: attempt.deadline(),
+            cancel: attempt.cancel_flag(),
+            after_restore: checkpoint.after_restore && warm.is_none(),
+        };
+        let live = match restore_vm(core, &input, guard) {
+            Ok(live) => live,
+            Err(RestoreFailure::NotStarted(error)) => {
+                self.end_start(&admitted, &error)?;
+                return Err(error);
+            }
+            Err(RestoreFailure::InDoubt { vm, error }) => {
+                let backend = vm.as_ref().map(|live| live.backend_id);
+                if let Some(live) = vm {
+                    core.live.file(sandbox, live);
+                }
+                self.quarantine_start(&admitted, backend, "a restore's VM may run")?;
+                return Err(error);
+            }
+        };
+        kp::kp_cr3(&operation);
+        let guest_at = Instant::now();
+        let live = match self.bind_start(&admitted, live, &mounted, warm, attempt.deadline()) {
+            Ok(live) => live,
+            Err(failure) => return Err(self.fail_start(&admitted, failure)?),
+        };
+        let live = match self.warm_ready(&admitted, live, warm) {
+            Ok(live) => live,
+            Err(failure) => return Err(self.fail_start(&admitted, failure)?),
+        };
+        let live = match self.check_attempt(&admitted, live, attempt) {
+            Ok(live) => live,
+            Err(failure) => return Err(self.fail_start(&admitted, failure)?),
+        };
+        let timing = TimingSection {
+            admit_ms: millis(admitted.admitted_at.saturating_duration_since(received)),
+            vmm_ms: millis(guest_at.saturating_duration_since(vmm_at)),
+            guest_ms: 0,
+            total_ms: millis(received.elapsed()),
+        };
+        self.commit_ready(&admitted, live, ServedFrom::Snapshot, timing, warm)
+    }
+
+    /// Step 8 for warm stock: no stock is built at elevated host pressure, and a build reserves
+    /// room under the warm ceiling until it becomes stock or fails.
+    fn reserve_warm(
+        &self,
+        request: &CreateRequest,
+        record: &SandboxRecord,
+        warm: Option<&WarmSpec>,
+    ) -> Result<Option<crate::engine::BuildGuard<'_>>> {
+        let Some(warm) = warm else {
+            return Ok(None);
+        };
+        let core = &self.core;
+        if core.pressure.lock().level() >= agentrun_launch::PressureLevel::Elevated {
+            return Err(EngineError::refused(Refusal::capacity(
+                "the host's pressure builds no warm stock",
+            )));
+        }
+        let charge = core.with_book(|book| book.charge_in(record, ChargeClass::Full));
+        core.stock
+            .reserve_build(
+                request.sandbox_id,
+                request.sandbox_id.tenant(),
+                &warm.key,
+                charge,
+                &core.settings.ceiling,
+                core.settings.warm_max_fraction,
+            )
+            .map(Some)
+            .ok_or_else(|| {
+                EngineError::refused(Refusal::new(
+                    RefusalCode::WarmCeiling,
+                    "idle and building warm stock would pass the warm ceiling",
+                ))
+            })
+    }
+
+    /// A build of stock: egress stays withheld unless the stock runs under its network, and the
+    /// guest is probed once after its application is up.
+    #[allow(clippy::result_large_err)]
+    fn warm_ready(
+        &self,
+        admitted: &Admitted<'_>,
+        live: LiveVm<D::Vm>,
+        warm: Option<&WarmSpec>,
+    ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {
+        let Some(warm) = warm else {
+            return Ok(live);
+        };
+        let core = &self.core;
+        let sandbox = admitted.entry.sandbox_id;
+        if !warm.network_open
+            && let Err(error) = core.network.close_egress(sandbox)
+        {
+            let error = Core::<D>::subsystem("network", "withhold a build's egress", error);
+            return Err(self.end_failed(admitted, live, error));
+        }
+        let Some(target) = target_of(core, &admitted.entry, &live) else {
+            return Err(self.end_failed(
+                admitted,
+                live,
+                EngineError::invalid("a started row names no execution"),
+            ));
+        };
+        if let Err(error) = core.guest.probe(&target, core.settings.warm_probe_bound) {
+            let error = EngineError::WarmNotReady {
+                sandbox,
+                reason: format!("its probe failed: {error}"),
+                location: snafu::location!(),
+            };
+            return Err(self.end_failed(admitted, live, error));
+        }
+        Ok(live)
+    }
+
+    /// Step 10: the admitting transaction. It reads the cancel records and the replay, checks
+    /// the start's gate, takes the start's room under the ledger and writes the row, once.
+    fn admit<'a>(
+        &self,
+        request: &CreateRequest,
+        mut draft: RowDraft,
+        operation: OperationId,
+        offer: Option<OperationId>,
+        options: &'a StartOptions,
+    ) -> Result<Admitted<'a>> {
+        draft.record.network = network_section(options.network.as_ref())?;
+        let core = &self.core;
+        let sandbox = draft.sandbox_id;
+        let charge: Charge =
+            core.with_book(|book| book.charge_in(&draft.record, ChargeClass::Full));
+        let prepared = agentrun_node_store::PreparedRow::new(draft).context(StoreSnafu)?;
+        let conditions = core.conditions();
+        let now = core.now_ms();
+        let not_after = request
+            .not_after_ms
+            .and_then(|not_after| u64::try_from(not_after).ok());
+        let mut admitted = false;
+        let archived = options.archived;
+        kp::before_commit(&operation);
+        let written = core
+            .store
+            .shard_for(&sandbox)
+            .write(WriterUse::Admission, |txn| {
+                if txn.view().cancellation(&sandbox)?.is_some() {
+                    return Ok(Admit::Cancelled);
+                }
+                // The terminal row an archive's commit left is cleared once the start is
+                // admitted; any other row stands.
+                let clear = match txn.row(&sandbox)? {
+                    Some(row) if archived.is_some() && row.state == NodeState::Ended => true,
+                    Some(_) => return Ok(Admit::Exists),
+                    None => false,
+                };
+                let archived_restore = match archived {
+                    Some(lease) => {
+                        let fenced = txn
+                            .view()
+                            .restore_refusal(&sandbox)?
+                            .is_some_and(|refusal| {
+                                refusal.tenancy >= lease.tenancy && refusal.keep_until_ms >= now
+                            });
+                        Some(agentrun_launch::ArchivedRestore {
+                            fenced_or_discarded: fenced,
+                            lease_expires_unix_ms: u64::try_from(lease.lease_until_ms).unwrap_or(0),
+                        })
+                    }
+                    None => None,
+                };
+                let gate = StartAttempt {
+                    cancelled: false,
+                    not_after_unix_ms: not_after,
+                    fork_child_cancelled: false,
+                    archived_restore,
+                };
+                if let Err(refusal) = check_start(&gate, u64::try_from(now).unwrap_or(0)) {
+                    return Ok(Admit::Refused(refusal));
+                }
+                let admit = |book: &mut crate::engine::EngineBook| match offer {
+                    Some(offer) => book.redeem_offer(offer, sandbox, charge),
+                    None => book.admit_start(sandbox, charge, conditions),
+                };
+                match Core::<D>::book_in(txn, admit) {
+                    Some(Ok(_)) => admitted = true,
+                    Some(Err(refusal)) => return Ok(Admit::Refused(refusal)),
+                    None => {
+                        return Ok(Admit::Refused(Refusal::new(
+                            RefusalCode::NodeFault,
+                            "the node store's book is not the engine's",
+                        )));
+                    }
+                }
+                if clear {
+                    txn.delete_row(&sandbox)?;
+                }
+                Ok(Admit::Admitted(txn.put_row(prepared)?))
+            });
+        let found = match written {
+            Ok(found) => found,
+            Err(error) => {
+                if admitted {
+                    core.with_book(|book| book.forget(&sandbox));
+                }
+                return Err(error).context(StoreSnafu);
+            }
+        };
+        match found {
+            Admit::Admitted(entry) => {
+                kp::after_commit(&operation);
+                Ok(Admitted {
+                    entry,
+                    operation,
+                    admitted_at: Instant::now(),
+                    options,
+                })
+            }
+            Admit::Cancelled => Err(EngineError::Cancelled {
+                sandbox,
+                location: snafu::location!(),
+            }),
+            Admit::Exists => Err(EngineError::recovering(format!(
+                "sandbox {sandbox} was written meanwhile"
+            ))),
+            Admit::Refused(refusal) => Err(EngineError::refused(refusal)),
+        }
+    }
+
+    /// Steps 15 to 19 of a boot: the network to the VM, the guest's answer, the attempt checked
+    /// once more.
+    #[allow(clippy::result_large_err)]
+    fn finish_start(
+        &self,
+        admitted: &Admitted<'_>,
+        live: LiveVm<D::Vm>,
+        attempt: &AttemptGuard,
+        seed: Option<&agentrun_guest_wire::RestoreSeed>,
+        warm: Option<&WarmSpec>,
+        mounted: &MountedLive,
+    ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {
+        let core = &self.core;
+        let sandbox = admitted.entry.sandbox_id;
+        if let Err(error) = core.network.hand_over(sandbox) {
+            let error = Core::<D>::subsystem("network", "hand the network over", error);
+            return Err(self.end_failed(admitted, live, error));
+        }
+        let Some(target) = target_of(core, &admitted.entry, &live) else {
+            return Err(self.end_failed(
+                admitted,
+                live,
+                EngineError::invalid("a started row names no execution"),
+            ));
+        };
+        if let Err(error) =
+            core.guest
+                .wait_ready(&target, seed, attempt.deadline(), attempt.cancel_flag())
+        {
+            let error = match (attempt.check(), error) {
+                (Err(attempt_error), _) => attempt_error,
+                (Ok(()), error) => guest_failure(sandbox, error),
+            };
+            return Err(self.end_failed(admitted, live, error));
+        }
+        core.driver.guest_answered(&live.vm);
+        let live = self.bind_start(admitted, live, mounted, warm, attempt.deadline())?;
+        let live = self.warm_ready(admitted, live, warm)?;
+        self.check_attempt(admitted, live, attempt)
+    }
+
+    /// Step 19: budget left and no cancel, under the lock.
+    #[allow(clippy::result_large_err)]
+    fn check_attempt(
+        &self,
+        admitted: &Admitted<'_>,
+        live: LiveVm<D::Vm>,
+        attempt: &AttemptGuard,
+    ) -> std::result::Result<LiveVm<D::Vm>, StartFailed<D::Vm>> {
+        match attempt.check() {
+            Ok(()) => Ok(live),
+            Err(error) => Err(self.end_failed(admitted, live, error)),
+        }
+    }
+
+    fn end_failed(
+        &self,
+        admitted: &Admitted<'_>,
+        live: LiveVm<D::Vm>,
+        error: EngineError,
+    ) -> StartFailed<D::Vm> {
+        match self.core.end_vm(admitted.operation, live) {
+            Ok(()) => StartFailed::NotStarted(error),
+            Err((vm, kill)) => {
+                tracing::error!(sandbox = %admitted.entry.sandbox_id, %kill, "a failed start's VM did not end");
+                StartFailed::InDoubt { vm, error }
+            }
+        }
+    }
+
+    /// Settles a start that failed once its VM may have existed.
+    fn fail_start(
+        &self,
+        admitted: &Admitted<'_>,
+        failure: StartFailed<D::Vm>,
+    ) -> Result<EngineError> {
+        match failure {
+            StartFailed::NotStarted(error) => {
+                self.end_start(admitted, &error)?;
+                Ok(error)
+            }
+            StartFailed::InDoubt { vm, error } => {
+                let backend = vm.as_ref().map(|live| live.backend_id);
+                if let Some(live) = vm {
+                    self.core.live.file(admitted.entry.sandbox_id, live);
+                }
+                self.quarantine_start(admitted, backend, "a started VM would not die")?;
+                Ok(error)
+            }
+        }
+    }
+
+    /// A start unwound before any VM existed: its row goes, and with it its charge.
+    fn unwind_unborn(&self, admitted: &Admitted<'_>) -> Result<()> {
+        let core = &self.core;
+        let sandbox = admitted.entry.sandbox_id;
+        core.check_alive()?;
+        if let Err(error) = core
+            .assembly
+            .unwind(sandbox, admitted.entry.record.execution_generation)
+        {
+            tracing::warn!(%sandbox, %error, "an unwound start's layout was not given back");
+        }
+        kp::before_commit(&admitted.operation);
+        core.store
+            .shard_for(&sandbox)
+            .write(WriterUse::Step, |txn| txn.delete_row(&sandbox))
+            .context(StoreSnafu)?;
+        kp::after_commit(&admitted.operation);
+        Ok(())
+    }
+
+    /// A start whose VM was proven ended: the row ends with the start's cause.
+    fn end_start(&self, admitted: &Admitted<'_>, cause: &EngineError) -> Result<()> {
+        let core = &self.core;
+        let reason = crate::engine::ErrorRecord::of(cause).code;
+        let draft = ended_draft(&admitted.entry, Some(&reason), true, core.now_ms())?;
+        core.commit(
+            &admitted.operation,
+            WriterUse::Step,
+            admitted.entry.sandbox_id,
+            Some(draft),
+            &[],
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// A start whose VM may run: the row is quarantined, naming the VMM where known.
+    fn quarantine_start(
+        &self,
+        admitted: &Admitted<'_>,
+        backend: Option<BackendId>,
+        why: &str,
+    ) -> Result<()> {
+        let core = &self.core;
+        tracing::error!(sandbox = %admitted.entry.sandbox_id, ?backend, why, "quarantined");
+        let mut draft = admitted.entry.to_draft();
+        draft.state = NodeState::Quarantined;
+        draft.updated_at_ms = core.now_ms();
+        draft.record.backend_id = backend;
+        draft.record.end_reason = Some(why.to_owned());
+        core.commit(
+            &admitted.operation,
+            WriterUse::Step,
+            admitted.entry.sandbox_id,
+            Some(draft),
+            &[],
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Step 20: commits `running`, with the business TTL counted from this commit, and files
+    /// the handle.
+    fn commit_ready(
+        &self,
+        admitted: &Admitted<'_>,
+        live: LiveVm<D::Vm>,
+        served_from: ServedFrom,
+        timing: TimingSection,
+        warm: Option<&WarmSpec>,
+    ) -> Result<CreateOutcome> {
+        let core = &self.core;
+        let sandbox = admitted.entry.sandbox_id;
+        if let Some(warm) = warm.filter(|warm| warm.frozen) {
+            return self.freeze(admitted, live, served_from, timing, warm);
+        }
+        let now = core.now_ms();
+        let mut draft = admitted.entry.to_draft();
+        draft.state = NodeState::Running;
+        draft.updated_at_ms = now;
+        draft.record.backend_id = Some(live.backend_id);
+        draft.record.deadline_ms =
+            running_deadline(core, admitted.entry.record.lifecycle.ttl_secs, now);
+        draft.record.served_from = Some(served_from);
+        draft.record.timing = section(&timing)?;
+        if let Some(warm) = warm {
+            // Stock: `warm` with no business deadline, its readiness recorded.
+            draft.state = NodeState::Warm;
+            draft.record.deadline_ms = crate::entry::NO_DEADLINE;
+            draft.record.warm = section(&crate::entry::warm::WarmSection {
+                key: warm.key.clone(),
+                ready_at_ms: now,
+                network_open: warm.network_open,
+                frozen: false,
+            })?;
+        }
+        let backend_id = live.backend_id;
+        // The handle is filed before the commit: a crash after it finds the VM by its claim.
+        core.live.file(sandbox, live);
+        let committed = core.commit(
+            &admitted.operation,
+            WriterUse::Step,
+            sandbox,
+            Some(draft),
+            &[],
+            None,
+        );
+        let entry = match committed {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Err(EngineError::invalid("a running commit wrote no row")),
+            Err(error) => {
+                // The VM stays filed; recovery settles the row.
+                return Err(error);
+            }
+        };
+        core.live.with_launch(&backend_id, |launch| {
+            if let Some(reservation) = &launch.reservation {
+                core.host_memory.guest_ready(reservation);
+            }
+        });
+        if let Some(warm) = warm {
+            let charge = core.with_book(|book| book.charge_of(&entry));
+            core.stock
+                .insert(sandbox, sandbox.tenant(), &warm.key, now, charge);
+        }
+        kp::kp_cr4(&admitted.operation);
+        Ok(CreateOutcome {
+            sandbox: self.view(entry),
+            served_from,
+            replayed: false,
+        })
+    }
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// A frozen build's preparation: the stock's guest, up and probed, is captured into a local
+    /// checkpoint, and one seal commit moves the `creating` (or `restoring`) row to `paused`
+    /// frozen stock that owes its `after_restore` hook to the take. A crash before that commit
+    /// leaves the row an interrupted create, which the restart ends.
+    fn freeze(
+        &self,
+        admitted: &Admitted<'_>,
+        live: LiveVm<D::Vm>,
+        served_from: ServedFrom,
+        timing: TimingSection,
+        warm: &WarmSpec,
+    ) -> Result<CreateOutcome> {
+        let core = &self.core;
+        let sandbox = admitted.entry.sandbox_id;
+        let operation = admitted.operation;
+        let backend = live.backend_id;
+        let generation = live.generation;
+        let (directory, staging) = crate::entry::capture::capture_dirs(core, backend, operation);
+        if let Err(error) = crate::entry::capture::prepare_staging(&staging) {
+            let failure = self.end_failed(admitted, live, error);
+            return Err(self.fail_start(admitted, failure)?);
+        }
+        kp::kp_fz1(&operation);
+        let checkpointed = core.driver.checkpoint(
+            operation,
+            live.vm,
+            agentrun_vmm_driver::CaptureRequest {
+                dir: &staging,
+                memory: agentrun_vmm_driver::MemoryForm::Image,
+                deadline: Instant::now() + core.settings.hook_bound,
+            },
+        );
+        let capture = match checkpointed {
+            Ok(checkpointed) => {
+                let mut capture = checkpointed.capture;
+                capture.dir = directory.clone();
+                capture
+            }
+            Err(back) => {
+                let disposition = back.disposition();
+                let error = EngineError::Driver {
+                    operation: "checkpoint",
+                    source: back.error,
+                    location: snafu::location!(),
+                };
+                let failure = match back.vm {
+                    Some(vm) => self.end_failed(
+                        admitted,
+                        LiveVm {
+                            vm,
+                            backend_id: backend,
+                            generation,
+                        },
+                        error,
+                    ),
+                    None if disposition.may_release() => StartFailed::NotStarted(error),
+                    None => StartFailed::InDoubt { vm: None, error },
+                };
+                return Err(self.fail_start(admitted, failure)?);
+            }
+        };
+        kp::kp_fz2(&operation);
+        let sealed = crate::entry::capture::place(&staging, &directory).and_then(|()| {
+            core.assembly.seal(sandbox, &capture).map_err(|error| {
+                Core::<D>::subsystem("start assembly", "retain a capture's disks", error)
+            })
+        });
+        let disk_chain = match sealed {
+            Ok(chain) => chain,
+            Err(error) => {
+                // The capture ended the VMM: no checkpoint can be named, and the build ends.
+                self.end_start(admitted, &error)?;
+                return Err(error);
+            }
+        };
+        let now = core.now_ms();
+        let mut draft = admitted.entry.to_draft();
+        draft.state = NodeState::Paused;
+        draft.updated_at_ms = now;
+        draft.record.backend_id = None;
+        draft.record.deadline_ms = crate::entry::NO_DEADLINE;
+        draft.record.served_from = Some(served_from);
+        draft.record.timing = section(&timing)?;
+        draft.record.after_restore_owed = admitted.entry.record.after_restore;
+        draft.record.snapshot = Some(agentrun_node_store::SnapshotRecord {
+            artifact_id: ArtifactId::archive(sandbox, admitted.entry.record.tenancy.0, operation),
+            directory: directory.display().to_string(),
+            memory_form: "image".to_owned(),
+            disk_chain: disk_chain.and_then(Section::new),
+            memory_chain: None,
+        });
+        draft.record.warm = section(&crate::entry::warm::WarmSection {
+            key: warm.key.clone(),
+            ready_at_ms: now,
+            network_open: false,
+            frozen: true,
+        })?;
+        let permit = core.store.background_permit();
+        let committed = core.commit(
+            &operation,
+            WriterUse::Seal,
+            sandbox,
+            Some(draft),
+            &[],
+            Some(crate::engine::Intent {
+                admission: None,
+                exiting: Some(backend),
+            }),
+        );
+        drop(permit);
+        let entry = committed?.ok_or_else(|| EngineError::invalid("a freeze wrote no row"))?;
+        let charge = core.with_book(|book| book.charge_of(&entry));
+        core.stock
+            .insert_frozen(sandbox, sandbox.tenant(), &warm.key, now, charge);
+        kp::kp_cr4(&operation);
+        Ok(CreateOutcome {
+            sandbox: self.view(entry),
+            served_from,
+            replayed: false,
+        })
+    }
+}
+
+/// The facts of what a start boots or restores that its row records.
+struct TemplateFacts {
+    identity: Option<serde_json::Value>,
+    before_checkpoint: bool,
+    after_restore: bool,
+    agent_wire: u32,
+}
+
+fn template_facts(template: &ResolvedTemplate) -> TemplateFacts {
+    TemplateFacts {
+        identity: template.identity.clone(),
+        before_checkpoint: template.hooks.before_checkpoint,
+        after_restore: template.hooks.after_restore,
+        agent_wire: template.agent_wire,
+    }
+}
+
+/// The row of a new start.
+#[allow(clippy::too_many_arguments)]
+fn new_record<D: Driver + 'static>(
+    core: &Core<D>,
+    request: &CreateRequest,
+    size: agentrun_domain::Size,
+    boot: BootShape,
+    disk_mib: u64,
+    start: StartRecord,
+    facts: &TemplateFacts,
+    now_ms: i64,
+    received: Instant,
+) -> Result<SandboxRecord> {
+    let budget_left = request.budget.saturating_sub(received.elapsed());
+    let create_deadline =
+        now_ms.saturating_add(i64::try_from(budget_left.as_millis()).unwrap_or(i64::MAX));
+    let ttl_secs = request
+        .lifecycle
+        .ttl_secs
+        .or((!core.settings.managed).then_some(core.settings.default_ttl_secs));
+    Ok(SandboxRecord {
+        tenant_id: request.sandbox_id.tenant(),
+        labels: request.labels.clone(),
+        metadata: request.metadata.clone(),
+        tenancy: Tenancy::BIRTH,
+        execution_id: Some(ExecutionId::new_v7()),
+        execution_generation: ExecutionGeneration::FIRST,
+        boot_shape: boot,
+        size,
+        start,
+        lifecycle: LifecycleRecord {
+            ttl_secs,
+            on_expiry: request.lifecycle.on_expiry,
+            expiry_pause_kind: request.lifecycle.expiry_pause_kind.clone(),
+            auto_resume: request.lifecycle.auto_resume,
+            idle_timeout_secs: request.lifecycle.idle_timeout_secs,
+        },
+        deadline_ms: create_deadline,
+        archive_target: None,
+        archive_after_secs: None,
+        replica_period_secs: None,
+        network: None,
+        mounts: None,
+        toolkits: None,
+        exports: None,
+        snapshot: None,
+        warm: None,
+        hooks: None,
+        application: None,
+        environment: None,
+        backend_id: None,
+        end_reason: None,
+        ended_here: None,
+        served_from: None,
+        timing: None,
+        template_identity: facts.identity.clone().and_then(Section::new),
+        agent_wire: facts.agent_wire,
+        create_digest: Some(request.digest),
+        memory: None,
+        boot: None,
+        remote_memory: None,
+        rootfs: section(&RootfsSection { disk_mib })?,
+        rootfs_attachment: None,
+        fs_attachments: None,
+        scratch: None,
+        live_fs: None,
+        envd: None,
+        placement_phase: None,
+        before_checkpoint: facts.before_checkpoint,
+        after_restore: facts.after_restore,
+        after_restore_owed: false,
+        cpu_template: core.cpu_templates.pinned.to_string(),
+        tools_image: None,
+        vcpus_max: boot.resizable().then_some(boot.vcpus_max()),
+        mem_resize: boot.mem_resize(),
+    })
+}
+
+/// The checkpoint record of an artifact the node holds.
+pub(crate) fn load_checkpoint<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact_id: &ArtifactId,
+) -> Result<CheckpointRecord> {
+    let row = core
+        .store
+        .node()
+        .read(|view| view.artifact(artifact_id))
+        .context(StoreSnafu)?
+        .ok_or_else(|| EngineError::ArtifactUnavailable {
+            what: format!("checkpoint {artifact_id} is not held here"),
+            location: snafu::location!(),
+        })?;
+    let value: serde_json::Value = row.body.decode("artifacts").context(StoreSnafu)?;
+    let section = Section::new(value).ok_or_else(|| EngineError::ArtifactUnavailable {
+        what: format!("checkpoint {artifact_id} records nothing"),
+        location: snafu::location!(),
+    })?;
+    decode(&section, "a checkpoint record")
+}
+
+/// The guest target of a started VM.
+pub(crate) fn target_of<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+    live: &LiveVm<D::Vm>,
+) -> Option<GuestTarget> {
+    core.target(entry, live.backend_id, live.generation)
+}
+
+/// The typed refusal of a start's live mounts.
+fn mount_refusal(mounts: &crate::subsystems::LiveMounts, refusal: MountRefusal) -> EngineError {
+    let provider = mounts
+        .mounts
+        .iter()
+        .find_map(|declaration| match declaration.source() {
+            agentrun_mounts::Source::Provider(live) => Some(live.provider.to_string()),
+            _ => None,
+        });
+    match refusal {
+        MountRefusal::NoRoom { provider, reason } => EngineError::refused(
+            Refusal::capacity(format!("a live mount's provider has no room: {reason}"))
+                .with_subject(RefusalSubject::MountProvider(provider)),
+        ),
+        MountRefusal::Infeasible { reason } => {
+            let refusal = Refusal::new(
+                RefusalCode::NodeInfeasible,
+                format!("the live mounts cannot be served here: {reason}"),
+            );
+            EngineError::refused(match provider {
+                Some(provider) => refusal.with_subject(RefusalSubject::MountProvider(provider)),
+                None => refusal,
+            })
+        }
+        MountRefusal::Failed(error) => EngineError::Subsystem {
+            subsystem: "mount plane",
+            what: "admit live mounts",
+            error,
+            location: snafu::location!(),
+        },
+    }
+}
+
+fn millis(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+#[path = "create.test.rs"]
+mod tests;

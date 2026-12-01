@@ -1,0 +1,81 @@
+//! What the core uses of one application address space.
+
+use std::fmt;
+
+use super::types::{Answer, Exit, FrameFpu, Regs, SysResult};
+
+/// The core's part of [`Space`](super::Space). Each fast-path member has a default that says
+/// "cannot", so a space with no page behaves correctly, only slower.
+pub trait SpaceCore: Send + Sync + fmt::Debug {
+    /// Runs the calling thread in the space until it exits. An error is a refused enter.
+    fn enter(&self, regs: &mut Regs) -> SysResult<Exit>;
+
+    /// Makes host thread `tid` return from its enter: `EAGAIN` while the thread is not inside,
+    /// `ESRCH` for a thread that ended.
+    fn kick(&self, tid: i32) -> SysResult<()>;
+
+    /// Turns the calling thread's published answers on or off. False while the thread has
+    /// nothing to turn yet: the caller asks again.
+    fn answers(&self, _on: bool) -> bool {
+        true
+    }
+
+    /// Publishes how the switcher answers call `nr` with no exit; `None` takes it back.
+    fn publish(&self, _nr: u64, _answer: Option<Answer>) -> bool {
+        false
+    }
+
+    /// The answer of the call the last enter ran, once.
+    fn call_done(&self) -> Option<SysResult<u64>> {
+        None
+    }
+
+    /// Takes back a call no enter ran.
+    fn cancel_call(&self) {}
+
+    /// Writes now what waited for the enter.
+    fn flush_writes(&self) -> SysResult<()> {
+        Ok(())
+    }
+
+    /// Forgets the argument copies.
+    fn drop_copied(&self) {}
+
+    /// Leaves the FPU part of a signal frame for the next enter; false: the caller makes it with
+    /// the host's FPU calls.
+    fn defer_fpu(&self, _op: FrameFpu) -> bool {
+        false
+    }
+
+    /// Takes back the FPU part of a frame that no enter made.
+    fn take_fpu(&self) -> Option<FrameFpu> {
+        None
+    }
+
+    /// Reads all of `buf` at `addr`, or fails.
+    fn read(&self, addr: u64, buf: &mut [u8]) -> SysResult<()>;
+
+    /// Writes all of `buf` at `addr`, or fails.
+    fn write(&self, addr: u64, buf: &[u8]) -> SysResult<()>;
+
+    /// The bytes the switcher copied at the exit, when it copied them; false: read the memory.
+    fn copied_bytes(&self, _addr: u64, _buf: &mut [u8]) -> bool {
+        false
+    }
+
+    /// The string the switcher copied at the exit, when it copied it whole.
+    fn copied_string(&self, _addr: u64, _out: &mut Vec<u8>) -> bool {
+        false
+    }
+
+    /// A write that lands at the thread's next enter; false: the caller writes now.
+    fn defer_write(&self, _addr: u64, _bytes: &[u8]) -> bool {
+        false
+    }
+
+    /// Resident and swapped pages.
+    fn stat(&self) -> SysResult<(u64, u64)>;
+
+    /// The key of the space's private futexes; no two live spaces share one.
+    fn id(&self) -> usize;
+}

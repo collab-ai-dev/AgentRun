@@ -1,0 +1,818 @@
+//! The public API on a standalone node: the cell's shape, with the tenants' bearers of the
+//! node's configuration.
+//!
+//! Every mutation but a create and a ticket's issue carries `Idempotency-Key`: its operation is
+//! derived from the tenant, the sandbox and the key, its digest from the route and the body, and
+//! a repeat under the same digest replays the first answer (`Idempotency-Replayed: true`). A
+//! create mints a fresh sandbox ID. A fork runs on this node, each child a restore of the
+//! parent's checkpoint. What a standalone node cannot do (a published fork, archive, migration,
+//! templates, snapshots' catalog, toolkits, network policies, warm profiles, operations) and
+//! what the engine does not run yet answers `unsupported_combination`; an unknown action `501`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentrun_api::models as public;
+use agentrun_domain::IdempotencyKey;
+use agentrun_error::{InternalCode, OperationKind};
+use agentrun_identity::{DigestRoute, OperationId, SandboxId, TenantId, request_digest};
+use agentrun_node::{
+    CreateRequest, Engine, ForkRequest, KillOutcome, LaneKind, LifecyclePolicy, Mutation,
+    PauseRequest, ResizeRequest, RollbackRequest, SandboxView, SnapshotRequest, StartSource,
+};
+use agentrun_node_store::NodeState;
+use agentrun_vmm_driver::Driver;
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::{Path, RawQuery, Request, State};
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use http::header::LOCATION;
+use http::{HeaderMap, HeaderValue, StatusCode};
+use snafu::ResultExt;
+
+use crate::answer::{public_response, replayable};
+use crate::boundary::public as decode;
+use crate::control::{param, query_params, sandbox_id, split_action};
+use crate::error::{
+    DomainSnafu, IdentitySnafu, NodeApiError, Result, TicketSnafu, UnknownActionSnafu,
+};
+use crate::record::{Owner, disk_mib, public_sandbox};
+use crate::server::{Shared, journaled};
+use crate::start::{CREATE_WAIT, digest_of, public_create};
+
+/// The header that names a mutation's idempotency key.
+const IDEMPOTENCY_KEY: &str = "idempotency-key";
+
+/// The public routes of a standalone node.
+#[derive(Debug)]
+pub struct PublicRoutes;
+
+impl PublicRoutes {
+    /// The public router, behind the inventory gate; each handler resolves its tenant.
+    pub(crate) fn router<D: Driver + 'static>(shared: Arc<Shared<D>>) -> Router {
+        Router::new()
+            .route("/v1/sandboxes", post(create::<D>).get(list::<D>))
+            .route(
+                "/v1/sandboxes/{target}",
+                get(get_one::<D>)
+                    .patch(patch::<D>)
+                    .delete(delete::<D>)
+                    .post(action::<D>),
+            )
+            .route("/v1/sandboxes/{target}/connect", post(connect::<D>))
+            .route("/v1/sandboxes/{target}/ingress", post(ingress::<D>))
+            .route("/v1/sandboxes/{target}/environment", any(sub_resource::<D>))
+            .route("/v1/sandboxes/{target}/application", any(sub_resource::<D>))
+            .route(
+                "/v1/sandboxes/{target}/application/restart",
+                any(sub_resource::<D>),
+            )
+            .route(
+                "/v1/sandboxes/{target}/network-policy",
+                any(sub_resource::<D>),
+            )
+            .route("/v1/sandboxes/{target}/usage", any(sub_resource::<D>))
+            .route("/v1/sandboxes/{target}/diagnostics", any(sub_resource::<D>))
+            .route(
+                "/v1/sandboxes/{target}/diagnostics/sentry-dumps",
+                any(sub_resource::<D>),
+            )
+            .route("/v1/sandboxes/{target}/exports", any(sub_resource::<D>))
+            .route("/v1/operations/{*rest}", any(not_offered::<D>))
+            .route("/v1/snapshots", any(not_offered::<D>))
+            .route("/v1/snapshots/{*rest}", any(not_offered::<D>))
+            .route("/v1/templates", any(not_offered::<D>))
+            .route("/v1/templates/{first}/{second}", any(not_offered::<D>))
+            .route(
+                "/v1/templates/{first}/{second}/{*rest}",
+                any(not_offered::<D>),
+            )
+            .route("/v1/warm-profiles", any(not_offered::<D>))
+            .route("/v1/warm-profiles/{*rest}", any(not_offered::<D>))
+            .route("/v1/network-policies", any(not_offered::<D>))
+            .route("/v1/network-policies/{*rest}", any(not_offered::<D>))
+            .route("/v1/toolkits", any(not_offered::<D>))
+            .route("/v1/toolkits/{*rest}", any(not_offered::<D>))
+            .route_layer(from_fn_with_state(shared.clone(), gate::<D>))
+            .with_state(shared)
+    }
+}
+
+async fn gate<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Err(error) = shared.credentials.tenant(request.headers()) {
+        return public_response(&error, OperationKind::Other);
+    }
+    if let Err(error) = shared.serving() {
+        return public_response(&error, OperationKind::Other);
+    }
+    next.run(request).await
+}
+
+fn answer(result: Result<Response>, kind: OperationKind) -> Response {
+    match result {
+        Ok(response) => response,
+        Err(NodeApiError::UnknownAction { action, .. }) => (
+            StatusCode::NOT_IMPLEMENTED,
+            format!("unknown sandbox action {action}"),
+        )
+            .into_response(),
+        Err(error) => public_response(&error, kind),
+    }
+}
+
+/// The caller's tenant, and the sandbox a path names, which must be the tenant's.
+fn sandbox_of<D: Driver + 'static>(
+    shared: &Shared<D>,
+    headers: &HeaderMap,
+    id: &str,
+) -> Result<(TenantId, SandboxId)> {
+    let tenant = shared.credentials.tenant(headers)?;
+    let sandbox = sandbox_id(id).map_err(|_| NodeApiError::not_found(format!("sandbox {id}")))?;
+    if sandbox.tenant() != tenant {
+        return Err(NodeApiError::not_found(format!("sandbox {sandbox}")));
+    }
+    Ok((tenant, sandbox))
+}
+
+/// The mutation of a keyed request: its operation from the tenant, the sandbox and the key, its
+/// digest from the route and the body.
+fn mutation_of<T: serde::Serialize>(
+    headers: &HeaderMap,
+    tenant: TenantId,
+    sandbox: &SandboxId,
+    route: DigestRoute,
+    body: &T,
+) -> Result<Mutation> {
+    let key = headers
+        .get(IDEMPOTENCY_KEY)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| NodeApiError::invalid("Idempotency-Key is required"))?;
+    let key = IdempotencyKey::parse(key).context(DomainSnafu)?;
+    let value =
+        serde_json::to_value(body).map_err(|error| NodeApiError::invalid(error.to_string()))?;
+    Ok(Mutation {
+        operation_id: OperationId::mutation(tenant, &sandbox.to_string(), key.as_str()),
+        digest: request_digest(route, &value).context(IdentitySnafu { what: "request" })?,
+        run: None,
+    })
+}
+
+fn sandbox_answer<D: Driver + 'static>(
+    engine: &Engine<D>,
+    view: &SandboxView,
+    owner: &Owner,
+) -> Result<public::Sandbox> {
+    public_sandbox(view, owner, disk_mib(engine, view))
+}
+
+/// Runs a keyed mutation in `lane` and answers the public record it leaves.
+async fn record_verb<D, F>(
+    shared: &Shared<D>,
+    lane: LaneKind,
+    sandbox: SandboxId,
+    mutation: Mutation,
+    call: F,
+) -> Result<Response>
+where
+    D: Driver + 'static,
+    F: FnOnce(&Engine<D>) -> Result<SandboxView> + Send + 'static,
+{
+    let owner = shared.owner.clone();
+    let (record, replayed) = shared
+        .run(lane, move |engine| {
+            let replayed = journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
+            let view = call(engine)?;
+            Ok((sandbox_answer(engine, &view, &owner)?, replayed))
+        })
+        .await?;
+    Ok(replayable(StatusCode::OK, &record, replayed))
+}
+
+// ---- create, list, get, patch, delete
+
+async fn create<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    answer(
+        create_inner(&shared, &headers, &body).await,
+        OperationKind::Create,
+    )
+}
+
+async fn create_inner<D: Driver + 'static>(
+    shared: &Shared<D>,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Response> {
+    let tenant = shared.credentials.tenant(headers)?;
+    let request: public::CreateSandboxRequest = decode(body, false)?;
+    let wait = request
+        .timeout_secs
+        .map_or(CREATE_WAIT, Duration::from_secs)
+        .min(CREATE_WAIT)
+        .min(shared.engine.settings().max_create_budget);
+    if wait.is_zero() {
+        return Err(NodeApiError::invalid("timeout_secs is at least 1"));
+    }
+    let sandbox = SandboxId::standalone_create(tenant, shared.engine.identity().node_tag());
+    let create = public_create(&request, sandbox, digest_of("a create", &request)?, wait)?;
+    let owner = shared.owner.clone();
+    let mut record = shared
+        .run(LaneKind::Starts, move |engine| {
+            let outcome = engine.create(create)?;
+            sandbox_answer(engine, &outcome.sandbox, &owner)
+        })
+        .await?;
+    if let Some(tickets) = &shared.tickets {
+        let issued = tickets.issue_connect(sandbox, now_secs());
+        record.ticket_expires_at = Some(expires_ms(issued.expires_at()));
+        record.connect_ticket = Some(issued.into_token());
+    }
+    let mut response = replayable(StatusCode::CREATED, &record, false);
+    if let Ok(location) = HeaderValue::from_str(&format!("/v1/sandboxes/{sandbox}")) {
+        response.headers_mut().insert(LOCATION, location);
+    }
+    Ok(response)
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+        })
+}
+
+fn expires_ms(expires_at_secs: i64) -> u64 {
+    u64::try_from(expires_at_secs)
+        .unwrap_or(0)
+        .saturating_mul(1_000)
+}
+
+async fn list<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    answer(
+        list_inner(&shared, &headers, raw.as_deref()).await,
+        OperationKind::Other,
+    )
+}
+
+async fn list_inner<D: Driver + 'static>(
+    shared: &Shared<D>,
+    headers: &HeaderMap,
+    raw: Option<&str>,
+) -> Result<Response> {
+    let tenant = shared.credentials.tenant(headers)?;
+    let params = query_params(raw);
+    let state = param(&params, "state")
+        .map(|text| {
+            crate::record::spelled::<public::SandboxState>(text)
+                .ok_or_else(|| NodeApiError::invalid(format!("an unknown state {text}")))
+        })
+        .transpose()?;
+    let labels: Vec<(String, String)> = params
+        .iter()
+        .filter(|(name, _)| name == "label")
+        .map(|(_, value)| match value.split_once(':') {
+            Some((key, value)) => Ok((key.to_owned(), value.to_owned())),
+            None => Err(NodeApiError::invalid("a label filter is key:value")),
+        })
+        .collect::<Result<_>>()?;
+    agentrun_domain::check_label_filters(labels.len()).context(DomainSnafu)?;
+    let limit = match param(&params, "limit") {
+        Some(text) => text
+            .parse::<usize>()
+            .ok()
+            .filter(|limit| (1..=1_000).contains(limit))
+            .ok_or_else(|| NodeApiError::invalid("limit is 1 to 1,000"))?,
+        None => 100,
+    };
+    let after = param(&params, "cursor").map(str::to_owned);
+    let owner = shared.owner.clone();
+    let list = shared
+        .run(LaneKind::Reads, move |engine| {
+            let mut rows: Vec<_> = engine
+                .store()
+                .live_rows()
+                .into_iter()
+                .filter(|row| row.record.tenant_id == tenant)
+                .filter(|row| {
+                    state.is_none_or(|state| crate::record::public_state(row.state) == state)
+                })
+                .filter(|row| {
+                    labels
+                        .iter()
+                        .all(|(key, value)| row.record.labels.get(key) == Some(value))
+                })
+                .map(|row| (row.sandbox_id.to_string(), row))
+                .filter(|(id, _)| after.as_ref().is_none_or(|after| id > after))
+                .collect();
+            rows.sort_by(|left, right| left.0.cmp(&right.0));
+            let more = rows.len() > limit;
+            rows.truncate(limit);
+            let next_cursor = more
+                .then(|| rows.last().map(|(id, _)| id.clone()))
+                .flatten();
+            let mut sandboxes = Vec::with_capacity(rows.len());
+            for (_, row) in rows {
+                let view = engine.get(row.sandbox_id)?;
+                sandboxes.push(sandbox_answer(engine, &view, &owner)?);
+            }
+            Ok(public::SandboxList {
+                sandboxes,
+                next_cursor,
+                unreached_nodes: Vec::new(),
+                anchors_unread: false,
+            })
+        })
+        .await?;
+    Ok(replayable(StatusCode::OK, &list, false))
+}
+
+async fn get_one<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+) -> Response {
+    let result = async {
+        let (id, action) = split_action(&target);
+        if let Some(action) = action {
+            return UnknownActionSnafu { action }.fail();
+        }
+        let (_, sandbox) = sandbox_of(&shared, &headers, id)?;
+        let owner = shared.owner.clone();
+        let record = shared
+            .run(LaneKind::Reads, move |engine| {
+                let view = engine.get(sandbox)?;
+                if view.state() == NodeState::Ended {
+                    return Err(NodeApiError::not_found(format!("sandbox {sandbox}")));
+                }
+                sandbox_answer(engine, &view, &owner)
+            })
+            .await?;
+        Ok(replayable(StatusCode::OK, &record, false))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn patch<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let (_, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let request: public::PatchSandboxRequest = decode(&body, false)?;
+        let _ = mutation_of(
+            &headers,
+            sandbox.tenant(),
+            &sandbox,
+            DigestRoute::SandboxesPatch,
+            &request,
+        )?;
+        Err::<Response, _>(NodeApiError::unsupported(
+            "a patch of labels or lifecycle: the engine changes neither of a live row",
+        ))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn delete<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+) -> Response {
+    let result = async {
+        let (tenant, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let empty = serde_json::Map::new();
+        let mutation = mutation_of(
+            &headers,
+            tenant,
+            &sandbox,
+            DigestRoute::SandboxesKill,
+            &empty,
+        )?;
+        record_verb(
+            &shared,
+            LaneKind::Mutations,
+            sandbox,
+            mutation,
+            move |engine| match engine.kill(sandbox, mutation)? {
+                KillOutcome::Ended(view) => Ok(view),
+                KillOutcome::Unrecorded(_) => Ok(engine.get(sandbox)?),
+            },
+        )
+        .await
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+// ---- actions
+
+async fn action<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Response {
+    answer(
+        action_inner(&shared, &headers, &target, &body).await,
+        OperationKind::Other,
+    )
+}
+
+async fn action_inner<D: Driver + 'static>(
+    shared: &Shared<D>,
+    headers: &HeaderMap,
+    target: &str,
+    body: &[u8],
+) -> Result<Response> {
+    let (id, action) = split_action(target);
+    let action = action.unwrap_or_default();
+    let known = matches!(
+        action,
+        "pause" | "resume" | "snapshot" | "fork" | "rollback" | "resize" | "touch" | "template"
+    );
+    if !known {
+        return UnknownActionSnafu { action }.fail();
+    }
+    let (tenant, sandbox) = sandbox_of(shared, headers, id)?;
+    match action {
+        "pause" => {
+            let request: public::PauseRequest = decode(body, true)?;
+            let mutation = mutation_of(
+                headers,
+                tenant,
+                &sandbox,
+                DigestRoute::SandboxesPause,
+                &request,
+            )?;
+            if request.retention == Some(public::PauseRetention::Archived)
+                || request.archive_after_secs.is_some()
+            {
+                return Err(NodeApiError::unsupported(
+                    "an archived pause: a standalone node archives nothing",
+                ));
+            }
+            let pause = PauseRequest {
+                mutation,
+                filesystem_only: request.kind == Some(public::PauseKind::FilesystemOnly),
+                drop_page_cache: request.drop_page_cache.unwrap_or(false),
+                hook_timeout_ms: request.hook_timeout_ms,
+                archived: false,
+            };
+            record_verb(
+                shared,
+                LaneKind::Mutations,
+                sandbox,
+                mutation,
+                move |engine| Ok(engine.pause(sandbox, pause)?),
+            )
+            .await
+        }
+        "resume" => {
+            let request: public::ResumeRequest = decode(body, true)?;
+            let mutation = mutation_of(
+                headers,
+                tenant,
+                &sandbox,
+                DigestRoute::SandboxesResume,
+                &request,
+            )?;
+            if request.restart_application == Some(true)
+                || request.vcpus.is_some()
+                || request.mem_mib.is_some()
+                || request.placement.is_some()
+            {
+                return Err(NodeApiError::unsupported(
+                    "a resume that restarts the application, resizes or places",
+                ));
+            }
+            record_verb(shared, LaneKind::Starts, sandbox, mutation, move |engine| {
+                Ok(engine.resume(sandbox, mutation)?)
+            })
+            .await
+        }
+        "snapshot" => snapshot(shared, headers, tenant, sandbox, body).await,
+        "rollback" => {
+            let request: public::RollbackRequest = decode(body, false)?;
+            let mutation = mutation_of(
+                headers,
+                tenant,
+                &sandbox,
+                DigestRoute::SandboxesRollback,
+                &request,
+            )?;
+            let artifact_id = agentrun_identity::ArtifactId::parse(&request.snapshot_id)
+                .context(IdentitySnafu { what: "snapshot" })?;
+            record_verb(shared, LaneKind::Starts, sandbox, mutation, move |engine| {
+                Ok(engine.rollback(
+                    sandbox,
+                    RollbackRequest {
+                        mutation,
+                        artifact_id,
+                    },
+                )?)
+            })
+            .await
+        }
+        "resize" => {
+            let request: public::ResizeRequest = decode(body, false)?;
+            let mutation = mutation_of(
+                headers,
+                tenant,
+                &sandbox,
+                DigestRoute::SandboxesResize,
+                &request,
+            )?;
+            let resize = ResizeRequest {
+                mutation,
+                vcpus: request.vcpus,
+                mem_mib: request.mem_mib,
+                limits: None,
+                budget: None,
+            };
+            record_verb(
+                shared,
+                LaneKind::Mutations,
+                sandbox,
+                mutation,
+                move |engine| Ok(engine.resize(sandbox, resize)?.sandbox),
+            )
+            .await
+        }
+        "touch" => {
+            let empty = serde_json::Map::new();
+            let mutation = mutation_of(
+                headers,
+                tenant,
+                &sandbox,
+                DigestRoute::SandboxesTouch,
+                &empty,
+            )?;
+            record_verb(
+                shared,
+                LaneKind::Mutations,
+                sandbox,
+                mutation,
+                move |engine| Ok(engine.touch(sandbox, mutation)?),
+            )
+            .await
+        }
+        "fork" => fork(shared, headers, tenant, sandbox, body).await,
+        _ => {
+            let _: public::PublishTemplateRequest = decode(body, false)?;
+            Err(NodeApiError::unsupported("a template publication"))
+        }
+    }
+}
+
+/// A fork on this node: a snapshot of the parent under the fork's operation, then each child
+/// restored from it in slot order. A child the node refuses ends the fork with its own error;
+/// the children already restored stay, and a retry of the same key answers them again.
+async fn fork<D: Driver + 'static>(
+    shared: &Shared<D>,
+    headers: &HeaderMap,
+    tenant: TenantId,
+    sandbox: SandboxId,
+    body: &[u8],
+) -> Result<Response> {
+    let request: public::ForkRequest = decode(body, true)?;
+    if request.publish == Some(true) {
+        return Err(NodeApiError::unsupported(
+            "a published fork: a standalone node publishes nothing",
+        ));
+    }
+    if request.spread.is_some() || request.memory_compression.is_some() {
+        return Err(NodeApiError::unsupported(
+            "a spread or a compressed fork: a standalone node forks onto itself",
+        ));
+    }
+    if let Some(labels) = &request.labels {
+        agentrun_domain::check_labels(labels.len()).context(DomainSnafu)?;
+    }
+    let mutation = mutation_of(
+        headers,
+        tenant,
+        &sandbox,
+        DigestRoute::SandboxesFork,
+        &request,
+    )?;
+    let owner = shared.owner.clone();
+    let (result, replayed) = shared
+        .run(LaneKind::Starts, move |engine| {
+            let replayed = journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
+            let parent = engine.get(sandbox)?;
+            let record = &parent.entry().record;
+            let lifecycle = &record.lifecycle;
+            let child = CreateRequest {
+                sandbox_id: sandbox,
+                placement_operation_id: None,
+                target_instance: None,
+                not_after_ms: None,
+                budget: engine.settings().max_create_budget.min(CREATE_WAIT),
+                digest: mutation.digest,
+                source: StartSource::Template {
+                    reference: String::new(),
+                },
+                size: None,
+                vcpus_resize: None,
+                mem_resize: None,
+                class: agentrun_domain::SandboxClass::LatencySensitive,
+                limits: agentrun_domain::SandboxLimits::UNLIMITED,
+                lifecycle: LifecyclePolicy {
+                    ttl_secs: lifecycle.ttl_secs,
+                    on_expiry: lifecycle.on_expiry,
+                    expiry_pause_kind: lifecycle.expiry_pause_kind.clone(),
+                    auto_resume: lifecycle.auto_resume,
+                    idle_timeout_secs: lifecycle.idle_timeout_secs,
+                },
+                labels: match &request.labels {
+                    Some(labels) => labels.clone().into_iter().collect(),
+                    None => record.labels.clone(),
+                },
+                metadata: record.metadata.clone(),
+                disk_mib: None,
+            };
+            let outcome = engine.fork(
+                sandbox,
+                ForkRequest {
+                    mutation,
+                    count: request.count,
+                    hook_timeout_ms: request.hook_timeout_ms,
+                    child,
+                },
+            )?;
+            if let Some(failure) = outcome.failure {
+                return Err(failure.into());
+            }
+            let sandboxes = outcome
+                .children
+                .iter()
+                .map(|view| sandbox_answer(engine, view, &owner))
+                .collect::<Result<Vec<_>>>()?;
+            Ok((
+                public::ForkResult {
+                    operation_id: mutation.operation_id.to_string(),
+                    sandboxes,
+                },
+                replayed,
+            ))
+        })
+        .await?;
+    Ok(replayable(StatusCode::OK, &result, replayed))
+}
+
+async fn snapshot<D: Driver + 'static>(
+    shared: &Shared<D>,
+    headers: &HeaderMap,
+    tenant: TenantId,
+    sandbox: SandboxId,
+    body: &[u8],
+) -> Result<Response> {
+    let request: public::SnapshotRequest = decode(body, true)?;
+    let mutation = mutation_of(
+        headers,
+        tenant,
+        &sandbox,
+        DigestRoute::SandboxesSnapshot,
+        &request,
+    )?;
+    if request.publish == Some(true) {
+        return Err(NodeApiError::unsupported(
+            "a published snapshot: a standalone node publishes nothing",
+        ));
+    }
+    let snapshot = SnapshotRequest {
+        mutation,
+        hook_timeout_ms: request.hook_timeout_ms,
+    };
+    let (answer, replayed) = shared
+        .run(LaneKind::Mutations, move |engine| {
+            let replayed = journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
+            let outcome = engine.snapshot(sandbox, snapshot)?;
+            let view = &outcome.sandbox;
+            let at = u64::try_from(view.entry().updated_at_ms).unwrap_or(0);
+            Ok((
+                public::Snapshot {
+                    artifact_id: outcome.artifact_id.to_string(),
+                    tenant_id: tenant.to_string(),
+                    state: public::ArtifactState::Ready,
+                    sandbox_id: Some(sandbox.to_string()),
+                    vcpus: Some(view.size().vcpus()),
+                    mem_mib: Some(view.size().mem_mib()),
+                    disk_mib: Some(disk_mib(engine, view)),
+                    created_at_ms: at,
+                    updated_at_ms: at,
+                },
+                replayed,
+            ))
+        })
+        .await?;
+    Ok(replayable(StatusCode::OK, &answer, replayed))
+}
+
+// ---- tickets: issued by the standalone signer, reading no owner and no store
+
+async fn connect<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+) -> Response {
+    let result = (|| {
+        let (_, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let tickets = shared
+            .tickets
+            .as_ref()
+            .ok_or_else(|| NodeApiError::unsupported("tickets: the node holds no signer"))?;
+        let issued = tickets.issue_connect(sandbox, now_secs());
+        Ok(replayable(
+            StatusCode::OK,
+            &public::ConnectTicket {
+                sandbox_id: sandbox.to_string(),
+                expires_at_ms: expires_ms(issued.expires_at()),
+                ticket: issued.into_token(),
+            },
+            false,
+        ))
+    })();
+    answer(result, OperationKind::Other)
+}
+
+async fn ingress<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Response {
+    let result = (|| {
+        let (_, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let request: public::IngressTicketRequest = decode(&body, false)?;
+        let tickets = shared
+            .tickets
+            .as_ref()
+            .ok_or_else(|| NodeApiError::unsupported("tickets: the node holds no signer"))?;
+        let port = u16::try_from(request.port)
+            .map_err(|_| NodeApiError::invalid("port is 1 to 65,535"))?;
+        let ttl = request
+            .ttl_secs
+            .map(|secs| u32::try_from(secs).unwrap_or(u32::MAX));
+        let issued = tickets
+            .issue_ingress(sandbox, port, ttl, now_secs())
+            .context(TicketSnafu)?;
+        let token = issued.token().to_owned();
+        Ok(replayable(
+            StatusCode::OK,
+            &public::IngressTicket {
+                url: format!(
+                    "{}/sandbox/{sandbox}/{port}/?cap={token}",
+                    shared.settings.data_plane_address.trim_end_matches('/')
+                ),
+                expires_at_ms: expires_ms(issued.expires_at()),
+                ticket: token,
+            },
+            false,
+        ))
+    })();
+    answer(result, OperationKind::Other)
+}
+
+// ---- what a standalone node does not offer
+
+async fn sub_resource<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+) -> Response {
+    let result = sandbox_of(&shared, &headers, &target).and_then(|_| {
+        Err::<Response, _>(NodeApiError::refused(
+            InternalCode::Unsupported,
+            "this sub-resource: its subsystem does not run on this node",
+        ))
+    });
+    answer(result, OperationKind::Other)
+}
+
+async fn not_offered<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+) -> Response {
+    let result = shared.credentials.tenant(&headers).and_then(|_| {
+        Err::<Response, _>(NodeApiError::unsupported(
+            "this resource on a standalone node",
+        ))
+    });
+    answer(result, OperationKind::Other)
+}

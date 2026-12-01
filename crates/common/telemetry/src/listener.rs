@@ -1,0 +1,167 @@
+//! The `/metrics` listener: a process's registry served on its own address.
+
+use std::fmt;
+use std::future::Future;
+use std::net::SocketAddr;
+#[cfg(unix)]
+use std::path::PathBuf;
+
+use agentrun_metrics::{Registry, TextEncoder};
+use axum::Router;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use http::StatusCode;
+use http::header::CONTENT_TYPE;
+use snafu::ResultExt;
+use tokio::net::TcpListener;
+
+use crate::error::{BindSnafu, Error, ServeSnafu};
+
+/// Where a process serves its metrics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetricsAddress {
+    /// A TCP address, a loopback one by default.
+    Tcp(SocketAddr),
+    /// A private Unix socket (mode 0600), beside a worker's management socket.
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+impl fmt::Display for MetricsAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MetricsAddress::Tcp(address) => write!(f, "{address}"),
+            #[cfg(unix)]
+            MetricsAddress::Unix(path) => write!(f, "unix:{}", path.display()),
+        }
+    }
+}
+
+enum Socket {
+    Tcp(TcpListener),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixListener),
+}
+
+/// A listener that serves `GET /metrics` for one registry and nothing else.
+pub struct MetricsListener {
+    socket: Socket,
+    address: MetricsAddress,
+    registry: &'static Registry,
+}
+
+impl MetricsListener {
+    /// Binds `address`. A Unix socket replaces a stale socket at its path (never another kind of
+    /// file) and is made private to the process's user.
+    pub async fn bind(address: MetricsAddress, registry: &'static Registry) -> Result<Self, Error> {
+        match address {
+            MetricsAddress::Tcp(requested) => {
+                let listener = TcpListener::bind(requested).await.context(BindSnafu {
+                    address: requested.to_string(),
+                })?;
+                let bound = listener.local_addr().context(BindSnafu {
+                    address: requested.to_string(),
+                })?;
+                Ok(Self {
+                    socket: Socket::Tcp(listener),
+                    address: MetricsAddress::Tcp(bound),
+                    registry,
+                })
+            }
+            #[cfg(unix)]
+            MetricsAddress::Unix(path) => {
+                let listener = unix::bind_private(&path)?;
+                Ok(Self {
+                    socket: Socket::Unix(listener),
+                    address: MetricsAddress::Unix(path),
+                    registry,
+                })
+            }
+        }
+    }
+
+    /// The address bound, with the port the system chose where port 0 was asked for.
+    pub fn local_address(&self) -> &MetricsAddress {
+        &self.address
+    }
+
+    /// Serves until `shutdown` completes, then lets the scrapes in progress finish.
+    pub async fn serve<F>(self, shutdown: F) -> Result<(), Error>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let router = metrics_router(self.registry);
+        match self.socket {
+            Socket::Tcp(listener) => axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown)
+                .await
+                .context(ServeSnafu),
+            #[cfg(unix)]
+            Socket::Unix(listener) => axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown)
+                .await
+                .context(ServeSnafu),
+        }
+    }
+}
+
+impl fmt::Debug for MetricsListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetricsListener")
+            .field("address", &self.address)
+            .field("registry", self.registry)
+            .finish()
+    }
+}
+
+/// `GET /metrics` for `registry`, to serve on a listener of the process's own (the control
+/// process's control listener) or merge into its router.
+pub fn metrics_router(registry: &'static Registry) -> Router {
+    Router::new().route("/metrics", get(move || render_metrics(registry)))
+}
+
+/// The answer to a scrape of `registry`: its text, rendered on a blocking thread so a large
+/// registry never holds a runtime thread.
+pub async fn render_metrics(registry: &'static Registry) -> Response {
+    match tokio::task::spawn_blocking(move || TextEncoder::encode_to_string(registry)).await {
+        Ok(text) => ([(CONTENT_TYPE, TextEncoder::CONTENT_TYPE)], text).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::path::Path;
+
+    use snafu::{ResultExt, ensure};
+    use tokio::net::UnixListener;
+
+    use crate::error::{
+        BindSnafu, Error, NotASocketSnafu, RemoveStaleSocketSnafu, SocketPermissionsSnafu,
+    };
+
+    /// Binds a Unix socket at `path`, replacing a stale socket there, with mode 0600.
+    pub(super) fn bind_private(path: &Path) -> Result<UnixListener, Error> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                ensure!(metadata.file_type().is_socket(), NotASocketSnafu { path });
+                std::fs::remove_file(path).context(RemoveStaleSocketSnafu { path })?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).context(RemoveStaleSocketSnafu { path });
+            }
+        }
+        let listener = UnixListener::bind(path).context(BindSnafu {
+            address: format!("unix:{}", path.display()),
+        })?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .context(SocketPermissionsSnafu { path })?;
+        Ok(listener)
+    }
+}
+
+#[cfg(test)]
+#[path = "listener.test.rs"]
+mod tests;

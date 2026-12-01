@@ -1,0 +1,450 @@
+//! The node control verbs the admin worker sends, behind a trait so each job's decisions are
+//! tested against a fake ([`HttpNodes`] in production). Every verb names the node it goes to; a
+//! verb that may land on a restarted node carries its incarnation in its body.
+
+use std::future::Future;
+use std::time::Duration;
+
+use agentrun_internal_api::models::{
+    NodeArtifactReleaseRequest, NodeArtifactReleaseResult, NodeCancelCreateAnswer,
+    NodeCancelCreateRequest, NodeForkSourceRequest, NodeMaterializeRequest, NodeMaterializeResult,
+    NodeOperationAccepted, NodeOperationDisposition, NodePublicationRequest, NodePublicationStatus,
+    NodeRecord, NodeRestoreAttempt, NodeRestoreFence, NodeRestoreFenceAnswer, NodeRestoreStatus,
+    NodeTemplatePrepareRequest, NodeToolkitBuild, TemplateTargetAck, TemplateTargetPush,
+};
+use http::Method;
+
+use crate::error::{CallError, CallResult};
+use crate::http::{Call, HttpClient, decode, encode, escape};
+use crate::keyring::NodeTokens;
+
+/// Where a verb goes: one node incarnation's control address.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeTarget {
+    /// The node.
+    pub node_id: String,
+    /// Its incarnation.
+    pub instance_uid: agentrun_identity::Uuid,
+    /// `host:port` of its control listener.
+    pub control_address: String,
+}
+
+impl NodeTarget {
+    /// The target of a registry row.
+    pub fn of(record: &NodeRecord) -> Self {
+        NodeTarget {
+            node_id: record.instance.node_id.clone(),
+            instance_uid: record.instance.instance_uid,
+            control_address: record.control_address.clone(),
+        }
+    }
+}
+
+/// The node control verbs the admin worker sends.
+pub trait NodeApi: Send + Sync + 'static {
+    /// Pushes the template targets.
+    fn push_targets(
+        &self,
+        node: &NodeTarget,
+        push: &TemplateTargetPush,
+    ) -> impl Future<Output = CallResult<TemplateTargetAck>> + Send;
+
+    /// Reads where a restore attempt stands; writes nothing.
+    fn restore_status(
+        &self,
+        node: &NodeTarget,
+        sandbox_id: &str,
+        attempt: &NodeRestoreAttempt,
+    ) -> impl Future<Output = CallResult<NodeRestoreStatus>> + Send;
+
+    /// Settles a restore attempt, refusing it where it has not begun.
+    fn fence_restore(
+        &self,
+        node: &NodeTarget,
+        sandbox_id: &str,
+        fence: &NodeRestoreFence,
+    ) -> impl Future<Output = CallResult<NodeRestoreFenceAnswer>> + Send;
+
+    /// Drops the node's copy of an artifact nothing will consume there again.
+    fn release_artifact(
+        &self,
+        node: &NodeTarget,
+        artifact_id: &str,
+        request: &NodeArtifactReleaseRequest,
+    ) -> impl Future<Output = CallResult<NodeArtifactReleaseResult>> + Send;
+
+    /// Ends an unborn create attempt (a fork child).
+    fn cancel_create(
+        &self,
+        node: &NodeTarget,
+        sandbox_id: &str,
+        request: &NodeCancelCreateRequest,
+    ) -> impl Future<Output = CallResult<NodeCancelCreateAnswer>> + Send;
+
+    /// Captures a fork's parent.
+    fn fork_source(
+        &self,
+        node: &NodeTarget,
+        sandbox_id: &str,
+        request: &NodeForkSourceRequest,
+    ) -> impl Future<Output = CallResult<NodeOperationAccepted>> + Send;
+
+    /// Builds a template's startup checkpoint.
+    fn prepare_startup(
+        &self,
+        node: &NodeTarget,
+        request: &NodeTemplatePrepareRequest,
+    ) -> impl Future<Output = CallResult<NodeOperationAccepted>> + Send;
+
+    /// Reads whether an operation's side effect happened.
+    fn disposition(
+        &self,
+        node: &NodeTarget,
+        operation_id: agentrun_identity::Uuid,
+    ) -> impl Future<Output = CallResult<NodeOperationDisposition>> + Send;
+
+    /// Starts a fork child; waits on its VM start.
+    fn materialize(
+        &self,
+        node: &NodeTarget,
+        request: &NodeMaterializeRequest,
+    ) -> impl Future<Output = CallResult<NodeMaterializeResult>> + Send;
+
+    /// Starts or joins the publication of an artifact the node holds.
+    fn start_publication(
+        &self,
+        node: &NodeTarget,
+        artifact_id: &str,
+        request: &NodePublicationRequest,
+    ) -> impl Future<Output = CallResult<NodePublicationStatus>> + Send;
+
+    /// Reads a publication's status.
+    fn publication(
+        &self,
+        node: &NodeTarget,
+        artifact_id: &str,
+    ) -> impl Future<Output = CallResult<NodePublicationStatus>> + Send;
+
+    /// Reads a toolkit build's result.
+    fn toolkit_build(
+        &self,
+        node: &NodeTarget,
+        operation_id: agentrun_identity::Uuid,
+    ) -> impl Future<Output = CallResult<NodeToolkitBuild>> + Send;
+}
+
+/// The node control verbs over HTTP: `https` with the process's identity, `http` without. Each
+/// call presents the control token of the node it goes to.
+#[derive(Clone)]
+pub struct HttpNodes {
+    client: HttpClient,
+    tokens: NodeTokens,
+    call_timeout: Duration,
+    start_timeout: Duration,
+}
+
+impl std::fmt::Debug for HttpNodes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpNodes")
+            .field("tls", &self.client.speaks_tls())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpNodes {
+    /// Verbs bounded by `call_timeout`; a materialize, which waits on a VM start, by
+    /// `start_timeout`. A node's verb presents its token of `tokens`.
+    pub fn new(
+        client: HttpClient,
+        tokens: NodeTokens,
+        call_timeout: Duration,
+        start_timeout: Duration,
+    ) -> Self {
+        HttpNodes {
+            client,
+            tokens,
+            call_timeout,
+            start_timeout,
+        }
+    }
+
+    fn url(&self, node: &NodeTarget, path: &str) -> String {
+        let scheme = if self.client.speaks_tls() {
+            "https"
+        } else {
+            "http"
+        };
+        format!("{scheme}://{}{path}", node.control_address)
+    }
+
+    async fn json<T, B>(
+        &self,
+        what: &'static str,
+        method: Method,
+        node: &NodeTarget,
+        url: String,
+        body: Option<&B>,
+        timeout: Duration,
+    ) -> CallResult<T>
+    where
+        T: agentrun_internal_api::validate::Validated + serde::de::DeserializeOwned,
+        B: serde::Serialize,
+    {
+        // Nothing is sent without the node's own token.
+        let token = self.tokens.of(&node.node_id).ok_or_else(|| {
+            CallError::transport(
+                what,
+                format!("no control token is held for node {}", node.node_id),
+            )
+        })?;
+        let body = match body {
+            Some(b) => Some(encode(what, b)?),
+            None => None,
+        };
+        let raw = self
+            .client
+            .call(Call {
+                what,
+                method,
+                url,
+                token: &token,
+                body,
+                headers: Vec::new(),
+                timeout,
+            })
+            .await?;
+        decode(what, &raw)
+    }
+}
+
+const NO_BODY: Option<&()> = None;
+
+impl NodeApi for HttpNodes {
+    async fn push_targets(
+        &self,
+        node: &NodeTarget,
+        push: &TemplateTargetPush,
+    ) -> CallResult<TemplateTargetAck> {
+        let url = self.url(node, "/internal/v1/template-targets");
+        self.json(
+            "push template targets",
+            Method::PUT,
+            node,
+            url,
+            Some(push),
+            self.call_timeout,
+        )
+        .await
+    }
+
+    async fn restore_status(
+        &self,
+        node: &NodeTarget,
+        sandbox_id: &str,
+        attempt: &NodeRestoreAttempt,
+    ) -> CallResult<NodeRestoreStatus> {
+        let path = format!(
+            "/internal/v1/sandboxes/{}:restore-status",
+            escape(sandbox_id)
+        );
+        let url = self.url(node, &path);
+        self.json(
+            "read a restore's status",
+            Method::POST,
+            node,
+            url,
+            Some(attempt),
+            self.call_timeout,
+        )
+        .await
+    }
+
+    async fn fence_restore(
+        &self,
+        node: &NodeTarget,
+        sandbox_id: &str,
+        fence: &NodeRestoreFence,
+    ) -> CallResult<NodeRestoreFenceAnswer> {
+        let path = format!(
+            "/internal/v1/sandboxes/{}:fence-restore",
+            escape(sandbox_id)
+        );
+        let url = self.url(node, &path);
+        self.json(
+            "fence a restore",
+            Method::POST,
+            node,
+            url,
+            Some(fence),
+            self.call_timeout,
+        )
+        .await
+    }
+
+    async fn release_artifact(
+        &self,
+        node: &NodeTarget,
+        artifact_id: &str,
+        request: &NodeArtifactReleaseRequest,
+    ) -> CallResult<NodeArtifactReleaseResult> {
+        let path = format!("/internal/v1/artifacts/{}:release", escape(artifact_id));
+        let url = self.url(node, &path);
+        self.json(
+            "release an artifact",
+            Method::POST,
+            node,
+            url,
+            Some(request),
+            self.call_timeout,
+        )
+        .await
+    }
+
+    async fn cancel_create(
+        &self,
+        node: &NodeTarget,
+        sandbox_id: &str,
+        request: &NodeCancelCreateRequest,
+    ) -> CallResult<NodeCancelCreateAnswer> {
+        let path = format!(
+            "/internal/v1/sandboxes/{}:cancel-create",
+            escape(sandbox_id)
+        );
+        let url = self.url(node, &path);
+        self.json(
+            "cancel a create",
+            Method::POST,
+            node,
+            url,
+            Some(request),
+            self.call_timeout,
+        )
+        .await
+    }
+
+    async fn fork_source(
+        &self,
+        node: &NodeTarget,
+        sandbox_id: &str,
+        request: &NodeForkSourceRequest,
+    ) -> CallResult<NodeOperationAccepted> {
+        let path = format!("/internal/v1/sandboxes/{}:fork-source", escape(sandbox_id));
+        let url = self.url(node, &path);
+        self.json(
+            "capture a fork source",
+            Method::POST,
+            node,
+            url,
+            Some(request),
+            self.call_timeout,
+        )
+        .await
+    }
+
+    async fn prepare_startup(
+        &self,
+        node: &NodeTarget,
+        request: &NodeTemplatePrepareRequest,
+    ) -> CallResult<NodeOperationAccepted> {
+        let url = self.url(node, "/internal/v1/templates:prepare-startup");
+        self.json(
+            "prepare a startup checkpoint",
+            Method::POST,
+            node,
+            url,
+            Some(request),
+            self.call_timeout,
+        )
+        .await
+    }
+
+    async fn disposition(
+        &self,
+        node: &NodeTarget,
+        operation_id: agentrun_identity::Uuid,
+    ) -> CallResult<NodeOperationDisposition> {
+        let path = format!("/internal/v1/operations/{operation_id}/disposition");
+        let url = self.url(node, &path);
+        self.json(
+            "read a disposition",
+            Method::GET,
+            node,
+            url,
+            NO_BODY,
+            self.call_timeout,
+        )
+        .await
+    }
+
+    async fn materialize(
+        &self,
+        node: &NodeTarget,
+        request: &NodeMaterializeRequest,
+    ) -> CallResult<NodeMaterializeResult> {
+        let url = self.url(node, "/internal/v1/sandboxes:materialize");
+        self.json(
+            "materialize a child",
+            Method::POST,
+            node,
+            url,
+            Some(request),
+            self.start_timeout,
+        )
+        .await
+    }
+
+    async fn start_publication(
+        &self,
+        node: &NodeTarget,
+        artifact_id: &str,
+        request: &NodePublicationRequest,
+    ) -> CallResult<NodePublicationStatus> {
+        let path = format!("/internal/v1/artifacts/{}/publication", escape(artifact_id));
+        let url = self.url(node, &path);
+        self.json(
+            "start a publication",
+            Method::PUT,
+            node,
+            url,
+            Some(request),
+            self.call_timeout,
+        )
+        .await
+    }
+
+    async fn publication(
+        &self,
+        node: &NodeTarget,
+        artifact_id: &str,
+    ) -> CallResult<NodePublicationStatus> {
+        let path = format!("/internal/v1/artifacts/{}/publication", escape(artifact_id));
+        let url = self.url(node, &path);
+        self.json(
+            "read a publication",
+            Method::GET,
+            node,
+            url,
+            NO_BODY,
+            self.call_timeout,
+        )
+        .await
+    }
+
+    async fn toolkit_build(
+        &self,
+        node: &NodeTarget,
+        operation_id: agentrun_identity::Uuid,
+    ) -> CallResult<NodeToolkitBuild> {
+        let path = format!("/internal/v1/toolkits/builds/{operation_id}");
+        let url = self.url(node, &path);
+        self.json(
+            "read a toolkit build",
+            Method::GET,
+            node,
+            url,
+            NO_BODY,
+            self.call_timeout,
+        )
+        .await
+    }
+}

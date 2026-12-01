@@ -1,0 +1,307 @@
+//! Device marks: proof that the process that added a device still lives, and the sweep that
+//! deletes the unstarted devices of processes that do not.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::num::NonZeroU64;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use agentrun_ublk_sys::abi::UBLK_S_DEV_DEAD;
+use rustix::fs::FlockOperation;
+use snafu::ResultExt;
+
+use crate::error::{IoSnafu, MarkSnafu, Result};
+
+/// Times a start looks again at a predecessor's mark lock a fork's descriptor copy may hold.
+pub const MARK_LOCK_ATTEMPTS: u32 = 5;
+/// The gap between two looks at a mark lock.
+pub const MARK_LOCK_GAP: Duration = Duration::from_millis(20);
+/// Times the sweep runs again while a predecessor's mark is still held.
+pub const SWEEP_RETRIES: u32 = 8;
+/// The gap between two sweeps.
+pub const SWEEP_RETRY_GAP: Duration = Duration::from_secs(15);
+
+/// A process's mark: a random non-zero word written into each device it adds
+/// (`ublksrv_flags`), which the kernel keeps and reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DeviceMark(NonZeroU64);
+
+impl DeviceMark {
+    /// The mark of word `value`; none for 0, which marks nothing.
+    pub fn new(value: u64) -> Option<Self> {
+        NonZeroU64::new(value).map(DeviceMark)
+    }
+
+    /// A random mark.
+    pub fn mint() -> Result<Self> {
+        let mut source = File::open("/dev/urandom").context(IoSnafu {
+            op: "open /dev/urandom",
+        })?;
+        loop {
+            let mut word = [0u8; 8];
+            source.read_exact(&mut word).context(IoSnafu {
+                op: "read /dev/urandom",
+            })?;
+            if let Some(mark) = DeviceMark::new(u64::from_le_bytes(word)) {
+                return Ok(mark);
+            }
+        }
+    }
+
+    /// The word the device carries.
+    pub fn value(&self) -> u64 {
+        self.0.get()
+    }
+
+    /// The mark's file name: 16 lowercase hexadecimal digits.
+    pub fn file_name(&self) -> String {
+        format!("{:016x}", self.0.get())
+    }
+
+    /// The mark a file name names.
+    pub fn parse(name: &str) -> Option<Self> {
+        if name.len() != 16 || !name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        u64::from_str_radix(name, 16).ok().and_then(DeviceMark::new)
+    }
+}
+
+/// A mark's file, locked: held for the life of the process that holds it.
+#[derive(Debug)]
+pub struct MarkFile {
+    mark: DeviceMark,
+    path: PathBuf,
+    _file: File,
+}
+
+impl MarkFile {
+    /// Mints this process's mark and creates its file in `dir`: under another name, locked, then
+    /// linked into place without replacing, so no sweep ever finds it unlocked.
+    pub fn create(dir: &Path) -> Result<Self> {
+        for _ in 0..8 {
+            let mark = DeviceMark::mint()?;
+            let path = dir.join(mark.file_name());
+            let staging = dir.join(format!(".{}.{}.tmp", mark.file_name(), std::process::id()));
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&staging)
+                .context(IoSnafu {
+                    op: format!("create {}", staging.display()),
+                })?;
+            let linked = lock(&file)
+                .and_then(|()| file.write_all(&std::process::id().to_string().into_bytes()))
+                .and_then(|()| fs::hard_link(&staging, &path));
+            let _ = fs::remove_file(&staging);
+            match linked {
+                Ok(()) => {
+                    return Ok(MarkFile {
+                        mark,
+                        path,
+                        _file: file,
+                    });
+                }
+                // Another process minted the same word: mint again.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(e).context(IoSnafu {
+                        op: format!("create the mark file {}", path.display()),
+                    });
+                }
+            }
+        }
+        MarkSnafu {
+            reason: "every minted mark was taken",
+        }
+        .fail()
+    }
+
+    /// The mark.
+    pub fn mark(&self) -> DeviceMark {
+        self.mark
+    }
+
+    /// The file's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Removes the file of a mark whose every device is gone; the lock goes with the handle.
+    pub fn remove(self) -> Result<()> {
+        match fs::remove_file(&self.path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e).context(IoSnafu {
+                op: format!("remove {}", self.path.display()),
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Where a mark's lock stands.
+#[derive(Debug)]
+pub enum MarkState {
+    /// No file names the mark: its devices are never touched.
+    NoFile,
+    /// Its holder lives (or a fork's copy of its descriptor does).
+    Held,
+    /// Its holder is gone; the lock is now this process's.
+    Free(MarkFile),
+}
+
+impl MarkState {
+    /// The state without the lock, for a verdict.
+    pub fn view(&self) -> MarkView {
+        match self {
+            MarkState::NoFile => MarkView::NoFile,
+            MarkState::Held => MarkView::Held,
+            MarkState::Free(_) => MarkView::Free,
+        }
+    }
+}
+
+/// Looks once at the lock of `mark` in `dir`, taking it where it is free.
+pub fn probe_mark(dir: &Path, mark: DeviceMark) -> Result<MarkState> {
+    let path = dir.join(mark.file_name());
+    let file = match OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(MarkState::NoFile),
+        Err(e) => {
+            return Err(e).context(IoSnafu {
+                op: format!("open {}", path.display()),
+            });
+        }
+    };
+    match lock(&file) {
+        Ok(()) => Ok(MarkState::Free(MarkFile {
+            mark,
+            path,
+            _file: file,
+        })),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(MarkState::Held),
+        Err(e) => Err(e).context(IoSnafu {
+            op: format!("lock {}", path.display()),
+        }),
+    }
+}
+
+/// Takes a predecessor's mark at the start: its lock is looked at up to
+/// [`MARK_LOCK_ATTEMPTS`] times, [`MARK_LOCK_GAP`] apart (`sleep` waits), since a fork's
+/// descriptor copy may hold it a moment longer.
+pub fn take_mark(
+    dir: &Path,
+    mark: DeviceMark,
+    mut sleep: impl FnMut(Duration),
+) -> Result<MarkState> {
+    let mut state = probe_mark(dir, mark)?;
+    for _ in 1..MARK_LOCK_ATTEMPTS {
+        if !matches!(state, MarkState::Held) {
+            break;
+        }
+        sleep(MARK_LOCK_GAP);
+        state = probe_mark(dir, mark)?;
+    }
+    Ok(state)
+}
+
+/// Takes `file`'s exclusive lock without waiting: nothing waits for a mark's lock.
+fn lock(file: &File) -> io::Result<()> {
+    rustix::fs::flock(file, FlockOperation::NonBlockingLockExclusive).map_err(io::Error::from)
+}
+
+/// A mark's state as a verdict reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkView {
+    NoFile,
+    Held,
+    Free,
+}
+
+/// A device as the sweep reads it with `GET_DEV_INFO`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservedDevice {
+    pub dev_id: u32,
+    pub state: u16,
+    pub ublksrv_pid: i32,
+    /// The word in its `ublksrv_flags`.
+    pub mark: u64,
+}
+
+impl ObservedDevice {
+    /// Whether the device was added and never started: dead, with no server's pid.
+    pub fn unstarted(&self) -> bool {
+        self.state == UBLK_S_DEV_DEAD && self.ublksrv_pid <= 0
+    }
+}
+
+/// What the sweep does with one device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweepVerdict {
+    /// A started device is never the sweep's.
+    Started,
+    /// This process's own device.
+    Own,
+    /// A device of no mark (another server's) is never touched.
+    Unmarked,
+    /// A device whose mark has no file is never touched.
+    NoMarkFile,
+    /// Its mark's holder may live: look again later.
+    Held,
+    /// Unstarted, its mark's holder gone: delete it under the mark's lock.
+    Delete,
+}
+
+/// The sweep's verdict on `device`, for this process's `own` mark and the state of the
+/// device's mark.
+pub fn sweep_verdict(
+    device: &ObservedDevice,
+    own: DeviceMark,
+    mark: impl FnOnce(DeviceMark) -> MarkView,
+) -> SweepVerdict {
+    if !device.unstarted() {
+        return SweepVerdict::Started;
+    }
+    let Some(theirs) = DeviceMark::new(device.mark) else {
+        return SweepVerdict::Unmarked;
+    };
+    if theirs == own {
+        return SweepVerdict::Own;
+    }
+    match mark(theirs) {
+        MarkView::NoFile => SweepVerdict::NoMarkFile,
+        MarkView::Held => SweepVerdict::Held,
+        MarkView::Free => SweepVerdict::Delete,
+    }
+}
+
+/// The device IDs of the host's ublk character devices, from `/sys/class/ublk-char` (or a
+/// directory laid out like it), ascending.
+pub fn list_devices(class_dir: &Path) -> Result<Vec<u32>> {
+    let entries = match fs::read_dir(class_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(e).context(IoSnafu {
+                op: format!("list {}", class_dir.display()),
+            });
+        }
+    };
+    let mut ids: Vec<u32> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("ublkc"))
+                .and_then(|id| id.parse().ok())
+        })
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+#[cfg(test)]
+#[path = "mark.test.rs"]
+mod tests;

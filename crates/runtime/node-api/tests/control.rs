@@ -1,0 +1,961 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+//! The node control routes against the engine on the fake driver: every verb the engine runs,
+//! the fences, idempotent replays, the wire answers of the errors, and the verbs it does not run.
+
+mod support;
+
+use agentrun_identity::{OperationId, SemanticDigest, Uuid};
+use agentrun_internal_api::models as internal;
+use agentrun_internal_api::validate::Validated;
+use agentrun_node::SnapshotRequest;
+use http::StatusCode;
+use serde_json::{Value, json};
+use support::{CONTROL, TEMPLATE, TestNode, call, mutation, other_tenant, tenant};
+
+/// Checks an answer body against its model's schema.
+fn valid<T: Validated>(body: &Value) {
+    if let Err(violation) = T::validate(body) {
+        panic!("{} breaks its schema: {violation}\n{body:#}", T::NAME);
+    }
+}
+
+fn workload(tenant: &str) -> Value {
+    json!({
+        "tenant_id": tenant,
+        "start": {"kind": "boot_configured", "template_ref": TEMPLATE},
+        "budget_ms": 5_000,
+        "effective_lifecycle": {"ttl_secs": 600, "on_expiry": "kill", "auto_resume": true},
+        "network": {
+            "egress_mode": "native",
+            "required_capabilities": [],
+            "adapter_profile_version": 1,
+            "inspection": "packet",
+            "policy": {"mandatory_epoch": 0, "restrictions": []}
+        },
+        "labels": {"team": "a"},
+        "class": "latency_sensitive",
+        "limits": {"disk": null, "egress": null},
+        "remote_memory": ["device"],
+        "rootfs": ["assembled"],
+        "archive_target": "none"
+    })
+}
+
+fn create_body(node: &TestNode, request_id: agentrun_identity::Uuid) -> Value {
+    json!({
+        "request_id": request_id,
+        "expected_instance": {
+            "node_id": "node1",
+            "instance_uid": node.instance().uuid(),
+        },
+        "resources": {"vcpus": 1, "mem_mib": 512, "disk_mib": 1024},
+        "workload": workload(tenant().as_str()),
+    })
+}
+
+fn verb(sandbox: &str, action: &str) -> String {
+    format!("/internal/v1/sandboxes/{sandbox}:{action}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_local_create_boots_and_its_repeat_replays() {
+    let node = TestNode::new();
+    let router = node.router();
+    let body = create_body(&node, agentrun_identity::Uuid::now_v7());
+    let first = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{:#}", first.body);
+    valid::<internal::NodeCreateResponse>(&first.body);
+    assert_eq!(first.body["outcome"], "ready");
+    assert_eq!(first.body["served_from"], "template");
+    let record = &first.body["sandbox"];
+    assert_eq!(record["state"], "running");
+    assert_eq!(record["tenant_id"], tenant().as_str());
+    assert_eq!(record["labels"]["team"], "a");
+    assert_eq!(record["resources"]["vcpus"], 1);
+    assert_eq!(record["resources"]["mem_mib"], 512);
+    assert_eq!(record["effective_lifecycle"]["ttl_secs"], 600);
+    assert!(!first.replayed());
+
+    let again = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::CREATED);
+    assert!(again.replayed());
+    assert_eq!(again.body["sandbox"]["sandbox_id"], record["sandbox_id"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_at_another_incarnation_is_refused() {
+    let node = TestNode::new();
+    let mut body = create_body(&node, agentrun_identity::Uuid::now_v7());
+    body["expected_instance"]["instance_uid"] = json!(agentrun_identity::Uuid::now_v7());
+    let answer = call(
+        &node.router(),
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT);
+    assert_eq!(answer.code(), "lifecycle_conflict");
+    valid::<internal::InternalError>(&answer.body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_create_the_engine_cannot_run_is_unsupported_and_a_bad_body_invalid() {
+    let node = TestNode::new();
+    let router = node.router();
+    let mut body = create_body(&node, agentrun_identity::Uuid::now_v7());
+    body["workload"]["replica_period_secs"] = json!(60);
+    let answer = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.code(), "unsupported_combination");
+
+    let mut body = create_body(&node, agentrun_identity::Uuid::now_v7());
+    body["unknown"] = json!(1);
+    let answer = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.code(), "invalid_request");
+    assert!(!answer.body["retryable"].as_bool().unwrap());
+
+    let mut body = create_body(&node, agentrun_identity::Uuid::now_v7());
+    body["workload"]["start"]["template_ref"] = json!("t0a1b2c3/absent:1");
+    let answer = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{:#}", answer.body);
+    assert_eq!(
+        answer.code(),
+        "unsupported_combination",
+        "a node asked directly"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_answers_the_record_and_another_tenant_finds_nothing() {
+    let node = TestNode::new();
+    let sandbox = node.create();
+    let router = node.router();
+    let path = format!("/internal/v1/sandboxes/{sandbox}?tenant_id={}", tenant());
+    let answer = call(&router, "GET", &path, Some(CONTROL), &[], None).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    valid::<internal::NodeSandboxRecord>(&answer.body);
+    assert_eq!(answer.body["sandbox_id"], sandbox.to_string());
+    assert_eq!(answer.body["owner"]["node_id"], "node1");
+    assert_eq!(answer.body["backend"], "simulated");
+    assert!(answer.body["execution_id"].is_string());
+
+    let path = format!(
+        "/internal/v1/sandboxes/{sandbox}?tenant_id={}",
+        other_tenant()
+    );
+    let answer = call(&router, "GET", &path, Some(CONTROL), &[], None).await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+    assert_eq!(answer.code(), "not_found");
+
+    let answer = call(
+        &router,
+        "GET",
+        &format!("/internal/v1/sandboxes/{sandbox}"),
+        Some(CONTROL),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn query_pages_a_tenant_s_rows() {
+    let node = TestNode::new();
+    let mut mine: Vec<String> = (0..3).map(|_| node.create().to_string()).collect();
+    mine.sort();
+    node.create_for(other_tenant());
+    let router = node.router();
+    let first = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes/query",
+        Some(CONTROL),
+        &[],
+        Some(json!({"tenant_id": tenant().as_str(), "cursor": null, "limit": 2})),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK);
+    valid::<internal::NodeSandboxQueryResponse>(&first.body);
+    let ids: Vec<&str> = first.body["sandboxes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["sandbox_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [mine[0].as_str(), mine[1].as_str()]);
+    let cursor = first.body["next_cursor"].clone();
+    assert_eq!(cursor, json!(mine[1]));
+    let second = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes/query",
+        Some(CONTROL),
+        &[],
+        Some(json!({"tenant_id": tenant().as_str(), "cursor": cursor, "limit": 2, "states": ["running"]})),
+    )
+    .await;
+    assert_eq!(second.body["sandboxes"].as_array().unwrap().len(), 1);
+    assert_eq!(second.body["next_cursor"], Value::Null);
+    let none = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes/query",
+        Some(CONTROL),
+        &[],
+        Some(json!({"tenant_id": tenant().as_str(), "cursor": null, "limit": 10, "states": ["paused_local_ready"]})),
+    )
+    .await;
+    assert!(none.body["sandboxes"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn touch_replays_its_operation_and_refuses_another_digest() {
+    let node = TestNode::new();
+    let sandbox = node.create();
+    let router = node.router();
+    let body = mutation(tenant());
+    let first = call(
+        &router,
+        "POST",
+        &verb(&sandbox.to_string(), "touch"),
+        Some(CONTROL),
+        &[],
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{:#}", first.body);
+    valid::<internal::NodeSandboxRecord>(&first.body);
+    assert!(!first.replayed());
+    let again = call(
+        &router,
+        "POST",
+        &verb(&sandbox.to_string(), "touch"),
+        Some(CONTROL),
+        &[],
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert!(again.replayed());
+    let mut other = body;
+    other["operation_digest"] = json!(SemanticDigest::of_bytes(b"another").to_string());
+    let conflict = call(
+        &router,
+        "POST",
+        &verb(&sandbox.to_string(), "touch"),
+        Some(CONTROL),
+        &[],
+        Some(other),
+    )
+    .await;
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+    assert_eq!(conflict.code(), "idempotency_conflict");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mutation_of_another_tenant_s_sandbox_is_not_found() {
+    let node = TestNode::new();
+    let sandbox = node.create();
+    let answer = call(
+        &node.router(),
+        "POST",
+        &verb(&sandbox.to_string(), "touch"),
+        Some(CONTROL),
+        &[],
+        Some(mutation(other_tenant())),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kill_ends_the_run_its_replay_answers_the_end_and_a_stale_fence_is_refused() {
+    let node = TestNode::new();
+    let router = node.router();
+    let fenced = node.create();
+    let stale = json!({
+        "mutation": mutation(tenant()),
+        "run": {"tenancy": "0", "execution_id": agentrun_identity::Uuid::now_v7()},
+    });
+    let answer = call(
+        &router,
+        "POST",
+        &verb(&fenced.to_string(), "kill"),
+        Some(CONTROL),
+        &[],
+        Some(stale),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{:#}", answer.body);
+    assert_eq!(answer.code(), "lifecycle_conflict");
+    let other_tenancy = json!({
+        "mutation": mutation(tenant()),
+        "run": {"tenancy": "7", "execution_id": agentrun_identity::Uuid::now_v7()},
+    });
+    let answer = call(
+        &router,
+        "POST",
+        &verb(&fenced.to_string(), "kill"),
+        Some(CONTROL),
+        &[],
+        Some(other_tenancy),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT);
+
+    let sandbox = node.create();
+    let body = json!({"mutation": mutation(tenant()), "run": null});
+    let first = call(
+        &router,
+        "POST",
+        &verb(&sandbox.to_string(), "kill"),
+        Some(CONTROL),
+        &[],
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::OK, "{:#}", first.body);
+    valid::<internal::NodeSandboxRecord>(&first.body);
+    assert_eq!(first.body["state"], "terminal_local");
+    assert_eq!(first.body["execution_id"], Value::Null);
+    assert!(node.host.live_of(sandbox).is_empty());
+    let again = call(
+        &router,
+        "POST",
+        &verb(&sandbox.to_string(), "kill"),
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert!(again.replayed());
+    let fresh = json!({"mutation": mutation(tenant()), "run": null});
+    let ended = call(
+        &router,
+        "POST",
+        &verb(&sandbox.to_string(), "kill"),
+        Some(CONTROL),
+        &[],
+        Some(fresh),
+    )
+    .await;
+    assert_eq!(
+        ended.status,
+        StatusCode::NOT_FOUND,
+        "a kill of an ended row holds no run"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kill_fenced_at_the_run_ends_it() {
+    let node = TestNode::new();
+    let sandbox = node.create();
+    let view = node.engine().get(sandbox).unwrap();
+    let execution = view.execution_id().unwrap().uuid();
+    let body = json!({
+        "mutation": mutation(tenant()),
+        "run": {"tenancy": "0", "execution_id": execution},
+    });
+    let answer = call(
+        &node.router(),
+        "POST",
+        &verb(&sandbox.to_string(), "kill"),
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
+    assert_eq!(answer.body["state"], "terminal_local");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pause_then_resume_answers_ready_and_replays() {
+    let node = TestNode::new();
+    let sandbox = node.create();
+    let router = node.router();
+    let id = sandbox.to_string();
+    let pause =
+        json!({"mutation": mutation(tenant()), "kind": "memory", "retention": "node_local"});
+    let paused = call(
+        &router,
+        "POST",
+        &verb(&id, "pause"),
+        Some(CONTROL),
+        &[],
+        Some(pause.clone()),
+    )
+    .await;
+    assert_eq!(paused.status, StatusCode::OK, "{:#}", paused.body);
+    valid::<internal::NodeSandboxRecord>(&paused.body);
+    assert_eq!(paused.body["state"], "paused_local_ready");
+    assert_eq!(paused.body["pause_kind"], "memory");
+    assert_eq!(paused.body["resume_mode"], "memory_restore");
+    assert!(paused.body["checkpoint_artifact_id"].is_string());
+    let again = call(
+        &router,
+        "POST",
+        &verb(&id, "pause"),
+        Some(CONTROL),
+        &[],
+        Some(pause),
+    )
+    .await;
+    assert!(again.replayed());
+
+    let operation = Uuid::now_v7();
+    let resume = json!({
+        "request_id": agentrun_identity::Uuid::now_v7(),
+        "operation_id": operation,
+        "operation_digest": SemanticDigest::of_bytes(b"resume").to_string(),
+        "tenant_id": tenant().as_str(),
+        "remote_memory": ["device"],
+        "rootfs": ["assembled"],
+        "network_authority": {"mandatory_epoch": 0},
+    });
+    let ready = call(
+        &router,
+        "POST",
+        &verb(&id, "resume"),
+        Some(CONTROL),
+        &[],
+        Some(resume.clone()),
+    )
+    .await;
+    assert_eq!(ready.status, StatusCode::OK, "{:#}", ready.body);
+    valid::<internal::NodeResumeReady>(&ready.body);
+    assert_eq!(ready.body["sandbox_id"], id);
+    assert_eq!(ready.body["resume_mode"], "memory_restore");
+    assert_eq!(
+        ready.body["data_plane"]["endpoint"],
+        "https://node1.example:7443"
+    );
+    let replay = call(
+        &router,
+        "POST",
+        &verb(&id, "resume"),
+        Some(CONTROL),
+        &[],
+        Some(resume),
+    )
+    .await;
+    assert_eq!(replay.status, StatusCode::OK, "{:#}", replay.body);
+    assert!(replay.replayed());
+    assert_eq!(replay.body["execution_id"], ready.body["execution_id"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_of_a_running_sandbox_and_an_archived_pause_are_refused() {
+    let node = TestNode::new();
+    let sandbox = node.create();
+    let router = node.router();
+    let id = sandbox.to_string();
+    let resume = json!({
+        "request_id": agentrun_identity::Uuid::now_v7(),
+        "operation_id": agentrun_identity::Uuid::now_v7(),
+        "operation_digest": SemanticDigest::of_bytes(b"resume").to_string(),
+        "tenant_id": tenant().as_str(),
+        "remote_memory": ["device"],
+        "rootfs": ["assembled"],
+        "network_authority": {"mandatory_epoch": 0},
+    });
+    let answer = call(
+        &router,
+        "POST",
+        &verb(&id, "resume"),
+        Some(CONTROL),
+        &[],
+        Some(resume),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{:#}", answer.body);
+    assert_eq!(answer.code(), "lifecycle_conflict");
+    let archived =
+        json!({"mutation": mutation(tenant()), "kind": "memory", "retention": "archived"});
+    let answer = call(
+        &router,
+        "POST",
+        &verb(&id, "pause"),
+        Some(CONTROL),
+        &[],
+        Some(archived),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert_eq!(answer.code(), "unsupported_combination");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resize_grows_a_resizable_sandbox() {
+    let node = TestNode::new();
+    let sandbox = node.create_resizable();
+    let body = json!({
+        "mutation": mutation(tenant()),
+        "budget_ms": 5_000,
+        "vcpus": 2,
+        "mem_mib": 3_072,
+        "limits": {"disk": null, "egress": null},
+    });
+    let answer = call(
+        &node.router(),
+        "POST",
+        &verb(&sandbox.to_string(), "resize"),
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
+    valid::<internal::NodeSandboxRecord>(&answer.body);
+    assert_eq!(answer.body["resources"]["vcpus"], 2);
+    assert_eq!(answer.body["resources"]["mem_mib"], 3_072);
+    assert_eq!(answer.body["vcpus_max"], 4);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_restores_the_sandbox_s_snapshot() {
+    let node = TestNode::new();
+    let sandbox = node.create();
+    let snapshot = node
+        .engine()
+        .snapshot(
+            sandbox,
+            SnapshotRequest {
+                mutation: agentrun_node::Mutation {
+                    operation_id: OperationId::from_uuid(Uuid::now_v7()),
+                    digest: SemanticDigest::of_bytes(b"snapshot"),
+                    run: None,
+                },
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap();
+    let execution = snapshot.sandbox.execution_id().unwrap().uuid();
+    let instance = node.instance().uuid();
+    let body = json!({
+        "mutation": mutation(tenant()),
+        "execution_id": execution,
+        "remote_memory": ["device"],
+        "rootfs": ["assembled"],
+        "source": {
+            "kind": "sealed",
+            "sealed": {
+                "artifact_id": snapshot.artifact_id.to_string(),
+                "tenant_id": tenant().as_str(),
+                "compatibility_fingerprint": "fake",
+                "cpu_template": "t2",
+                "restore_format": {"family": "firecracker", "revision": 1},
+                "agent_wire": "1.0",
+                "memory_base": null,
+                "boot_fingerprint": SemanticDigest::of_bytes(b"boot").to_string(),
+                "origin": {"node_id": "node1", "instance_uid": instance},
+                "operation_id": agentrun_identity::Uuid::now_v7(),
+            },
+            "committed": null,
+            "ready": null,
+        },
+    });
+    let answer = call(
+        &node.router(),
+        "POST",
+        &verb(&sandbox.to_string(), "rollback"),
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
+    valid::<internal::NodeResumeReady>(&answer.body);
+    assert_ne!(answer.body["execution_id"], json!(execution));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_create_ends_an_unborn_attempt_and_answers_a_ready_one() {
+    let node = TestNode::new();
+    let router = node.router();
+    let instance = node.instance().uuid();
+    let unborn = agentrun_identity::SandboxId::standalone_create(tenant(), node.tag());
+    let answer = call(
+        &router,
+        "POST",
+        &verb(&unborn.to_string(), "cancel-create"),
+        Some(CONTROL),
+        &[],
+        Some(json!({"instance_uid": instance})),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
+    valid::<internal::NodeCancelCreateAnswer>(&answer.body);
+    assert_eq!(answer.body["outcome"], "ended");
+    // A create that arrives after its cancel never starts.
+    let refused = node.engine().create(node.boot_request(unborn));
+    assert!(refused.is_err());
+
+    let ready = node.create();
+    let answer = call(
+        &router,
+        "POST",
+        &verb(&ready.to_string(), "cancel-create"),
+        Some(CONTROL),
+        &[],
+        Some(json!({"instance_uid": instance})),
+    )
+    .await;
+    assert_eq!(answer.body["outcome"], "ready");
+    assert_eq!(answer.body["sandbox"]["state"], "running");
+
+    let answer = call(
+        &router,
+        "POST",
+        &verb(&ready.to_string(), "cancel-create"),
+        Some(CONTROL),
+        &[],
+        Some(json!({"instance_uid": agentrun_identity::Uuid::now_v7()})),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_removes_an_ended_row_at_its_fence() {
+    let node = TestNode::new();
+    let router = node.router();
+    let sandbox = node.create();
+    let id = sandbox.to_string();
+    let live = call(
+        &router,
+        "DELETE",
+        &format!("/internal/v1/sandboxes/{id}"),
+        Some(CONTROL),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(
+        live.status,
+        StatusCode::CONFLICT,
+        "a row that may hold a VM is not deleted"
+    );
+    let kill = json!({"mutation": mutation(tenant()), "run": null});
+    call(
+        &router,
+        "POST",
+        &verb(&id, "kill"),
+        Some(CONTROL),
+        &[],
+        Some(kill),
+    )
+    .await;
+    let half = call(
+        &router,
+        "DELETE",
+        &format!("/internal/v1/sandboxes/{id}?tenancy=0"),
+        Some(CONTROL),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(half.status, StatusCode::BAD_REQUEST);
+    let stale = format!(
+        "/internal/v1/sandboxes/{id}?tenancy=3&execution_id={}",
+        agentrun_identity::Uuid::now_v7()
+    );
+    let answer = call(&router, "DELETE", &stale, Some(CONTROL), &[], None).await;
+    assert_eq!(answer.status, StatusCode::CONFLICT);
+    let fenced = format!(
+        "/internal/v1/sandboxes/{id}?tenancy=0&execution_id={}",
+        agentrun_identity::Uuid::now_v7()
+    );
+    let answer = call(&router, "DELETE", &fenced, Some(CONTROL), &[], None).await;
+    assert_eq!(answer.status, StatusCode::NO_CONTENT, "{:#}", answer.body);
+    let gone = call(
+        &router,
+        "GET",
+        &format!("/internal/v1/sandboxes/{id}?tenant_id={}", tenant()),
+        Some(CONTROL),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disposition_answers_a_journaled_operation_and_a_create() {
+    let node = TestNode::new();
+    let router = node.router();
+    let sandbox = node.create();
+    let body = mutation(tenant());
+    let operation = body["operation_id"].as_str().unwrap().to_owned();
+    call(
+        &router,
+        "POST",
+        &verb(&sandbox.to_string(), "touch"),
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    let answer = call(
+        &router,
+        "GET",
+        &format!("/internal/v1/operations/{operation}/disposition"),
+        Some(CONTROL),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
+    valid::<internal::NodeOperationDisposition>(&answer.body);
+    assert_eq!(answer.body["disposition"], "applied");
+    assert_eq!(answer.body["phase"], "applied");
+    assert_eq!(answer.body["sandbox"]["sandbox_id"], sandbox.to_string());
+
+    let unknown = call(
+        &router,
+        "GET",
+        &format!(
+            "/internal/v1/operations/{}/disposition",
+            agentrun_identity::Uuid::now_v7()
+        ),
+        Some(CONTROL),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_action_answers_501_never_404() {
+    let node = TestNode::new();
+    let sandbox = node.create();
+    let answer = call(
+        &node.router(),
+        "POST",
+        &verb(&sandbox.to_string(), "levitate"),
+        Some(CONTROL),
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(answer.code(), "unsupported_combination");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn verbs_of_subsystems_the_engine_does_not_run_decode_then_refuse() {
+    let node = TestNode::new();
+    let router = node.router();
+    let sandbox = node.create();
+    let id = sandbox.to_string();
+    for (method, path) in [
+        ("POST", verb(&id, "fork-source")),
+        ("POST", verb(&id, "restore")),
+        ("POST", verb(&id, "publish-template")),
+        ("POST", verb(&id, "checkpoint-rootfs")),
+        ("PUT", format!("/internal/v1/sandboxes/{id}/environment")),
+        ("PUT", "/internal/v1/template-targets".to_owned()),
+        ("POST", "/internal/v1/sandboxes:materialize".to_owned()),
+        ("POST", "/internal/v1/toolkits:build".to_owned()),
+    ] {
+        let answer = call(
+            &router,
+            method,
+            &path,
+            Some(CONTROL),
+            &[],
+            Some(json!({"not": "a body"})),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{method} {path}");
+        assert_eq!(answer.code(), "invalid_request", "{method} {path}");
+    }
+    let usage = call(
+        &router,
+        "GET",
+        &format!("/internal/v1/sandboxes/{id}/usage?tenant_id={}", tenant()),
+        Some(CONTROL),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(usage.status, StatusCode::BAD_REQUEST);
+    assert_eq!(usage.code(), "unsupported_combination");
+    let prepare = call(
+        &router,
+        "POST",
+        "/internal/v1/network-policies:prepare",
+        Some(CONTROL),
+        &[],
+        Some(json!({"tenant_id": tenant().as_str(), "required": []})),
+    )
+    .await;
+    assert_eq!(prepare.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(prepare.code(), "owner_unavailable");
+    assert_eq!(prepare.retry_after(), Some(1));
+    let status = call(
+        &router,
+        "GET",
+        &format!(
+            "/internal/v1/artifacts/{}/publication",
+            "art1-t0a1b2c3-0123456789abcdef0123456789abcdef"
+        ),
+        Some(CONTROL),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(status.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn warm_stock_routes_answer_a_node_that_holds_none() {
+    let node = TestNode::new();
+    let router = node.router();
+    let list = call(
+        &router,
+        "POST",
+        "/internal/v1/warm:list",
+        Some(CONTROL),
+        &[],
+        Some(json!({"tenant_id": tenant().as_str(), "key": "python-3.12"})),
+    )
+    .await;
+    assert_eq!(list.status, StatusCode::OK);
+    valid::<internal::NodeWarmListResponse>(&list.body);
+    assert_eq!(list.body["sandboxes"], json!([]));
+    let running = node.create();
+    let kill = call(
+        &router,
+        "POST",
+        "/internal/v1/warm:kill",
+        Some(CONTROL),
+        &[],
+        Some(json!({"tenant_id": tenant().as_str(), "sandbox_id": running.to_string()})),
+    )
+    .await;
+    assert_eq!(kill.status, StatusCode::OK);
+    valid::<internal::NodeWarmKillResponse>(&kill.body);
+    assert_eq!(kill.body["outcome"], "taken");
+    assert!(
+        node.engine().get(running).unwrap().execution_id().is_some(),
+        "a taken sandbox runs on"
+    );
+    let absent = agentrun_identity::SandboxId::standalone_create(tenant(), node.tag());
+    let kill = call(
+        &router,
+        "POST",
+        "/internal/v1/warm:kill",
+        Some(CONTROL),
+        &[],
+        Some(json!({"tenant_id": tenant().as_str(), "sandbox_id": absent.to_string()})),
+    )
+    .await;
+    assert_eq!(kill.body["outcome"], "not_found");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_control_token_guards_every_route() {
+    let node = TestNode::new();
+    let router = node.router();
+    let path = "/internal/v1/sandboxes/query";
+    let body = json!({"tenant_id": tenant().as_str(), "cursor": null, "limit": 1});
+    for token in [None, Some("wrong"), Some(support::ADMIN)] {
+        let answer = call(&router, "POST", path, token, &[], Some(body.clone())).await;
+        assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{token:?}");
+        assert_eq!(answer.code(), "unauthenticated");
+        valid::<internal::InternalError>(&answer.body);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_route_but_health_answers_503_until_inventory_ends() {
+    let node = TestNode::build(|_, _| {}, false);
+    let router = node.router();
+    let answer = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes/query",
+        Some(CONTROL),
+        &[],
+        Some(json!({"tenant_id": tenant().as_str(), "cursor": null, "limit": 1})),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer.code(), "owner_unavailable");
+    assert!(answer.body["retryable"].as_bool().unwrap());
+    assert_eq!(answer.retry_after(), Some(1));
+    let live = call(&router, "GET", "/livez", None, &[], None).await;
+    assert_eq!(live.status, StatusCode::OK);
+    let ready = call(&router, "GET", "/readyz", None, &[], None).await;
+    assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ready.body["phase"], "inventory");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_answer_carries_its_request_id() {
+    let node = TestNode::new();
+    let id = agentrun_identity::Uuid::now_v7().to_string();
+    let answer = call(
+        &node.router(),
+        "GET",
+        &format!(
+            "/internal/v1/operations/{}/disposition",
+            agentrun_identity::Uuid::now_v7()
+        ),
+        Some(CONTROL),
+        &[("x-agentrun-request-id", &id)],
+        None,
+    )
+    .await;
+    assert_eq!(answer.headers["x-agentrun-request-id"], id.as_str());
+    assert_eq!(answer.body["request_id"], id.as_str());
+}

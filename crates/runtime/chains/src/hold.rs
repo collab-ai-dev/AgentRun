@@ -1,0 +1,268 @@
+//! Holds and pins: directories of links that keep sealed deltas alive. No registry names a
+//! sealed delta and nothing counts its holders: a delta lives while a chain directory links it,
+//! and the filesystem frees it with its last link.
+
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use agentrun_cow::delta::ParentKind;
+use agentrun_cow::device::DeviceRecord;
+use snafu::{ResultExt, ensure};
+
+use crate::chain::DiskChain;
+use crate::copy::{LinkOutcome, link_or_copy};
+use crate::cut::{BaseSource, Drive};
+use crate::error::{FormatSnafu, IoSnafu, RefusedSnafu, Result};
+use crate::names::{base_name, check_name, index_name, temporary_name, writer_name};
+use crate::root::{DataDirectory, DeltaRoot, VmDir, link_once, remove_tree, rename};
+use crate::writer::{Writer, WriterOptions};
+
+/// The deepest hold a restore lays out (`local_cow.hold_most`).
+pub const HOLD_MOST: usize = 16;
+
+/// The name of a hold's owner symlink.
+pub const OWNER: &str = ".owner";
+
+/// A hold: a link of each sealed delta of one checkpoint's chains, the chain index of the
+/// newest, the device record of a chain that stands on a device, and `.owner`, a symlink to the
+/// checkpoint's directory. A hold never changes after its capture publishes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hold {
+    dir: PathBuf,
+    name: String,
+}
+
+impl Hold {
+    /// Creates the hold `name` under `root`, owned by the checkpoint directory `owner`.
+    pub fn create(root: &DeltaRoot, name: &str, owner: &Path) -> Result<Self> {
+        check_name(name)?;
+        let dir = root.holds().join(name);
+        fs::create_dir(&dir).context(IoSnafu {
+            op: "create a hold",
+            path: &dir,
+        })?;
+        let link = dir.join(OWNER);
+        std::os::unix::fs::symlink(owner, &link).context(IoSnafu {
+            op: "name a hold's owner",
+            path: &link,
+        })?;
+        Ok(Hold {
+            dir,
+            name: name.to_owned(),
+        })
+    }
+
+    /// The existing hold `name` under `root`.
+    pub fn open(root: &DeltaRoot, name: &str) -> Result<Self> {
+        check_name(name)?;
+        let dir = root.holds().join(name);
+        ensure!(
+            dir.is_dir(),
+            RefusedSnafu {
+                reason: "no hold of that name",
+            }
+        );
+        Ok(Hold {
+            dir,
+            name: name.to_owned(),
+        })
+    }
+
+    /// The hold's directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The hold's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Links each sealed delta of the chain `head` heads in `from` into the hold, under the
+    /// names its children name them by; returns the chain as the hold holds it.
+    pub fn link_chain(&self, from: &Path, head: &str) -> Result<DiskChain> {
+        let chain = DiskChain::from_head(from, head)?;
+        for sealed in chain.sealed() {
+            link_once(&from.join(&sealed.name), &self.dir.join(&sealed.name))?;
+        }
+        self.chain(head)
+    }
+
+    /// Links a paused drive's sealed writer `writer` in `from` into the hold as `sealed`, and
+    /// each sealed delta below it under its own name.
+    pub fn link_paused(&self, from: &Path, writer: &str, sealed: &str) -> Result<DiskChain> {
+        check_name(sealed)?;
+        let chain = DiskChain::from_head(from, writer)?;
+        link_once(&from.join(writer), &self.dir.join(sealed))?;
+        for delta in chain.sealed().iter().skip(1) {
+            link_once(&from.join(&delta.name), &self.dir.join(&delta.name))?;
+        }
+        self.chain(sealed)
+    }
+
+    /// Writes the device record a chain stands on in place of its descriptor, under the
+    /// descriptor's name: it names no device, so it is no lease.
+    pub fn put_device_record(&self, name: &str, record: &DeviceRecord) -> Result<()> {
+        check_name(name)?;
+        let bytes = record.encode().context(FormatSnafu)?;
+        let staged = self.dir.join(temporary_name(name, "record"));
+        fs::write(&staged, bytes).context(IoSnafu {
+            op: "write a device record",
+            path: &staged,
+        })?;
+        rename(&staged, &self.dir.join(name))
+    }
+
+    /// The chain `head` heads in the hold.
+    pub fn chain(&self, head: &str) -> Result<DiskChain> {
+        DiskChain::from_head(&self.dir, head)
+    }
+
+    /// Whether the checkpoint directory `.owner` names exists.
+    pub fn owner_exists(&self) -> bool {
+        fs::metadata(self.dir.join(OWNER)).is_ok()
+    }
+
+    /// Removes the hold. Each delta's bytes go with its last link.
+    pub fn release(self) -> Result<()> {
+        remove_tree(&self.dir)
+    }
+}
+
+/// A pin: the chain of one cut, which a publication reads while the cut's VM may end. A file
+/// base is kept by a hard link in `retained-bases/` of the VM's data directory, or across disks
+/// a copy, which the pin reaches by a symlink. A pin never changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pin {
+    dir: PathBuf,
+}
+
+impl Pin {
+    /// Creates the pin `name` under `root`.
+    pub fn create(root: &DeltaRoot, name: &str) -> Result<Self> {
+        check_name(name)?;
+        let dir = root.pins().join(name);
+        fs::create_dir(&dir).context(IoSnafu {
+            op: "create a pin",
+            path: &dir,
+        })?;
+        Ok(Pin { dir })
+    }
+
+    /// The pin's directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Links each sealed delta of the chain `head` heads in `from` into the pin.
+    pub fn link_chain(&self, from: &Path, head: &str) -> Result<DiskChain> {
+        let chain = DiskChain::from_head(from, head)?;
+        for sealed in chain.sealed() {
+            link_once(&from.join(&sealed.name), &self.dir.join(&sealed.name))?;
+        }
+        DiskChain::from_head(&self.dir, head)
+    }
+
+    /// Retains the file base `base` for the pin: a hard link in `retained-bases/` of `data`
+    /// named by the base's device and inode (or across disks a copy, counted), which the pin
+    /// reaches by the symlink `name`.
+    pub fn retain_base(
+        &self,
+        data: &DataDirectory,
+        base: &Path,
+        name: &str,
+    ) -> Result<LinkOutcome> {
+        check_name(name)?;
+        let meta = fs::metadata(base).context(IoSnafu {
+            op: "stat the base",
+            path: base,
+        })?;
+        let retained = data
+            .retained_bases()?
+            .join(format!("base-{}-{}", meta.dev(), meta.ino()));
+        let outcome = link_or_copy(base, &retained)?;
+        let link = self.dir.join(name);
+        std::os::unix::fs::symlink(&retained, &link).context(IoSnafu {
+            op: "name a retained base",
+            path: &link,
+        })?;
+        Ok(outcome)
+    }
+
+    /// Removes the pin.
+    pub fn release(self) -> Result<()> {
+        remove_tree(&self.dir)
+    }
+}
+
+/// Lays out a restore of drive `drive` from the chain `head` heads in `hold`: links each sealed
+/// delta and the chain's index into the VM's directory, names the base, and creates a writer
+/// over the head. Merges nothing; refuses a hold deeper than [`HOLD_MOST`].
+pub fn lay_out(
+    hold: &Hold,
+    head: &str,
+    drive: &Drive,
+    base: BaseSource<'_>,
+    options: WriterOptions,
+) -> Result<Writer> {
+    let chain = hold.chain(head)?;
+    ensure!(
+        chain.sealed().len() <= HOLD_MOST,
+        RefusedSnafu {
+            reason: "the hold is deeper than a restore lays out",
+        }
+    );
+    let vm: &VmDir = drive.vm();
+    for sealed in chain.sealed() {
+        link_once(&hold.dir().join(&sealed.name), &vm.file(&sealed.name))?;
+    }
+    let index = index_name(head);
+    if hold.dir().join(&index).exists() {
+        link_once(&hold.dir().join(&index), &vm.file(&index))?;
+    }
+    let (kind, base_parent) = chain.base();
+    match (kind, base) {
+        (ParentKind::RawFile, BaseSource::File(path)) => {
+            ensure!(
+                base_parent == base_name(drive.index()),
+                RefusedSnafu {
+                    reason: "the chain's base is not the drive's base name",
+                }
+            );
+            let link = vm.file(base_parent);
+            std::os::unix::fs::symlink(path, &link).context(IoSnafu {
+                op: "link the base",
+                path: &link,
+            })?;
+        }
+        (ParentKind::DeviceDescriptor, BaseSource::Device(name)) => {
+            ensure!(
+                base_parent == name,
+                RefusedSnafu {
+                    reason: "the chain stands on another device descriptor",
+                }
+            );
+        }
+        _ => {
+            return RefusedSnafu {
+                reason: "the base given is not the kind the chain stands on",
+            }
+            .fail();
+        }
+    }
+    let writer = Writer::create(
+        vm.path(),
+        &writer_name(drive.index()),
+        ParentKind::SealedDelta,
+        head,
+        chain.size(),
+        options,
+    )?;
+    drive.point_at(&writer_name(drive.index()))?;
+    Ok(writer)
+}
+
+#[cfg(test)]
+#[path = "hold.test.rs"]
+mod tests;

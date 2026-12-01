@@ -1,0 +1,26 @@
+//! The offline producers of templates and remote images.
+//!
+//! - `agentrun-oci-template` pulls an image from a registry into an OCI image layout
+//!   ([`registry`]), resolves an image of a layout ([`layout`]) and builds it into a template's
+//!   overlay root ([`template`]): its layers checked and applied, its loopback names written,
+//!   its EROFS images and writable disk built, and a JSON report printed.
+//! - `agentrun-remote-image` encodes an overlay root or a plain disk as remote images into a
+//!   directory that is a complete-local origin, and states what a manifest binds ([`encode`]);
+//!   it uploads a template's objects to a durable origin and prints the registration body
+//!   ([`publish`]).
+
+#![forbid(unsafe_code)]
+
+pub mod cli;
+pub mod encode;
+mod error;
+pub mod layout;
+pub mod oci;
+pub mod publish;
+pub mod registry;
+pub mod template;
+#[cfg(test)]
+#[path = "testimage.test.rs"]
+mod testimage;
+
+pub use error::{Result, ToolError};

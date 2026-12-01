@@ -1,0 +1,17 @@
+// Types every protobuf contract shares: the contract version and a UUID.
+syntax = "proto3";
+
+package agentrun.common.v1;
+
+// A contract's version. Ends of one major talk at any minor; another major is refused
+// (gRPC failed_precondition on a stream, a version refusal frame on a node channel or the guest wire).
+// A minor adds optional fields and enum values the other end may ignore.
+message ContractVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+// 16 UUID bytes in network order; an empty value means none.
+message Uuid {
+  bytes value = 1;
+}

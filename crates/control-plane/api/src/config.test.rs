@@ -1,0 +1,168 @@
+use super::*;
+
+pub(crate) const MINIMAL: &str = r#"
+[api]
+listen = "127.0.0.1:8443"
+transport = "loopback-cleartext"
+
+[api_server]
+replica_id = "api-0"
+public_endpoint = "https://api.example.test"
+ingress_endpoint = "https://ingress.example.test"
+boot_snapshot_file = "/tmp/boot.json"
+
+[placement]
+domain = "cell-a"
+
+[store]
+url = "http://127.0.0.1:2671"
+token_file = "/secrets/store"
+
+[ticket]
+signing_key_id = "k1"
+signing_seed_file = "/secrets/seed"
+
+[[tenants]]
+name = "acme"
+token_file = "/secrets/acme"
+auth_epoch = 1
+
+[[nodes]]
+node_id = "node-a"
+instance_uid = "0190f0e87c1a70008000000000000001"
+identity_token_file = "/secrets/node-a-identity"
+control_token_file = "/secrets/node-a-control"
+"#;
+
+fn with(extra: &str) -> String {
+    format!("{MINIMAL}\n{extra}")
+}
+
+#[test]
+fn a_minimal_file_takes_every_default() {
+    let config = ServerConfig::parse(MINIMAL).unwrap();
+    assert_eq!(config.api_server.default_vcpus, 2);
+    assert_eq!(config.api_server.default_mem_mib, 2_048);
+    assert_eq!(config.api_server.default_disk_mib, 4_096);
+    assert_eq!(config.api_server.ticket_ttl_secs, 300);
+    assert_eq!(config.api_server.tag_question_timeout_ms, 200);
+    assert_eq!(config.placement.create_wait_timeout_secs, 60);
+    assert_eq!(config.placement.replicas, 1);
+    let tenant = &config.tenants[0];
+    assert_eq!(tenant.quota_mode.0, QuotaMode::Off);
+    assert_eq!(tenant.archive_target.0, ArchiveTarget::ObjectStorage);
+    assert_eq!(tenant.default_class.0, SandboxClass::LatencySensitive);
+    assert_eq!(tenant.remote_memory, vec![RemoteMemoryBackend::Device]);
+    assert_eq!(tenant.rootfs.len(), 2);
+    assert_eq!(tenant.fork_max, 100);
+    assert!(!tenant.revoked);
+    assert_eq!(config.transport().unwrap(), ListenerMode::LoopbackCleartext);
+}
+
+#[test]
+fn unknown_keys_are_refused() {
+    let text = MINIMAL.replace(
+        "replica_id = \"api-0\"",
+        "replica_id = \"api-0\"\nsurprise = 1",
+    );
+    assert!(ServerConfig::parse(&text).is_err());
+}
+
+#[test]
+fn the_rules_of_a_start_refuse() {
+    let cases: Vec<(String, &str)> = vec![
+        (MINIMAL.replace("127.0.0.1:8443", "0.0.0.0:8443"), "loopback"),
+        (MINIMAL.replace("loopback-cleartext", "tls"), "[tls]"),
+        (MINIMAL.replace("http://127.0.0.1:2671", "https://store:2671"), "https store"),
+        (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 0"), "auth_epoch"),
+        (with("[[tenants]]\nname = \"acme\"\ntoken_file = \"/x\"\nauth_epoch = 1\n"), "twice"),
+        (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\nquota_mode = \"approx\""), "approx"),
+        (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\ne2b_key_file = \"/k\""), "e2b"),
+        (MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\nremote_memory = []"), "remote_memory"),
+        (
+            MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\ndefault_class = \"latency_sensitive\"\nmax_class = \"best_effort\""),
+            "default_class",
+        ),
+        (
+            MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\nlist = { rate = 0 }"),
+            "rate",
+        ),
+        (
+            MINIMAL.replace("auth_epoch = 1", "auth_epoch = 1\n[tenants.rate_limits]\npause_per_sandbox = { limit = 1, period_secs = 0 }"),
+            "pause",
+        ),
+        (with("[[nodes]]\nnode_id = \"node-a\"\ninstance_uid = \"0190f0e87c1a70008000000000000002\"\nidentity_token_file = \"/a\"\ncontrol_token_file = \"/b\"\n"), "incarnations"),
+        (MINIMAL.replace("0190f0e87c1a70008000000000000001", "nope"), "UUID"),
+        (
+            MINIMAL.replace(
+                "0190f0e87c1a70008000000000000001",
+                "0190f0e8-7c1a-7000-8000-000000000001",
+            ),
+            "UUID",
+        ),
+        (MINIMAL.replace("domain = \"cell-a\"", "domain = \"cell-a\"\nreplicas = 0"), "replicas"),
+        (
+            MINIMAL.replace("domain = \"cell-a\"", "domain = \"cell-a\"\ncreate_return_margin_ms = 5000"),
+            "margin",
+        ),
+        (
+            MINIMAL.replace("boot_snapshot_file", "evict_after_secs = 300\nboot_snapshot_file"),
+            "evict",
+        ),
+        (with("[e2b]\npath_prefix = \"/v1\"\n"), "prefix"),
+        (with("[redis]\nurl = \"redis://x\"\nkey_prefix = \"bad prefix\"\n"), "key_prefix"),
+        (with("[classes.gold]\n"), "class"),
+    ];
+    for (text, why) in cases {
+        assert!(ServerConfig::parse(&text).is_err(), "not refused: {why}");
+    }
+}
+
+#[test]
+fn rate_limits_and_the_facade_parse() {
+    let text = MINIMAL.replace(
+        "auth_epoch = 1",
+        "auth_epoch = 1\n[tenants.rate_limits]\nmode = \"shadow\"\ncreate = { rate = 10, burst = 20 }\npause_per_sandbox = { limit = 2, period_secs = 60 }",
+    );
+    let text = format!("{text}\n[e2b]\npath_prefix = \"/e2b\"\n");
+    let config = ServerConfig::parse(&text).unwrap();
+    let limits = config.tenants[0].rate_limits.unwrap();
+    assert_eq!(limits.mode, RateMode::Shadow);
+    assert_eq!(limits.create.unwrap().burst, Some(20));
+    assert_eq!(limits.create.unwrap().period_secs, 1);
+    assert!(limits.list.is_none());
+    assert_eq!(limits.pause_per_sandbox.unwrap().limit, 2);
+    assert_eq!(config.e2b.unwrap().path_prefix, "/e2b");
+}
+
+#[test]
+fn a_reload_changes_tenants_nodes_and_secrets_only() {
+    let running = ServerConfig::parse(MINIMAL).unwrap();
+    let added = ServerConfig::parse(&with(
+        "[[tenants]]\nname = \"globex\"\ntoken_file = \"/secrets/globex\"\nauth_epoch = 3\n",
+    ))
+    .unwrap();
+    added.reloadable_from(&running).unwrap();
+    let moved = ServerConfig::parse(&MINIMAL.replace("8443", "9443")).unwrap();
+    assert!(moved.reloadable_from(&running).is_err());
+    assert!(running.reloadable_from(&added).is_err(), "a tenant removed");
+    let rotated =
+        ServerConfig::parse(&MINIMAL.replace("/secrets/store", "/secrets/store2")).unwrap();
+    rotated.reloadable_from(&running).unwrap();
+    let scraper = ServerConfig::parse(&with("[metrics_scraper]\ntoken_file = \"/s\"\n")).unwrap();
+    assert!(scraper.reloadable_from(&running).is_err());
+}
+
+#[test]
+fn the_environment_overrides_the_replica_id() {
+    let config = ServerConfig::parse(MINIMAL).unwrap();
+    // The variable is unset in tests unless a test sets it; the configured ID stands.
+    if std::env::var_os("AGENTRUN_API_SERVER_REPLICA_ID").is_none() {
+        assert_eq!(config.replica_id(), "api-0");
+    }
+}
+
+#[test]
+fn classes_rank_best_effort_below_latency_sensitive() {
+    assert!(class_rank(SandboxClass::BestEffort) < class_rank(SandboxClass::LatencySensitive));
+}

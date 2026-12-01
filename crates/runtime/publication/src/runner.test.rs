@@ -1,0 +1,163 @@
+use std::fs;
+use std::path::Path;
+
+use agentrun_origin::{DirectoryOrigin, Origin};
+
+use super::*;
+use crate::FailureClass;
+use crate::record::{Compression, SendOrder};
+use crate::target::OriginTarget;
+use crate::testkit::{Checkpoint, Registry};
+
+fn publisher(root: &Path) -> Publisher<OriginTarget, Registry> {
+    let origin = Origin::Directory(DirectoryOrigin::new("o1", &root.join("origin")).unwrap());
+    Publisher::new(
+        PublicationStore::open(&root.join("published")).unwrap(),
+        StepJournal::open(&root.join("state")).unwrap(),
+        Arc::new(OriginTarget::new(origin)),
+        Registry::default(),
+        "agentrun-test 1",
+    )
+}
+
+fn encode_step(checkpoint: &Checkpoint) -> PublicationStep {
+    PublicationStep::Encode(Box::new(checkpoint.encode_order(Compression::Lz4)))
+}
+
+fn send_step(checkpoint: &Checkpoint, record: &StepRecord) -> PublicationStep {
+    let PublicationOutcome::Encoded { content } = &record.outcome else {
+        panic!("not encoded: {record:?}");
+    };
+    PublicationStep::Send(SendOrder {
+        artifact_id: checkpoint.artifact,
+        manifest_digest: content.manifest_digest,
+        uploads: BTreeMap::new(),
+    })
+}
+
+fn files_under(dir: &Path) -> usize {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().path())
+                .map(|p| if p.is_dir() { files_under(&p) } else { 1 })
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn a_repeated_request_is_answered_its_recorded_outcome() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let publisher = publisher(root.path());
+    let encoded = publisher
+        .publish(1, encode_step(&checkpoint))
+        .await
+        .unwrap();
+    assert_eq!(encoded.fence, 1);
+    assert_eq!(encoded.kind, StepKind::Encode);
+    let again = publisher
+        .publish(1, encode_step(&checkpoint))
+        .await
+        .unwrap();
+    assert_eq!(again, encoded);
+    assert_eq!(
+        publisher.journal().read(&checkpoint.artifact).unwrap(),
+        Some(encoded.clone())
+    );
+
+    let sent = publisher
+        .publish(2, send_step(&checkpoint, &encoded))
+        .await
+        .unwrap();
+    assert!(
+        matches!(sent.outcome, PublicationOutcome::Sent { .. }),
+        "{sent:?}"
+    );
+    // Below the fence: refused, whether the step ran or not.
+    let error = publisher
+        .publish(1, encode_step(&checkpoint))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        PublicationError::Fenced {
+            fence: 1,
+            current: 2,
+            ..
+        }
+    ));
+
+    // A restarted process answers the recorded outcome and stores nothing again.
+    let stored = files_under(&root.path().join("origin"));
+    let restarted = super::tests::publisher(root.path());
+    let replay = restarted
+        .publish(2, send_step(&checkpoint, &encoded))
+        .await
+        .unwrap();
+    assert_eq!(replay, sent);
+    assert_eq!(files_under(&root.path().join("origin")), stored);
+}
+
+#[tokio::test]
+async fn an_acknowledged_outcome_is_forgotten_and_a_release_takes_the_closure() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let publisher = publisher(root.path());
+    publisher
+        .publish(3, encode_step(&checkpoint))
+        .await
+        .unwrap();
+    assert!(publisher.acknowledge(checkpoint.artifact, 2).is_err());
+    publisher.acknowledge(checkpoint.artifact, 3).unwrap();
+    assert_eq!(
+        publisher.journal().read(&checkpoint.artifact).unwrap(),
+        None
+    );
+    assert!(publisher.store().closure_dir(&checkpoint.artifact).exists());
+    publisher.release(checkpoint.artifact).unwrap();
+    assert!(!publisher.store().closure_dir(&checkpoint.artifact).exists());
+}
+
+#[tokio::test]
+async fn failures_are_recorded_with_their_class() {
+    let root = tempfile::tempdir().unwrap();
+    let publisher = publisher(root.path());
+
+    let grown = Checkpoint::new(&root.path().join("grown"));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(grown.dir.join("vmstate.bin"))
+        .unwrap();
+    file.set_len(1).unwrap();
+    let record = publisher.publish(1, encode_step(&grown)).await.unwrap();
+    let PublicationOutcome::Failed { class, .. } = &record.outcome else {
+        panic!("{record:?}");
+    };
+    assert_eq!(*class, FailureClass::Terminal);
+
+    let reclaimed = Checkpoint::new(&root.path().join("reclaimed"));
+    fs::remove_dir_all(&reclaimed.dir).unwrap();
+    let record = publisher.publish(1, encode_step(&reclaimed)).await.unwrap();
+    assert_eq!(record.outcome, PublicationOutcome::Gone);
+    assert_eq!(
+        publisher.journal().read(&reclaimed.artifact).unwrap(),
+        Some(record)
+    );
+}
+
+#[tokio::test]
+async fn a_cancel_with_nothing_running_answers_at_once() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let publisher = publisher(root.path());
+    publisher.cancel(checkpoint.artifact, 9).await.unwrap();
+    let left = publisher
+        .abort_uploads(&BTreeMap::from([(
+            "objects/sha256:00.c".to_owned(),
+            "no-such-upload".to_owned(),
+        )]))
+        .await;
+    assert!(left.is_empty(), "{left:?}");
+}

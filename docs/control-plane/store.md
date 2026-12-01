@@ -1,0 +1,310 @@
+# Control store
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | The control store (`agentrun-store`): what it holds, its two backends, its schema table by table, transactions and lock order, unknown commits and exact replay, stamps, the horizon and feeds, access roles, and the derived state with its degradation |
+| Owner area | control-plane |
+| Depends on | [control-plane/README.md](README.md), [control-plane/anchors.md](anchors.md), [artifacts/README.md](../artifacts/README.md), [contracts/identity.md](../contracts/identity.md) |
+
+## Purpose
+
+The control store keeps the cluster state that **cannot be rebuilt** from anything else: tenants
+and their policies, admitted node incarnations and their tags, durable operations, anchors and
+tombstones, artifacts and who may read them, templates, toolkits, tools releases, warm profiles,
+handoff recoveries, evacuations and node notices. **Nothing on an ordinary create writes to it.**
+It holds no node capacity, no roster, no vitals, no directory and no placement state: those are
+facts a stream carries or a replica keeps in memory.
+
+## Backends
+
+| Backend | Use | Shape |
+|---|---|---|
+| PostgreSQL | Production | Any number of `agentrun-store` replicas serve one database. Text columns are `TEXT COLLATE "C"` so text orders by bytes. |
+| SQLite | Development and drills only | One process holds an exclusive `flock` on `<file>.lock`; `journal_mode=WAL`, `foreign_keys=ON`, `synchronous=FULL`; one connection |
+
+One logic layer runs over both through one transaction interface: statements, typed rows, row
+locks, the clock, the stamp and the horizon. Every table, fence, validation and transition is
+written once over that interface.
+
+Opening a database:
+
+1. **Hold** (SQLite only): the file lock.
+
+2. **Reach**: PostgreSQL's connection string comes from a file only its owner can read; the
+transport is `tls` (checked against a CA file), `loopback-cleartext` (refused for a host that is
+not loopback) or `trusted-proxy`.
+
+3. **Fit**: refuse a PostgreSQL database whose `max_connections` less
+`superuser_reserved_connections` is below `replicas × call_threads`.
+
+4. **Layout**: take a transaction-level advisory lock keyed by the schema and read `store_layout`.
+
+5. **Declare**: in the same transaction, create what is absent and stamp the layout number.
+
+A database that has tables and another layout number is refused with an instruction to rebuild it.
+There is no migration chain. A change of a declared table or index fails a test until the layout
+number moves; a number is never used twice.
+
+PostgreSQL connections run with a connect timeout of 2 s, `statement_timeout` 10 s, `lock_timeout` 5 s,
+`idle_in_transaction_session_timeout` three times the statement timeout (30 s), TCP keepalives (idle 10 s, interval 2 s, 3 retries) and a statement
+cache of 1,024. Each replica opens at
+most one connection for each call thread. A call that finds the database unavailable drops every
+idle connection before it runs again.
+
+## Calls and transactions
+
+- The router runs each call on a blocking thread, within its bounds: `store.call_threads` (16)
+run at once and `store.call_queue` (4096) wait, holding no thread. A call past both answers
+`503`, retryable, with `Retry-After`.
+
+- Each call is **one transaction**:
+
+| Access | SQLite | PostgreSQL |
+|---|---|---|
+| Read | A deferred transaction | `REPEATABLE READ READ ONLY`: one snapshot |
+| Write | An immediate transaction | `READ COMMITTED` with explicit row locks |
+
+- A write **locks each row its decision depends on before it reads it** (`FOR NO KEY UPDATE`), and
+a fence it checks without changing it is locked shared (`FOR SHARE`).
+
+- The call reads the time once, **after** its locks are held (`clock_timestamp()`). Every check
+bounded by time (an anchor command's fence, a node contact, a lease) is judged at that time.
+
+- A row that is absent is inserted, never upserted from a read. A unique violation means another
+transaction inserted first: the transaction is `contended`, runs again, and finds the row.
+
+- A `contended` or `unavailable` transaction runs again inside the call, at most 4 times, the first
+after 5 ms and each later one four times longer. A transaction body changes nothing outside its
+transaction, so a rerun is safe.
+
+### Lock order
+
+A write takes its locks in this order, and never another:
+
+| A write decides on | It locks, in order |
+|---|---|
+| An anchor command, an archive commit, a handoff step | The anchor; then the operation it ends; then the artifact it binds |
+| A tenant's policy, warm profiles or network catalog | The tenant row |
+| A node registration | The node's tag binding, then the node row |
+| A reap or a collection | The tenure row: exclusive for its holder's writes, shared for a fence |
+| An operation update or lease | The operation |
+| An artifact transition | The artifact; for a ready transition, its parent first |
+| A template registration or record | The template name, then the tools release (shared) |
+
+### Errors and unknown commits
+
+| Error | Meaning | Answer |
+|---|---|---|
+| `unavailable` | Unreachable, shutting down, out of connections, or a standby | `503`, retryable |
+| `contended` | A deadlock, a serialization failure, or a key inserted first, after the reruns | `503`, retryable |
+| `timed_out` | A statement or a row wait past its bound; not run again inside the call | `503`, retryable |
+| `commit_unknown` | A commit whose answer was lost | `503`, retryable: the caller's key, fence or expectation decides the retry |
+| `backend` | Any other database error | `500`, not retryable |
+
+**Exact replay** settles an unknown commit. Every store write is keyed so that a retry finds what
+the first attempt committed:
+
+| Write | Key that makes it replayable |
+|---|---|
+| An operation's create | `operation_id`, derived from the tenant, resource and idempotency key; a replay with another `request_digest` answers `idempotency_conflict` |
+| An anchor command | No command is stored: the store applies the command to the anchor it holds, and a result equal to that anchor is a replay that writes nothing ([anchors.md](anchors.md#transitions)) |
+| An archive commit | The artifact ID: a commit is idempotent by its artifact |
+| A handoff commit | The migration's operation and the attempt |
+| A tombstone | The deleting operation |
+| A replica commit | The recovery checkpoint's artifact ID (derived from the sandbox, the tenancy and the round): a commit whose artifact is recorded answers `committed` and writes nothing |
+| A registration | The node ID and the instance |
+
+A call whose thread panicked answers `503`, retryable: it may have panicked after its commit.
+
+## Schema
+
+All `*_at` columns are integer Unix milliseconds of the store's clock. `stamp` columns are the
+stamp of the transaction that last changed the row ([Stamps](#stamps-the-horizon-and-feeds)). `body`
+columns hold JSON with every field present.
+
+### Tenants and policies
+
+| Table | Columns | Writer | Notes |
+|---|---|---|---|
+| `tenants` | `tenant_id` PK (8 base36), `name` UNIQUE, `created_at`, `policy_stamp` | API server at boot (registration by name) | `201` new, `200` existing |
+| `tenant_policies` | `tenant_id` PK FK, `body` (quota mode and limits, degradation, archive target and delay, replica period, ceilings, classes, `fork_max`, backend sets, network defaults, rate budgets) | API server from its configuration | A change moves `policy_stamp` |
+| `warm_profiles` | `tenant_id`, `source_text`, UNIQUE (`tenant_id`, `source_text`), `body` (count, shape, network), `last_failure` | API server (profiles), warm controller (failure) | The budget check of all profiles runs in the writing transaction |
+
+### Nodes
+
+| Table | Columns | Writer | Notes |
+|---|---|---|---|
+| `nodes` | PK (`node_id`, `instance_uid`), `last_contact_at`, `updated_at`, `stamp`, `body` (addresses, capacity catalog, capabilities, state `admitted` or `withdrawn`, withdrawal reason) | API server (registration), reap owner (contact), admin (retirement) | Index on `stamp` for the node watch |
+| `node_tags` | `tag` PK, `node_id` UNIQUE | First accepted registration | One tag names one node; one node bears one tag |
+| `tenures` | `name` PK (`cell` for the reap tenure, `collector:<origin>` per origin), `holder`, `fence` (monotonic), `lease_until`, `observer_resumed_at` | Admin worker, collector | A claim answers the holder and the fence. The claim locks the row: the incumbent with an unexpired lease renews, and only `lease_until` moves (the fence and `observer_resumed_at` stay, or nothing would ever be reaped); another holder's unexpired lease gives no lease; a vacant or expired lease starts a new tenure with `fence + 1` (1 when the row is first inserted) and `observer_resumed_at = now`, because silence counts only while somebody listened |
+
+### Operations
+
+| Column | Type | Rule |
+|---|---|---|
+| `operation_id` | TEXT PK | Derived ([contracts/identity.md](../contracts/identity.md#operations)) |
+| `tenant_id` | TEXT | Owner |
+| `kind` | TEXT | `pause`, `fork`, `template_prepare`, `template_publish`, `migrate`, `toolkit_build`, `evacuate_step` |
+| `idempotency_key`, `request_digest` | TEXT | Replay comparison |
+| `revision` | INTEGER > 0 | Moves with each change; the event stream's event ID |
+| `open` | INTEGER 0 or 1 | Partial index on open operations |
+| `deadline_at` | INTEGER | The admin worker fails an open operation past it |
+| `lease_holder`, `lease_fence`, `lease_until` |  | Each pass of a coordinated operation holds a lease; the store refuses a write after it |
+| `stamp` | INTEGER | Feed order |
+| `body` | TEXT | The plan with defaults resolved at acceptance, children, results, errors. A `fork` names its parent sandbox and stages one `snapshot` artifact; its children may be empty only for a snapshot |
+
+### Anchors and lifecycle records
+
+| Table | Columns | Writer | Notes |
+|---|---|---|---|
+| `anchors` | `sandbox_id` PK, `tenant_id`, `state` (`active`, `archived`, `deleted`), `tenancy`, `owner_node`, `owner_instance`, `pending` (0/1, partial index), `replicated` (0/1, partial index by owner instance), `written_at` (partial index for tombstones), `body` | Anchor transitions only | [control-plane/anchors.md](anchors.md) |
+| `archive_attempts` | `attempt_id` PK (the archive attempt ID, [contracts/identity.md](../contracts/identity.md#operations)), `sandbox_id`, `artifact_id`, `tenancy`, `commit_not_after`, `node_id`, `outcome` (`committed` or `abandoned`) | Archive commit and abandon, **only when an attempt is settled**: there is no open attempt row | Kept until `commit_not_after` plus the clock allowance (600 s), then dropped in bounded steps (`FOR UPDATE SKIP LOCKED`). A repeat from another node is forbidden; one naming another sandbox, artifact, tenancy or deadline is a conflict. An abandon writes no artifact: where the attempt's artifact row exists with a matching recovery binding it settles the attempt `committed` and answers so; under another binding it is a conflict; otherwise it settles `abandoned`, and a later commit of that attempt fails its operation `operation_superseded` |
+| `archive_objects` | `artifact_id`, `object_digest` (PK both), `sandbox_id`, `node_id`, `indexed_at` (indexed) | Index batches before a commit. An index call (at most 4,096 digests) answers OK and writes nothing where the artifact row already exists bound to this sandbox, is a conflict where it is bound to another, and otherwise inserts with nothing done on a duplicate, so a node resends its batches with each commit it tries; a commit reads the batch into the artifact's objects and deletes it. Each archive commit or abandon also collects at most 256 attempts whose `commit_not_after` passed 600 s ago and 256 batch rows indexed over a day ago (`FOR UPDATE SKIP LOCKED`, so two commits never wait on each other); an attempt's `commit_not_after` lies at most a day and 600 s ahead | At most 4,096 per batch; a day uncommitted |
+| `handoffs` | `sandbox_id` PK, `operation_id`, `body` (commit, attempts given, candidates, plan, stop), `assigned_at` | Handoff commit; assign, confirm, exhaust; revert; delete | Changes only with its anchor |
+| `evacuations` | `node_id` PK, `instance_uid`, `state`, `deadline_at`, `body` (migrations started, failures ≤ 1024 and a dropped count, held counts, `admission_open_since`) | Evacuation start, cancel, progress | No sandbox path reads it |
+| `node_notices` | PK (`kind`, `subject`, `node_id`), `instance_uid` (for a cancel), `owed_at` | The transaction that owes it; forgotten when the node answers | `kind`: `release_kept_copy`, `cancel_fork_child` |
+
+### Artifacts
+
+| Table | Columns | Writer | Notes |
+|---|---|---|---|
+| `artifacts` | `artifact_id` PK, `tenant_id`, `kind` (`rootfs`, `snapshot`, `toolkit`; a checkpoint, a replica and a fork source are `snapshot`), `state` ([artifacts/README.md](../artifacts/README.md#registry-states)), `manifest_digest`, `parent_id` FK, `refcount`, `operation_id` FK, `ready_revision`, `body` (recovery binding, agent wire, boot fingerprint, held root and holders) | API server, admin worker, archive commit | Indexes by tenant, state and kind; by parent; released and purged apart. `refcount` moves in place, never from a read record. |
+| `artifact_contents` | `artifact_id` PK FK, `manifest` (the canonical manifest), `objects` (the objects its root names) | Seal, ready | A read that omits the manifest reads `objects` alone |
+| `artifact_refs` | PK (`artifact_id`, `holder`), `kind` (`operation`: the staging operation, which a delete ignores; `anchor`: an anchor's archive, pending restore or replica; `parent`: a ready artifact's parent; `template`; `template-startup`) | API server, admin worker | Index by holder. A delete refuses an artifact with any reference but its `operation` one. |
+| `artifact_grants` | PK (`artifact_id`, `grantee`) | Template registration only | Fixed when the artifact is made; index by grantee |
+| `artifact_blobs` | PK (`digest`, `artifact_id`) | Seal and registration | A seal asks one statement whether any blob it names belongs only to artifacts its tenant may not read |
+| `artifact_copies` | PK (`origin`, `copy_key`), `object`, `artifact_id`, `state` (`present`, `condemned`, `deleted`) | Ready, release, collector | One row per physical copy ([artifacts/collection.md](../artifacts/collection.md#fenced-delete)) |
+| `condemnations` | `condemnation_id` PK, `origin`, `fence`, `state`, `body` (copies, acknowledgements by admitted instance) | Collector |  |
+
+### Templates, toolkits and tools
+
+| Table | Columns | Writer |
+|---|---|---|
+| `template_names` | PK (`owner`, `name`), `distribution_level`, `hold_laid_out` | API server |
+| `templates` | PK (`owner`, `name`, `version`), `artifact_id`, `tools_release`, `body` (start, application, envd, mount slots) | API server; the row stays after its artifact is deleted, so a number is never reused |
+| `template_startups` | PK (`owner`, `name`, `version`, `node_class`), `artifact_id`, `state`, `made_by` (`boot` or `source_capture`) | Admin worker |
+| `template_catalog_marks` | PK (`owner`, `name`), `stamp` | Every write that changes a catalog entry |
+| `toolkit_hosts` | `host` PK | Operator |
+| `tools_releases` | `release` PK, `state` (`staged`, `active`, `retired`), `body` (images by system and architecture, digests, agent wire, envd version), `active_since` | Operator |
+| `network_policy_contents`, `network_policy_versions`, `network_policy_changes`, `tenant_network_catalogs` | Immutable normalized content (one row per tenant and digest); tenant-owned named versions with a publication or retirement revision; an append-only change log; a per-tenant epoch and revision | API server; at most 10,000 versions, 10,000 contents and 100,000 changes per tenant |
+
+### Bookkeeping
+
+| Table | Columns | Use |
+|---|---|---|
+| `stamps` | `name` PK, `value` | SQLite only: the stamp counter |
+| `store_layout` | `layout` | The layout number |
+
+## Stamps, the horizon and feeds
+
+A write stamps the rows a feed reads with the stamp of its transaction: on PostgreSQL its
+transaction ID (`pg_current_xact_id()`), on SQLite the next value of the counter. A reader's
+**horizon** is the highest stamp at or below which every transaction has ended: on PostgreSQL one
+below the `xmin` of its snapshot, on SQLite the counter.
+
+| Feed | Read as |
+|---|---|
+| Node watch | Node rows with a stamp after the cursor and at or below the horizon, in stamp order. A page never ends inside a stamp; a page cut at its limit answers its last stamp as the next cursor; a shorter page answers the horizon. |
+| Node snapshot | Every node row, and the horizon as the cursor a watch starts from |
+| Tenant-policy revision | The highest policy stamp at or below the horizon, or the highest catalog mark of a template a profile names, whichever is higher |
+| Template generation | The highest catalog mark at or below the horizon |
+| Template catalog changes | The names whose mark is after the reader's generation and at or below the horizon |
+| Pending operations | Every open operation, oldest last write first, with the horizon |
+| An artifact's `ready_revision` | The stamp of its ready transition: an equality check |
+
+**No row commits behind a cursor a reader passed**: every transaction with a stamp at or below the
+horizon has ended. A feed lags the newest commit by the longest write transaction still running.
+
+The policy snapshot (`GET /internal/v1/tenants/policies/snapshot`) answers every tenant policy, warm
+profile and warm view under one revision. A poller sends the revision it holds as `If-None-Match`;
+the store answers `304` with no body when it matches, and the snapshot with `ETag` otherwise. Both
+answers carry `AgentRun-Template-Generation`. An idle cell costs a poll one revision read.
+
+## Access roles
+
+Each caller presents a token of its own; the store admits it to its role's routes and to no other.
+`/healthz` needs none. No two roles may share a token. The store has no tenant credential: the API
+server passes the reader's tenant, and the store applies the read rule.
+Every store route, its request and answer types are in [contracts/schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json)
+(credential `internalBearer`: a service token whose role is checked here).
+
+| Role | Routes |
+|---|---|
+| API server | Tenants and policies, node registration and watch, operations, archives and handoffs, anchors, artifact reads, templates, network policies, the toolkit catalog, a toolkit's delete and push flag, tools release reads |
+| Admin worker | Pending operations and leases, node contact, the reap tenure, artifact staging and transitions, toolkit settlement, the pushed toolkits, the toolkit allowlist, tools releases, archived counts and anchor states, evacuation progress, node notices, node retirement |
+| Collector | An origin's tenure, copies, condemnations |
+| Scraper | `/internal/v1/metrics` |
+
+## Derived state
+
+The derived state keeps what can be rebuilt. It lives in Redis when `[redis]` is configured, and in
+one replica's memory otherwise; approximate quota needs Redis. A loss of it costs availability or
+freshness and **never decides ownership, termination or authorization**.
+
+| Key (`{prefix}` = `redis.key_prefix`) | Holds | Writer |
+|---|---|---|
+| `{prefix}:sandbox:{id}` | A directory entry ([control-plane/anchors.md](anchors.md#redis-form)) | The directory writer |
+| `{prefix}:quota:{tenant}` | `used` and the reconcile fence | API servers (acquire, adjust); reap owner (reconcile) |
+| `{prefix}:ttl:{node}:{instance}` | Sandbox deadlines of one node and a fence: one hash per node incarnation, no global index; each field a sandbox's tenancy, execution, state and bucketed expiry. Every write is a single-key compare-and-set on its `__fence` field (a lease cannot stop an old holder waking from a pause and lowering a deadline). A batch writes the difference between the current view and what it wrote before, so a sandbox that lives within one 30 s window is never written; a roster reset replaces the whole hash. The fenced `last_contact_at` write goes to the control store before the deadline write. **Reads go to the Redis primary, never a replica**: a lagging replica answers a lower deadline, which reaps early. A hash that cannot be read, or reads empty, means do not reap | Reap owner |
+| `{prefix}:template:{generation}:{reader}:{owner}:{name}:{selector}` | One tenant's template read, kept 1 hour | API servers |
+| `{prefix}:template-generation` | The highest generation announced; also a publish channel | API servers |
+
+Connection rules: a deadline outside 1 ms to 1 s, a prefix that is not 1 to 128 safe ASCII bytes,
+and a Redis clock more than 2 s from the process clock refuse the connection. Processes connect in
+the background, 100 ms doubling to 30 s; until then every call fails as unavailable, so no process
+needs Redis to start. Every call has the deadline `redis.deadline_ms`: 50 ms for an API server, 500 ms for the
+admin worker, whose calls read whole deadline hashes and reconcile quota. **Every deployable uses the one
+`redis.key_prefix`**, and a process refuses to start without it: the quota key an API server acquires is the key the
+admin worker reconciles (the source's code defaults gave the two processes different prefixes). Directory and quota
+changes run as Lua scripts on one key each.
+
+### Degradation per call
+
+| Call | On failure |
+|---|---|
+| Directory read | Resolution skips it and asks the tag node |
+| Directory write | Kept, merged with the next batch, retried 10 ms doubling to 1 s; the oldest dropped past `directory_pending_max`; counted |
+| Quota acquire | The tenant's `redis_degrade`: `fail_closed` refuses `503`; `local_rate_limit` admits from a token bucket in the replica |
+| Quota adjust | Logged; the next reconcile corrects it |
+| Quota reconcile | Refused by Redis when the tenure is within 5 s of its end or the fence is older |
+| Template read | A miss; the read goes to the store |
+| Generation announce | Replicas follow writes by the 5 s policy poll |
+| Deadline mirror read | Fail closed: no read means no tombstone |
+
+## Failure behavior
+
+| Failure | Behavior |
+|---|---|
+| One replica down | Others serve; a call in flight on it ends unanswered and its caller retries |
+| Every replica down | Store routes fail `503`; API servers serve their last policy snapshot and template catalog; a replica that starts meanwhile starts from its boot snapshot |
+| Database failover | `unavailable`, retried inside the call, then `503` |
+| Database lost | The database's own recovery; on SQLite, a restore from a backup |
+| A transaction left open | Every feed waits for it to end; the store ends its own sessions' idle transactions |
+| Redis down or lost | The degradation table; directory entries come back from fact streams; quota returns at the next reconcile |
+
+## Invariants
+
+1. The store keeps only state that cannot be rebuilt.
+
+2. A write that changes a template read marks the template's name in its own transaction.
+
+3. The warm-profile budget is checked in the transaction that writes the profile.
+
+4. No derived read can authorize a tombstone, an owner or a quota grant beyond its margin.
+
+5. A handoff's recovery row changes only in the transaction that changes its anchor.
+
+6. A database of another layout is refused at open.
+
+7. A write locks every row its decision depends on before it reads it.
+
+8. A feed never passes a stamp of a transaction that has not ended.
+
+Evidence (sandbox-lab): historical measurement M-1 of [provenance.md](../provenance.md#measurements),
+on a lab VM shared with other runs: the SQLite backend served about 17,000 anchor writes a second from four
+callers and about 70,000 anchor reads a second. The PostgreSQL backend (M-22): an anchor compare-and-set p50
+298 to 333 us for one caller, 19,421 to 26,627 writes a second for 16 callers, against SQLite's 78 to 96 us and
+18,830 to 21,528 on the same disk. A tombstone costs 406 bytes on SQLite and 441 on PostgreSQL; ten times as many
+tombstones (1,000,000) raised an anchor write's p99 about ninefold, which is why tombstones go after three days. Its
+qualification is the store benchmark of [implementation/benchmarks.md](../implementation/benchmarks.md#control-store).

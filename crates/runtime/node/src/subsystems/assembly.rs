@@ -1,0 +1,191 @@
+//! The realization of a start: the template a boot starts from, the disks and the memory a boot
+//! or a restore is laid out over, what a capture's seal retains, and what a launch gives back once
+//! its VMM exited.
+//!
+//! The engine owns the order (resolve before admission, lay out after it, seal under the lock,
+//! release after the exit); the disk and memory planes own the files.
+
+use std::path::{Path, PathBuf};
+
+use agentrun_artifact_format::DiskChainDocument;
+use agentrun_error::BoxError;
+use agentrun_identity::{BackendId, ExecutionGeneration, ObjectDigest, SandboxId};
+use agentrun_vmm_driver::Capture;
+use agentrun_vmm_ir::{HostPath, RestoreMode, VmDescription, VmSpec};
+
+/// The hooks a template's guest holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TemplateHooks {
+    /// A capture runs `before_checkpoint` first.
+    pub before_checkpoint: bool,
+    /// A restore runs `after_restore` after the guest answered.
+    pub after_restore: bool,
+}
+
+/// A template as the node holds it, resolved before a boot is admitted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedTemplate {
+    /// The template reference the row records and the owner manifest names.
+    pub reference: String,
+    /// The template's content identity, frozen into the row at the create.
+    pub identity: Option<serde_json::Value>,
+    /// The template's VM. The engine sets its boot shape, size, CPU template, limits and
+    /// priority for each start.
+    pub spec: VmSpec,
+    /// The template's writable disk, in MiB: what a start is charged at least.
+    pub disk_mib: u64,
+    /// The kernel a kernel-booted guest boots.
+    pub kernel: Option<HostPath>,
+    /// The node's base command line.
+    pub boot_args: String,
+    /// The hooks the guest holds.
+    pub hooks: TemplateHooks,
+    /// The agent's wire major the template's tools speak.
+    pub agent_wire: u32,
+    /// The guest's network profile.
+    pub network_adapter_profile_version: u32,
+}
+
+/// The memory a restore maps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreMemory {
+    /// The local image.
+    pub image: PathBuf,
+    /// The digests of its layers, newest first.
+    pub lineage: Vec<ObjectDigest>,
+}
+
+/// The memory a restore maps as sealed layers over a base: the layers newest first, and the
+/// run table that says which piece of the memory file maps from which.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayeredMemory {
+    /// The base the oldest layer stands on.
+    pub base: PathBuf,
+    /// The layers, newest first.
+    pub layers: Vec<PathBuf>,
+    /// The run table, where one was derived.
+    pub runs: Option<PathBuf>,
+}
+
+/// A restore laid out over a checkpoint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LaidOutRestore {
+    /// The VM the restore starts: the checkpoint's, with its writable disks laid out anew over
+    /// the checkpoint's sealed chain.
+    pub spec: VmSpec,
+    /// The memory it maps.
+    pub memory: RestoreMemory,
+    /// How the VMM maps it.
+    pub mode: RestoreMode,
+}
+
+/// A disk of a published closure stored as a chain, to lay out under the closure's directory:
+/// the image its lowest layers are, and one sealed delta of the layers above them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedDisk {
+    /// The drive's index in the device layout.
+    pub drive: u32,
+    /// The chain's document.
+    pub document: DiskChainDocument,
+    /// Each layer's object as a local file, base first.
+    pub layers: Vec<PathBuf>,
+    /// The flat image the chain's lowest layers assemble to, and how many layers it stands for;
+    /// none where the chain has no base of the disk's size (the image is then holes).
+    pub base: Option<(PathBuf, usize)>,
+}
+
+/// The realization of starts.
+pub trait StartAssembly: Send + Sync {
+    /// Resolves a template reference, from local state, before anything is admitted.
+    fn resolve_template(&self, reference: &str) -> Result<ResolvedTemplate, BoxError>;
+
+    /// Lays out a boot of `template` for one run of `sandbox`: a writable root of its own over
+    /// the template's base. `spec` is the template's VM at the run's shape; the answer is the VM
+    /// the driver boots.
+    fn lay_out_boot(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        template: &ResolvedTemplate,
+        spec: VmSpec,
+    ) -> Result<VmSpec, BoxError>;
+
+    /// Lays out a restore of the checkpoint in `checkpoint` (whose VM was `saved`) for one run
+    /// of `sandbox`.
+    fn lay_out_restore(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        checkpoint: &Path,
+        saved: &VmDescription,
+    ) -> Result<LaidOutRestore, BoxError>;
+
+    /// Retains what a capture of `sandbox` cut or sealed, under the checkpoint's hold; answers
+    /// the disk chain the row records.
+    fn seal(
+        &self,
+        sandbox: SandboxId,
+        capture: &Capture,
+    ) -> Result<Option<serde_json::Value>, BoxError>;
+
+    /// Gives back what a launch of `sandbox` laid out, once its VMM `backend_id` exited.
+    fn release(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError>;
+
+    /// The VMM `backend_id` runs what was laid out for the run of `sandbox` at `generation`
+    /// (also told again of a VMM a restart adopted).
+    fn launched(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+        _backend_id: BackendId,
+    ) {
+    }
+
+    /// Gives back what was laid out for the run of `sandbox` at `generation`, which no VMM
+    /// ever used: the start unwound before its VM.
+    fn unwind(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    /// The layered memory the restore laid out for the run of `sandbox` at `generation`
+    /// maps, where its checkpoint holds a memory layer chain; none maps the image.
+    fn memory_layers(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Option<LayeredMemory> {
+        None
+    }
+
+    /// Releases what a seal retained for the checkpoint in `directory`, whose files go.
+    fn release_checkpoint(&self, _directory: &Path) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    /// Holds a template the node pulled: its VM and wire as `template` names them, its
+    /// writable disk over `disk_base` (holes where none), read again after a restart.
+    fn install_pulled(
+        &self,
+        _template: &ResolvedTemplate,
+        _disk_base: Option<&Path>,
+    ) -> Result<(), BoxError> {
+        Err(BoxError::new(crate::error::EngineError::Unsupported {
+            what: "a pulled template on a node that holds no template".to_owned(),
+            location: snafu::location!(),
+        }))
+    }
+
+    /// Lays out `disk` of the published closure in `checkpoint`, where it is not laid out yet:
+    /// the closure's `drive-<i>.img` names the image, and the layers above it become one sealed
+    /// delta under the closure's hold, which a restore lays out as a capture's chain.
+    fn lay_out_published(&self, _checkpoint: &Path, _disk: &PublishedDisk) -> Result<(), BoxError> {
+        Err(BoxError::new(crate::error::EngineError::Unsupported {
+            what: "a published disk chain on a node that lays out no chain".to_owned(),
+            location: snafu::location!(),
+        }))
+    }
+}

@@ -1,0 +1,53 @@
+//! What every service process runs at its edge.
+//!
+//! - **Logs** ([`LogStyle`], [`init`]): one `tracing` subscriber writing one line per event to
+//!   standard error, compact text by default, JSON or pretty text on request, with the process's
+//!   name on every line. The style comes from the environment and a bad setting fails the start.
+//!   A process whose guests set how fast it logs writes through the lossy writer
+//!   ([`LogWriter::Lossy`]): a queue of 8,192 events drained by a thread of its own, so the thread
+//!   that logs never waits; an event that finds the queue full is dropped and counted in
+//!   [`LOG_EVENTS_DROPPED`].
+//! - **Repeated failures** ([`FailureTracker`], [`LogRate`]): the first failure is logged, then a
+//!   reminder every period with the count, and the count again when it recovers.
+//! - **Request IDs** ([`RequestId`], [`RequestLayer`]): an inbound ID that parses as a UUID is
+//!   kept; otherwise a UUIDv7 is minted and the process's `invalid_request_id` event counted. The
+//!   ID follows the request through a task-local to every nested client call.
+//! - **Event and request series** ([`EventSeries`], [`RequestSeries`]): `events_total{event}`
+//!   over the process's closed set of events, each at zero from the start;
+//!   `http_requests_total{status_class}` and `http_request_duration_seconds`.
+//! - **Phase timing** ([`PhaseMetrics`], [`PhaseTimer`]): a timeline of an operation's phases
+//!   that reports its operation's duration and the time no phase claimed when it drops, so a
+//!   failed operation reports too; with `perf=debug` it logs one line of its timed parts.
+//! - **The `/metrics` listener** ([`MetricsListener`], [`metrics_router`]): a process's registry
+//!   served on its own address, TCP or a private Unix socket. Encoding is `agentrun-metrics`'s.
+//!
+//! A process declares its own families; this crate gives them their types.
+
+#![forbid(unsafe_code)]
+
+mod error;
+mod events;
+mod failure;
+mod listener;
+mod log;
+mod lossy;
+mod phase;
+mod request;
+
+pub use agentrun_identity::RequestId;
+pub use error::Error;
+pub use events::{EVENTS_TOTAL, EdgeEvent, EventSeries};
+pub use failure::{FailureNote, FailureTracker, LogRate, Recovery};
+pub use listener::{MetricsAddress, MetricsListener, metrics_router, render_metrics};
+pub use log::{LogFormat, LogGuard, LogStyle, LogWriter, init};
+pub use lossy::{LOG_EVENTS_DROPPED, LOSSY_QUEUE_EVENTS, LossyLine, LossyWriter};
+pub use phase::{
+    OPERATION_DURATION_SECONDS, OPERATION_UNATTRIBUTED_SECONDS, PHASE_DURATION_SECONDS,
+    PHASE_EDGES, PHASE_SHARDS, PhaseMetrics, PhaseStart, PhaseTimer,
+};
+pub use request::{
+    HTTP_EDGES, HTTP_REQUEST_DURATION_SECONDS, HTTP_REQUESTS_TOTAL, HTTP_SHARDS, InboundId,
+    InvalidIdCounter, REQUEST_ID_HEADER, RequestLayer, RequestSeries, RequestService, StatusClass,
+    current_request_id, propagate_request_id, request_id_from_header, request_id_or_new,
+    with_request_id,
+};

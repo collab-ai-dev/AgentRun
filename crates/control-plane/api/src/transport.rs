@@ -1,0 +1,297 @@
+//! How the server reaches its peers (the control store and the nodes): one JSON/HTTP call at a
+//! time behind a trait, so a process composes the network client and a test composes an in-process
+//! router.
+//!
+//! [`HttpTransport`] speaks HTTP/1 to an `http://` peer (a loopback store, a trusted proxy) and
+//! HTTP/2 over mutual TLS through the process's pooled connector to an `https://` one, so no call
+//! waits for a handshake once a connection exists. [`RouterTransport`] calls an axum router in the
+//! process. Every call has one deadline and reads at most its answer bound.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ahash::AHashMap;
+use axum::Router;
+use axum::body::{Body, Bytes};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use std::sync::{PoisonError, RwLock};
+use tower::Service;
+
+/// A boxed future, so a transport is an object.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The largest answer a peer call reads, unless the call names another bound.
+pub const ANSWER_MAX_BYTES: usize = 8 << 20;
+
+/// One call to a peer.
+#[derive(Clone, Debug)]
+pub struct PeerRequest {
+    /// The method.
+    pub method: Method,
+    /// The path and query, starting with `/`.
+    pub path: String,
+    /// The JSON body.
+    pub body: Option<Vec<u8>>,
+    /// Extra headers.
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    /// The bearer token presented.
+    pub token: Option<Arc<str>>,
+    /// The call's one deadline.
+    pub deadline: Duration,
+    /// The largest answer read.
+    pub answer_max: usize,
+}
+
+impl PeerRequest {
+    /// A call of `method` to `path` with the default bounds.
+    pub fn new(method: Method, path: impl Into<String>, deadline: Duration) -> Self {
+        PeerRequest {
+            method,
+            path: path.into(),
+            body: None,
+            headers: Vec::new(),
+            token: None,
+            deadline,
+            answer_max: ANSWER_MAX_BYTES,
+        }
+    }
+
+    /// The call with a JSON body.
+    pub fn json(mut self, body: Vec<u8>) -> Self {
+        self.body = Some(body);
+        self
+    }
+
+    /// The call presenting `token`.
+    pub fn bearer(mut self, token: Arc<str>) -> Self {
+        self.token = Some(token);
+        self
+    }
+
+    /// The call with one more header.
+    pub fn header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+        self.headers.push((name, value));
+        self
+    }
+
+    /// The call reading answers of up to `bytes`.
+    pub fn answer_max(mut self, bytes: usize) -> Self {
+        self.answer_max = bytes;
+        self
+    }
+
+    fn into_http(self, origin: &str) -> Result<Request<Bytes>, String> {
+        let uri = format!("{}{}", origin.trim_end_matches('/'), self.path);
+        let mut builder = Request::builder().method(self.method).uri(uri);
+        if let Some(token) = &self.token {
+            let value = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(|_| "the token is not a header value".to_owned())?;
+            builder = builder.header(header::AUTHORIZATION, value);
+        }
+        if self.body.is_some() {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+        }
+        for (name, value) in self.headers {
+            builder = builder.header(name, value);
+        }
+        let mut request = builder
+            .body(Bytes::from(self.body.unwrap_or_default()))
+            .map_err(|error| format!("the request does not build: {error}"))?;
+        agentrun_telemetry::propagate_request_id(request.headers_mut());
+        Ok(request)
+    }
+}
+
+/// A peer's answer.
+#[derive(Clone, Debug)]
+pub struct PeerReply {
+    /// The status.
+    pub status: StatusCode,
+    /// The headers.
+    pub headers: HeaderMap,
+    /// The body.
+    pub body: Bytes,
+}
+
+/// Why a call has no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoAnswer(pub String);
+
+impl std::fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Sends one call to the peer at `origin` (`http://host:port` or `https://host:port`).
+pub trait PeerTransport: Send + Sync + std::fmt::Debug + 'static {
+    /// Sends `request` and reads the whole answer, within its deadline.
+    fn send<'a>(
+        &'a self,
+        origin: &'a str,
+        request: PeerRequest,
+    ) -> BoxFuture<'a, Result<PeerReply, NoAnswer>>;
+}
+
+async fn read_answer<B>(response: http::Response<B>, max: usize) -> Result<PeerReply, NoAnswer>
+where
+    B: axum::body::HttpBody<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let (parts, body) = response.into_parts();
+    let body = Limited::new(body, max)
+        .collect()
+        .await
+        .map_err(|error| NoAnswer(format!("the answer does not read: {error}")))?
+        .to_bytes();
+    Ok(PeerReply {
+        status: parts.status,
+        headers: parts.headers,
+        body,
+    })
+}
+
+/// The network transport.
+#[derive(Clone)]
+pub struct HttpTransport {
+    cleartext: Client<HttpConnector, Full<Bytes>>,
+    tls: Option<agentrun_tls::PooledConnector<Full<Bytes>>>,
+}
+
+impl std::fmt::Debug for HttpTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpTransport")
+            .field("tls", &self.tls.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl HttpTransport {
+    /// A transport that reaches `https://` peers through `tls` and `http://` peers in cleartext.
+    /// It spawns its connections' tasks on the current runtime.
+    pub fn new(tls: Option<agentrun_tls::PooledConnector<Full<Bytes>>>, connect: Duration) -> Self {
+        let mut connector = HttpConnector::new();
+        connector.set_nodelay(true);
+        connector.set_connect_timeout(Some(connect));
+        let cleartext = Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(600))
+            .build(connector);
+        HttpTransport { cleartext, tls }
+    }
+
+    async fn call(&self, origin: &str, request: PeerRequest) -> Result<PeerReply, NoAnswer> {
+        let max = request.answer_max;
+        let request = request.into_http(origin).map_err(NoAnswer)?.map(Full::new);
+        if origin.starts_with("https://") {
+            let Some(tls) = &self.tls else {
+                return Err(NoAnswer(format!(
+                    "{origin} needs TLS and the replica has no identity"
+                )));
+            };
+            let response = tls
+                .request(request)
+                .await
+                .map_err(|error| NoAnswer(format!("the call failed: {error}")))?;
+            read_answer(response, max).await
+        } else {
+            let response = self
+                .cleartext
+                .request(request)
+                .await
+                .map_err(|error| NoAnswer(format!("the call failed: {error}")))?;
+            read_answer(response, max).await
+        }
+    }
+}
+
+impl PeerTransport for HttpTransport {
+    fn send<'a>(
+        &'a self,
+        origin: &'a str,
+        request: PeerRequest,
+    ) -> BoxFuture<'a, Result<PeerReply, NoAnswer>> {
+        Box::pin(async move {
+            let deadline = request.deadline;
+            match tokio::time::timeout(deadline, self.call(origin, request)).await {
+                Ok(answer) => answer,
+                Err(_) => Err(NoAnswer(format!(
+                    "no answer from {origin} within {} ms",
+                    deadline.as_millis()
+                ))),
+            }
+        })
+    }
+}
+
+/// Calls axum routers in the process, by origin: an in-process peer, for composition and tests.
+#[derive(Clone, Debug, Default)]
+pub struct RouterTransport {
+    routers: Arc<RwLock<AHashMap<String, Router>>>,
+}
+
+impl RouterTransport {
+    /// A transport with no peer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Serves `origin` with `router`, replacing what served it.
+    pub fn serve(&self, origin: impl Into<String>, router: Router) {
+        self.routers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(origin.into(), router);
+    }
+
+    /// Stops serving `origin`: its calls get no answer.
+    pub fn remove(&self, origin: &str) {
+        self.routers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(origin);
+    }
+}
+
+impl PeerTransport for RouterTransport {
+    fn send<'a>(
+        &'a self,
+        origin: &'a str,
+        request: PeerRequest,
+    ) -> BoxFuture<'a, Result<PeerReply, NoAnswer>> {
+        Box::pin(async move {
+            let Some(mut router) = self
+                .routers
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(origin)
+                .cloned()
+            else {
+                return Err(NoAnswer(format!("nothing serves {origin}")));
+            };
+            let max = request.answer_max;
+            let deadline = request.deadline;
+            let path = request.path.clone();
+            let mut http = request.into_http("").map_err(NoAnswer)?.map(Body::from);
+            *http.uri_mut() = path
+                .parse()
+                .map_err(|_| NoAnswer(format!("{path} is not a path")))?;
+            let call = async {
+                let response = router
+                    .call(http)
+                    .await
+                    .map_err(|error| NoAnswer(format!("the router failed: {error}")))?;
+                read_answer(response, max).await
+            };
+            match tokio::time::timeout(deadline, call).await {
+                Ok(answer) => answer,
+                Err(_) => Err(NoAnswer(format!("no answer from {origin}"))),
+            }
+        })
+    }
+}

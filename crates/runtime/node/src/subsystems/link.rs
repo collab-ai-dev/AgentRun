@@ -1,0 +1,254 @@
+//! The guest seam over the agent link: each call dials the guest's agent through the VMM's
+//! hybrid vsock socket, runs the handshake, and asks its one request. The engine's calls are
+//! synchronous and run on blocking threads of the process's runtime; this adapter waits for the
+//! link's futures on that runtime, so it must never be called from an async task.
+
+use std::fmt;
+use std::time::{Duration, Instant};
+
+use agentrun_agent_link::{AgentLink, Connected, Error as LinkError, LinkConfig, VsockTarget};
+use agentrun_guest_wire::operations::{
+    AgentRequest, AgentResponse, HookFailure, HookOutcome as WireOutcome, HookPoint as WirePoint,
+    HookReason, RunHookRequest, SetOnlineMemoryRequest, SetOnlineVcpusRequest,
+};
+use agentrun_guest_wire::{
+    Hello, HelloAck, IdempotencyKey, ReclaimGuestRequest, ReclaimStep, RestoreSeed,
+};
+use tokio::runtime::Handle;
+
+use crate::subsystems::{CancelFlag, GuestAgent, GuestError, GuestTarget, HookOutcome, HookPoint};
+
+/// How often a readiness wait looks at its cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(10);
+
+/// The guest seam over the agent link.
+#[derive(Clone)]
+pub struct LinkedGuest {
+    runtime: Handle,
+    config: LinkConfig,
+}
+
+impl fmt::Debug for LinkedGuest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinkedGuest")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LinkedGuest {
+    /// The seam over links of `config`, waiting on `runtime`.
+    pub fn new(runtime: Handle, config: LinkConfig) -> Self {
+        LinkedGuest { runtime, config }
+    }
+
+    fn link(&self, target: &GuestTarget) -> AgentLink {
+        AgentLink::new(
+            VsockTarget::Hybrid {
+                socket: target.vsock.clone(),
+            },
+            self.config,
+        )
+    }
+
+    /// Dials and handshakes once, within `bound`.
+    fn connect(&self, target: &GuestTarget, bound: Duration) -> Result<Connected, GuestError> {
+        let link = self.link(target);
+        let deadline = tokio::time::Instant::now() + bound;
+        self.runtime
+            .block_on(async move { link.wait_ready(&Hello::fresh(), deadline).await })
+            .map_err(classify)
+    }
+
+    /// Asks one request of the agent within `bound`.
+    fn ask(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        request: AgentRequest,
+        bound: Duration,
+    ) -> Result<AgentResponse, GuestError> {
+        let started = Instant::now();
+        let connected = self.connect(target, bound)?;
+        let key =
+            IdempotencyKey::try_from(key.to_owned()).map_err(|reason| GuestError::Unanswered {
+                reason: format!("the request's key is refused: {reason}"),
+            })?;
+        let left = bound.saturating_sub(started.elapsed());
+        let deadline = tokio::time::Instant::now() + left;
+        let session = connected.session;
+        let answer = self
+            .runtime
+            .block_on(async { session.request(key, request, deadline).await });
+        session.close();
+        answer.map(|answer| answer.response).map_err(classify)
+    }
+}
+
+/// A link's error as the engine judges it: an answer that disqualifies the guest, or a guest
+/// that has not answered.
+fn classify(error: LinkError) -> GuestError {
+    if error.disqualifies() {
+        GuestError::Disqualified {
+            reason: error.to_string(),
+        }
+    } else {
+        GuestError::Unanswered {
+            reason: error.to_string(),
+        }
+    }
+}
+
+fn unexpected(response: &AgentResponse) -> GuestError {
+    GuestError::Disqualified {
+        reason: format!("the agent answered {}", response.operation()),
+    }
+}
+
+impl GuestAgent for LinkedGuest {
+    fn wait_ready(
+        &self,
+        target: &GuestTarget,
+        seed: Option<&RestoreSeed>,
+        deadline: Instant,
+        cancel: &CancelFlag,
+    ) -> Result<HelloAck, GuestError> {
+        let link = self.link(target);
+        let hello = match seed {
+            Some(seed) => Hello::restore(seed.clone(), None),
+            None => Hello::fresh(),
+        };
+        let deadline = tokio::time::Instant::from_std(deadline);
+        let cancel = cancel.clone();
+        let waited = self.runtime.block_on(async move {
+            let cancelled = async {
+                while !cancel.is_cancelled() {
+                    tokio::time::sleep(CANCEL_POLL).await;
+                }
+            };
+            tokio::select! {
+                connected = link.wait_ready(&hello, deadline) => Some(connected),
+                () = cancelled => None,
+            }
+        });
+        match waited {
+            None => Err(GuestError::Cancelled),
+            Some(Ok(connected)) => {
+                let ack = connected.session.hello_ack().clone();
+                connected.session.close();
+                Ok(ack)
+            }
+            Some(Err(error)) => Err(classify(error)),
+        }
+    }
+
+    fn probe(&self, target: &GuestTarget, bound: Duration) -> Result<(), GuestError> {
+        let connected = self.connect(target, bound)?;
+        connected.session.close();
+        Ok(())
+    }
+
+    fn run_hook(
+        &self,
+        target: &GuestTarget,
+        point: HookPoint,
+        key: &str,
+        bound: Duration,
+    ) -> Result<HookOutcome, GuestError> {
+        let (wire_point, reason) = match point {
+            HookPoint::BeforeCheckpoint => (WirePoint::BeforeCheckpoint, HookReason::Checkpoint),
+            HookPoint::AfterRestore => (WirePoint::AfterRestore, HookReason::Restored),
+            HookPoint::SourceResumed => (WirePoint::AfterRestore, HookReason::SourceResumed),
+        };
+        let wait_ms = u32::try_from(bound.as_millis()).unwrap_or(u32::MAX);
+        let response = match self.ask(
+            target,
+            key,
+            AgentRequest::RunHook(RunHookRequest {
+                point: wire_point,
+                reason,
+                wait_ms,
+            }),
+            bound,
+        ) {
+            Ok(response) => response,
+            Err(GuestError::Unanswered { .. }) => return Ok(HookOutcome::Unanswered),
+            Err(error) => return Err(error),
+        };
+        match response {
+            AgentResponse::HookRan(ran) => Ok(match ran.outcome {
+                WireOutcome::None | WireOutcome::Passed | WireOutcome::Started => HookOutcome::Ran,
+                WireOutcome::Failed | WireOutcome::TimedOut => match ran.on_failure {
+                    Some(HookFailure::Abort) => HookOutcome::Aborted {
+                        reason: format!("the hook {}", ran.outcome.as_str()),
+                    },
+                    _ => HookOutcome::Ignored,
+                },
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn prepare_capture(
+        &self,
+        target: &GuestTarget,
+        drop_page_cache: bool,
+        bound: Duration,
+    ) -> Result<(), GuestError> {
+        let mut steps = vec![ReclaimStep::Sync];
+        if drop_page_cache {
+            steps.push(ReclaimStep::DropCaches);
+        }
+        let step_budget_ms = u32::try_from(bound.as_millis()).unwrap_or(u32::MAX);
+        let key = format!("{}:{}:reclaim", target.sandbox_id, target.generation.0);
+        self.ask(
+            target,
+            &key,
+            AgentRequest::ReclaimGuest(ReclaimGuestRequest {
+                generation: target.generation.0,
+                steps,
+                step_budget_ms,
+                trim_round: None,
+            }),
+            bound,
+        )
+        .map(|_| ())
+    }
+
+    fn apply_size(
+        &self,
+        target: &GuestTarget,
+        vcpus: u32,
+        plugged_mib: u64,
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        let bound = deadline.saturating_duration_since(Instant::now());
+        let key = format!(
+            "{}:{}:vcpus:{vcpus}",
+            target.sandbox_id, target.generation.0
+        );
+        match self.ask(
+            target,
+            &key,
+            AgentRequest::SetOnlineVcpus(SetOnlineVcpusRequest { count: vcpus }),
+            bound,
+        )? {
+            AgentResponse::OnlineVcpusSet(set) if set.online == vcpus => {}
+            other => return Err(unexpected(&other)),
+        }
+        let bound = deadline.saturating_duration_since(Instant::now());
+        let key = format!(
+            "{}:{}:memory:{plugged_mib}",
+            target.sandbox_id, target.generation.0
+        );
+        match self.ask(
+            target,
+            &key,
+            AgentRequest::SetOnlineMemory(SetOnlineMemoryRequest { plugged_mib }),
+            bound,
+        )? {
+            AgentResponse::OnlineMemorySet(set) if set.plugged_mib >= plugged_mib => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+}

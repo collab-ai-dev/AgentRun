@@ -1,0 +1,101 @@
+# The public ingress: offline ticket checks, owner lookup by node tag, no store or Redis client.
+# Its configuration comes from the ConfigMap `agentrun-ingress`; its ticket keys and TLS files
+# mount from its own Secret `agentrun-ingress`, whose keys an operator fills.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: agentrun-ingress
+type: Opaque
+data: {}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentrun-ingress
+data:
+  ingress.toml: |
+    listen = "0.0.0.0:8443"
+    public_scheme = "https"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentrun-ingress
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-ingress
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentrun-ingress
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: ingress
+          image: agentrun/agentrun-ingress:latest
+          args:
+            - --config=/etc/agentrun-ingress/ingress.toml
+            - --metrics-listen=0.0.0.0:2681
+          ports:
+            - name: public
+              containerPort: 8443
+            - name: metrics
+              containerPort: 2681
+          resources:
+            requests:
+              cpu: "1"
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/agentrun-ingress/ingress.toml
+              subPath: ingress.toml
+              readOnly: true
+            - name: secrets
+              mountPath: /etc/agentrun-ingress/secrets
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: agentrun-ingress
+        - name: secrets
+          secret:
+            secretName: agentrun-ingress
+            defaultMode: 0400
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: agentrun-ingress
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: agentrun-ingress
+  ports:
+    - name: public
+      port: 443
+      targetPort: public
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: agentrun-ingress
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-ingress

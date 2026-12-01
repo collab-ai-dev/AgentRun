@@ -1,0 +1,314 @@
+//! The SDK daemon's metadata address. The node gives the agent the metadata document
+//! (`ServeMetadata`) at each start of the daemon; the agent answers `PUT /latest/api/token` and
+//! `GET /` for `169.254.169.254:80` from a port of the guest's loopback the kernel picks. A
+//! `cgroup/connect4` program on the root of the guest's hierarchy rewrites a connect to that
+//! address into a connect to the port, so the agent holds no socket on port 80 (which would
+//! refuse a tenant's wildcard bind) and the guest needs no NIC to reach it.
+
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// The metadata address, as a connect names it.
+pub const METADATA_ADDRESS: [u8; 4] = [169, 254, 169, 254];
+/// The metadata port.
+pub const METADATA_PORT: u16 = 80;
+/// The longest request head the server reads.
+const HEAD_MAX: usize = 8 * 1024;
+
+/// One answer of the metadata server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpAnswer {
+    /// The status line's code.
+    pub status: u16,
+    /// The content type.
+    pub content_type: &'static str,
+    /// The body.
+    pub body: String,
+}
+
+impl HttpAnswer {
+    fn bytes(&self) -> Vec<u8> {
+        let reason = match self.status {
+            200 => "OK",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            _ => "Bad Request",
+        };
+        let mut out = format!(
+            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.status,
+            self.content_type,
+            self.body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(self.body.as_bytes());
+        out
+    }
+}
+
+/// Answers one request head: a token for `PUT /latest/api/token`, the document for `GET /`.
+pub fn answer(head: &str, document: &str, token: &str) -> HttpAnswer {
+    let line = head.lines().next().unwrap_or_default();
+    let mut words = line.split(' ');
+    let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+    let path = path.split('?').next().unwrap_or(path);
+    match (method, path) {
+        ("PUT", "/latest/api/token") => HttpAnswer {
+            status: 200,
+            content_type: "text/plain",
+            body: token.to_string(),
+        },
+        ("GET", "/") => HttpAnswer {
+            status: 200,
+            content_type: "application/json",
+            body: document.to_string(),
+        },
+        (_, "/" | "/latest/api/token") => HttpAnswer {
+            status: 405,
+            content_type: "text/plain",
+            body: String::new(),
+        },
+        _ => HttpAnswer {
+            status: 404,
+            content_type: "text/plain",
+            body: String::new(),
+        },
+    }
+}
+
+/// The metadata server: its port and the document it serves.
+#[derive(Debug)]
+pub struct MetadataServer {
+    port: u16,
+    document: Arc<Mutex<String>>,
+}
+
+impl MetadataServer {
+    /// Binds a port of the loopback the kernel picks and serves `document` there.
+    pub async fn start(document: String, token: String) -> std::io::Result<MetadataServer> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let document = Arc::new(Mutex::new(document));
+        let served = Arc::clone(&document);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    continue;
+                };
+                let document = served.lock().clone();
+                let token = token.clone();
+                tokio::spawn(serve_one(stream, document, token));
+            }
+        });
+        Ok(MetadataServer { port, document })
+    }
+
+    /// The port the kernel picked.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Serves `document` from now on.
+    pub fn replace(&self, document: String) {
+        *self.document.lock() = document;
+    }
+}
+
+async fn serve_one(mut stream: TcpStream, document: String, token: String) {
+    let mut head = Vec::with_capacity(512);
+    let mut buffer = [0u8; 1024];
+    let complete = loop {
+        if head.windows(4).any(|window| window == b"\r\n\r\n") {
+            break true;
+        }
+        if head.len() >= HEAD_MAX {
+            break false;
+        }
+        match stream.read(&mut buffer).await {
+            Ok(0) | Err(_) => break false,
+            Ok(read) => head.extend_from_slice(&buffer[..read]),
+        }
+    };
+    let reply = if complete {
+        answer(&String::from_utf8_lossy(&head), &document, &token)
+    } else {
+        HttpAnswer {
+            status: 400,
+            content_type: "text/plain",
+            body: String::new(),
+        }
+    };
+    let _ = stream.write_all(&reply.bytes()).await;
+    let _ = stream.shutdown().await;
+}
+
+/// One eBPF instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Instruction {
+    /// The opcode.
+    pub code: u8,
+    /// The destination register (low nibble) and the source register (high nibble).
+    pub registers: u8,
+    /// The offset.
+    pub offset: i16,
+    /// The immediate.
+    pub immediate: i32,
+}
+
+impl Instruction {
+    /// The instruction's eight bytes in the host's byte order.
+    pub fn bytes(self) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[0] = self.code;
+        out[1] = self.registers;
+        out[2..4].copy_from_slice(&self.offset.to_ne_bytes());
+        out[4..8].copy_from_slice(&self.immediate.to_ne_bytes());
+        out
+    }
+}
+
+const LDX_W: u8 = 0x61; // BPF_LDX | BPF_MEM | BPF_W
+const ST_W: u8 = 0x62; // BPF_ST | BPF_MEM | BPF_W
+const JNE32_K: u8 = 0x56; // BPF_JMP32 | BPF_JNE | BPF_K
+const MOV64_K: u8 = 0xb7; // BPF_ALU64 | BPF_MOV | BPF_K
+const EXIT: u8 = 0x95; // BPF_JMP | BPF_EXIT
+/// `struct bpf_sock_addr`: `user_ip4` and `user_port`, both in network order.
+const USER_IP4: i16 = 4;
+const USER_PORT: i16 = 24;
+
+/// A network-order value as the kernel reads its bytes into a native `u32`.
+fn network_u32(bytes: [u8; 4]) -> i32 {
+    i32::from_ne_bytes(bytes)
+}
+
+fn network_port(port: u16) -> i32 {
+    let bytes = port.to_be_bytes();
+    network_u32([bytes[0], bytes[1], 0, 0])
+}
+
+/// The `cgroup/connect4` program: a connect to the metadata address's port 80 goes to `port` on
+/// the loopback; every other connect is left alone. It allows every connect.
+pub fn redirect_program(port: u16) -> Vec<Instruction> {
+    let r1_r2 = 0x12; // dst r2, src r1
+    vec![
+        Instruction {
+            code: LDX_W,
+            registers: r1_r2,
+            offset: USER_IP4,
+            immediate: 0,
+        },
+        Instruction {
+            code: JNE32_K,
+            registers: 0x02,
+            offset: 4,
+            immediate: network_u32(METADATA_ADDRESS),
+        },
+        Instruction {
+            code: LDX_W,
+            registers: r1_r2,
+            offset: USER_PORT,
+            immediate: 0,
+        },
+        Instruction {
+            code: JNE32_K,
+            registers: 0x02,
+            offset: 2,
+            immediate: network_port(METADATA_PORT),
+        },
+        Instruction {
+            code: ST_W,
+            registers: 0x01,
+            offset: USER_IP4,
+            immediate: network_u32([127, 0, 0, 1]),
+        },
+        Instruction {
+            code: ST_W,
+            registers: 0x01,
+            offset: USER_PORT,
+            immediate: network_port(port),
+        },
+        Instruction {
+            code: MOV64_K,
+            registers: 0x00,
+            offset: 0,
+            immediate: 1,
+        },
+        Instruction {
+            code: EXIT,
+            registers: 0x00,
+            offset: 0,
+            immediate: 0,
+        },
+    ]
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::attach_redirect;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    use super::{Instruction, redirect_program};
+
+    const BPF_PROG_LOAD: libc::c_long = 5;
+    const BPF_PROG_ATTACH: libc::c_long = 8;
+    const BPF_PROG_TYPE_CGROUP_SOCK_ADDR: u32 = 18;
+    const BPF_CGROUP_INET4_CONNECT: u32 = 10;
+    const BPF_F_ALLOW_MULTI: u32 = 2;
+
+    #[allow(unsafe_code)]
+    fn bpf(command: libc::c_long, attr: &mut [u8; 128]) -> io::Result<libc::c_long> {
+        // SAFETY: `attr` is a zeroed `union bpf_attr` of 128 bytes, filled with the fields the
+        // command reads at their offsets; the kernel reads at most its size, which is passed.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_bpf,
+                command,
+                attr.as_mut_ptr(),
+                attr.len() as libc::c_uint,
+            )
+        };
+        if result < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(result)
+        }
+    }
+
+    /// Loads the redirect to `port` and attaches it to the cgroup at `cgroup` (the root of the
+    /// guest's hierarchy). Answers the program, which stays attached while it is held.
+    #[allow(unsafe_code)]
+    pub fn attach_redirect(cgroup: &str, port: u16) -> io::Result<OwnedFd> {
+        let program: Vec<u8> = redirect_program(port)
+            .into_iter()
+            .flat_map(Instruction::bytes)
+            .collect();
+        let license = c"GPL";
+        let mut attr = [0u8; 128];
+        attr[0..4].copy_from_slice(&BPF_PROG_TYPE_CGROUP_SOCK_ADDR.to_ne_bytes());
+        attr[4..8].copy_from_slice(&((program.len() / 8) as u32).to_ne_bytes());
+        attr[8..16].copy_from_slice(&(program.as_ptr() as u64).to_ne_bytes());
+        attr[16..24].copy_from_slice(&(license.as_ptr() as u64).to_ne_bytes());
+        attr[68..72].copy_from_slice(&BPF_CGROUP_INET4_CONNECT.to_ne_bytes());
+        let raw = bpf(BPF_PROG_LOAD, &mut attr)?;
+        // SAFETY: the load answered a new descriptor nothing else owns.
+        let loaded = unsafe { OwnedFd::from_raw_fd(raw as i32) };
+        let directory = std::fs::File::open(cgroup)?;
+        let mut attr = [0u8; 128];
+        attr[0..4].copy_from_slice(&(directory.as_raw_fd() as u32).to_ne_bytes());
+        attr[4..8].copy_from_slice(&(loaded.as_raw_fd() as u32).to_ne_bytes());
+        attr[8..12].copy_from_slice(&BPF_CGROUP_INET4_CONNECT.to_ne_bytes());
+        attr[12..16].copy_from_slice(&BPF_F_ALLOW_MULTI.to_ne_bytes());
+        bpf(BPF_PROG_ATTACH, &mut attr)?;
+        Ok(loaded)
+    }
+}
+
+#[cfg(test)]
+#[path = "metadata.test.rs"]
+mod tests;

@@ -1,0 +1,430 @@
+//! The `lifecycle`, `classes`, `warm`, `hydration`, `publication`, `snapshot`, `reclaim` and
+//! `local_cow` sections.
+
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+use crate::values::{Check, TextDuration, number};
+
+/// The longest of the create and publication bounds, in seconds.
+pub const DAY_SECS: u64 = 86_400;
+
+/// The `[lifecycle]` section: timers and retention.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LifecycleSettings {
+    /// How long an ended row, a finished node operation and its key are kept, in seconds.
+    pub terminal_retention_secs: u64,
+    /// The longest budget a create may ask for, in seconds.
+    pub max_create_budget_secs: u64,
+    /// Bounds a create's `not_after` and how long a cancel record is kept, in seconds.
+    pub create_operation_lifetime_secs: u64,
+    /// One archive attempt's commit deadline, in seconds.
+    pub publication_deadline_secs: u64,
+    /// How long a kept copy outlives an origin's hold of it, in seconds.
+    pub kept_copy_max_age_secs: u64,
+    /// The agent probe's period, in seconds.
+    pub agent_probe_period_secs: u64,
+    /// The lifecycle sweep's period, in seconds.
+    pub sweep_interval_secs: u64,
+    /// Files younger than this are kept by the sweep of unclaimed files, in seconds.
+    pub orphan_age_guard_secs: u64,
+    /// The TTL of a standalone request that names none.
+    pub expire_ttl: TextDuration,
+    /// A standalone node's idle auto-pause.
+    pub idle_pause_ttl: TextDuration,
+}
+
+impl Default for LifecycleSettings {
+    fn default() -> Self {
+        LifecycleSettings {
+            terminal_retention_secs: DAY_SECS,
+            max_create_budget_secs: 3_600,
+            create_operation_lifetime_secs: 3_600,
+            publication_deadline_secs: 1_800,
+            kept_copy_max_age_secs: 300,
+            agent_probe_period_secs: 60,
+            sweep_interval_secs: 10,
+            orphan_age_guard_secs: 600,
+            expire_ttl: TextDuration::from_secs(DAY_SECS),
+            idle_pause_ttl: TextDuration::from_secs(30 * 60),
+        }
+    }
+}
+
+impl LifecycleSettings {
+    pub(crate) fn check(&self, check: &mut Check) {
+        check.range(
+            "lifecycle.sweep_interval_secs",
+            self.sweep_interval_secs,
+            1,
+            3_600,
+        );
+        check.at_least(
+            "lifecycle.terminal_retention_secs",
+            self.terminal_retention_secs,
+            self.sweep_interval_secs,
+        );
+        check.at_least(
+            "lifecycle.orphan_age_guard_secs",
+            self.orphan_age_guard_secs,
+            self.sweep_interval_secs,
+        );
+        check.range(
+            "lifecycle.agent_probe_period_secs",
+            self.agent_probe_period_secs,
+            1,
+            DAY_SECS,
+        );
+        check.at_least(
+            "lifecycle.kept_copy_max_age_secs",
+            self.kept_copy_max_age_secs,
+            1,
+        );
+        for (key, value) in [
+            (
+                "lifecycle.max_create_budget_secs",
+                self.max_create_budget_secs,
+            ),
+            (
+                "lifecycle.create_operation_lifetime_secs",
+                self.create_operation_lifetime_secs,
+            ),
+            (
+                "lifecycle.publication_deadline_secs",
+                self.publication_deadline_secs,
+            ),
+        ] {
+            check.range(key, value, 1, DAY_SECS);
+        }
+        check.at_least("lifecycle.expire_ttl", self.expire_ttl.secs(), 1);
+        check.at_least("lifecycle.idle_pause_ttl", self.idle_pause_ttl.secs(), 1);
+    }
+}
+
+/// The `[classes]` section: each class's reclaim age and standalone limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClassesSettings {
+    /// Latency-sensitive sandboxes.
+    pub latency_sensitive: ClassSettings,
+    /// Best-effort sandboxes.
+    pub best_effort: ClassSettings,
+}
+
+impl Default for ClassesSettings {
+    fn default() -> Self {
+        ClassesSettings {
+            latency_sensitive: ClassSettings {
+                reclaim_min_age_ms: 30_000,
+                limits: ClassLimits::default(),
+            },
+            best_effort: ClassSettings {
+                reclaim_min_age_ms: 5_000,
+                limits: ClassLimits::default(),
+            },
+        }
+    }
+}
+
+/// One class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClassSettings {
+    /// The guest evicts file pages untouched for this long, in milliseconds.
+    pub reclaim_min_age_ms: u64,
+    /// Per-vCPU ceilings of a standalone node.
+    pub limits: ClassLimits,
+}
+
+impl Default for ClassSettings {
+    fn default() -> Self {
+        ClassSettings {
+            reclaim_min_age_ms: 30_000,
+            limits: ClassLimits::default(),
+        }
+    }
+}
+
+/// A class's per-vCPU ceilings: n vCPUs get n times each; unset is unlimited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClassLimits {
+    /// Disk bandwidth.
+    pub disk_mib_per_sec: Option<u64>,
+    /// Disk operations.
+    pub disk_iops: Option<u64>,
+    /// Egress bandwidth.
+    pub egress_mbit_per_sec: Option<u64>,
+    /// Egress packets.
+    pub egress_packets_per_sec: Option<u64>,
+    /// The buckets' burst, in seconds.
+    pub burst_secs: u32,
+}
+
+impl Default for ClassLimits {
+    fn default() -> Self {
+        ClassLimits {
+            disk_mib_per_sec: None,
+            disk_iops: None,
+            egress_mbit_per_sec: None,
+            egress_packets_per_sec: None,
+            burst_secs: 30,
+        }
+    }
+}
+
+impl ClassLimits {
+    /// Whether a rate is set.
+    pub fn sets_a_rate(&self) -> bool {
+        self.disk_mib_per_sec.is_some()
+            || self.disk_iops.is_some()
+            || self.egress_mbit_per_sec.is_some()
+            || self.egress_packets_per_sec.is_some()
+    }
+}
+
+impl ClassesSettings {
+    pub(crate) fn check(&self, check: &mut Check) {
+        for (name, class) in [
+            ("latency_sensitive", &self.latency_sensitive),
+            ("best_effort", &self.best_effort),
+        ] {
+            let limits = &class.limits;
+            for (rate, value) in [
+                ("disk_mib_per_sec", limits.disk_mib_per_sec),
+                ("disk_iops", limits.disk_iops),
+                ("egress_mbit_per_sec", limits.egress_mbit_per_sec),
+                ("egress_packets_per_sec", limits.egress_packets_per_sec),
+            ] {
+                if value == Some(0) {
+                    check.fail(format!("classes.{name}.limits.{rate}"), "at least 1");
+                }
+            }
+            check.range(
+                &format!("classes.{name}.limits.burst_secs"),
+                limits.burst_secs,
+                1,
+                3_600,
+            );
+        }
+    }
+
+    /// Whether either class sets a rate.
+    pub fn sets_a_rate(&self) -> bool {
+        self.latency_sensitive.limits.sets_a_rate() || self.best_effort.limits.sets_a_rate()
+    }
+}
+
+/// The `[warm]` section.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WarmSettings {
+    /// Idle and building stock's share of the vCPUs and memory the node sells.
+    #[serde(deserialize_with = "number")]
+    pub max_fraction: f64,
+    /// How often each idle running guest is probed, in seconds.
+    pub probe_period_secs: u64,
+}
+
+impl Default for WarmSettings {
+    fn default() -> Self {
+        WarmSettings {
+            max_fraction: 0.25,
+            probe_period_secs: 30,
+        }
+    }
+}
+
+impl WarmSettings {
+    pub(crate) fn check(&self, check: &mut Check) {
+        if !(self.max_fraction > 0.0 && self.max_fraction <= 1.0) {
+            check.fail("warm.max_fraction", "in (0, 1]");
+        }
+        check.at_least("warm.probe_period_secs", self.probe_period_secs, 1);
+    }
+}
+
+/// The `[hydration]` section.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HydrationSettings {
+    /// Store directories, one per filesystem; empty is `hydrated/` in each data directory.
+    pub dirs: Vec<PathBuf>,
+    /// Bytes the store may hold beyond objects a running guest reads; 0 is
+    /// min(filesystem / 4, 1 TiB).
+    pub max_bytes: u64,
+}
+
+impl HydrationSettings {
+    pub(crate) fn check(&self, check: &mut Check) {
+        for dir in &self.dirs {
+            check.absolute("hydration.dirs", dir);
+        }
+    }
+}
+
+/// The `[publication]` section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PublicationSettings {
+    /// Publication jobs at once.
+    pub concurrent_jobs: u32,
+    /// A failed job's retry, in seconds, jittered.
+    pub retry_after_secs: u64,
+}
+
+impl Default for PublicationSettings {
+    fn default() -> Self {
+        PublicationSettings {
+            concurrent_jobs: 4,
+            retry_after_secs: 15,
+        }
+    }
+}
+
+impl PublicationSettings {
+    pub(crate) fn check(&self, check: &mut Check) {
+        check.at_least("publication.concurrent_jobs", self.concurrent_jobs, 1);
+        check.at_least("publication.retry_after_secs", self.retry_after_secs, 1);
+    }
+}
+
+/// How a capture finds the pages a guest wrote.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SnapshotMode {
+    /// KVM's dirty log, or the VMM's pagemap for a VM restored from a file.
+    #[default]
+    SoftDirty,
+    /// The VMM scans its resident private pages.
+    Anon,
+    /// Every page is dumped (Cloud Hypervisor only).
+    Full,
+}
+
+/// An object encoding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Compression {
+    /// LZ4.
+    #[default]
+    Lz4,
+    /// None.
+    None,
+}
+
+/// The `[snapshot]` section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SnapshotSettings {
+    /// One capture mode for every capture on the node.
+    pub mode: SnapshotMode,
+    /// Disk-layer encoding when an operation names none.
+    pub disk_object_compression: Compression,
+    /// Memory-layer encoding when an operation names none.
+    pub memory_object_compression: Compression,
+    /// Threads of the memory frame pool.
+    pub encode_threads: u32,
+}
+
+impl Default for SnapshotSettings {
+    fn default() -> Self {
+        SnapshotSettings {
+            mode: SnapshotMode::SoftDirty,
+            disk_object_compression: Compression::Lz4,
+            memory_object_compression: Compression::Lz4,
+            encode_threads: 4,
+        }
+    }
+}
+
+impl SnapshotSettings {
+    pub(crate) fn check(&self, check: &mut Check) {
+        check.range("snapshot.encode_threads", self.encode_threads, 1, 64);
+    }
+}
+
+/// The steps reclaim may never name among a pause's steps.
+const RESERVED_RECLAIM_STEPS: [&str; 2] = ["fstrim", "stop_reclaim"];
+
+/// The `[reclaim]` section: a pause's guest reclaim.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReclaimSettings {
+    /// The steps the agent runs before a pause that keeps memory.
+    pub steps: Vec<String>,
+    /// Each step's bound, in milliseconds.
+    pub step_budget_ms: u64,
+    /// The guest's trim of its disks before a capture, in milliseconds.
+    pub trim_budget_ms: u64,
+}
+
+impl Default for ReclaimSettings {
+    fn default() -> Self {
+        ReclaimSettings {
+            steps: vec!["sync".into()],
+            step_budget_ms: 500,
+            trim_budget_ms: 1_000,
+        }
+    }
+}
+
+impl ReclaimSettings {
+    pub(crate) fn check(&self, check: &mut Check) {
+        for step in &self.steps {
+            check.not_empty("reclaim.steps", step);
+            if RESERVED_RECLAIM_STEPS.contains(&step.as_str()) {
+                check.fail("reclaim.steps", format!("names {step}"));
+            }
+        }
+        check.at_least("reclaim.step_budget_ms", self.step_budget_ms, 1);
+        check.range("reclaim.trim_budget_ms", self.trim_budget_ms, 1, 2_000);
+    }
+}
+
+/// The `[local_cow]` section: the local delta engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalCowSettings {
+    /// The chunk allocated at a writer's first write into it: a power of two from 8 to 1024
+    /// KiB, or 0.
+    pub allocate_ahead_kib: u32,
+    /// The bound of a Firecracker cut's drain, in milliseconds.
+    pub settle_wait_ms: u64,
+    /// Fold tiers.
+    pub fold_fanin: u32,
+    /// The deepest hold.
+    pub hold_most: u32,
+}
+
+impl Default for LocalCowSettings {
+    fn default() -> Self {
+        LocalCowSettings {
+            allocate_ahead_kib: 32,
+            settle_wait_ms: 150,
+            fold_fanin: 4,
+            hold_most: 16,
+        }
+    }
+}
+
+impl LocalCowSettings {
+    pub(crate) fn check(&self, check: &mut Check) {
+        let ahead = self.allocate_ahead_kib;
+        if ahead != 0 && !(ahead.is_power_of_two() && (8..=1_024).contains(&ahead)) {
+            check.fail(
+                "local_cow.allocate_ahead_kib",
+                "a power of two from 8 to 1024, or 0",
+            );
+        }
+        check.at_least("local_cow.settle_wait_ms", self.settle_wait_ms, 1);
+        check.at_least("local_cow.fold_fanin", self.fold_fanin, 2);
+        check.at_least("local_cow.hold_most", self.hold_most, 1);
+    }
+}
+
+#[cfg(test)]
+#[path = "lifecycle.test.rs"]
+mod tests;

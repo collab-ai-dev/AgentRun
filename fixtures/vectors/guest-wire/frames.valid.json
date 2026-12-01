@@ -1,0 +1,117 @@
+[
+  {
+    "name": "hello",
+    "direction": "host",
+    "bytes_hex": "0000001d0a1b7b226f70223a2268656c6c6f222c2277697265223a22312e32227d",
+    "expect": {
+      "frame": {
+        "op": "hello",
+        "wire": "1.2"
+      }
+    }
+  },
+  {
+    "name": "hello with a restore seed",
+    "direction": "host",
+    "bytes_hex": "000000860a83017b226f70223a2268656c6c6f222c22726573746f7265223a7b226d616368696e655f6964223a223466326330613965386237643463336139663165326433633462356136393738222c2277616c6c5f636c6f636b5f756e69785f6e616e6f73223a313736373232353630303030303030303030307d2c2277697265223a22312e32227d",
+    "expect": {
+      "frame": {
+        "op": "hello",
+        "wire": "1.2",
+        "restore": {
+          "machine_id": "4f2c0a9e8b7d4c3a9f1e2d3c4b5a6978",
+          "wall_clock_unix_nanos": 1767225600000000000
+        }
+      }
+    }
+  },
+  {
+    "name": "hello_ack",
+    "direction": "guest",
+    "bytes_hex": "000000400a3e7b226167656e74223a226167656e7472756e2d6167656e7420312e302e30222c226f70223a2268656c6c6f5f61636b222c2277697265223a22312e32227d",
+    "expect": {
+      "frame": {
+        "op": "hello_ack",
+        "wire": "1.2",
+        "agent": "agentrun-agent 1.0.0"
+      }
+    }
+  },
+  {
+    "name": "probe request",
+    "direction": "host",
+    "bytes_hex": "0000005d0a5b7b226964656d706f74656e63795f6b6579223a2270726f62652d31222c226f70223a2272657175657374222c2272657175657374223a7b226f7065726174696f6e223a2270726f6265227d2c22726571756573745f6964223a317d",
+    "expect": {
+      "frame": {
+        "op": "request",
+        "request_id": 1,
+        "idempotency_key": "probe-1",
+        "request": {
+          "operation": "probe"
+        }
+      }
+    }
+  },
+  {
+    "name": "alive response",
+    "direction": "guest",
+    "bytes_hex": "000000430a417b226f70223a22726573706f6e7365222c22726571756573745f6964223a312c22726573706f6e7365223a7b226f7065726174696f6e223a22616c697665227d7d",
+    "expect": {
+      "frame": {
+        "op": "response",
+        "request_id": 1,
+        "response": {
+          "operation": "alive"
+        }
+      }
+    }
+  },
+  {
+    "name": "a refusal at admission",
+    "direction": "guest",
+    "bytes_hex": "000000700a6e7b226572726f72223a7b22636f6465223a227265736f757263655f657868617573746564222c226d657373616765223a226a6f6273206172652066756c6c222c22726574727961626c65223a747275657d2c226f70223a226572726f72222c22726571756573745f6964223a377d",
+    "expect": {
+      "frame": {
+        "op": "error",
+        "request_id": 7,
+        "error": {
+          "code": "resource_exhausted",
+          "message": "jobs are full",
+          "retryable": true
+        }
+      }
+    }
+  },
+  {
+    "name": "keepalive",
+    "direction": "host",
+    "bytes_hex": "000000140a127b226f70223a226b656570616c697665227d",
+    "expect": {
+      "frame": {
+        "op": "keepalive"
+      }
+    }
+  },
+  {
+    "name": "a startup build's reclaim stop (wire 1.3)",
+    "direction": "host",
+    "bytes_hex": "000000b20aaf017b226964656d706f74656e63795f6b6579223a226f702d313a73686564222c226f70223a2272657175657374222c2272657175657374223a7b226f7065726174696f6e223a227265636c61696d5f6775657374222c227061796c6f6164223a7b2267656e65726174696f6e223a312c22737465705f6275646765745f6d73223a353030302c227374657073223a5b2273746f705f7265636c61696d225d7d7d2c22726571756573745f6964223a327d",
+    "expect": {
+      "frame": {
+        "op": "request",
+        "request_id": 2,
+        "idempotency_key": "op-1:shed",
+        "request": {
+          "operation": "reclaim_guest",
+          "payload": {
+            "generation": 1,
+            "steps": [
+              "stop_reclaim"
+            ],
+            "step_budget_ms": 5000
+          }
+        }
+      }
+    }
+  }
+]

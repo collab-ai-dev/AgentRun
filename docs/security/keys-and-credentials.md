@@ -1,0 +1,55 @@
+# Keys and credentials
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | Every credential of the system: who presents it, to whom, who checks it and what it grants; the one-secret-one-identity rule; secret files; rotation; the ticket keys; the owner lease key; node identities; transport identities |
+| Owner area | security |
+| Depends on | [security/isolation.md](isolation.md), [contracts/tickets.md](../contracts/tickets.md), [contracts/api/admin.md](../contracts/api/admin.md#roles) |
+
+## Credential directions
+
+| Credential | Presented by | To | Grants |
+|---|---|---|---|
+| Tenant bearer | A client | API servers (or a standalone node) | The tenant's routes; checked with the tenant's `auth_epoch` at every route |
+| Tenant E2B key | An E2B SDK | API servers | The facade's calls for that tenant |
+| Node admin token | An operator | A node's admin routes | Node administration; never tenant ownership |
+| `nodeIdentity` | A node | API servers | Registration, archive commits, handoffs, peer discovery, policy sync: what a node asks of the cell |
+| `nodeControl` | API servers, the admin worker, the collector | A node | Node verbs, the fact stream and the placement channel: what the cell asks of a node |
+| Service tokens | The public ingress, the warm controller, the migrator, a metrics scraper | API servers | Their own routes only |
+| Store role tokens | API servers, the admin worker, the collector, a scraper | The control store | The store routes of the caller's role only |
+| Capability ticket | A client | The public ingress, owner ingress | One sandbox's data plane ([contracts/tickets.md](../contracts/tickets.md)) |
+| Forwarded metadata key | The public ingress | Owner ingress | That this request, client address and scheme passed a public ingress |
+| SDK daemon credential | Owner ingress | The guest's SDK daemon | The daemon's calls; never seen by a client |
+| Toolkit source key | A tenant, in a build request | The building node | Reading the toolkit's source objects |
+| Peer range identity | A node's remote process | Another node's remote process | Peer reads, by membership ([contracts/peer-transport.md](../contracts/peer-transport.md)) |
+| Owner lease key | The node's control process (`<system_dir>/owner.key`, 32 random bytes, 0600) | Itself, after a restart | The HMAC-SHA256 owner claim each VMM keeps, verified when a restarted control process adopts the VMM ([node/restart-and-adoption.md](../node/restart-and-adoption.md#owner-lease)) |
+| Peer uid | Node processes | Each other | The node channels (`SO_PEERCRED`) |
+
+## Rules
+
+1. **One secret is one identity.** API servers refuse to start, and a reload refuses itself whole, when two identities hold one secret: tenants, node identities, the `nodeControl`
+role, every service role, E2B keys and the store token are each their own. The store refuses to start when two of its roles share a token.
+
+2. `nodeIdentity` and `nodeControl` never mix: each is its own file on the node and its own entry per node on the API servers. A node identity proves its `node_id`, not its tag;
+the store binds the tag at first registration.
+
+3. **Every secret file** is a regular file of at most 16 KiB, with no group or other permission, opened without following a symlink; a process refuses a start or a reload that
+finds one outside these rules.
+
+4. A process reads every secret at its start and again on `SIGHUP`, and installs the new tables whole. **Rotation needs no restart**: add the new token, reload, move every holder to
+it, remove the old one, reload.
+
+5. A credential never appears in a log, a metric, a record, a command line or an error; types that hold one print no secret.
+
+## Ticket keys
+
+API servers sign tickets with an Ed25519 seed; every verifier (the public ingress, each node's network process) holds the public halves by `kid`. A standalone node signs its own with
+`auth.ticket_seed_file` and refuses to start unless its own public half is listed. A key rotates by adding its public half everywhere, signing with it, and removing the old half once the
+longest ticket lifetime has passed. The network process never reads a seed.
+
+## Transport
+
+Each process that serves or dials TLS has an identity of its own: a certificate, its key, and the CA its peers' certificates chain to (`tls` in each configuration; `--tls-*` for the
+store). The public ingress's identity serves its dials to API servers and owners, never the public listener. A node's data-plane listener has its own identity, not the control
+process's. Peer reads use the node's range identity (`<system_dir>/range-identity.key`), an Ed25519 key shown as a raw public key.

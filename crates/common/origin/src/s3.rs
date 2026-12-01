@@ -1,0 +1,742 @@
+//! The S3-compatible backend.
+//!
+//! Every request is signed (SigV4); a body is signed over plain HTTP and sent unsigned over TLS
+//! (`UNSIGNED-PAYLOAD`). Transport errors and `408`, `425`, `429`, `5xx` are retried up to 4
+//! attempts at 100, 200 and 400 ms (no jitter); a `401` or `403` refreshes the credential and
+//! retries once without spending an attempt.
+
+use std::fmt;
+use std::fmt::Write as _;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use bytes::Bytes;
+use http::header::{CONTENT_LENGTH, ETAG, HeaderName, IF_MATCH, LAST_MODIFIED};
+use http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use sha2::{Digest, Sha256};
+
+use crate::client::{Authorize, OriginClient, OriginRequest};
+use crate::credentials::{Credentials, CredentialsProvider};
+use crate::error::{OriginError, RequestSnafu, Result, StatusSnafu, config, config_error, refused};
+use crate::metrics::{METRICS, RequestOutcome};
+use crate::origin::{
+    Addressing, CompleteOutcome, ConditionalCreate, DeleteOutcome, ListPage, ListedObject,
+    ObjectMeta, PartInfo, PutOutcome, RangeStream, ReadBounds, S3Config, UploadSettings,
+};
+use crate::sigv4::{self, AmzDate, EMPTY_PAYLOAD_SHA256, Scope, SigningInput, UNSIGNED_PAYLOAD};
+use crate::xml;
+
+/// Attempts of one request that meets transient failures.
+pub const ATTEMPTS: u32 = 4;
+/// The waits between attempts.
+pub const RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+];
+/// Keys per listing page asked.
+const LIST_PAGE: u32 = 1000;
+
+/// Signs requests to one store with the provider's current credential.
+pub struct SigV4Authorizer {
+    credentials: Arc<Credentials>,
+    region: String,
+    unsigned_payload: bool,
+}
+
+impl SigV4Authorizer {
+    /// An authorizer of `credentials` for `region`; `unsigned_payload` over TLS.
+    pub fn new(credentials: Arc<Credentials>, region: &str, unsigned_payload: bool) -> Self {
+        SigV4Authorizer {
+            credentials,
+            region: region.to_owned(),
+            unsigned_payload,
+        }
+    }
+}
+
+impl fmt::Debug for SigV4Authorizer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SigV4Authorizer")
+            .field("credentials", &self.credentials)
+            .field("region", &self.region)
+            .finish()
+    }
+}
+
+impl Authorize for SigV4Authorizer {
+    fn authorize(&self, request: &mut http::request::Parts, body: &Bytes) -> Result<()> {
+        let payload_hash = if self.unsigned_payload {
+            UNSIGNED_PAYLOAD.to_owned()
+        } else if body.is_empty() {
+            EMPTY_PAYLOAD_SHA256.to_owned()
+        } else {
+            hex::encode(Sha256::digest(body))
+        };
+        let date = AmzDate::now();
+        let header = |text: &str| {
+            HeaderValue::from_str(text).map_err(|_| {
+                RequestSnafu {
+                    reason: "a signing header that is not a header value",
+                }
+                .build()
+            })
+        };
+        request.headers.insert("x-amz-date", header(date.stamp())?);
+        request
+            .headers
+            .insert("x-amz-content-sha256", header(&payload_hash)?);
+        if let Some(token) = self.credentials.session_token() {
+            let mut value = header(token)?;
+            value.set_sensitive(true);
+            request.headers.insert("x-amz-security-token", value);
+        }
+        let host = request
+            .headers
+            .get(http::header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let mut signed: Vec<(&str, &str)> = vec![
+            ("host", host.as_str()),
+            ("x-amz-date", date.stamp()),
+            ("x-amz-content-sha256", payload_hash.as_str()),
+        ];
+        if let Some(token) = self.credentials.session_token() {
+            signed.push(("x-amz-security-token", token));
+        }
+        let input = SigningInput {
+            method: request.method.as_str(),
+            path: request.uri.path(),
+            query: request.uri.query().unwrap_or(""),
+            headers: &signed,
+            payload_hash: &payload_hash,
+        };
+        let signature = sigv4::sign(
+            &input,
+            &self.credentials,
+            &date,
+            Scope {
+                region: &self.region,
+                service: "s3",
+            },
+        );
+        let mut value = header(&signature.authorization)?;
+        value.set_sensitive(true);
+        request.headers.insert(http::header::AUTHORIZATION, value);
+        Ok(())
+    }
+}
+
+/// Where a store's URLs start.
+#[derive(Clone, Debug)]
+struct Endpoint {
+    scheme: String,
+    authority: String,
+    base_path: String,
+}
+
+impl Endpoint {
+    fn parse(text: &str) -> Result<Endpoint> {
+        let uri: Uri = text
+            .parse()
+            .map_err(|_| config_error(format!("endpoint {text:?} is not a URI")))?;
+        let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
+            return config(format!("endpoint {text:?} names no scheme and host"));
+        };
+        if scheme != "http" && scheme != "https" {
+            return config(format!("endpoint {text:?} is neither http nor https"));
+        }
+        if uri.query().is_some() {
+            return config(format!("endpoint {text:?} carries a query"));
+        }
+        Ok(Endpoint {
+            scheme: scheme.to_owned(),
+            authority: authority.as_str().to_owned(),
+            base_path: uri.path().trim_end_matches('/').to_owned(),
+        })
+    }
+}
+
+struct S3Inner {
+    id: String,
+    client: OriginClient,
+    endpoint: Endpoint,
+    bucket: String,
+    prefix: String,
+    addressing: Addressing,
+    region: String,
+    credentials: CredentialsProvider,
+    conditional: Option<(HeaderName, HeaderValue, bool)>,
+    upload: UploadSettings,
+    timeout: Duration,
+}
+
+/// An S3-compatible origin.
+#[derive(Clone)]
+pub struct S3Origin {
+    inner: Arc<S3Inner>,
+}
+
+impl fmt::Debug for S3Origin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Origin")
+            .field("id", &self.inner.id)
+            .field("endpoint", &self.inner.endpoint)
+            .field("bucket", &self.inner.bucket)
+            .field("prefix", &self.inner.prefix)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A completed request: its status, headers and whole body.
+struct Answer {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+}
+
+impl Answer {
+    fn header(&self, name: impl http::header::AsHeaderName) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    fn text(&self) -> &str {
+        std::str::from_utf8(&self.body).unwrap_or("")
+    }
+
+    fn error_code(&self) -> Option<String> {
+        xml::text(self.text(), "Code").map(|c| c.into_owned())
+    }
+
+    fn fail<T>(&self, what: &'static str) -> Result<T> {
+        StatusSnafu {
+            what,
+            status: self.status.as_u16(),
+            code: self.error_code(),
+        }
+        .fail()
+    }
+}
+
+impl S3Origin {
+    /// An origin over `config`, sending through `client`. Its credentials provider is made (and
+    /// warmed) now.
+    pub fn new(config: &S3Config, client: OriginClient) -> Result<Self> {
+        let credentials = CredentialsProvider::new(config.credentials.source())?;
+        Self::with_credentials(config, client, credentials)
+    }
+
+    /// An origin over `config` signing with `credentials`.
+    pub fn with_credentials(
+        config: &S3Config,
+        client: OriginClient,
+        credentials: CredentialsProvider,
+    ) -> Result<Self> {
+        let endpoint = Endpoint::parse(&config.endpoint)?;
+        let conditional = match &config.conditional_create {
+            None => None,
+            Some(ConditionalCreate {
+                header,
+                value,
+                on_multipart,
+            }) => {
+                let name = HeaderName::from_bytes(header.to_ascii_lowercase().as_bytes())
+                    .map_err(|_| config_error(format!("conditional header {header:?}")))?;
+                let value = HeaderValue::from_str(value)
+                    .map_err(|_| config_error(format!("conditional value {value:?}")))?;
+                Some((name, value, *on_multipart))
+            }
+        };
+        Ok(S3Origin {
+            inner: Arc::new(S3Inner {
+                id: config.id.clone(),
+                client,
+                endpoint,
+                bucket: config.bucket.clone(),
+                prefix: config.prefix.clone(),
+                addressing: config.addressing,
+                region: config.region.clone(),
+                credentials,
+                conditional,
+                upload: UploadSettings {
+                    part_bytes: config.effective_part_bytes()?,
+                    max_concurrent_parts: config.effective_concurrent_parts(),
+                },
+                timeout: config.effective_request_timeout(),
+            }),
+        })
+    }
+
+    /// The origin's ID.
+    pub fn id(&self) -> &str {
+        &self.inner.id
+    }
+
+    /// The settings uploads follow.
+    pub fn upload_settings(&self) -> UploadSettings {
+        self.inner.upload
+    }
+
+    /// The client this origin sends through.
+    pub fn client(&self) -> &OriginClient {
+        &self.inner.client
+    }
+
+    /// The credentials provider this origin signs with.
+    pub fn credentials(&self) -> &CredentialsProvider {
+        &self.inner.credentials
+    }
+
+    /// The URI of `key` (relative to the prefix) with `query`.
+    pub fn object_uri(&self, key: &str, query: &str) -> Result<Uri> {
+        let full = format!("{}{key}", self.inner.prefix);
+        let path = match self.inner.addressing {
+            Addressing::Path => format!(
+                "{}/{}/{}",
+                self.inner.endpoint.base_path,
+                sigv4::uri_encode(&self.inner.bucket, true),
+                sigv4::uri_encode(&full, false)
+            ),
+            Addressing::VirtualHost => format!(
+                "{}/{}",
+                self.inner.endpoint.base_path,
+                sigv4::uri_encode(&full, false)
+            ),
+        };
+        self.uri(&path, query)
+    }
+
+    fn bucket_uri(&self, query: &str) -> Result<Uri> {
+        let path = match self.inner.addressing {
+            Addressing::Path => format!(
+                "{}/{}",
+                self.inner.endpoint.base_path,
+                sigv4::uri_encode(&self.inner.bucket, true)
+            ),
+            Addressing::VirtualHost => format!("{}/", self.inner.endpoint.base_path),
+        };
+        self.uri(&path, query)
+    }
+
+    fn uri(&self, path: &str, query: &str) -> Result<Uri> {
+        let authority = match self.inner.addressing {
+            Addressing::Path => self.inner.endpoint.authority.clone(),
+            Addressing::VirtualHost => {
+                format!("{}.{}", self.inner.bucket, self.inner.endpoint.authority)
+            }
+        };
+        let mut text = format!("{}://{authority}{path}", self.inner.endpoint.scheme);
+        if !query.is_empty() {
+            text.push('?');
+            text.push_str(query);
+        }
+        text.parse().map_err(|_| {
+            RequestSnafu {
+                reason: format!("{text:?} is not a URI"),
+            }
+            .build()
+        })
+    }
+
+    fn authorizer(&self) -> Result<SigV4Authorizer> {
+        let credentials = self.inner.credentials.current()?;
+        Ok(SigV4Authorizer::new(
+            credentials,
+            &self.inner.region,
+            self.inner.endpoint.scheme == "https",
+        ))
+    }
+
+    /// Sends a request and reads its whole answer, retrying transient failures.
+    async fn execute(
+        &self,
+        what: &'static str,
+        make: impl Fn() -> Result<OriginRequest>,
+    ) -> Result<Answer> {
+        let mut attempt = 0u32;
+        let mut refreshed = false;
+        loop {
+            let auth = self.authorizer()?;
+            let result = async {
+                let mut response = self.inner.client.send(make()?, Some(&auth)).await?;
+                let body = response.body.collect().await?;
+                Ok::<_, OriginError>(Answer {
+                    status: response.status,
+                    headers: std::mem::take(&mut response.headers),
+                    body,
+                })
+            }
+            .await;
+            let retry = match &result {
+                Ok(answer) => match answer.status.as_u16() {
+                    401 | 403 if !refreshed => {
+                        refreshed = true;
+                        self.inner.credentials.refused(&auth.credentials);
+                        METRICS.requests_total.with(RequestOutcome::Refused).inc();
+                        continue;
+                    }
+                    408 | 425 | 429 | 500..=599 => true,
+                    _ => false,
+                },
+                Err(error) => error.fault() == crate::Fault::NotNow,
+            };
+            attempt += 1;
+            if !retry {
+                METRICS.requests_total.with(RequestOutcome::Answered).inc();
+                return result;
+            }
+            if attempt >= ATTEMPTS {
+                METRICS.requests_total.with(RequestOutcome::Failed).inc();
+                return match result {
+                    Ok(answer) => answer.fail(what),
+                    Err(error) => Err(error),
+                };
+            }
+            METRICS.retries_total.inc();
+            let delay = RETRY_DELAYS[(attempt as usize - 1).min(RETRY_DELAYS.len() - 1)];
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    fn request(&self, method: Method, uri: Uri, what: &'static str) -> OriginRequest {
+        OriginRequest::new(method, uri, self.inner.timeout, what)
+    }
+
+    /// What the store holds under `key`.
+    pub async fn head(&self, key: &str) -> Result<Option<ObjectMeta>> {
+        let uri = self.object_uri(key, "")?;
+        let answer = self
+            .execute("a stat", || {
+                Ok(self.request(Method::HEAD, uri.clone(), "a stat"))
+            })
+            .await?;
+        match answer.status.as_u16() {
+            200 => Ok(Some(ObjectMeta {
+                size: answer
+                    .header(CONTENT_LENGTH)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+                etag: answer.header(ETAG).map(str::to_owned),
+                last_modified: answer.header(LAST_MODIFIED).and_then(parse_http_date),
+            })),
+            404 => Ok(None),
+            _ => answer.fail("a stat"),
+        }
+    }
+
+    /// Reads `length` bytes at `offset` of `key`; the broker retries, so this sends once.
+    pub async fn read_range(
+        &self,
+        key: &str,
+        offset: u64,
+        length: u64,
+        bounds: ReadBounds,
+    ) -> Result<RangeStream> {
+        let auth = self.authorizer()?;
+        let mut request = self.request(Method::GET, self.object_uri(key, "")?, "a ranged read");
+        request.timeout = bounds.timeout;
+        request.deadline = bounds.deadline;
+        match self
+            .inner
+            .client
+            .get_range(request, offset, length, Some(&auth))
+            .await
+        {
+            Ok(body) => Ok(RangeStream::Http(body)),
+            Err(error) => {
+                if error.fault() == crate::Fault::CredentialRefused {
+                    self.inner.credentials.refused(&auth.credentials);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Stores `body` under `key` in one request.
+    pub async fn put(&self, key: &str, body: Bytes) -> Result<PutOutcome> {
+        let uri = self.object_uri(key, "")?;
+        let answer = self
+            .execute("a put", || {
+                let mut request = self.request(Method::PUT, uri.clone(), "a put");
+                request.body = body.clone();
+                if let Some((name, value, _)) = &self.inner.conditional {
+                    request.headers.insert(name.clone(), value.clone());
+                }
+                Ok(request)
+            })
+            .await?;
+        match answer.status.as_u16() {
+            200..=299 => {
+                METRICS.uploaded_bytes_total.add(body.len() as u64);
+                Ok(PutOutcome::Stored)
+            }
+            412 if self.inner.conditional.is_some() => Ok(PutOutcome::AlreadyPresent),
+            _ => answer.fail("a put"),
+        }
+    }
+
+    /// Opens a multipart upload of `key`.
+    pub async fn create_upload(&self, key: &str) -> Result<String> {
+        let uri = self.object_uri(key, "uploads")?;
+        let answer = self
+            .execute("an upload's start", || {
+                Ok(self.request(Method::POST, uri.clone(), "an upload's start"))
+            })
+            .await?;
+        if !answer.status.is_success() {
+            return answer.fail("an upload's start");
+        }
+        match xml::text(answer.text(), "UploadId") {
+            Some(id) if !id.is_empty() => Ok(id.into_owned()),
+            _ => refused("an upload's start", "no UploadId"),
+        }
+    }
+
+    /// Sends part `number`; answers its ETag.
+    pub async fn upload_part(
+        &self,
+        key: &str,
+        upload: &str,
+        number: u32,
+        body: Bytes,
+    ) -> Result<String> {
+        let query = format!(
+            "partNumber={number}&uploadId={}",
+            sigv4::uri_encode(upload, true)
+        );
+        let uri = self.object_uri(key, &query)?;
+        let answer = self
+            .execute("a part", || {
+                let mut request = self.request(Method::PUT, uri.clone(), "a part");
+                request.body = body.clone();
+                Ok(request)
+            })
+            .await?;
+        if !answer.status.is_success() {
+            return answer.fail("a part");
+        }
+        match answer.header(ETAG) {
+            Some(tag) if !tag.is_empty() => {
+                METRICS.uploaded_bytes_total.add(body.len() as u64);
+                Ok(tag.to_owned())
+            }
+            _ => refused("a part", "no ETag"),
+        }
+    }
+
+    /// The parts an open upload holds, or `None` when it is gone.
+    pub async fn list_parts(&self, key: &str, upload: &str) -> Result<Option<Vec<PartInfo>>> {
+        let mut parts = Vec::new();
+        let mut marker: Option<String> = None;
+        loop {
+            let mut query = format!("uploadId={}", sigv4::uri_encode(upload, true));
+            if let Some(marker) = &marker {
+                let _ = write!(query, "&part-number-marker={marker}");
+            }
+            let uri = self.object_uri(key, &query)?;
+            let answer = self
+                .execute("a part listing", || {
+                    Ok(self.request(Method::GET, uri.clone(), "a part listing"))
+                })
+                .await?;
+            match answer.status.as_u16() {
+                200 => {}
+                404 => return Ok(None),
+                _ => return answer.fail("a part listing"),
+            }
+            let text = answer.text();
+            for part in xml::elements(text, "Part") {
+                let number = xml::text(part, "PartNumber").and_then(|n| n.parse().ok());
+                let size = xml::text(part, "Size").and_then(|n| n.parse().ok());
+                let tag = xml::text(part, "ETag");
+                let (Some(number), Some(size), Some(tag)) = (number, size, tag) else {
+                    return refused("a part listing", "a part without number, size or ETag");
+                };
+                parts.push(PartInfo {
+                    number,
+                    size,
+                    tag: tag.into_owned(),
+                });
+            }
+            let truncated = xml::text(text, "IsTruncated").is_some_and(|t| t == "true");
+            let next = xml::text(text, "NextPartNumberMarker").map(|m| m.into_owned());
+            match next {
+                Some(next) if truncated && marker.as_deref() != Some(next.as_str()) => {
+                    marker = Some(next);
+                }
+                _ => return Ok(Some(parts)),
+            }
+        }
+    }
+
+    /// Completes an upload. A `200` that carries `<Error>` is retried like a `5xx`.
+    pub async fn complete_upload(
+        &self,
+        key: &str,
+        upload: &str,
+        parts: &[(u32, String)],
+    ) -> Result<CompleteOutcome> {
+        let mut document = String::from("<CompleteMultipartUpload>");
+        for (number, tag) in parts {
+            let _ = write!(
+                document,
+                "<Part><PartNumber>{number}</PartNumber><ETag>{}</ETag></Part>",
+                xml::escape(tag)
+            );
+        }
+        document.push_str("</CompleteMultipartUpload>");
+        let body = Bytes::from(document);
+        let uri = self.object_uri(
+            key,
+            &format!("uploadId={}", sigv4::uri_encode(upload, true)),
+        )?;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let answer = self
+                .execute("an upload's completion", || {
+                    let mut request =
+                        self.request(Method::POST, uri.clone(), "an upload's completion");
+                    request.body = body.clone();
+                    if let Some((name, value, true)) = &self.inner.conditional {
+                        request.headers.insert(name.clone(), value.clone());
+                    }
+                    Ok(request)
+                })
+                .await?;
+            match answer.status.as_u16() {
+                200 if xml::elements(answer.text(), "Error").next().is_some() => {
+                    if attempt >= ATTEMPTS {
+                        return StatusSnafu {
+                            what: "an upload's completion",
+                            status: 500u16,
+                            code: answer.error_code(),
+                        }
+                        .fail();
+                    }
+                    METRICS.retries_total.inc();
+                    tokio::time::sleep(
+                        RETRY_DELAYS[(attempt as usize - 1).min(RETRY_DELAYS.len() - 1)],
+                    )
+                    .await;
+                }
+                200 => return Ok(CompleteOutcome::Stored),
+                404 => return Ok(CompleteOutcome::Vanished),
+                412 if self.inner.conditional.is_some() => {
+                    return Ok(CompleteOutcome::AlreadyPresent);
+                }
+                _ => return answer.fail("an upload's completion"),
+            }
+        }
+    }
+
+    /// Aborts an upload; one already gone answers success.
+    pub async fn abort_upload(&self, key: &str, upload: &str) -> Result<()> {
+        let uri = self.object_uri(
+            key,
+            &format!("uploadId={}", sigv4::uri_encode(upload, true)),
+        )?;
+        let answer = self
+            .execute("an upload's abort", || {
+                Ok(self.request(Method::DELETE, uri.clone(), "an upload's abort"))
+            })
+            .await?;
+        match answer.status.as_u16() {
+            200..=299 | 404 => Ok(()),
+            _ => answer.fail("an upload's abort"),
+        }
+    }
+
+    /// Deletes `key`; with `if_match`, only while its tag is that one.
+    pub async fn delete(&self, key: &str, if_match: Option<&str>) -> Result<DeleteOutcome> {
+        let uri = self.object_uri(key, "")?;
+        let condition = match if_match {
+            Some(tag) => Some(HeaderValue::from_str(tag).map_err(|_| {
+                RequestSnafu {
+                    reason: "an entity tag that is not a header value",
+                }
+                .build()
+            })?),
+            None => None,
+        };
+        let answer = self
+            .execute("a delete", || {
+                let mut request = self.request(Method::DELETE, uri.clone(), "a delete");
+                if let Some(tag) = &condition {
+                    request.headers.insert(IF_MATCH, tag.clone());
+                }
+                Ok(request)
+            })
+            .await?;
+        match answer.status.as_u16() {
+            200..=299 => Ok(DeleteOutcome::Deleted),
+            404 => Ok(DeleteOutcome::Absent),
+            412 => Ok(DeleteOutcome::NotDeleted),
+            _ => answer.fail("a delete"),
+        }
+    }
+
+    /// One page of the keys under `prefix`, after `token`.
+    pub async fn list(&self, prefix: &str, token: Option<&str>) -> Result<ListPage> {
+        let full = format!("{}{prefix}", self.inner.prefix);
+        let mut query = format!(
+            "list-type=2&max-keys={LIST_PAGE}&prefix={}",
+            sigv4::uri_encode(&full, true)
+        );
+        if let Some(token) = token {
+            let _ = write!(
+                query,
+                "&continuation-token={}",
+                sigv4::uri_encode(token, true)
+            );
+        }
+        let uri = self.bucket_uri(&query)?;
+        let answer = self
+            .execute("a listing", || {
+                Ok(self.request(Method::GET, uri.clone(), "a listing"))
+            })
+            .await?;
+        if answer.status.as_u16() != 200 {
+            return answer.fail("a listing");
+        }
+        let text = answer.text();
+        let mut objects = Vec::new();
+        for entry in xml::elements(text, "Contents") {
+            let (Some(key), Some(size)) = (
+                xml::text(entry, "Key"),
+                xml::text(entry, "Size").and_then(|s| s.parse().ok()),
+            ) else {
+                return refused("a listing", "an entry without key or size");
+            };
+            let Some(relative) = key.strip_prefix(self.inner.prefix.as_str()) else {
+                continue;
+            };
+            objects.push(ListedObject {
+                key: relative.to_owned(),
+                size,
+                etag: xml::text(entry, "ETag").map(|t| t.into_owned()),
+                last_modified: xml::text(entry, "LastModified")
+                    .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+                    .map(SystemTime::from),
+            });
+        }
+        let truncated = xml::text(text, "IsTruncated").is_some_and(|t| t == "true");
+        let next = xml::text(text, "NextContinuationToken").map(|t| t.into_owned());
+        Ok(ListPage {
+            objects,
+            next: if truncated { next } else { None },
+        })
+    }
+}
+
+/// Parses an HTTP date (`Wed, 21 Oct 2015 07:28:00 GMT`).
+pub fn parse_http_date(text: &str) -> Option<SystemTime> {
+    jiff::fmt::rfc2822::parse(text)
+        .ok()
+        .map(|zoned| SystemTime::from(zoned.timestamp()))
+}
+
+#[cfg(test)]
+#[path = "s3.test.rs"]
+mod tests;

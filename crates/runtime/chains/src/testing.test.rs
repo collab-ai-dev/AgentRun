@@ -1,0 +1,118 @@
+//! What the unit tests of the crate share: a node's directories over a raw base, drives, and a
+//! drive updater that runs each update on a local engine.
+
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::PathBuf;
+
+use agentrun_cow::{CowEngine, DriveUpdate, EngineOptions};
+use agentrun_error::BoxError;
+
+use crate::cut::{BaseSource, Drive, DriveUpdater};
+use crate::root::{DataDirectory, DeltaRoot};
+use crate::writer::WriterOptions;
+
+pub(crate) const BLOCK: u64 = 4096;
+
+/// The byte every byte of block `block` of the base holds.
+pub(crate) fn base_byte(block: u64) -> u8 {
+    (block * 13 + 0x21) as u8
+}
+
+/// A node's directories: one data directory, its delta root, a run directory, a raw base.
+pub(crate) struct Node {
+    pub(crate) _dir: tempfile::TempDir,
+    pub(crate) data: DataDirectory,
+    pub(crate) root: DeltaRoot,
+    pub(crate) base: PathBuf,
+    pub(crate) run: PathBuf,
+    pub(crate) checkpoints: PathBuf,
+    pub(crate) blocks: u64,
+}
+
+pub(crate) fn node(blocks: u64) -> Node {
+    let dir = tempfile::tempdir().unwrap();
+    let data = DataDirectory::open(&dir.path().join("data")).unwrap();
+    let root = data.delta_root().unwrap();
+    let base = dir.path().join("store-base.img");
+    let file = File::create(&base).unwrap();
+    file.set_len(blocks * BLOCK).unwrap();
+    for block in 0..blocks {
+        file.write_all_at(&[base_byte(block); BLOCK as usize], block * BLOCK)
+            .unwrap();
+    }
+    let run = dir.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    let checkpoints = dir.path().join("checkpoints");
+    std::fs::create_dir(&checkpoints).unwrap();
+    Node {
+        _dir: dir,
+        data,
+        root,
+        base,
+        run,
+        checkpoints,
+        blocks,
+    }
+}
+
+impl Node {
+    /// Drive 0 of the VM `id`, its first writer over the base.
+    pub(crate) fn drive(&self, id: &str) -> Drive {
+        let vm = self.root.vm(id).unwrap();
+        let drive = Drive::new(vm, 0, &self.run.join(format!("{id}-drive-0")));
+        drive
+            .create(
+                BaseSource::File(&self.base),
+                self.blocks * BLOCK,
+                WriterOptions {
+                    allocate_ahead: 0,
+                    ..WriterOptions::default()
+                },
+            )
+            .unwrap();
+        drive
+    }
+
+    /// A checkpoint directory that exists.
+    pub(crate) fn checkpoint(&self, name: &str) -> PathBuf {
+        let dir = self.checkpoints.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The base's bytes.
+    pub(crate) fn base_image(&self) -> Vec<u8> {
+        std::fs::read(&self.base).unwrap()
+    }
+}
+
+/// Runs each drive update on the engine that serves the drive.
+pub(crate) struct EngineUpdater {
+    pub(crate) engine: CowEngine,
+}
+
+impl EngineUpdater {
+    pub(crate) fn open(drive: &Drive) -> Self {
+        EngineUpdater {
+            engine: CowEngine::open(drive.link(), EngineOptions::default()).unwrap(),
+        }
+    }
+
+    pub(crate) fn read_all(&mut self) -> Vec<u8> {
+        let mut buf = vec![0u8; self.engine.size() as usize];
+        self.engine.read(0, &mut buf).unwrap();
+        buf
+    }
+}
+
+impl DriveUpdater for EngineUpdater {
+    fn update(&mut self, update: &DriveUpdate) -> Result<(), BoxError> {
+        match update {
+            DriveUpdate::Seal => self.engine.seal(),
+            DriveUpdate::Unseal => self.engine.unseal(),
+            DriveUpdate::Switch { child } => self.engine.switch_to(child),
+        }
+        .map_err(BoxError::new)
+    }
+}

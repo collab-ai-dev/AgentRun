@@ -1,0 +1,44 @@
+//! The Cloud Hypervisor driver: the driver interface over Cloud Hypervisor's REST API, with the
+//! changes AgentRun carries on it.
+//!
+//! - [`api`]: the API client (HTTP/1.1 on the VMM's Unix socket, descriptors as `SCM_RIGHTS`),
+//!   every body the driver sends and every answer it reads.
+//! - [`translate`]: the VM description as `vm.create`'s configuration, the NICs `vm.add-net`
+//!   adds, the kernel command line and the rate limiters.
+//! - [`restore`]: the one `vm.restore` request ([`RestoreRequest`]), the staging of a
+//!   checkpoint, and the memory file's data runs ([`MemoryRuns`]).
+//! - [`rounds`]: memory rounds ([`MemoryRounds`]): the set file, the saved ranges, the copy.
+//! - [`manifest`]: the checkpoint's `sandbox-manifest.json`.
+//! - [`features`]: a binary qualified by its feature list.
+//! - [`CloudHypervisorDriver`]: the driver interface, over a [`host::ChHost`] (the Linux host,
+//!   or a test's).
+//! - [`spawn`] and the Linux host: the VMM's command line, its jail, its spawn.
+//! - [`advice`]: the memory read advice of a burst of restores, and the driver's metrics.
+
+#![deny(unsafe_code)]
+
+pub mod advice;
+pub mod api;
+pub mod config;
+mod driver;
+mod error;
+pub mod features;
+pub mod host;
+#[cfg(target_os = "linux")]
+pub mod linux;
+pub mod manifest;
+mod ops;
+pub mod restore;
+pub mod rounds;
+pub mod spawn;
+pub mod translate;
+mod vm;
+
+pub use api::model::ThreadsAhead;
+pub use config::CloudHypervisorConfig;
+pub use driver::{CloudHypervisorDriver, OWNER_MANIFEST_VERSION, STOCK_SHAPE};
+pub use error::{ApiResult, ChError, backend_error};
+pub use ops::{LocalCowUpdater, chain_drive, chain_index};
+pub use restore::{MemoryRuns, RestoreRequest};
+pub use rounds::MemoryRounds;
+pub use vm::{ChVm, VmPhase};

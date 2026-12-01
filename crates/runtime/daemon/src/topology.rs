@@ -1,0 +1,144 @@
+//! What the network topology tells the network plane of a slot: once a slot generation is bound
+//! to a sandbox's run, the hub's namespace identity, the slot's TAP, the generation's listeners
+//! and the guest's gateway, so each `Admit` of the sandbox carries them
+//! ([`NetPlane::set_slot`]).
+//!
+//! The hub is `/run/netns/arhub-<tag>`; a host where it does not exist (no native networking,
+//! or a host that is not Linux) states no slot, and the plane's `Admit` names no hub.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use agentrun_identity::{NodeId, SandboxId};
+use agentrun_net::{HostNames, LISTENER_V4, LISTENER_V6, SlotGeneration};
+use agentrun_node::subsystems::{NetPlane, SlotFacts};
+use agentrun_node_channel::net::v1 as wire;
+use agentrun_node_config::{GuestProfile, NodeConfiguration};
+
+/// Where named network namespaces are bound.
+pub const NETNS_DIR: &str = "/run/netns";
+
+/// The guest link's gateway: the second usable address of the link's subnet (the guest holds
+/// the first).
+pub fn gateway_of(cidr: &str) -> Option<IpAddr> {
+    let (address, _) = cidr.split_once('/')?;
+    Some(match address.parse::<IpAddr>().ok()? {
+        IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from(u32::from(v4).checked_add(2)?)),
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6).checked_add(2)?)),
+    })
+}
+
+/// The identity of the namespace bound at `path`: its device and inode.
+pub fn namespace_identity(path: &Path) -> Option<wire::NamespaceIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(wire::NamespaceIdentity {
+        device: meta.dev(),
+        inode: meta.ino(),
+    })
+}
+
+/// The topology's view of the node's slots, which tells the network plane each bound slot.
+pub struct SlotTopology {
+    names: HostNames,
+    hub_path: PathBuf,
+    gateway: IpAddr,
+    families: (bool, bool),
+    net: Arc<NetPlane>,
+}
+
+impl std::fmt::Debug for SlotTopology {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SlotTopology")
+            .field("hub", &self.hub_path)
+            .field("gateway", &self.gateway)
+            .field("families", &self.families)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SlotTopology {
+    /// The topology of node `node` as `configuration` shapes its guest link, telling `net`.
+    pub fn new(configuration: &NodeConfiguration, node: NodeId, net: Arc<NetPlane>) -> Self {
+        let native = &configuration.network.native;
+        let families = match native.guest_profile {
+            GuestProfile::DualStack => (true, true),
+            GuestProfile::Ipv4Only => (true, false),
+            GuestProfile::Ipv6Only => (false, true),
+        };
+        let gateway = if families.0 {
+            gateway_of(&native.guest_ipv4_cidr)
+        } else {
+            gateway_of(&native.guest_ipv6_cidr)
+        }
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let names = HostNames::new(node);
+        let hub_path = Path::new(NETNS_DIR).join(names.hub());
+        SlotTopology {
+            names,
+            hub_path,
+            gateway,
+            families,
+            net,
+        }
+    }
+
+    /// The same topology with its hub bound at `path` (a test's).
+    pub fn with_hub_path(mut self, path: PathBuf) -> Self {
+        self.hub_path = path;
+        self
+    }
+
+    /// The facts of the slot generation `slot` serving run `generation` of `sandbox`; none
+    /// where the hub does not exist.
+    pub fn facts(
+        &self,
+        sandbox: &SandboxId,
+        generation: u64,
+        slot: &SlotGeneration,
+    ) -> Option<SlotFacts> {
+        let jail = namespace_identity(&self.hub_path)?;
+        let port = u32::from(slot.listener_port());
+        let mut listeners = Vec::with_capacity(2);
+        if self.families.0 {
+            listeners.push(wire::Listener {
+                address: LISTENER_V4.to_vec(),
+                port,
+            });
+        }
+        if self.families.1 {
+            listeners.push(wire::Listener {
+                address: LISTENER_V6.to_vec(),
+                port,
+            });
+        }
+        Some(SlotFacts {
+            jail,
+            interface: self
+                .names
+                .sandbox_tap(sandbox, generation)
+                .as_str()
+                .to_owned(),
+            listeners,
+            gateway: self.gateway,
+        })
+    }
+
+    /// Slot generation `slot` now serves run `generation` of `sandbox`: the network plane is
+    /// told its facts, and the sandbox's admissions are sent again with them. Answers whether
+    /// the slot was stated.
+    pub fn slot_bound(&self, sandbox: SandboxId, generation: u64, slot: &SlotGeneration) -> bool {
+        match self.facts(&sandbox, generation, slot) {
+            Some(facts) => {
+                self.net.set_slot(sandbox, facts);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "topology.test.rs"]
+mod tests;

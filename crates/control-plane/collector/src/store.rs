@@ -1,0 +1,290 @@
+//! What the collector asks of the control store, under its role's token: its origin's tenure,
+//! which objects a record reaches, the condemnations (record, decide, purge) and the admitted node
+//! incarnations it must hear from. [`ControlStore`] is the seam a test fakes; [`HttpStore`] calls
+//! the store API.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use agentrun_internal_api::models::{
+    Condemnation, CondemnationDecisionRequest, CondemnationList, CondemnationPurgeRequest,
+    CondemnationRecordRequest, NodeInstanceKey, NodeRegistrySnapshot, ObjectReachAnswer,
+    ObjectReachQuery, ReapLease, ReapLeaseClaim,
+};
+use http::Method;
+
+use crate::error::CallError;
+use crate::http::HttpCaller;
+
+/// The prefix of a collector tenure's name: an origin's tenure is `collector:<origin>`.
+pub const TENURE_PREFIX: &str = "collector:";
+
+/// The objects one reach question names at most.
+pub const REACH_BATCH: usize = 1_000;
+
+/// The name of `origin`'s collection tenure.
+pub fn tenure_name(origin: &str) -> String {
+    format!("{TENURE_PREFIX}{origin}")
+}
+
+/// An admitted node incarnation: who must acknowledge a condemnation, and where to ask it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AdmittedNode {
+    /// The incarnation.
+    pub instance: NodeInstanceKey,
+    /// Its control API's origin (`http://` or `https://`).
+    pub control_address: String,
+}
+
+/// The control store, as the collector calls it.
+pub trait ControlStore: Send + Sync + 'static {
+    /// Claims or renews the tenure `name`; the answer names whoever holds it.
+    fn claim_tenure(
+        &self,
+        name: &str,
+        claim: ReapLeaseClaim,
+    ) -> impl Future<Output = Result<ReapLease, CallError>> + Send;
+
+    /// The origin's unfinished condemnations and its latest purged one.
+    fn condemnations(
+        &self,
+        origin: &str,
+    ) -> impl Future<Output = Result<CondemnationList, CallError>> + Send;
+
+    /// Which of these objects a record still reaches.
+    fn reached(
+        &self,
+        origin: &str,
+        query: ObjectReachQuery,
+    ) -> impl Future<Output = Result<ObjectReachAnswer, CallError>> + Send;
+
+    /// Records a condemnation under the tenure.
+    fn record(
+        &self,
+        origin: &str,
+        request: CondemnationRecordRequest,
+    ) -> impl Future<Output = Result<Condemnation, CallError>> + Send;
+
+    /// Decides a condemnation from the acknowledgements of exactly the admitted incarnations.
+    fn decide(
+        &self,
+        origin: &str,
+        condemnation: u64,
+        request: CondemnationDecisionRequest,
+    ) -> impl Future<Output = Result<Condemnation, CallError>> + Send;
+
+    /// Finishes a condemnation, with its doomed copies deleted or given up.
+    fn purge(
+        &self,
+        origin: &str,
+        condemnation: u64,
+        request: CondemnationPurgeRequest,
+    ) -> impl Future<Output = Result<Condemnation, CallError>> + Send;
+
+    /// Every admitted node incarnation.
+    fn admitted_nodes(&self) -> impl Future<Output = Result<Vec<AdmittedNode>, CallError>> + Send;
+}
+
+impl<S: ControlStore> ControlStore for Arc<S> {
+    fn claim_tenure(
+        &self,
+        name: &str,
+        claim: ReapLeaseClaim,
+    ) -> impl Future<Output = Result<ReapLease, CallError>> + Send {
+        (**self).claim_tenure(name, claim)
+    }
+
+    fn condemnations(
+        &self,
+        origin: &str,
+    ) -> impl Future<Output = Result<CondemnationList, CallError>> + Send {
+        (**self).condemnations(origin)
+    }
+
+    fn reached(
+        &self,
+        origin: &str,
+        query: ObjectReachQuery,
+    ) -> impl Future<Output = Result<ObjectReachAnswer, CallError>> + Send {
+        (**self).reached(origin, query)
+    }
+
+    fn record(
+        &self,
+        origin: &str,
+        request: CondemnationRecordRequest,
+    ) -> impl Future<Output = Result<Condemnation, CallError>> + Send {
+        (**self).record(origin, request)
+    }
+
+    fn decide(
+        &self,
+        origin: &str,
+        condemnation: u64,
+        request: CondemnationDecisionRequest,
+    ) -> impl Future<Output = Result<Condemnation, CallError>> + Send {
+        (**self).decide(origin, condemnation, request)
+    }
+
+    fn purge(
+        &self,
+        origin: &str,
+        condemnation: u64,
+        request: CondemnationPurgeRequest,
+    ) -> impl Future<Output = Result<Condemnation, CallError>> + Send {
+        (**self).purge(origin, condemnation, request)
+    }
+
+    fn admitted_nodes(&self) -> impl Future<Output = Result<Vec<AdmittedNode>, CallError>> + Send {
+        (**self).admitted_nodes()
+    }
+}
+
+/// The store API over HTTP, with the collector role's token.
+#[derive(Debug)]
+pub struct HttpStore {
+    caller: Arc<HttpCaller>,
+    base: String,
+    token: String,
+}
+
+impl HttpStore {
+    /// The store at `base` (`http://host:port`), called with `token`.
+    pub fn new(caller: Arc<HttpCaller>, base: &str, token: String) -> Self {
+        HttpStore {
+            caller,
+            base: base.trim_end_matches('/').to_owned(),
+            token,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+}
+
+impl ControlStore for HttpStore {
+    async fn claim_tenure(
+        &self,
+        name: &str,
+        claim: ReapLeaseClaim,
+    ) -> Result<ReapLease, CallError> {
+        self.caller
+            .call(
+                "a tenure claim",
+                Method::PUT,
+                &self.url(&format!("/internal/v1/reap-leases/{name}")),
+                &self.token,
+                Some(&claim),
+            )
+            .await
+    }
+
+    async fn condemnations(&self, origin: &str) -> Result<CondemnationList, CallError> {
+        self.caller
+            .call::<_, ()>(
+                "a read of the condemnations",
+                Method::GET,
+                &self.url(&format!("/internal/v1/origins/{origin}/condemnations")),
+                &self.token,
+                None,
+            )
+            .await
+    }
+
+    async fn reached(
+        &self,
+        origin: &str,
+        query: ObjectReachQuery,
+    ) -> Result<ObjectReachAnswer, CallError> {
+        self.caller
+            .call(
+                "a reach question",
+                Method::POST,
+                &self.url(&format!("/internal/v1/origins/{origin}/reached")),
+                &self.token,
+                Some(&query),
+            )
+            .await
+    }
+
+    async fn record(
+        &self,
+        origin: &str,
+        request: CondemnationRecordRequest,
+    ) -> Result<Condemnation, CallError> {
+        self.caller
+            .call(
+                "a condemnation's record",
+                Method::POST,
+                &self.url(&format!("/internal/v1/origins/{origin}/condemnations")),
+                &self.token,
+                Some(&request),
+            )
+            .await
+    }
+
+    async fn decide(
+        &self,
+        origin: &str,
+        condemnation: u64,
+        request: CondemnationDecisionRequest,
+    ) -> Result<Condemnation, CallError> {
+        self.caller
+            .call(
+                "a condemnation's decision",
+                Method::PUT,
+                &self.url(&format!(
+                    "/internal/v1/origins/{origin}/condemnations/{condemnation}/decision"
+                )),
+                &self.token,
+                Some(&request),
+            )
+            .await
+    }
+
+    async fn purge(
+        &self,
+        origin: &str,
+        condemnation: u64,
+        request: CondemnationPurgeRequest,
+    ) -> Result<Condemnation, CallError> {
+        self.caller
+            .call(
+                "a condemnation's purge",
+                Method::PUT,
+                &self.url(&format!(
+                    "/internal/v1/origins/{origin}/condemnations/{condemnation}/purge"
+                )),
+                &self.token,
+                Some(&request),
+            )
+            .await
+    }
+
+    async fn admitted_nodes(&self) -> Result<Vec<AdmittedNode>, CallError> {
+        let snapshot: NodeRegistrySnapshot = self
+            .caller
+            .call::<_, ()>(
+                "a read of the admitted nodes",
+                Method::GET,
+                &self.url("/internal/v1/nodes/snapshot"),
+                &self.token,
+                None,
+            )
+            .await?;
+        Ok(snapshot
+            .nodes
+            .into_iter()
+            .filter(|node| node.admitted)
+            .map(|node| AdmittedNode {
+                instance: node.instance,
+                control_address: node.control_address,
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+#[path = "store.test.rs"]
+mod tests;

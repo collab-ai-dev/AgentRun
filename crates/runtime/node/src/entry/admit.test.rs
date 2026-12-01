@@ -1,0 +1,264 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use agentrun_net::AdmissionPhase;
+
+use super::admission_of;
+use crate::testing::{FakeFault, FakeNode, mutation, networked, sandbox};
+use crate::{PauseRequest, TakeRequest};
+
+const DIGEST: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+const OTHER: &str = "sha256:0000000000000000000000000000000000000000000000000000000000000002";
+
+fn pause() -> PauseRequest {
+    PauseRequest {
+        mutation: mutation(),
+        filesystem_only: false,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    }
+}
+
+fn phase(node: &FakeNode, id: agentrun_identity::SandboxId) -> Option<AdmissionPhase> {
+    admission_of(&node.engine().core, &id)
+        .unwrap()
+        .map(|(phase, _, _, _)| phase)
+}
+
+#[test]
+fn a_create_under_a_network_opens_an_admission_and_its_kill_retires_it() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), networked(DIGEST))
+        .unwrap();
+    let open = node.network.open_of(id);
+    assert_eq!(open.len(), 1);
+    let admission = &open[0];
+    assert_eq!(
+        admission.mark & 0x8000_0000,
+        0x8000_0000,
+        "the top bit is set"
+    );
+    assert_eq!(admission.epoch, 1);
+    assert_eq!(admission.admission, 1);
+    assert_eq!(admission.policy_digest, DIGEST);
+    assert_eq!(phase(&node, id), Some(AdmissionPhase::Open));
+    node.engine().kill(id, mutation()).unwrap();
+    assert!(node.network.open_of(id).is_empty());
+    assert_eq!(phase(&node, id), Some(AdmissionPhase::Retired));
+    assert_eq!(
+        *node.network.retired.lock(),
+        vec![(admission.epoch, admission.mark)]
+    );
+}
+
+#[test]
+fn a_create_with_no_network_admits_nothing() {
+    let node = FakeNode::new();
+    let id = node.create();
+    assert!(node.network.open_of(id).is_empty());
+    assert_eq!(phase(&node, id), None);
+}
+
+#[test]
+fn marks_are_reserved_before_they_are_handed_out_and_never_repeat_after_a_restart() {
+    let mut node = FakeNode::new();
+    let mut marks = Vec::new();
+    for _ in 0..3 {
+        let id = sandbox();
+        node.engine()
+            .create_with_options(node.boot_request(id), networked(DIGEST))
+            .unwrap();
+        marks.push(node.network.open_of(id)[0].mark);
+    }
+    marks.sort_unstable();
+    marks.dedup();
+    assert_eq!(marks.len(), 3, "each admission has its own mark");
+    let stored = node.engine().store().shards()[0]
+        .read(|view| view.marks())
+        .unwrap()
+        .unwrap();
+    assert!(
+        stored.high_water >= 3,
+        "the block was reserved before its marks"
+    );
+    node.restart();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), networked(DIGEST))
+        .unwrap();
+    let after = node.network.open_of(id)[0].mark & 0x7fff_ffff;
+    assert!(
+        u64::from(after) > stored.high_water,
+        "a successor burns the reserved block"
+    );
+}
+
+#[test]
+fn a_pause_closes_the_admission_and_a_resume_opens_another_mark() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), networked(DIGEST))
+        .unwrap();
+    let before = node.network.open_of(id)[0].clone();
+    node.engine().pause(id, pause()).unwrap();
+    assert!(
+        node.network.open_of(id).is_empty(),
+        "no packet passes while paused"
+    );
+    assert_eq!(phase(&node, id), Some(AdmissionPhase::Retired));
+    node.engine().resume(id, mutation()).unwrap();
+    let after = node.network.open_of(id);
+    assert_eq!(after.len(), 1);
+    assert_ne!(
+        after[0].mark, before.mark,
+        "another admission, another mark"
+    );
+    assert_eq!(after[0].policy_digest, DIGEST);
+}
+
+#[test]
+fn a_pause_whose_capture_fails_admits_the_run_again() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), networked(DIGEST))
+        .unwrap();
+    let before = node.network.open_of(id)[0].mark;
+    node.host.inject(FakeFault::CaptureFails(
+        agentrun_error::Disposition::NotApplied,
+    ));
+    assert!(node.engine().pause(id, pause()).is_err());
+    let after = node.network.open_of(id);
+    assert_eq!(after.len(), 1);
+    assert_ne!(after[0].mark, before);
+    assert_eq!(after[0].admission, 2, "the second admission of the run");
+}
+
+#[test]
+fn a_restart_restates_the_open_admissions_of_the_runs_it_holds() {
+    let mut node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), networked(DIGEST))
+        .unwrap();
+    let ended = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(ended), networked(DIGEST))
+        .unwrap();
+    node.engine().kill(ended, mutation()).unwrap();
+    let told = node.network.admitted.lock().len();
+    node.restart();
+    let admitted = node.network.admitted.lock().clone();
+    assert_eq!(
+        admitted.len(),
+        told + 1,
+        "the running sandbox's admission alone"
+    );
+    assert_eq!(admitted.last().unwrap().sandbox, id);
+}
+
+#[test]
+fn a_start_that_fails_leaves_no_admission_open() {
+    let node = FakeNode::new();
+    node.host.inject(FakeFault::GuestSilent);
+    let id = sandbox();
+    let mut request = node.boot_request(id);
+    request.budget = std::time::Duration::from_millis(200);
+    assert!(
+        node.engine()
+            .create_with_options(request, networked(DIGEST))
+            .is_err()
+    );
+    assert!(node.network.open_of(id).is_empty());
+}
+
+fn take(operation: agentrun_identity::OperationId, key: &str) -> TakeRequest {
+    TakeRequest {
+        operation_id: operation,
+        target_instance: None,
+        tenant: crate::testing::tenant(),
+        key: key.to_owned(),
+        offered: None,
+        budget: std::time::Duration::from_secs(5),
+        lifecycle: crate::LifecyclePolicy::default(),
+        labels: std::collections::BTreeMap::new(),
+        metadata: std::collections::BTreeMap::new(),
+        restart_application: false,
+    }
+}
+
+#[test]
+fn stock_withholds_egress_and_its_take_opens_an_admission() {
+    let node = FakeNode::new();
+    let id = sandbox();
+    node.engine()
+        .build_warm_with(
+            crate::WarmBuildRequest {
+                create: node.boot_request(id),
+                key: "k-withheld".to_owned(),
+                network_open: false,
+            },
+            networked(DIGEST),
+        )
+        .unwrap();
+    assert!(node.network.open_of(id).is_empty(), "egress is withheld");
+    node.engine()
+        .take_with(
+            take(agentrun_identity::OperationId::new_create(), "k-withheld"),
+            networked(DIGEST),
+        )
+        .unwrap();
+    assert_eq!(node.network.open_of(id).len(), 1);
+}
+
+#[test]
+fn a_take_under_the_stocks_digest_keeps_its_admission_and_another_opens_a_new_one() {
+    let node = FakeNode::new();
+    let kept = sandbox();
+    let replaced = sandbox();
+    for id in [kept, replaced] {
+        node.engine()
+            .build_warm_with(
+                crate::WarmBuildRequest {
+                    create: node.boot_request(id),
+                    key: "k-open".to_owned(),
+                    network_open: true,
+                },
+                networked(DIGEST),
+            )
+            .unwrap();
+    }
+    let marks: Vec<u32> = [kept, replaced]
+        .iter()
+        .map(|id| node.network.open_of(*id)[0].mark)
+        .collect();
+    let first = node
+        .engine()
+        .take_with(
+            take(agentrun_identity::OperationId::new_create(), "k-open"),
+            networked(DIGEST),
+        )
+        .unwrap();
+    let id = first.sandbox.sandbox_id();
+    let index = usize::from(id == replaced);
+    assert_eq!(
+        node.network.open_of(id)[0].mark,
+        marks[index],
+        "the same digest keeps the stock's flows"
+    );
+    let second = node
+        .engine()
+        .take_with(
+            take(agentrun_identity::OperationId::new_create(), "k-open"),
+            networked(OTHER),
+        )
+        .unwrap();
+    let other = second.sandbox.sandbox_id();
+    let open = node.network.open_of(other);
+    assert_eq!(open.len(), 1);
+    assert_ne!(open[0].mark, marks[1 - index]);
+    assert_eq!(open[0].policy_digest, OTHER);
+}

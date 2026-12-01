@@ -1,0 +1,104 @@
+//! What a provider serves: an object it holds complete under its own name, a canonical
+//! document, a publication root. Each is read from verified, locally pinned bytes: a document
+//! and a root are hashed against the digest they are asked by before they are served.
+
+use std::io;
+use std::path::PathBuf;
+
+use agentrun_artifact_format::ObjectName;
+use agentrun_identity::ObjectDigest;
+use agentrun_remote_reads::{CompleteDirectory, CompleteObjects, Naming, ObjectRef};
+use sha2::{Digest, Sha256};
+
+/// The most bytes of a document a provider serves.
+pub const MAX_DOCUMENT_BYTES: u64 = 16 << 20;
+
+/// The bytes a provider holds.
+pub trait HeldBytes: Send + Sync + std::fmt::Debug {
+    /// Fills `buf` from `offset` of the object `digest` of `size` bytes; `false` where the
+    /// node does not hold it complete.
+    fn read_object(
+        &self,
+        digest: &ObjectDigest,
+        size: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> io::Result<bool>;
+
+    /// The canonical document `digest`, verified, if the node holds it.
+    fn document(&self, digest: &ObjectDigest) -> io::Result<Option<Vec<u8>>>;
+
+    /// The publication root `digest`, verified, if the node holds it.
+    fn root(&self, digest: &ObjectDigest) -> io::Result<Option<Vec<u8>>>;
+}
+
+/// What this node holds on its own disks: complete objects in its stores (the hydration store,
+/// the publication store, a complete-local origin), documents and roots in directories that
+/// name each file by its digest.
+#[derive(Debug)]
+pub struct LocalHeld {
+    objects: Vec<CompleteDirectory>,
+    documents: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
+}
+
+impl LocalHeld {
+    /// Objects in `objects` (named `sha256:<hex>`), documents in `documents` and roots in
+    /// `roots` (each named by its digest's text).
+    pub fn new(objects: Vec<PathBuf>, documents: Vec<PathBuf>, roots: Vec<PathBuf>) -> Self {
+        LocalHeld {
+            objects: objects
+                .iter()
+                .map(|dir| CompleteDirectory::new(dir, Naming::Name))
+                .collect(),
+            documents,
+            roots,
+        }
+    }
+
+    fn verified(dirs: &[PathBuf], digest: &ObjectDigest) -> io::Result<Option<Vec<u8>>> {
+        for dir in dirs {
+            let path = dir.join(digest.to_string());
+            let meta = match std::fs::metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if !meta.is_file() || meta.len() > MAX_DOCUMENT_BYTES {
+                continue;
+            }
+            let bytes = std::fs::read(&path)?;
+            let hashed: [u8; 32] = Sha256::digest(&bytes).into();
+            if hashed == *digest.as_bytes() {
+                return Ok(Some(bytes));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl HeldBytes for LocalHeld {
+    fn read_object(
+        &self,
+        digest: &ObjectDigest,
+        size: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> io::Result<bool> {
+        let object = ObjectRef::new(ObjectName::Content(*digest), size);
+        for dir in &self.objects {
+            if dir.read(&object, offset, buf)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn document(&self, digest: &ObjectDigest) -> io::Result<Option<Vec<u8>>> {
+        LocalHeld::verified(&self.documents, digest)
+    }
+
+    fn root(&self, digest: &ObjectDigest) -> io::Result<Option<Vec<u8>>> {
+        LocalHeld::verified(&self.roots, digest)
+    }
+}

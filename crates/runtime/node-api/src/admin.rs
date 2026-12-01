@@ -1,0 +1,220 @@
+//! The node admin routes, with the node admin token, and the health routes, with none.
+//!
+//! - `POST /v1/drain` holds the operator's drain (stored before the answer); `DELETE` ends it.
+//!   Running sandboxes stay.
+//! - `GET /v1/info`: the build's version, the drain, the backend and what it offers, the host.
+//! - `PUT /v1/templates/{name}` and `POST /v1/templates/{name}/startup` need the template
+//!   registry and the startup builder, which the engine does not run yet: they answer
+//!   `unsupported_combination`, and no body is read (the contract gives them no model yet).
+//! - `GET /livez` answers `200` while the engine runs; `GET /readyz` `200` in the serving phase.
+//!   Both carry the phase and the fence reasons; `readyz` also `traffic_degraded`.
+
+use std::sync::Arc;
+
+use agentrun_error::OperationKind;
+use agentrun_node::{LaneKind, Phase};
+use agentrun_vmm_driver::Driver;
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::Response;
+use axum::routing::{get, post, put};
+use http::StatusCode;
+use serde::Serialize;
+
+use crate::answer::{json, node_answer};
+use crate::error::{NodeApiError, Result};
+use crate::server::Shared;
+use crate::settings::HostFacts;
+
+/// The node admin and health routes.
+#[derive(Debug)]
+pub struct OperatorRoutes;
+
+/// The drain as an answer states it.
+#[derive(Serialize)]
+struct DrainAnswer {
+    draining: bool,
+    drain_progress: &'static str,
+}
+
+/// What `GET /v1/info` answers.
+#[derive(Serialize)]
+struct InfoAnswer {
+    version: String,
+    draining: bool,
+    backends: std::collections::BTreeMap<String, Vec<&'static str>>,
+    host: HostFacts,
+}
+
+/// What a health route answers.
+#[derive(Serialize)]
+struct HealthAnswer {
+    phase: &'static str,
+    fence_reasons: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    traffic_degraded: Option<bool>,
+}
+
+impl OperatorRoutes {
+    /// The health routes: no credential, no inventory gate.
+    pub(crate) fn health<D: Driver + 'static>(shared: Arc<Shared<D>>) -> Router {
+        Router::new()
+            .route("/livez", get(livez::<D>))
+            .route("/readyz", get(readyz::<D>))
+            .with_state(shared)
+    }
+
+    /// The admin routes, behind the admin token and the inventory gate.
+    pub(crate) fn admin<D: Driver + 'static>(shared: Arc<Shared<D>>) -> Router {
+        Router::new()
+            .route("/v1/drain", post(drain::<D>).delete(undrain::<D>))
+            .route("/v1/info", get(info::<D>))
+            .route("/v1/templates/{first}", put(template_register))
+            .route("/v1/templates/{first}/startup", post(template_startup))
+            .route_layer(from_fn_with_state(shared.clone(), gate::<D>))
+            .with_state(shared)
+    }
+}
+
+async fn gate<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if let Err(error) = shared.credentials.admin(request.headers()) {
+        return refused(error);
+    }
+    if let Err(error) = shared.serving() {
+        return refused(error);
+    }
+    next.run(request).await
+}
+
+fn refused(error: NodeApiError) -> Response {
+    node_answer(&error, OperationKind::Other).into_response()
+}
+
+fn answer(result: Result<Response>) -> Response {
+    result.unwrap_or_else(refused)
+}
+
+fn fence_reasons<D: Driver + 'static>(shared: &Shared<D>) -> Vec<&'static str> {
+    shared
+        .engine
+        .fence()
+        .reasons()
+        .into_iter()
+        .map(|reason| reason.as_str())
+        .collect()
+}
+
+async fn livez<D: Driver + 'static>(State(shared): State<Arc<Shared<D>>>) -> Response {
+    let status = if shared.engine.is_alive() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    json(
+        status,
+        &HealthAnswer {
+            phase: shared.engine.phase().as_str(),
+            fence_reasons: fence_reasons(&shared),
+            traffic_degraded: None,
+        },
+    )
+}
+
+async fn readyz<D: Driver + 'static>(State(shared): State<Arc<Shared<D>>>) -> Response {
+    let phase = shared.engine.phase();
+    let status = if phase == Phase::Serving {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    json(
+        status,
+        &HealthAnswer {
+            phase: phase.as_str(),
+            fence_reasons: fence_reasons(&shared),
+            traffic_degraded: Some(false),
+        },
+    )
+}
+
+async fn drain<D: Driver + 'static>(State(shared): State<Arc<Shared<D>>>) -> Response {
+    answer(set_drain(&shared, true).await)
+}
+
+async fn undrain<D: Driver + 'static>(State(shared): State<Arc<Shared<D>>>) -> Response {
+    answer(set_drain(&shared, false).await)
+}
+
+async fn set_drain<D: Driver + 'static>(shared: &Shared<D>, hold: bool) -> Result<Response> {
+    let progress = shared
+        .run(LaneKind::Mutations, move |engine| {
+            if hold {
+                engine.hold_drain("operator")?;
+            } else {
+                engine.end_drain()?;
+            }
+            Ok(engine.drain_progress())
+        })
+        .await?;
+    Ok(json(
+        StatusCode::OK,
+        &DrainAnswer {
+            draining: hold,
+            drain_progress: progress.as_str(),
+        },
+    ))
+}
+
+/// The capabilities a backend's matrix names.
+fn capabilities<D: Driver + 'static>(shared: &Shared<D>) -> Vec<&'static str> {
+    let matrix = shared.engine.driver().capabilities();
+    let mut names = Vec::new();
+    for (offered, name) in [
+        (matrix.overlay_root, "overlay_root"),
+        (matrix.whole_disk_root, "whole_disk_root"),
+        (matrix.overlay_pmem, "overlay_pmem"),
+        (matrix.restore_private_map, "restore_private_map"),
+        (matrix.dirty_tracking, "dirty_tracking"),
+        (matrix.restored_clock_continues, "restored_clock_continues"),
+        (matrix.cpu_template_catalog, "cpu_template_catalog"),
+        (matrix.process_pool, "process_pool"),
+        (matrix.in_process, "in_process"),
+    ] {
+        if offered {
+            names.push(name);
+        }
+    }
+    names
+}
+
+async fn info<D: Driver + 'static>(State(shared): State<Arc<Shared<D>>>) -> Response {
+    let backend = shared.engine.driver().capabilities().backend.as_str();
+    let mut backends = std::collections::BTreeMap::new();
+    backends.insert(backend.to_owned(), capabilities(&shared));
+    json(
+        StatusCode::OK,
+        &InfoAnswer {
+            version: shared.settings.version.clone(),
+            draining: shared.engine.fence().has(agentrun_node::FenceReason::Drain),
+            backends,
+            host: shared.settings.host,
+        },
+    )
+}
+
+async fn template_register() -> Response {
+    refused(NodeApiError::unsupported(
+        "registering a node-configured template: the node runs no template registry",
+    ))
+}
+
+async fn template_startup() -> Response {
+    refused(NodeApiError::unsupported(
+        "building a startup checkpoint: the node runs no startup builder",
+    ))
+}

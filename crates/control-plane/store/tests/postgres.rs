@@ -1,0 +1,185 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+//! The control store's logic again on PostgreSQL, each test in a schema of its own. The suite runs
+//! only where `AGENTRUN_TEST_POSTGRES_URL` names a database (a connection string the test may use
+//! over a loopback or trusted transport); elsewhere each test reports that it did not run.
+
+mod support;
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use agentrun_cp_store::backend::postgres::{PostgresDatabase, PostgresSettings, Transport};
+use agentrun_cp_store::backend::{Access, Database, Lock, Tx};
+use agentrun_cp_store::logic::{anchors, archives, nodes, operations};
+use agentrun_cp_store::{CallBounds, Refusal, Store, StoreError};
+use agentrun_internal_api::boundary;
+use agentrun_internal_api::models::{
+    AnchorCommand, NodeInstanceKey, NodeRecord, OperationCreateRequest, SandboxAnchor,
+    StoreArchiveCommit,
+};
+use serde_json::json;
+use support::*;
+
+const URL_VARIABLE: &str = "AGENTRUN_TEST_POSTGRES_URL";
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
+
+/// A store on a schema of its own, or `None` where no database is named.
+fn store(test: &str) -> Option<(Store, String)> {
+    let Ok(url) = std::env::var(URL_VARIABLE) else {
+        eprintln!("{test}: not run: {URL_VARIABLE} names no PostgreSQL database");
+        return None;
+    };
+    let schema = format!("agentrun_{test}_{}", uuid::Uuid::new_v4().simple());
+    let settings = PostgresSettings {
+        url,
+        transport: Transport::TrustedProxy,
+        schema: schema.clone(),
+        call_threads: 4,
+        replicas: 1,
+    };
+    let db = PostgresDatabase::open(settings).unwrap();
+    Some((
+        Store::new(
+            Database::Postgres(Box::new(db)),
+            CallBounds {
+                call_threads: 4,
+                call_queue: 64,
+            },
+        ),
+        schema,
+    ))
+}
+
+fn write<T>(
+    store: &Store,
+    body: impl Fn(&mut dyn Tx) -> agentrun_cp_store::error::Result<T>,
+) -> agentrun_cp_store::error::Result<T> {
+    store.call_blocking(Access::Write, &body)
+}
+
+fn read<T>(
+    store: &Store,
+    body: impl Fn(&mut dyn Tx) -> agentrun_cp_store::error::Result<T>,
+) -> agentrun_cp_store::error::Result<T> {
+    store.call_blocking(Access::Read, &body)
+}
+
+fn register(store: &Store, n: &NodeInstanceKey, tag: &str) {
+    let record: NodeRecord = boundary::from_value(node_record(n, tag)).unwrap();
+    write(store, move |tx| nodes::register(tx, &record)).unwrap();
+}
+
+#[test]
+fn the_layout_is_declared_once_and_held_on_reopen() {
+    let Some((store, schema)) = store("layout") else {
+        return;
+    };
+    drop(store);
+    let url = std::env::var(URL_VARIABLE).unwrap();
+    let again = PostgresDatabase::open(PostgresSettings {
+        url,
+        transport: Transport::TrustedProxy,
+        schema,
+        call_threads: 4,
+        replicas: 1,
+    });
+    assert!(again.is_ok(), "{again:?}");
+}
+
+#[test]
+fn stamps_order_the_node_feed_below_the_horizon() {
+    let Some((store, _)) = store("feeds") else {
+        return;
+    };
+    let start = read(&store, nodes::snapshot).unwrap().revision as i64;
+    register(&store, &node("node-a", 1), "tagaaaaa");
+    register(&store, &node("node-a", 2), "tagaaaaa");
+    let page = read(&store, move |tx| nodes::watch(tx, start, 1)).unwrap();
+    assert_eq!(page.events.len(), 2);
+    assert_eq!(page.events[0].revision, page.events[1].revision);
+    let horizon = read(&store, nodes::snapshot).unwrap().revision;
+    assert!(page.current_revision <= horizon);
+}
+
+#[test]
+fn an_archive_and_its_resume_run_as_on_sqlite() {
+    let Some((store, _)) = store("anchors") else {
+        return;
+    };
+    let a = node("node-a", 1);
+    let b = node("node-b", 2);
+    register(&store, &a, "tagaaaaa");
+    register(&store, &b, "tagbbbbb");
+    let sb = sandbox("tagaaaaa", 1);
+    let mut commit = Commit::new(&sb, 0, 1);
+    commit.commit_not_after = now_ms() + 600_000;
+    let request: StoreArchiveCommit = boundary::from_value(commit.body(&a)).unwrap();
+    let r = request.clone();
+    let outcome = write(&store, move |tx| archives::commit(tx, &r)).unwrap();
+    assert_eq!(serde_json::to_value(outcome).unwrap(), "committed");
+    let r = request.clone();
+    let outcome = write(&store, move |tx| archives::commit(tx, &r)).unwrap();
+    assert_eq!(serde_json::to_value(outcome).unwrap(), "committed");
+    let resume: AnchorCommand = boundary::from_value(json!({
+        "command": "resume",
+        "expect_artifact_id": commit.artifact_id(),
+        "expect_tenancy": "0",
+        "target": node_json(&b),
+        "operation_id": op(1).to_string(),
+        "lease_until": now_ms() + 900_000
+    }))
+    .unwrap();
+    let id = sb.clone();
+    let c = resume.clone();
+    let written = write(&store, move |tx| anchors::put(tx, &id, &c)).unwrap();
+    assert!(written.replaced.is_some());
+    let id = sb.clone();
+    let replay = write(&store, move |tx| anchors::put(tx, &id, &resume)).unwrap();
+    assert!(replay.replaced.is_none());
+    let id = sb.clone();
+    let anchor = read(&store, move |tx| anchors::load(tx, &id, Lock::None))
+        .unwrap()
+        .unwrap();
+    let SandboxAnchor::ActiveAnchor(active) = anchor else {
+        panic!()
+    };
+    assert_eq!(active.tenancy, "1");
+}
+
+#[test]
+fn concurrent_creates_of_one_operation_make_it_once() {
+    let Some((store, _)) = store("operations") else {
+        return;
+    };
+    let request: OperationCreateRequest = boundary::from_value(json!({
+        "operation_id": op(1).to_string(), "tenant_id": TENANT, "idempotency_key": "k",
+        "request_digest": digest("a"), "sandbox_id": null, "kind": "fork",
+        "requested_completion": "children_terminal", "coordinator_plan": null,
+        "artifact_stage": null, "children": [], "deadline": null
+    }))
+    .unwrap();
+    let threads: Vec<_> = (0..4)
+        .map(|_| {
+            let store = store.clone();
+            let request = request.clone();
+            std::thread::spawn(move || {
+                write(&store, move |tx| operations::create(tx, &request)).map(|c| c.created)
+            })
+        })
+        .collect();
+    let created: Vec<bool> = threads
+        .into_iter()
+        .map(|t| t.join().unwrap().unwrap())
+        .collect();
+    assert_eq!(created.iter().filter(|c| **c).count(), 1, "{created:?}");
+    let mut other = request.clone();
+    other.request_digest = digest("b");
+    let error: StoreError = write(&store, move |tx| operations::create(tx, &other)).unwrap_err();
+    assert_eq!(error.refusal(), Some(Refusal::IdempotencyConflict));
+}

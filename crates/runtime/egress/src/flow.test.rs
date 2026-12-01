@@ -1,0 +1,396 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use tokio::io::{DuplexStream, duplex};
+
+use super::*;
+use crate::admission::tests::admit;
+use crate::dns::{build_query, parse_response, rcode, rtype};
+use crate::judge::{Denials, Policy};
+use crate::support::{https_with_ech, policy, response};
+use crate::tls::tests::client_hello;
+
+const POLICY: &str = r#"{"allow": {"mode": "rules", "rules": [
+    {"transport": "tcp", "domains": ["allowed.test"]},
+    {"transport": "tcp", "cidrs": ["192.0.2.100/32"]}
+]}, "deny": []}"#;
+
+/// How the fake upstream behaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Behavior {
+    Echo,
+    SpeaksFirst,
+    Http,
+}
+
+struct FakeUpstream {
+    behavior: Behavior,
+    connects: Mutex<Vec<(SocketAddr, u32)>>,
+}
+
+impl Upstream for FakeUpstream {
+    type Stream = DuplexStream;
+
+    async fn connect(&self, destination: SocketAddr, mark: u32) -> io::Result<DuplexStream> {
+        self.connects.lock().push((destination, mark));
+        let (ours, mut theirs) = duplex(64 * 1024);
+        let behavior = self.behavior;
+        tokio::spawn(async move {
+            match behavior {
+                Behavior::Echo | Behavior::SpeaksFirst => {
+                    if behavior == Behavior::SpeaksFirst {
+                        let _ = theirs.write_all(b"220 hello\r\n").await;
+                    }
+                    let mut buffer = [0u8; 1024];
+                    while let Ok(read) = theirs.read(&mut buffer).await {
+                        if read == 0 || theirs.write_all(&buffer[..read]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Behavior::Http => {
+                    let service =
+                        hyper::service::service_fn(|request: Request<Incoming>| async move {
+                            let host = request.headers().get("host").cloned();
+                            let text = format!(
+                                "{} {} host={}",
+                                request.method(),
+                                request.uri(),
+                                host.and_then(|h| h.to_str().ok().map(str::to_owned))
+                                    .unwrap_or_default()
+                            );
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .header("connection", "x-private")
+                                    .header("x-private", "1")
+                                    .body(http_body_util::Full::new(Bytes::from(text)))
+                                    .unwrap(),
+                            )
+                        });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(theirs), service)
+                        .await;
+                }
+            }
+        });
+        Ok(ours)
+    }
+}
+
+struct FakeDns {
+    asked: AtomicUsize,
+}
+
+impl DnsTransport for FakeDns {
+    async fn udp(&self, _server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let parsed = dns::parse_query(query).map_err(|_| io::ErrorKind::InvalidData)?;
+        let answers: Vec<crate::support::Answer<'_>> =
+            match (parsed.question.name.as_str(), parsed.question.qtype) {
+                ("allowed.test", rtype::A) => {
+                    vec![("allowed.test", rtype::A, 60, vec![192, 0, 2, 10])]
+                }
+                ("rebind.test", rtype::A) => {
+                    vec![("rebind.test", rtype::A, 60, vec![203, 0, 113, 9])]
+                }
+                ("allowed.test", rtype::HTTPS) => {
+                    vec![("allowed.test", rtype::HTTPS, 60, https_with_ech())]
+                }
+                _ => vec![],
+            };
+        Ok(response(query, rcode::NOERROR, &answers))
+    }
+
+    async fn tcp(&self, server: SocketAddr, query: &[u8]) -> io::Result<Vec<u8>> {
+        self.udp(server, query).await
+    }
+}
+
+fn flow_context(
+    policy: Policy,
+    behavior: Behavior,
+    original: &str,
+    max_flows: u32,
+) -> FlowContext<FakeUpstream, FakeDns> {
+    let judge = Judge {
+        denials: Arc::new(Denials::of_lists("", "203.0.113.0/24").unwrap()),
+        policy: Arc::new(policy),
+    };
+    let settings = WorkerSettings {
+        inspect_timeout_ms: 200,
+        ..WorkerSettings::default()
+    };
+    FlowContext {
+        admission: Arc::new(Admission::from_admit(&admit(9), judge, max_flows, 0).unwrap()),
+        original: original.parse().unwrap(),
+        settings: Arc::new(settings),
+        resolver: Arc::new(Resolver::new(
+            "192.0.2.53:53".parse().unwrap(),
+            Duration::from_secs(1),
+        )),
+        upstream: Arc::new(FakeUpstream {
+            behavior,
+            connects: Mutex::new(Vec::new()),
+        }),
+        dns: Arc::new(FakeDns {
+            asked: AtomicUsize::new(0),
+        }),
+        audit: None,
+        flow: 1,
+        recognized_tls: std::sync::atomic::AtomicBool::new(false),
+    }
+}
+
+async fn run(context: FlowContext<FakeUpstream, FakeDns>, send: &[u8]) -> (FlowEnd, Vec<u8>) {
+    let (client, mut guest) = duplex(64 * 1024);
+    let flow = tokio::spawn(context.serve_tcp(client, None));
+    guest.write_all(send).await.unwrap();
+    guest.shutdown().await.unwrap();
+    let mut received = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), guest.read_to_end(&mut received)).await;
+    (flow.await.unwrap(), received)
+}
+
+#[tokio::test]
+async fn an_address_authorized_opaque_flow_is_relayed_with_its_mark() {
+    let context = flow_context(policy(POLICY), Behavior::Echo, "192.0.2.100:22", 8);
+    let upstream = Arc::clone(&context.upstream);
+    let (end, received) = run(context, b"\x00binary").await;
+    assert!(matches!(end, FlowEnd::Relayed { .. }), "{end:?}");
+    assert_eq!(received, b"\x00binary");
+    assert_eq!(
+        upstream.connects.lock()[0],
+        ("192.0.2.100:22".parse().unwrap(), 9)
+    );
+}
+
+#[tokio::test]
+async fn an_unauthorized_flow_that_is_not_recognized_is_refused() {
+    let context = flow_context(policy(POLICY), Behavior::Echo, "192.0.2.7:22", 8);
+    let upstream = Arc::clone(&context.upstream);
+    let (end, received) = run(context, b"SSH-2.0-x\r\n").await;
+    assert_eq!(end, FlowEnd::Refused(Denial::Unrecognized));
+    assert!(received.is_empty());
+    assert!(upstream.connects.lock().is_empty(), "nothing went upstream");
+}
+
+#[tokio::test]
+async fn the_deny_set_refuses_before_any_byte() {
+    let context = flow_context(Policy::allow_all(), Behavior::Echo, "203.0.113.5:443", 8);
+    let (end, _) = run(context, b"").await;
+    assert_eq!(end, FlowEnd::Refused(Denial::DenySet));
+}
+
+#[tokio::test]
+async fn tls_is_judged_by_its_server_name_through_the_resolver() {
+    let hello = client_hello(Some("allowed.test"), true);
+    let context = flow_context(policy(POLICY), Behavior::Echo, "192.0.2.10:443", 8);
+    let (end, received) = run(context, &hello).await;
+    assert!(matches!(end, FlowEnd::Relayed { .. }), "{end:?}");
+    assert_eq!(
+        received, hello,
+        "the ClientHello reached the upstream whole"
+    );
+
+    let elsewhere = flow_context(policy(POLICY), Behavior::Echo, "192.0.2.11:443", 8);
+    let (end, _) = run(elsewhere, &hello).await;
+    assert_eq!(end, FlowEnd::Refused(Denial::Resolution));
+
+    let cover = client_hello(Some("cover.test"), true);
+    let refused = flow_context(policy(POLICY), Behavior::Echo, "192.0.2.10:443", 8);
+    let (end, _) = run(refused, &cover).await;
+    assert_eq!(end, FlowEnd::Refused(Denial::Resolution));
+}
+
+#[tokio::test]
+async fn http_requests_are_checked_one_by_one() {
+    let context = flow_context(policy(POLICY), Behavior::Http, "192.0.2.10:80", 8);
+    let request =
+        b"GET http://Allowed.Test/x HTTP/1.1\r\nHost: allowed.test\r\nConnection: close\r\n\r\n";
+    let (end, received) = run(context, request).await;
+    assert_eq!(end, FlowEnd::Http);
+    let text = String::from_utf8_lossy(&received);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.contains("GET /x host=allowed.test"), "{text}");
+    assert!(!text.contains("x-private"), "{text}");
+
+    let denied = flow_context(policy(POLICY), Behavior::Http, "192.0.2.10:80", 8);
+    let request = b"GET / HTTP/1.1\r\nHost: other.test\r\nConnection: close\r\n\r\n";
+    let (_, received) = run(denied, request).await;
+    assert!(String::from_utf8_lossy(&received).starts_with("HTTP/1.1 403"));
+
+    let malformed = flow_context(policy(POLICY), Behavior::Http, "192.0.2.10:80", 8);
+    let request =
+        b"GET / HTTP/1.1\r\nHost: allowed.test\r\nUpgrade: h2c\r\nConnection: close\r\n\r\n";
+    let (_, received) = run(malformed, request).await;
+    assert!(String::from_utf8_lossy(&received).starts_with("HTTP/1.1 400"));
+}
+
+#[tokio::test]
+async fn a_server_that_speaks_first_makes_the_flow_opaque() {
+    let context = flow_context(policy(POLICY), Behavior::SpeaksFirst, "192.0.2.100:25", 8);
+    let (client, mut guest) = duplex(4096);
+    let flow = tokio::spawn(context.serve_tcp(client, None));
+    let mut greeting = [0u8; 11];
+    guest.read_exact(&mut greeting).await.unwrap();
+    assert_eq!(&greeting, b"220 hello\r\n");
+    guest.write_all(b"EHLO x\r\n").await.unwrap();
+    let mut echoed = [0u8; 8];
+    guest.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"EHLO x\r\n");
+    drop(guest);
+    assert!(matches!(flow.await.unwrap(), FlowEnd::Relayed { .. }));
+}
+
+#[tokio::test]
+async fn forwards_listeners_capacity_and_packet_bindings() {
+    let none = || policy(r#"{"allow": {"mode": "none"}, "deny": []}"#);
+    let forward = flow_context(none(), Behavior::Echo, "169.254.0.21:2049", 8);
+    let upstream = Arc::clone(&forward.upstream);
+    let (end, received) = run(forward, b"nfs").await;
+    assert!(matches!(end, FlowEnd::Relayed { .. }));
+    assert_eq!(received, b"nfs");
+    assert_eq!(
+        upstream.connects.lock()[0].0,
+        "127.0.0.1:40000".parse().unwrap()
+    );
+
+    let listener = flow_context(Policy::allow_all(), Behavior::Echo, "10.240.0.1:15001", 8);
+    assert_eq!(
+        run(listener, b"").await.0,
+        FlowEnd::Refused(Denial::Protocol("listener"))
+    );
+
+    let full = flow_context(Policy::allow_all(), Behavior::Echo, "192.0.2.100:22", 1);
+    let _held = full.admission.flows.take().unwrap();
+    assert_eq!(run(full, b"x").await.0, FlowEnd::Refused(Denial::Capacity));
+
+    let mut packet = policy(POLICY);
+    packet.inspection = false;
+    let by_address = flow_context(packet, Behavior::Echo, "192.0.2.100:443", 8);
+    assert!(matches!(
+        run(by_address, &client_hello(Some("x"), false)).await.0,
+        FlowEnd::Relayed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_retired_admission_cuts_its_flows() {
+    let context = flow_context(policy(POLICY), Behavior::Echo, "192.0.2.100:22", 8);
+    let cut = context.admission.cut.clone();
+    let (client, mut guest) = duplex(4096);
+    let flow = tokio::spawn(context.serve_tcp(client, None));
+    guest.write_all(b"\x01x").await.unwrap();
+    let mut echoed = [0u8; 2];
+    guest.read_exact(&mut echoed).await.unwrap();
+    cut.cancel();
+    assert_eq!(flow.await.unwrap(), FlowEnd::Cut);
+}
+
+#[tokio::test]
+async fn dns_is_answered_judged_or_refused() {
+    let context = flow_context(policy(POLICY), Behavior::Echo, "169.254.0.21:53", 8);
+    let allowed = build_query(1, "allowed.test", rtype::A);
+    let answer = context.answer_dns(&allowed, true).await.unwrap();
+    let parsed = parse_response(&answer).unwrap();
+    assert_eq!(parsed.answers.len(), 1, "rcode {}", parsed.rcode);
+
+    // A rule with no domain passes every query name (its answers are judged by address), so
+    // the query refusal needs domain rules alone.
+    let names_only = flow_context(
+        policy(
+            r#"{"allow": {"mode": "rules", "rules": [{"transport": "tcp", "domains": ["allowed.test"]}]}, "deny": []}"#,
+        ),
+        Behavior::Echo,
+        "169.254.0.21:53",
+        8,
+    );
+    let denied = build_query(2, "denied.test", rtype::A);
+    assert_eq!(
+        parse_response(&names_only.answer_dns(&denied, true).await.unwrap())
+            .unwrap()
+            .rcode,
+        rcode::REFUSED
+    );
+
+    let rebind_policy = policy(r#"{"allow": {"mode": "unrestricted"}, "deny": []}"#);
+    let rebinding = flow_context(rebind_policy, Behavior::Echo, "169.254.0.21:53", 8);
+    let rebound = build_query(3, "rebind.test", rtype::A);
+    assert_eq!(
+        parse_response(&rebinding.answer_dns(&rebound, true).await.unwrap())
+            .unwrap()
+            .rcode,
+        rcode::REFUSED,
+        "an answer naming a denied address is refused"
+    );
+
+    let ech = build_query(4, "allowed.test", rtype::HTTPS);
+    let withheld = parse_response(&context.answer_dns(&ech, true).await.unwrap()).unwrap();
+    assert!(withheld.answers.is_empty());
+    assert_eq!(withheld.rcode, rcode::NOERROR);
+    assert!(context.answer_dns(b"junk", true).await.is_none());
+}
+
+#[tokio::test]
+async fn dns_over_tcp_is_framed() {
+    let context = flow_context(policy(POLICY), Behavior::Echo, "169.254.0.21:53", 8);
+    let (client, mut guest) = duplex(4096);
+    let flow = tokio::spawn(context.serve_tcp(client, None));
+    let query = build_query(5, "allowed.test", rtype::A);
+    guest
+        .write_all(&(query.len() as u16).to_be_bytes())
+        .await
+        .unwrap();
+    guest.write_all(&query).await.unwrap();
+    let length = guest.read_u16().await.unwrap();
+    let mut answer = vec![0u8; usize::from(length)];
+    guest.read_exact(&mut answer).await.unwrap();
+    assert_eq!(parse_response(&answer).unwrap().id, 5);
+    drop(guest);
+    assert_eq!(flow.await.unwrap(), FlowEnd::Dns);
+}
+
+#[tokio::test]
+async fn an_audited_policy_records_decisions_and_ends_without_payloads() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("audit");
+    let log = Arc::new(crate::audit::AuditLog::open(&file, "w", 1 << 20, 64).unwrap());
+    let audited = policy(
+        r#"{"allow": {"mode": "rules", "rules": [{"transport": "tcp", "domains": ["allowed.test"]}]}, "deny": [], "audit": "metadata"}"#,
+    );
+    let mut context = flow_context(audited, Behavior::Echo, "192.0.2.10:443", 8);
+    context.audit = Some(Arc::clone(&log));
+    context.flow = 77;
+    let hello = client_hello(Some("allowed.test"), false);
+    let (end, _) = run(context, &hello).await;
+    assert!(matches!(end, FlowEnd::Relayed { .. }));
+    let mut refused = flow_context(
+        policy(r#"{"allow": {"mode": "none"}, "deny": [], "audit": "metadata"}"#),
+        Behavior::Echo,
+        "192.0.2.7:22",
+        8,
+    );
+    refused.audit = Some(Arc::clone(&log));
+    let _ = run(refused, b"SSH-2.0-x").await;
+    drop(log);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let text = std::fs::read_to_string(crate::audit::audit_path(&file, "w")).unwrap();
+    let records: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(records.iter().any(|r| r["event"] == "decision"
+        && r["protocol"] == "tls"
+        && r["sni"] == "allowed.test"
+        && r["flow"] == 77));
+    assert!(records.iter().any(|r| r["event"] == "end"
+        && r["protocol"] == "tls"
+        && r["bytes_up"].as_u64() == Some(hello.len() as u64)));
+    assert!(
+        records
+            .iter()
+            .any(|r| r["decision"] == "deny" && r["reason"] == "unrecognized")
+    );
+    assert!(!text.contains("SSH-2.0"), "no record holds a payload");
+}

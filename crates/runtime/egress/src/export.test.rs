@@ -1,0 +1,152 @@
+use super::*;
+
+fn key() -> AdmissionKey {
+    AdmissionKey {
+        epoch: "e".into(),
+        mark: 1,
+    }
+}
+
+fn entry(index: u32, tree: wire::ExportTree, name: &str, digest: u8) -> wire::ExportEntry {
+    wire::ExportEntry {
+        index,
+        tree: tree as i32,
+        name: name.into(),
+        digest: vec![digest; 32],
+        toolkit: "tk".into(),
+    }
+}
+
+fn tables() -> ExportTables {
+    let mut tables = ExportTables::default();
+    for digest in [1u8, 2] {
+        tables.add_image(
+            &wire::ExportImage {
+                digest: vec![digest; 32],
+                length: 4_096,
+            },
+            None,
+        );
+    }
+    tables
+}
+
+#[test]
+fn handles_are_29_bytes_and_round_trip() {
+    let file = Handle::File {
+        index: 3,
+        digest_prefix: [7; 16],
+        inode: 42,
+    };
+    let bytes = file.encode();
+    assert_eq!(bytes.len(), HANDLE_BYTES);
+    assert_eq!(bytes[0], 0x01);
+    assert_eq!(&bytes[1..5], &3u32.to_be_bytes());
+    assert_eq!(&bytes[21..], &42u64.to_be_bytes());
+    assert_eq!(Handle::decode(&bytes), Some(file));
+    let root = Handle::Root(Tree::Exports);
+    let bytes = root.encode();
+    assert_eq!(bytes[0], 0x02);
+    assert_eq!(&bytes[1..5], &1u32.to_be_bytes());
+    assert!(bytes[5..].iter().all(|byte| *byte == 0));
+    assert_eq!(Handle::decode(&bytes), Some(root));
+    assert_eq!(Handle::decode(&bytes[..28]), None);
+    let mut dirty = bytes;
+    dirty[10] = 1;
+    assert_eq!(Handle::decode(&dirty), None);
+}
+
+#[test]
+fn file_ids_fsids_and_cookies_are_functions_of_the_table() {
+    assert_eq!(Handle::Root(Tree::Mounts).file_id(), 1);
+    let file = Handle::File {
+        index: 0,
+        digest_prefix: [0; 16],
+        inode: 5,
+    };
+    assert_eq!(file.file_id(), (1 << 32) | 5);
+    assert_eq!(Tree::Mounts.fsid(), 0x7362786d6e740001);
+    assert_eq!(Tree::Exports.fsid(), 0x7362786578700002);
+    assert_eq!(root_cookie(0), 3);
+    assert_eq!(Tree::of_path("/exports/"), Some(Tree::Exports));
+    assert_eq!(Tree::of_path("/other"), None);
+}
+
+#[test]
+fn a_table_resolves_handles_and_refuses_a_stale_one() {
+    let mut tables = tables();
+    tables
+        .set_table(
+            &key(),
+            &[
+                entry(0, wire::ExportTree::Mounts, "0", 1),
+                entry(1, wire::ExportTree::Exports, "tools", 2),
+            ],
+        )
+        .unwrap();
+    let handle = Handle::File {
+        index: 1,
+        digest_prefix: [2; 16],
+        inode: 9,
+    };
+    assert_eq!(tables.resolve(&key(), &handle).unwrap().name, "tools");
+    let stale_digest = Handle::File {
+        index: 1,
+        digest_prefix: [1; 16],
+        inode: 9,
+    };
+    assert!(tables.resolve(&key(), &stale_digest).is_none());
+    let stale_index = Handle::File {
+        index: 7,
+        digest_prefix: [2; 16],
+        inode: 9,
+    };
+    assert!(tables.resolve(&key(), &stale_index).is_none());
+
+    let listing = tables.list_root(&key(), Tree::Exports, 0, |_| 1);
+    let names: Vec<&str> = listing.iter().map(|(name, _, _)| name.as_str()).collect();
+    assert_eq!(names, vec![".", "..", "tools"]);
+    assert_eq!(listing[2].2, 4);
+    assert_eq!(tables.list_root(&key(), Tree::Exports, 2, |_| 1).len(), 1);
+}
+
+#[test]
+fn a_table_needs_its_images_distinct_names_and_at_most_24_entries() {
+    let mut tables = tables();
+    assert!(
+        tables
+            .set_table(&key(), &[entry(0, wire::ExportTree::Exports, "x", 3)])
+            .is_err()
+    );
+    assert!(
+        tables
+            .set_table(
+                &key(),
+                &[
+                    entry(0, wire::ExportTree::Exports, "x", 1),
+                    entry(1, wire::ExportTree::Exports, "x", 2)
+                ]
+            )
+            .is_err()
+    );
+    assert!(
+        tables
+            .set_table(&key(), &[entry(0, wire::ExportTree::Exports, "a/b", 1)])
+            .is_err()
+    );
+    let many: Vec<_> = (0..25)
+        .map(|i| entry(i, wire::ExportTree::Exports, &format!("n{i}"), 1))
+        .collect();
+    assert!(tables.set_table(&key(), &many).is_err());
+    tables
+        .add_entries(&key(), &[entry(0, wire::ExportTree::Exports, "a", 1)])
+        .unwrap();
+    tables
+        .add_entries(&key(), &[entry(0, wire::ExportTree::Exports, "a", 1)])
+        .unwrap();
+    assert_eq!(
+        tables.table(&key()).len(),
+        1,
+        "the same entry again changes nothing"
+    );
+}

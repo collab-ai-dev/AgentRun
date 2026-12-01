@@ -1,0 +1,71 @@
+use std::os::unix::fs::PermissionsExt;
+
+use super::*;
+
+fn subject() -> AuditSubject {
+    AuditSubject {
+        sandbox: "sbx".into(),
+        tenant: "t0a1b2c3".into(),
+        run: 2,
+        admission: 9,
+        policy: "sha256:00".into(),
+    }
+}
+
+#[test]
+fn records_are_json_lines_with_no_absent_field_and_rotate() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("egress.audit");
+    let log = AuditLog::open(&file, "w1", 400, 64).unwrap();
+    for flow in 0..8 {
+        if flow == 4 {
+            // A second batch, so the writer meets its bound between writes.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let mut record = AuditRecord::new(
+            AuditEvent::Decision,
+            AuditProtocol::Http,
+            flow,
+            subject(),
+            1_000,
+        );
+        record.decision = Some(AuditDecision::Deny);
+        record.reason = Some("not_allowed".into());
+        record.method = Some("GET".into());
+        record.path = Some("/x".into());
+        log.record(record);
+    }
+    log.close();
+    let path = audit_path(&file, "w1");
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let mut rotated = path.as_os_str().to_owned();
+    rotated.push(".1");
+    let rotated = std::path::PathBuf::from(rotated);
+    assert!(rotated.exists(), "the file rotated past its bound");
+    let text =
+        std::fs::read_to_string(&path).unwrap() + &std::fs::read_to_string(&rotated).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(!lines.is_empty());
+    let first = &lines[0];
+    assert_eq!(first["event"], "decision");
+    assert_eq!(first["protocol"], "http");
+    assert_eq!(first["sandbox"], "sbx");
+    assert_eq!(first["decision"], "deny");
+    assert!(first.get("bytes_up").is_none());
+}
+
+#[test]
+fn the_denial_log_bucket_holds_back_and_reports_the_count() {
+    let now = Instant::now();
+    let mut log = DenialLog::new(now);
+    for _ in 0..20 {
+        assert_eq!(log.admit(now), Some(0));
+    }
+    assert_eq!(log.admit(now), None);
+    assert_eq!(log.admit(now), None);
+    assert_eq!(log.admit(now + DENIAL_TOKEN), Some(2));
+}

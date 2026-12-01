@@ -1,0 +1,260 @@
+//! A device's way up, down and back: the control commands in their order, with the waits and
+//! retries the driver needs, over any carrier of the commands and any clock.
+
+use std::time::{Duration, Instant};
+
+use agentrun_ublk_sys::abi::{UBLK_S_DEV_DEAD, UBLK_S_DEV_FAIL_IO, UBLK_S_DEV_QUIESCED};
+use agentrun_ublk_sys::{UblkDeviceInfo, UblkParams};
+
+use crate::error::{CommandSnafu, NotQuiescedSnafu, Result, ShapeMismatchSnafu};
+use crate::mark::DeviceMark;
+use crate::shape::DeviceShape;
+
+/// Linux error numbers the control commands answer.
+const EBUSY: i32 = 16;
+const ENOMEM: i32 = 12;
+
+/// Times a `START_DEV` that answers `ENOMEM` is asked again.
+pub const START_ENOMEM_RETRIES: u32 = 5;
+/// The first wait before asking again; each later wait is this much longer.
+pub const START_ENOMEM_STEP: Duration = Duration::from_millis(20);
+/// A recovery waits at most this long for its device to be quiesced or dead.
+pub const RECOVERY_QUIESCE_WAIT: Duration = Duration::from_secs(12);
+pub const RECOVERY_QUIESCE_STEP: Duration = Duration::from_millis(50);
+/// `START_USER_RECOVERY` is asked again on `EBUSY` for at most this long.
+pub const RECOVERY_BUSY_WAIT: Duration = Duration::from_secs(5);
+pub const RECOVERY_BUSY_STEP: Duration = Duration::from_millis(20);
+
+/// The driver's control commands, as the control thread carries them; a failure is the
+/// command's errno.
+pub trait ControlCommands: Send + Sync {
+    /// `GET_FEATURES`: the driver's feature word.
+    fn features(&self) -> std::result::Result<u64, i32>;
+    /// `ADD_DEV` of `info` (its `dev_id` `u32::MAX` lets the driver choose); answers the
+    /// device's information as the driver wrote it back.
+    fn add(&self, info: &UblkDeviceInfo) -> std::result::Result<UblkDeviceInfo, i32>;
+    /// `GET_DEV_INFO`.
+    fn info(&self, dev_id: u32) -> std::result::Result<UblkDeviceInfo, i32>;
+    /// `SET_PARAMS`.
+    fn set_params(&self, dev_id: u32, params: &UblkParams) -> std::result::Result<(), i32>;
+    /// `GET_PARAMS`.
+    fn params(&self, dev_id: u32) -> std::result::Result<UblkParams, i32>;
+    /// `START_DEV`, served by process `pid`.
+    fn start(&self, dev_id: u32, pid: i32) -> std::result::Result<(), i32>;
+    /// `STOP_DEV`.
+    fn stop(&self, dev_id: u32) -> std::result::Result<(), i32>;
+    /// `DEL_DEV`.
+    fn delete(&self, dev_id: u32) -> std::result::Result<(), i32>;
+    /// `START_USER_RECOVERY`.
+    fn start_recovery(&self, dev_id: u32) -> std::result::Result<(), i32>;
+    /// `END_USER_RECOVERY`, served by process `pid`.
+    fn end_recovery(&self, dev_id: u32, pid: i32) -> std::result::Result<(), i32>;
+    /// `UPDATE_SIZE` to `sectors` 512-byte sectors.
+    fn update_size(&self, dev_id: u32, sectors: u64) -> std::result::Result<(), i32>;
+}
+
+/// The time a step reads and waits.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Instant;
+    fn sleep(&self, duration: Duration);
+}
+
+/// The system's clock.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+fn command<T>(op: &'static str, dev_id: u32, r: std::result::Result<T, i32>) -> Result<T> {
+    r.map_err(|errno| CommandSnafu { op, dev_id, errno }.build())
+}
+
+/// Adds a device of `shape` with `flags`, carrying `mark` in its `ublksrv_flags`.
+pub fn add_device(
+    control: &dyn ControlCommands,
+    shape: DeviceShape,
+    flags: u64,
+    mark: DeviceMark,
+) -> Result<UblkDeviceInfo> {
+    let info = UblkDeviceInfo {
+        nr_hw_queues: shape.queues,
+        queue_depth: shape.queue_depth,
+        max_io_buf_bytes: shape.max_io_bytes,
+        dev_id: u32::MAX,
+        flags,
+        ublksrv_flags: mark.value(),
+        ..UblkDeviceInfo::default()
+    };
+    command("ADD_DEV", u32::MAX, control.add(&info))
+}
+
+/// What a start took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StartReport {
+    /// `START_DEV`s asked again after `ENOMEM`.
+    pub enomem_retries: u32,
+}
+
+/// `START_DEV` of an added device whose queues are armed, served by `pid`. An `ENOMEM` (the
+/// kernel's per-CPU allocator empty in a burst) leaves the device added and unstarted, so the
+/// start asks again up to [`START_ENOMEM_RETRIES`] times, waiting 20 ms more each time.
+pub fn start_device(
+    control: &dyn ControlCommands,
+    clock: &dyn Clock,
+    dev_id: u32,
+    pid: i32,
+) -> Result<StartReport> {
+    let mut retries = 0;
+    loop {
+        match control.start(dev_id, pid) {
+            Ok(()) => {
+                return Ok(StartReport {
+                    enomem_retries: retries,
+                });
+            }
+            Err(ENOMEM) if retries < START_ENOMEM_RETRIES => {
+                retries += 1;
+                clock.sleep(START_ENOMEM_STEP * retries);
+            }
+            Err(errno) => {
+                return CommandSnafu {
+                    op: "START_DEV",
+                    dev_id,
+                    errno,
+                }
+                .fail();
+            }
+        }
+    }
+}
+
+/// What a recovery took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// How long the device took to be quiesced or dead.
+    pub quiesce_wait: Duration,
+    /// `START_USER_RECOVERY`s asked again after `EBUSY`.
+    pub busy_retries: u32,
+}
+
+/// Takes a started device back in a new process `pid`:
+///
+/// 1. waits until it is quiesced or dead, at most 12 s in steps of 50 ms (a driver may notice a
+///    dead server only by a periodic monitor);
+/// 2. requires the queue count, depth and largest transfer it was created with (the kernel
+///    keeps the descriptor area's layout of its creation);
+/// 3. `START_USER_RECOVERY`, asked again on `EBUSY` every 20 ms for at most 5 s, while the dead
+///    server's ring still holds the character device;
+/// 4. arms every tag of every queue (`arm`);
+/// 5. `END_USER_RECOVERY`; the kernel then reissues the held requests.
+///
+/// A failed recovery leaves the device quiesced, never deleted: a later attempt may take it.
+pub fn recover_device(
+    control: &dyn ControlCommands,
+    clock: &dyn Clock,
+    dev_id: u32,
+    expected: DeviceShape,
+    pid: i32,
+    arm: impl FnOnce() -> Result<()>,
+) -> Result<RecoveryReport> {
+    let begun = clock.now();
+    let info = loop {
+        let info = command("GET_DEV_INFO", dev_id, control.info(dev_id))?;
+        if info.state == UBLK_S_DEV_QUIESCED || info.state == UBLK_S_DEV_DEAD {
+            break info;
+        }
+        let waited = clock.now().saturating_duration_since(begun);
+        if info.state == UBLK_S_DEV_FAIL_IO || waited >= RECOVERY_QUIESCE_WAIT {
+            return NotQuiescedSnafu {
+                dev_id,
+                state: info.state,
+                waited,
+            }
+            .fail();
+        }
+        clock.sleep(RECOVERY_QUIESCE_STEP);
+    };
+    let quiesce_wait = clock.now().saturating_duration_since(begun);
+    let actual = DeviceShape::of_info(&info);
+    if actual != expected {
+        return ShapeMismatchSnafu {
+            dev_id,
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        }
+        .fail();
+    }
+    let busy_since = clock.now();
+    let mut busy_retries = 0;
+    loop {
+        match control.start_recovery(dev_id) {
+            Ok(()) => break,
+            Err(EBUSY)
+                if clock.now().saturating_duration_since(busy_since) < RECOVERY_BUSY_WAIT =>
+            {
+                busy_retries += 1;
+                clock.sleep(RECOVERY_BUSY_STEP);
+            }
+            Err(errno) => {
+                return CommandSnafu {
+                    op: "START_USER_RECOVERY",
+                    dev_id,
+                    errno,
+                }
+                .fail();
+            }
+        }
+    }
+    arm()?;
+    command(
+        "END_USER_RECOVERY",
+        dev_id,
+        control.end_recovery(dev_id, pid),
+    )?;
+    Ok(RecoveryReport {
+        quiesce_wait,
+        busy_retries,
+    })
+}
+
+/// Takes a device down: its record goes first (the kernel gives a freed ID to the next device it
+/// adds, so a crash between the two leaks an unnamed device and never takes another tenant's),
+/// then `STOP_DEV` while every queue still serves (the kernel completes the requests in flight
+/// before it aborts the fetches), then the queues are joined, then `DEL_DEV`. Every step runs
+/// even when an earlier one failed; the first failure is answered.
+pub fn teardown(
+    control: &dyn ControlCommands,
+    dev_id: u32,
+    remove_record: impl FnOnce() -> Result<()>,
+    join_queues: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let record = remove_record();
+    let stop = command("STOP_DEV", dev_id, control.stop(dev_id));
+    let join = join_queues();
+    let delete = command("DEL_DEV", dev_id, control.delete(dev_id));
+    record.and(stop).and(join).and(delete)
+}
+
+/// Deletes an added device that never started (a stocked device, a sweep's): its record first,
+/// then `DEL_DEV`, both run.
+pub fn delete_unstarted(
+    control: &dyn ControlCommands,
+    dev_id: u32,
+    remove_record: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let record = remove_record();
+    let delete = command("DEL_DEV", dev_id, control.delete(dev_id));
+    record.and(delete)
+}
+
+#[cfg(test)]
+#[path = "lifecycle.test.rs"]
+mod tests;

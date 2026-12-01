@@ -1,0 +1,293 @@
+use agentrun_cp_derived::DeadlineEntry;
+use agentrun_internal_api::models::{ActiveAnchor, AnchorCommand, PendingRestore};
+use ahash::AHashMap;
+
+use super::*;
+use crate::clock::Clock;
+use crate::testkit::{Rig, T0, identity, node_record, view};
+
+const HOUR: i64 = 3_600_000;
+
+#[test]
+fn silence_counts_from_the_later_of_contact_and_the_observer() {
+    let registry = Registry::from_records(vec![
+        node_record("n1", 1, true),
+        node_record("n2", 2, false),
+    ]);
+    assert_eq!(
+        suspects(&registry, &[], T0, T0 + HOUR, HOUR).len(),
+        1,
+        "a withdrawn node is never judged"
+    );
+    assert!(
+        suspects(&registry, &[], T0 + 10, T0 + HOUR, HOUR).is_empty(),
+        "a new observer heard nothing yet"
+    );
+    let mut v = view("n1", 1, T0 + 10);
+    v.last_frame_ms = Some(T0 + 10);
+    assert!(
+        suspects(&registry, &[v], T0, T0 + HOUR, HOUR).is_empty(),
+        "a frame is contact"
+    );
+}
+
+#[test]
+fn the_breaker_needs_the_floor_and_the_share() {
+    assert!(
+        !halted(3, 4, 0.30, 4),
+        "below the floor one dead node is still reaped"
+    );
+    assert!(halted(4, 10, 0.30, 4));
+    assert!(!halted(4, 14, 0.30, 4));
+    assert!(!halted(0, 0, 0.30, 4));
+}
+
+fn entry(tenancy: u64, bucket: i64) -> DeadlineEntry {
+    DeadlineEntry {
+        tenancy,
+        execution: String::new(),
+        state: "running".to_owned(),
+        expiry_bucket_ms: bucket,
+    }
+}
+
+#[test]
+fn a_sandbox_is_due_once_its_bucket_and_the_interval_passed() {
+    let mut entries = AHashMap::new();
+    entries.insert("b".to_owned(), entry(1, 1_000));
+    entries.insert("a".to_owned(), entry(1, 1_000));
+    entries.insert("c".to_owned(), entry(1, 5_000));
+    let due = due(&entries, 31_000, 30_000);
+    assert_eq!(
+        due.iter().map(|d| d.0.as_str()).collect::<Vec<_>>(),
+        vec!["a", "b"]
+    );
+}
+
+#[test]
+fn only_no_anchor_or_a_confirmed_active_anchor_at_the_node_is_expected() {
+    let node = node_record("n1", 1, true).instance;
+    assert!(matches!(
+        expectation(None, &node, 1),
+        Some(AnchorExpectation::AbsentAnchorExpectation(_))
+    ));
+    let mut active = ActiveAnchor {
+        owner: node.clone(),
+        tenancy: "1".to_owned(),
+        ..ActiveAnchor::default()
+    };
+    let anchor = SandboxAnchor::ActiveAnchor(active.clone());
+    assert!(matches!(
+        expectation(Some(&anchor), &node, 1),
+        Some(AnchorExpectation::ActiveAnchorExpectation(_))
+    ));
+    assert!(
+        expectation(Some(&anchor), &node, 2).is_none(),
+        "another tenancy"
+    );
+    active.pending = Some(PendingRestore::default());
+    assert!(
+        expectation(Some(&SandboxAnchor::ActiveAnchor(active)), &node, 1).is_none(),
+        "a pending resume"
+    );
+    let elsewhere = node_record("n2", 2, true).instance;
+    assert!(expectation(Some(&anchor), &elsewhere, 1).is_none());
+}
+
+/// Moves the clock on while this replica keeps its tenure, observing since `T0`.
+async fn pass_time(rig: &Rig, ms: i64) -> crate::tenure::Held {
+    rig.clock.advance(ms);
+    let now = rig.clock.now_ms();
+    {
+        let mut s = rig.store.state.lock();
+        let fence = s.tenure.as_ref().map_or(1, |t| t.1);
+        s.tenure = Some(("admin-a".to_owned(), fence, now + 15_000, T0));
+    }
+    rig.hold().await
+}
+
+async fn silent_node(rig: &Rig) -> (Registry, crate::tenure::Held) {
+    let held = rig.hold().await;
+    let registry =
+        Registry::from_records(vec![node_record("n1", 1, true), node_record("n2", 2, true)]);
+    let mut rows = AHashMap::new();
+    rows.insert("s-expired".to_owned(), entry(1, T0));
+    rows.insert("s-alive".to_owned(), entry(1, T0 + 10 * HOUR));
+    rig.ctx
+        .deadlines
+        .reset(
+            "n1",
+            &agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)).to_string(),
+            held.fence,
+            &rows,
+        )
+        .await
+        .unwrap();
+    let held = pass_time(rig, HOUR + 60_000).await;
+    let mut alive = view("n2", 2, rig.clock.now_ms());
+    alive.last_frame_ms = Some(rig.clock.now_ms());
+    rig.facts.state.lock().views = vec![alive];
+    (registry, held)
+}
+
+#[tokio::test]
+async fn an_unreachable_silent_node_s_expired_sandboxes_get_fenced_tombstones() {
+    let rig = Rig::new();
+    let (registry, held) = silent_node(&rig).await;
+    let probed_at = rig.clock.now_ms();
+    rig.facts.state.lock().probes.insert(
+        identity("n1", 1),
+        Probe::Unreachable {
+            probed_at_ms: probed_at,
+        },
+    );
+    let mut facts = RoundFacts::default();
+    assert_eq!(run(&rig.ctx, &registry, &mut facts, held).await.unwrap(), 1);
+    assert!(facts.unreachable.contains(&identity("n1", 1)));
+    let writes = rig.store.state.lock().anchor_writes.clone();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].0, "s-expired");
+    let AnchorCommand::DeleteAnchorCommand(d) = &writes[0].1 else {
+        panic!("a tombstone");
+    };
+    assert_eq!(d.reason, DeletedReason::Expired);
+    let fence = d.node_fence.as_ref().unwrap();
+    assert_eq!(fence.reap_fence, held.fence);
+    assert_eq!(fence.probe.probed_at, probed_at);
+    assert_eq!(fence.last_contact_at, T0);
+}
+
+#[tokio::test]
+async fn a_node_that_answers_its_probe_is_not_reaped_and_gets_contact() {
+    let rig = Rig::new();
+    let (registry, held) = silent_node(&rig).await;
+    let at = rig.clock.now_ms();
+    rig.facts
+        .state
+        .lock()
+        .probes
+        .insert(identity("n1", 1), Probe::Answered { at_ms: at });
+    assert_eq!(
+        run(&rig.ctx, &registry, &mut RoundFacts::default(), held)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(rig.store.state.lock().anchor_writes.is_empty());
+    assert_eq!(rig.store.state.lock().contacts[0].observed_at, at);
+}
+
+#[tokio::test]
+async fn no_stream_is_no_evidence() {
+    let rig = Rig::new();
+    let (registry, held) = silent_node(&rig).await;
+    assert_eq!(
+        run(&rig.ctx, &registry, &mut RoundFacts::default(), held)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_deadline_hash_is_no_authority() {
+    let rig = Rig::new();
+    let (registry, held) = silent_node(&rig).await;
+    rig.facts
+        .state
+        .lock()
+        .probes
+        .insert(identity("n1", 1), Probe::Unreachable { probed_at_ms: 0 });
+    rig.backend.fail_next(1);
+    assert_eq!(
+        run(&rig.ctx, &registry, &mut RoundFacts::default(), held)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn an_old_holder_s_tombstone_is_refused_by_its_fence() {
+    let rig = Rig::new();
+    let (registry, held) = silent_node(&rig).await;
+    rig.facts
+        .state
+        .lock()
+        .probes
+        .insert(identity("n1", 1), Probe::Unreachable { probed_at_ms: 0 });
+    rig.take_over();
+    assert_eq!(
+        run(&rig.ctx, &registry, &mut RoundFacts::default(), held)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(rig.store.state.lock().anchor_writes.is_empty());
+}
+
+#[tokio::test]
+async fn too_many_failed_probes_stop_the_reap() {
+    let settings = crate::config::Settings {
+        probe_failure_floor: 1,
+        probe_failure_fraction_limit: 0.5,
+        ..crate::config::Settings::default()
+    };
+    let rig = Rig::with(settings);
+    let (registry, held) = silent_node(&rig).await;
+    rig.facts.state.lock().views.clear();
+    rig.facts
+        .state
+        .lock()
+        .probes
+        .insert(identity("n1", 1), Probe::Unreachable { probed_at_ms: 0 });
+    rig.facts
+        .state
+        .lock()
+        .probes
+        .insert(identity("n2", 2), Probe::Unreachable { probed_at_ms: 0 });
+    assert_eq!(
+        run(&rig.ctx, &registry, &mut RoundFacts::default(), held)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(rig.store.state.lock().anchor_writes.is_empty());
+}
+
+#[tokio::test]
+async fn the_rate_limit_bounds_a_round() {
+    let settings = crate::config::Settings {
+        tombstone_rate_limit: 1,
+        ..crate::config::Settings::default()
+    };
+    let rig = Rig::with(settings);
+    let held = rig.hold().await;
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let mut rows = AHashMap::new();
+    for i in 0..3 {
+        rows.insert(format!("s{i}"), entry(1, T0));
+    }
+    rig.ctx
+        .deadlines
+        .reset(
+            "n1",
+            &agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)).to_string(),
+            held.fence,
+            &rows,
+        )
+        .await
+        .unwrap();
+    let held = pass_time(&rig, HOUR + 60_000).await;
+    rig.facts
+        .state
+        .lock()
+        .probes
+        .insert(identity("n1", 1), Probe::Unreachable { probed_at_ms: 0 });
+    assert_eq!(
+        run(&rig.ctx, &registry, &mut RoundFacts::default(), held)
+            .await
+            .unwrap(),
+        1
+    );
+}

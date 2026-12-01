@@ -1,0 +1,159 @@
+//! Request classes: how the agent admits each operation and where it runs, which operations it
+//! remembers under their idempotency keys, and the wire each one needs.
+//!
+//! A request refused at admission is answered at once `resource_exhausted`, retryable, and the
+//! agent's reader reads on. An admitted request runs to its end whatever happens to its
+//! connection. Answers are correlated by `request_id` and **not promised in request order**: a
+//! caller awaits a mutation's answer before it sends a dependent request.
+
+use crate::operations::{AgentRequest, ReclaimStep};
+use crate::version::GuestWireVersion;
+
+/// How a request is admitted and where it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RequestClass {
+    /// Applied by the reader in frame order; never waits. Besides these operations, the frames
+    /// `ExecutionInput`, `KillExecution`, `FileInput` and `FileCredit` are of this class.
+    Reader,
+    /// A job and an ordinary connection slot.
+    Ordinary,
+    /// A control job.
+    Control,
+    /// A lifecycle job, on a dedicated thread; never remembered.
+    Lifecycle,
+    /// A recovery job, on a dedicated thread.
+    Recovery,
+}
+
+impl RequestClass {
+    /// The class's name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RequestClass::Reader => "reader",
+            RequestClass::Ordinary => "ordinary",
+            RequestClass::Control => "control",
+            RequestClass::Lifecycle => "lifecycle",
+            RequestClass::Recovery => "recovery",
+        }
+    }
+}
+
+/// What the wire says of one operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OperationRules {
+    /// The operation's name.
+    pub name: &'static str,
+    /// Its class.
+    pub class: RequestClass,
+    /// Whether its answer is remembered under its key, for the sandbox, across connections.
+    pub remembered: bool,
+    /// Whether its outcome may not be known (it starts something it then drives): the agent
+    /// reserves room for an `indeterminate` key before it starts.
+    pub uncertain: bool,
+}
+
+const fn rules(
+    name: &'static str,
+    class: RequestClass,
+    remembered: bool,
+    uncertain: bool,
+) -> OperationRules {
+    OperationRules {
+        name,
+        class,
+        remembered,
+        uncertain,
+    }
+}
+
+use RequestClass::{Control, Lifecycle, Ordinary, Reader, Recovery};
+
+/// Every operation of the wire, in the operation schema's order.
+pub const OPERATIONS: [OperationRules; AgentRequest::OPERATIONS.len()] = [
+    rules("probe", Ordinary, false, false),
+    rules("service_bootstrap", Ordinary, false, false),
+    rules("service_resume", Ordinary, false, false),
+    rules("get_metrics", Ordinary, false, false),
+    rules("get_diagnostics", Ordinary, false, false),
+    rules("get_sentry_dumps", Ordinary, false, false),
+    rules("set_memory_guard", Ordinary, false, false),
+    rules("mount_filesystems", Lifecycle, false, false),
+    rules("unmount_filesystems", Lifecycle, false, false),
+    rules("mount_block", Lifecycle, false, false),
+    rules("unmount_block", Lifecycle, false, false),
+    rules("mount_nfs", Lifecycle, false, false),
+    rules("unmount_nfs", Lifecycle, false, false),
+    rules("place_nfs_placeholders", Lifecycle, false, false),
+    rules("mount_toolkits", Lifecycle, false, false),
+    rules("mount_export", Lifecycle, false, false),
+    rules("wait_filesystem_devices", Lifecycle, false, false),
+    rules("reclaim_guest", Lifecycle, false, false),
+    rules("quiesce_guest", Lifecycle, false, false),
+    rules("thaw_guest", Recovery, false, false),
+    rules("set_online_vcpus", Lifecycle, false, false),
+    rules("set_online_memory", Lifecycle, false, false),
+    rules("set_environment", Ordinary, true, false),
+    rules("set_hooks", Ordinary, true, false),
+    rules("run_hook", Ordinary, true, true),
+    rules("start_application", Ordinary, true, true),
+    rules("get_application", Ordinary, false, false),
+    rules("restart_application", Ordinary, true, true),
+    rules("serve_metadata", Ordinary, false, false),
+    rules("execute", Ordinary, true, true),
+    rules("create_session", Ordinary, true, true),
+    rules("session_input", Reader, false, false),
+    rules("resize_pty", Reader, false, false),
+    rules("close_session", Control, true, false),
+    rules("attach", Ordinary, false, false),
+    rules("open_transfer", Ordinary, false, false),
+    rules("stat_file", Ordinary, false, false),
+    rules("watch_files", Ordinary, false, false),
+    rules("create_workspace", Ordinary, true, false),
+    rules("diff_workspace", Ordinary, false, false),
+    rules("commit_workspace", Ordinary, true, false),
+    rules("delete_workspace", Ordinary, true, false),
+];
+
+/// The rules of the operation `name`, or `None` for a name the wire does not define.
+pub fn rules_of(name: &str) -> Option<&'static OperationRules> {
+    OPERATIONS.iter().find(|rules| rules.name == name)
+}
+
+/// The rules of an operation the table lacks: it never happens (a test holds the table to the
+/// schema's operations), and these rules remember nothing.
+const UNLISTED: OperationRules = rules("", Ordinary, false, false);
+
+impl AgentRequest {
+    /// What the wire says of this operation.
+    pub fn rules(&self) -> &'static OperationRules {
+        rules_of(self.operation()).unwrap_or(&UNLISTED)
+    }
+
+    /// How the agent admits this operation.
+    pub fn class(&self) -> RequestClass {
+        self.rules().class
+    }
+
+    /// Whether the agent remembers this operation's answer under its key. A lifecycle
+    /// operation never is: a restored guest must not answer a quiesce from before its snapshot.
+    pub fn remembered(&self) -> bool {
+        self.rules().remembered
+    }
+
+    /// The lowest wire that defines everything this request carries: a reclaim that stops the
+    /// guest's DAMON reclaim needs 1.3; every other request is 1.0.
+    pub fn required_wire(&self) -> GuestWireVersion {
+        match self {
+            AgentRequest::ReclaimGuest(reclaim)
+                if reclaim.steps.contains(&ReclaimStep::StopReclaim) =>
+            {
+                GuestWireVersion { major: 1, minor: 3 }
+            }
+            _ => GuestWireVersion { major: 1, minor: 0 },
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "requests.test.rs"]
+mod tests;

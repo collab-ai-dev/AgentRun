@@ -1,0 +1,49 @@
+[
+  {
+    "name": "the remote channel's hello",
+    "message": "agentrun.remote.v1.Request",
+    "value": {
+      "version": {
+        "major": 1
+      },
+      "hello": {}
+    },
+    "bytes_hex": "0a0208011200"
+  },
+  {
+    "name": "the network channel's unroute",
+    "message": "agentrun.net.v1.ToNet",
+    "value": {
+      "version": {
+        "major": 1
+      },
+      "unroute": {
+        "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6"
+      }
+    },
+    "bytes_hex": "0a02080122310a2f6172312d74306131623263332d30336336317564667936766e6c6b7874736c397a63773676372d6e39783879377736"
+  },
+  {
+    "name": "a usage ask with the TAP's counters",
+    "message": "agentrun.net.v1.ToNet",
+    "value": {
+      "version": {
+        "major": 1
+      },
+      "usage": {
+        "ask": 5,
+        "key": {
+          "network_epoch": "e1",
+          "mark": 4097
+        },
+        "counters": {
+          "rx_bytes": 1048576,
+          "rx_packets": 900,
+          "tx_bytes": 65536,
+          "tx_packets": 120
+        }
+      }
+    },
+    "bytes_hex": "0a020801721a080512070a0265311081201a0d08808040108407188080042078"
+  }
+]

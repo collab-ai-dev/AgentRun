@@ -1,0 +1,23 @@
+[package]
+name = "agentrun-artifact-format"
+description = "Every portable format as data: manifests, closures, chain documents, roots, chunks, bitmaps"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-identity.workspace = true
+agentrun-error.workspace = true
+base64.workspace = true
+crc32c.workspace = true
+hex.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

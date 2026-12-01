@@ -1,0 +1,147 @@
+//! `TicketIssue`: the API server signs every data-plane ticket of a managed cell. Issuing reads no
+//! owner and no store: it checks the caller's tenant against the sandbox ID and signs.
+
+use std::sync::Arc;
+
+use agentrun_api::models::{ConnectTicket, IngressTicket, IngressTicketRequest};
+use agentrun_error::PublicCode;
+use agentrun_identity::{SandboxId, TenantId};
+use agentrun_ticket::{IssuedTicket, KeyId, TTL_MAX_SECS, TicketIssuer};
+
+use crate::clock::Clock;
+use crate::error::{ApiError, Result};
+
+/// The issuer of a replica's tickets.
+#[derive(Debug)]
+pub struct TicketIssue {
+    issuer: TicketIssuer,
+    ingress_endpoint: String,
+    clock: Arc<dyn Clock>,
+}
+
+/// A connect ticket a create or a take answers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstTicket {
+    /// The token.
+    pub token: String,
+    /// Its end, Unix milliseconds.
+    pub expires_at_ms: u64,
+}
+
+fn expires_ms(ticket: &IssuedTicket) -> u64 {
+    u64::try_from(ticket.expires_at())
+        .unwrap_or(0)
+        .saturating_mul(1_000)
+}
+
+/// Refuses a sandbox of another tenant: as absent, never as forbidden.
+pub fn check_tenant(caller: TenantId, sandbox: &SandboxId) -> Result<()> {
+    if sandbox.tenant() != caller {
+        return Err(ApiError::refused(PublicCode::NotFound, "no such sandbox"));
+    }
+    Ok(())
+}
+
+impl TicketIssue {
+    /// An issuer of `seed_text` (the seed file's text) under `key_id`, whose `connect` tickets live
+    /// `connect_ttl_secs`, naming the public ingress at `ingress_endpoint`.
+    pub fn new(
+        key_id: &str,
+        seed_text: &str,
+        connect_ttl_secs: u32,
+        ingress_endpoint: &str,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self> {
+        let kid = KeyId::parse(key_id).map_err(|source| ApiError::TicketKey {
+            source,
+            location: snafu::location!(),
+        })?;
+        let issuer = TicketIssuer::from_seed_text(kid, seed_text)
+            .map_err(|source| ApiError::TicketKey {
+                source,
+                location: snafu::location!(),
+            })?
+            .with_connect_ttl_secs(connect_ttl_secs)
+            .map_err(|error| ApiError::config(error.to_string()))?;
+        Ok(TicketIssue {
+            issuer,
+            ingress_endpoint: ingress_endpoint.trim_end_matches('/').to_owned(),
+            clock,
+        })
+    }
+
+    fn now_secs(&self) -> i64 {
+        i64::try_from(self.clock.unix_ms() / 1_000).unwrap_or(i64::MAX)
+    }
+
+    /// The public half verifiers must list.
+    pub fn issuer_key(&self) -> agentrun_ticket::IssuerKey {
+        self.issuer.issuer_key()
+    }
+
+    /// The first `connect` ticket of a sandbox a create or a take made.
+    pub fn first(&self, sandbox: SandboxId) -> FirstTicket {
+        let ticket = self.issuer.issue_connect(sandbox, self.now_secs());
+        FirstTicket {
+            expires_at_ms: expires_ms(&ticket),
+            token: ticket.into_token(),
+        }
+    }
+
+    /// `POST /v1/sandboxes/{id}/connect`: a renewed `connect` ticket; it names no endpoint.
+    pub fn connect(&self, caller: TenantId, sandbox: SandboxId) -> Result<ConnectTicket> {
+        check_tenant(caller, &sandbox)?;
+        let ticket = self.issuer.issue_connect(sandbox, self.now_secs());
+        Ok(ConnectTicket {
+            sandbox_id: sandbox.to_string(),
+            expires_at_ms: expires_ms(&ticket),
+            ticket: ticket.into_token(),
+        })
+    }
+
+    /// `POST /v1/sandboxes/{id}/ingress`: an `ingress` ticket for one port and the public ingress
+    /// URL that carries it.
+    pub fn ingress(
+        &self,
+        caller: TenantId,
+        sandbox: SandboxId,
+        request: &IngressTicketRequest,
+    ) -> Result<IngressTicket> {
+        check_tenant(caller, &sandbox)?;
+        let port = u16::try_from(request.port)
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| {
+                ApiError::refused(PublicCode::InvalidRequest, "port is not 1 to 65535")
+            })?;
+        let ttl = match request.ttl_secs {
+            None => None,
+            Some(ttl) => Some(
+                u32::try_from(ttl)
+                    .ok()
+                    .filter(|t| (1..=TTL_MAX_SECS).contains(t))
+                    .ok_or_else(|| {
+                        ApiError::refused(PublicCode::InvalidRequest, "ttl_secs is not 1 to 86400")
+                    })?,
+            ),
+        };
+        let ticket = self
+            .issuer
+            .issue_ingress(sandbox, port, ttl, self.now_secs())
+            .map_err(|error| ApiError::refused(PublicCode::InvalidRequest, error.to_string()))?;
+        let expires_at_ms = expires_ms(&ticket);
+        let token = ticket.into_token();
+        Ok(IngressTicket {
+            url: format!(
+                "{}/sandbox/{sandbox}/{port}/?cap={token}",
+                self.ingress_endpoint
+            ),
+            ticket: token,
+            expires_at_ms,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "tickets.test.rs"]
+mod tests;

@@ -1,0 +1,124 @@
+//! A network's DNS servers: which a node refuses, and the order and budgets a query asks them
+//! in.
+//!
+//! Every query asks the permitted servers in order: an I/O error, the end of an attempt,
+//! `SERVFAIL`, `NOTIMP` or `REFUSED` moves it to the next; each attempt has the shorter of
+//! 700 ms and its share of the query's bound, and the last server has the rest (its answer, of
+//! any code, is the query's). A network with no servers forwards once to the node's resolver.
+
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use crate::dns::rcode;
+use crate::judge::Denials;
+
+/// The longest attempt of a server that is not the last.
+pub const ATTEMPT_CAP: Duration = Duration::from_millis(700);
+
+/// The most servers a network names.
+pub const MAX_SERVERS: usize = 3;
+
+/// Why a node refuses a network's DNS server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ServerRefusal {
+    /// Inside the deny set, by its address or the IPv4 address a NAT64 prefix embeds.
+    Denied,
+    /// One of the node's own addresses.
+    NodeAddress,
+    /// More than three servers.
+    TooMany,
+}
+
+/// Checks a network's servers against the node: none denied, none the node's.
+pub fn check_servers(
+    servers: &[SocketAddr],
+    denials: &Denials,
+    node_addresses: &[IpAddr],
+) -> Result<(), (SocketAddr, ServerRefusal)> {
+    if let Some(server) = servers.get(MAX_SERVERS) {
+        return Err((*server, ServerRefusal::TooMany));
+    }
+    for server in servers {
+        let address = server.ip();
+        if denials.denies(address) {
+            return Err((*server, ServerRefusal::Denied));
+        }
+        let embedded = denials.destination(address).embedded.map(IpAddr::V4);
+        if node_addresses
+            .iter()
+            .any(|node| *node == address || Some(*node) == embedded)
+        {
+            return Err((*server, ServerRefusal::NodeAddress));
+        }
+    }
+    Ok(())
+}
+
+/// The budget of each server's attempt, in order, within `total`.
+pub fn attempt_budgets(servers: usize, total: Duration) -> Vec<Duration> {
+    if servers == 0 {
+        return Vec::new();
+    }
+    let share = total / servers as u32;
+    let mut budgets: Vec<Duration> = (0..servers - 1).map(|_| share.min(ATTEMPT_CAP)).collect();
+    let spent: Duration = budgets.iter().sum();
+    budgets.push(total.saturating_sub(spent));
+    budgets
+}
+
+/// Whether an answer of code `code` moves a query to the next server.
+pub fn moves_on(code: u8) -> bool {
+    matches!(code, rcode::SERVFAIL | rcode::NOTIMP | rcode::REFUSED)
+}
+
+/// How a query across the servers failed.
+#[derive(Debug)]
+pub enum AskFailure {
+    /// Every server failed or timed out; the last failure.
+    Exhausted(io::Error),
+}
+
+/// Asks `servers` in order (or `resolver` once where there are none) with `ask`, which sends
+/// the query to one server and answers its reply. Answers the reply the query keeps and the
+/// server that gave it.
+pub async fn ask_in_order<F, Fut>(
+    servers: &[SocketAddr],
+    resolver: SocketAddr,
+    total: Duration,
+    mut ask: F,
+) -> Result<(Vec<u8>, SocketAddr), AskFailure>
+where
+    F: FnMut(SocketAddr) -> Fut,
+    Fut: Future<Output = io::Result<Vec<u8>>>,
+{
+    if servers.is_empty() {
+        return match tokio::time::timeout(total, ask(resolver)).await {
+            Ok(Ok(reply)) => Ok((reply, resolver)),
+            Ok(Err(error)) => Err(AskFailure::Exhausted(error)),
+            Err(_) => Err(AskFailure::Exhausted(io::ErrorKind::TimedOut.into())),
+        };
+    }
+    let budgets = attempt_budgets(servers.len(), total);
+    let mut last = io::Error::from(io::ErrorKind::TimedOut);
+    for (index, (server, budget)) in servers.iter().zip(budgets).enumerate() {
+        let final_server = index + 1 == servers.len();
+        match tokio::time::timeout(budget, ask(*server)).await {
+            Ok(Ok(reply)) => {
+                let code = reply.get(3).map_or(rcode::SERVFAIL, |flags| flags & 0x0f);
+                if final_server || !moves_on(code) {
+                    return Ok((reply, *server));
+                }
+                last = io::Error::other(format!("the server answered code {code}"));
+            }
+            Ok(Err(error)) => last = error,
+            Err(_) => last = io::ErrorKind::TimedOut.into(),
+        }
+    }
+    Err(AskFailure::Exhausted(last))
+}
+
+#[cfg(test)]
+#[path = "servers.test.rs"]
+mod tests;

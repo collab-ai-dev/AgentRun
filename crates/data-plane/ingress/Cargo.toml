@@ -1,0 +1,50 @@
+[package]
+name = "agentrun-dp-ingress"
+description = "The public ingress: offline ticket checks, origins, the request flow, retry rules, owner lookup, forwarded metadata, stop and drain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "agentrun-ingress"
+path = "src/main.rs"
+
+[dependencies]
+agentrun-allocator.workspace = true
+agentrun-error.workspace = true
+agentrun-identity.workspace = true
+agentrun-internal-api.workspace = true
+agentrun-metrics.workspace = true
+agentrun-singleflight.workspace = true
+agentrun-telemetry.workspace = true
+agentrun-ticket.workspace = true
+agentrun-tls.workspace = true
+ahash.workspace = true
+arc-swap.workspace = true
+bytes.workspace = true
+clap.workspace = true
+crossbeam-utils.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "server", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["client-legacy", "server", "http1", "http2", "tokio"] }
+ipnet.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+rcgen.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

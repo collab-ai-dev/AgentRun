@@ -1,0 +1,189 @@
+# Owner ingress
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | The network process's data-plane listener: its transports, the routes it serves, the order of its checks, the route table and how a session meets a sandbox's state, sessions bound to a run, wake of a paused sandbox, the SDK route, desktop routes, the hot upgrade, logging and settings |
+| Owner area | node |
+| Depends on | [node/network/README.md](README.md), [contracts/tickets.md](../../contracts/tickets.md), [control-plane/ingress.md](../../control-plane/ingress.md), [guest/linux-agent.md](../../guest/linux-agent.md#vsock-ports) |
+
+## The listener
+
+The network process serves the node's data-plane listener, `network.ingress.listen` (`127.0.0.1:8443`),
+under `network.ingress.transport` and a TLS identity of its own (`network.ingress.tls`; the control process's
+keys are none of its business). Transports: `loopback-cleartext` (default, a public ingress on the same host),
+or TLS ([security/isolation.md](../../security/isolation.md#transport-between-processes)). It serves HTTP/1.1,
+and HTTP/2 with extended CONNECT (RFC 8441): the public ingress keeps HTTP/2 connections to a TLS owner, and an
+upgrade arrives as a CONNECT stream whose `:protocol` names it. The owner turns it into the HTTP/1.1 `GET` with
+`Upgrade` it stands for before it checks anything, and answers the guest's `101` as `200`. A connection carries
+up to 4,096 streams and is pinged every 20 s. Every accepted connection sets `TCP_NODELAY`
+([security/isolation.md](../../security/isolation.md#transport-between-processes)).
+
+**Owner ingress is the final authority on whether this node holds a sandbox.** The public ingress routes by a
+hint; a wrong hint costs one `not_here` and a retry.
+
+## Routes
+
+| Route | Ticket profile | Carrier | Target |
+|---|---|---|---|
+| `GET /v1/sandboxes/{id}/agent`, `Upgrade: agentrun-vsock` | `connect` | `Authorization: Bearer` | The guest agent's vsock port (1024) |
+| `GET /v1/sandboxes/{id}/ports/{port}`, `Upgrade: agentrun-vsock` | `connect` | `Authorization: Bearer` | Guest `127.0.0.1:<port>` through the agent's forwarder (vsock 1025); the owner answers `101` only after the agent's `OK`, and an `ERR` answers `503` |
+| `/internal/v1/ingress/{id}/{port}/{path}` | `ingress` for that port | Capability header and sealed forwarded metadata | The same forwarder, as HTTP/1.1 or WebSocket |
+| `GET /v1/sandboxes/{id}/screen` | `connect` | `Authorization: Bearer` | The display framebuffer, answered as PNG |
+| `POST /v1/sandboxes/{id}/pointer` | `connect` | `Authorization: Bearer` | The VM's tablet and mouse sockets |
+
+## The order of checks
+
+1. Verify the ticket's signature, key, expiry and scope, offline ([contracts/tickets.md](../../contracts/tickets.md)).
+
+2. Answer `not_here` (421, marked with `x-agentrun-owner-not-here`) for a sandbox the route table does not
+hold, **before** it reads a body, wakes the sandbox or reserves a session. The agent and port routes give
+the same refusal as a 503 `owner_unavailable`.
+
+3. Where the route is on its way to running, wait for the next route
+([Routes on their way to running](#routes-on-their-way-to-running)), then check it again as in step 2.
+The agent, port, internal and desktop routes all wait here.
+
+4. For the internal route, open and strip the forwarded metadata
+([control-plane/ingress.md](../../control-plane/ingress.md#forwarded-metadata)).
+
+5. Reserve a session within `max_sandbox_connections` (1,024) and `max_node_connections` (65,536).
+
+6. For a paused sandbox, wake it ([Wake](#wake)).
+
+7. Bind the session to the run it reaches, and dial the guest through the VMM's hybrid vsock socket.
+
+8. Relay bytes. An agent stream ends when either peer is silent for `agent_silence_secs` (45; both ends send a
+keepalive after 15 s of quiet, so this judges liveness, never whether a command prints). A port stream
+ends after `stream_idle_timeout_secs` (610) with no byte either way.
+
+The owner strips `Authorization`, `Cookie` and the capability header before the guest, and regenerates
+`X-Forwarded-*` and `Forwarded`.
+
+**Responses.** Every answer from a guest, plain HTTP or the head of an upgrade, has its hop-by-hop headers removed with every
+header its `Connection` field names (except `Upgrade` on an upgrade), `Set-Cookie` removed, `x-agentrun-owner-not-here` removed
+(a guest cannot speak for the node that serves it, so only the owner's own `not_here` carries the marker, set to `1`), and
+`Referrer-Policy: no-referrer` added.
+
+## The route table
+
+The control process projects each sandbox row into a **route** after each commit, in commit order: the
+lifecycle state, tenancy, execution ID, resume mode, the VMM's vsock socket, the data-plane state, and the SDK
+route. The control process routes a `warm` row as `creating`, with the row's run, tenancy, socket and SDK
+route, so a take changes that route to `running`; the channel names no warm state. Frozen stock is routed as
+its row's paused state, which no session reaches without a ticket that only a take issues. A terminal row keeps
+a route, and owner ingress answers `not_here` for it; an unchanged projection sends nothing. A network process that has heard no full state answers every request with a
+retryable 503.
+
+The **data-plane state** (`open` or `held`) is not in the row: the control process holds it for a guest in a state
+no session may meet, and the last release opens it. A row committed during a hold keeps the route held.
+
+| Lifecycle state | A new session |
+|---|---|
+| `running`, `snapshotting`, `forking` with the data plane open | Reaches the guest |
+| `paused` with resume mode `memory_restore` | Wakes it |
+| `paused` with `auto_resume = false`, or with resume mode `cold_boot` | 409 `explicit_resume_required`: an explicit resume still resumes it |
+| Every other state | Refused (`agentrun_net_session_refusals_total{reason="state"}`; a hold counts `held`) |
+
+A guest keeps its data plane through an operation on its sandbox: a snapshot or a fork does not cut sessions.
+
+### Routes on their way to running
+
+The node answers a create, a take, a resume and a rollback on channels that nothing orders against the route
+feed, so a caller can arrive before the route that ends the operation. A route is **on its way to running**
+when its lifecycle is `creating`, `restoring`, `resuming` or `rolling_back`; the list is closed, and every
+other state, `warm` included, is not on its way. A request that meets such a route waits:
+
+1. It takes a deadline of now plus `network.ingress.handshake_timeout_ms` (5,000).
+
+2. It registers with its shard's notifier, then reads the route again, so no change between the read and the
+wait is lost. Each of the route table's 64 shards has one notifier; every insert, removal and
+restatement of the shard wakes all its waiters.
+
+3. A route that is no longer on its way goes on to step 2 of [The order of checks](#the-order-of-checks). A
+route that ended, or a sandbox no longer routed, is `not_here`. A table that has heard no full state
+answers 503.
+
+4. At the deadline the request goes on with the route it holds, which refuses it for its state, retryably.
+
+A waiting request holds a task and no session: the session limits are taken after the wait. The waits are
+bounded by time and by the streams of their connection, with no count of their own. Waits are counted as
+`agentrun_net_session_route_waits_total{outcome}`, `moved` or `timed_out`. No lifecycle path waits for its
+route to land. Evidence (sandbox-lab): historical measurement M-280: before route waits, 1 to 95 of 1,000
+creates had their first call refused for `creating`, 0.3 to 1.1 ms after the create's answer at the median.
+
+**Limit.** The target of a restore from an artifact holds no route until its first row commit, which comes
+before its VM starts; a request that reaches the target in that window, which can only be one that does not
+follow the restore's answer, is answered `not_here`, and the public ingress resolves the owner again
+([control-plane/ingress.md](../../control-plane/ingress.md)).
+
+## Sessions bound to a run
+
+A session belongs to one run (tenancy and execution ID). A route that names another run, a route the control
+process removes, and a restated state that leaves a sandbox out or names another run end the sessions open on
+the old run at once; the next request after a run change drains them. A paused sandbox keeps the run it paused on,
+so **a pause ends no session**; its streams stall until the guest resumes.
+
+## Wake
+
+A request for a paused sandbox whose resume mode is `memory_restore` asks the control process to resume the run
+it found, on the channel (`Resume`), and waits up to 60 s for the answer (`Resumed`). The control process runs it in
+the start lane, as every other start, under an operation ID derived from the sandbox and the paused execution
+([contracts/identity.md](../../contracts/identity.md#operations): a traffic resume of a paused run), so every request that asks during one pause
+joins one idempotent resume. A resume that fails answers the request with the resume's error, mapped by
+[contracts/errors.md](../../contracts/errors.md#data-plane-errors). A wake resumes only on the owner node: a
+sandbox paused with its memory on another node is not this node's, and its route answers `not_here`.
+
+## The SDK route
+
+A sandbox whose template runs the E2B SDK daemon has an **SDK route**: a request for the daemon's port must be one
+of the SDK's process, filesystem or `/files` calls (the allow list in
+[contracts/e2b-facade.md](../../contracts/e2b-facade.md#the-sdk-route-of-the-owner-node)). The owner adds the daemon's
+credential as `X-Access-Token` and strips it from the response. While the daemon starts or restarts, the route is
+closed: the owner answers 503 and forwards nothing, and acknowledges the drained close by epoch (`SdkClosed`).
+
+## Desktop routes
+
+The screen and pointer routes serve a desktop guest from the VM's devices, with no guest service and no session.
+The owner checks the ticket and the route table as for the agent route, needs a running sandbox (a paused one is
+refused as unavailable and not woken), and refuses a VM with no display as `unsupported` (409).
+
+| Route | What the network process does |
+|---|---|
+| Screen | Reads the frame one row at a time on its blocking pool, converts BGRX rows to RGB, and encodes PNG with the Up filter and deflate's fastest level; it holds one row and the image |
+| Pointer | Checks every action of the request, then sends each as datagrams of 8-byte events to the tablet or mouse socket with the waits its plan needs; a device that has not taken earlier events refuses the next datagram and the request fails |
+
+## Hot upgrade
+
+`SIGUSR2` to the network unit starts a candidate that inherits the listeners and receives the control state, then
+becomes the unit's main process; agent streams reconnect at the handoff, and other sessions end after `node.stop_drain_secs` (10):
+the predecessor stops accepting at the handoff and drains its connections for that long, then ends the rest. The candidate has
+15 s (a constant) from its start to its readiness; past it the candidate is killed and the old process resumes accepting.
+The unit keeps the listeners across a restart in the service manager's descriptor store (`FileDescriptorStoreMax=3`,
+`FileDescriptorStorePreserve=yes`) and sets `NotifyAccess=all`. Candidate and predecessor talk over an inherited socket pair:
+the candidate sends `P` and waits for the predecessor's `C`; once the candidate serves, it sends `R` and waits for `A`, all
+within the 15 s; the candidate then tells the service manager `MAINPID=<its pid>` and `READY=1`. A successful candidate refuses another
+upgrade until its predecessor exits: at most one active process and one draining predecessor. Continuity is best
+effort, not a guarantee for every stream. `SIGHUP` reloads the ticket keys.
+
+## Logging
+
+Debug logs distinguish agent and port upgrade failures, lifecycle cancellation, process stop, relay errors and
+byte counts. They record the sandbox and the fixed target, **never request headers, credentials or payloads**, and
+run only at an upgrade failure or a stream's end: the relay loop adds no logging work.
+
+## Settings
+
+| Key | Default |
+|---|---|
+| `network.ingress.listen`, `advertise` | `127.0.0.1:8443` |
+| `network.ingress.transport` | `loopback-cleartext` |
+| `network.ingress.max_node_connections`, `max_sandbox_connections` | 65,536, 1,024 |
+| `network.ingress.handshake_timeout_ms`, `response_header_timeout_ms` | 5,000, 30,000; the handshake bound also bounds a wait for a route on its way to running |
+| `network.ingress.stream_idle_timeout_secs` | 610 |
+| `network.ingress.agent_silence_secs` | 45 (at least twice the keepalive interval) |
+| `network.ingress.forwarded_metadata_key_file`, `forwarded_metadata_max_age_secs` | `/etc/agentrun/ingress-forwarding.key`, 30 |
+
+A port stream reaches the guest through the vsock relay and the agent's forwarder, not through its NIC. Evidence
+(sandbox-lab): 980 MiB/s up and 661 MiB/s down at 2.1 and 2.6 vCPU seconds a GiB on a shared host, bounds
+([provenance.md](../../provenance.md#measurements), M-11).

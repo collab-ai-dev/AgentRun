@@ -1,0 +1,655 @@
+//! The driver interface every backend implements.
+//!
+//! `create`, `restore` and `adopt` return a VM handle that cannot be copied; `checkpoint` and
+//! `kill` consume it, so a released VM cannot be addressed again, and give it back where the VM
+//! may still exist. Every call with an external side effect takes the operation ID of its journal
+//! entry. A failure carries a disposition ([`DriverError::disposition`]).
+//!
+//! The calls block: the node runs each on a thread of its lane's place.
+//!
+//! An optional operation has a default: one with an effect refuses `unsupported` (`not_applied`);
+//! one that answers a fact answers "not done" (none, an empty list, false).
+//! `restore_format_key`, `cpu_templates` and `discover` have no default.
+
+use std::fmt;
+use std::os::fd::{BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use agentrun_domain::{BootShape, SandboxLimits, Size};
+use agentrun_error::Disposition;
+use agentrun_identity::{BackendId, ObjectDigest, OperationId};
+use agentrun_vmm_ir::{
+    CapabilityMatrix, FsAttachment, GuestRuntime, HostPath, OwnerClaim, RestoreFormatKey,
+    RestoreMode, VmDescription,
+};
+
+use crate::cpu_template::{CpuTemplateCatalog, CpuTemplateSet};
+use crate::discovery::{AdoptionExpectation, DiscoveredVm, Discovery};
+use crate::endpoint::{BorrowedEndpoint, NetworkAttachment};
+use crate::error::{DriverError, Result};
+use crate::exit::{ExitStatus, ExitWatch};
+
+/// A VM handle. It cannot be copied or cloned.
+pub trait Vm: Send + Sync + fmt::Debug {
+    /// The VM's backend ID: its run directory and cgroup leaf.
+    fn backend_id(&self) -> BackendId;
+
+    /// The VMM's process ID.
+    fn pid(&self) -> u32;
+}
+
+/// A handle given back with a failure, wherever the VM may still exist: a `kill` whose process
+/// survived, a `checkpoint` whose `SIGKILL` could not be sent.
+pub struct HandleBack<V> {
+    /// The handle; none where the VM is gone.
+    pub vm: Option<V>,
+    pub error: DriverError,
+}
+
+impl<V> HandleBack<V> {
+    /// A failure that gives the handle back.
+    pub fn keep(vm: V, error: DriverError) -> Self {
+        HandleBack {
+            vm: Some(vm),
+            error,
+        }
+    }
+
+    /// A failure after which no VM remains to address.
+    pub fn lost(error: DriverError) -> Self {
+        HandleBack { vm: None, error }
+    }
+
+    /// The failure's disposition.
+    pub fn disposition(&self) -> Disposition {
+        self.error.disposition()
+    }
+}
+
+impl<V: fmt::Debug> fmt::Debug for HandleBack<V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HandleBack")
+            .field("vm", &self.vm)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+
+/// What every start (a create or a restore) gives the driver.
+#[derive(Debug)]
+pub struct StartRequest<'a> {
+    pub description: &'a VmDescription,
+    /// The signed owner claim the driver writes into the owner manifest.
+    pub owner: &'a OwnerClaim,
+    /// The template reference the VM starts from.
+    pub template: &'a str,
+    pub network_adapter_profile_version: u32,
+    pub network: NetworkAttachment<'a>,
+    /// Device nodes the VM opens (an immutable root base, a shared lower, a memory device).
+    pub devices: Vec<BorrowedEndpoint<'a>>,
+    /// The attempt's deadline.
+    pub deadline: Instant,
+}
+
+/// A cold boot.
+#[derive(Debug)]
+pub struct CreateRequest<'a> {
+    pub start: StartRequest<'a>,
+    /// The guest kernel a kernel-booted guest boots.
+    pub kernel: Option<&'a HostPath>,
+    /// The node's base command line; the driver adds what the device layout fixes.
+    pub boot_args: &'a str,
+}
+
+/// Where a restore takes the guest's memory from.
+#[derive(Debug)]
+pub enum MemorySource<'a> {
+    /// A local image, with the lineage of its layers' digests.
+    LocalImage {
+        path: &'a Path,
+        lineage: &'a [ObjectDigest],
+    },
+    /// A memory device.
+    Device { device: BorrowedEndpoint<'a> },
+    /// The layers the node planned over a base, newest first, and their run table.
+    Layers {
+        base: &'a Path,
+        layers: &'a [PathBuf],
+        runs: Option<&'a Path>,
+    },
+    /// A pager: no plan takes it.
+    Pager { socket: BorrowedEndpoint<'a> },
+}
+
+/// A restore from a checkpoint.
+#[derive(Debug)]
+pub struct RestoreRequest<'a> {
+    pub start: StartRequest<'a>,
+    /// The checkpoint's directory.
+    pub checkpoint: &'a Path,
+    pub memory: MemorySource<'a>,
+    pub mode: RestoreMode,
+}
+
+/// A range of a memory image a restored guest reads first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ByteRun {
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// The three forms of a capture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CaptureForm {
+    /// `snapshot`: the VM runs on, and each writable disk's delta is cut.
+    Resumes,
+    /// `checkpoint`: the VM ends (the answer comes once the VMM has `SIGKILL`), and each delta
+    /// is sealed where it is.
+    Ends,
+    /// `checkpoint_held`: the VM stays paused until the caller ends it or runs it again
+    /// (`resume_held`), and each delta is sealed where it is.
+    Held,
+}
+
+impl CaptureForm {
+    /// The driver operation of the form.
+    pub const fn operation(self) -> &'static str {
+        match self {
+            CaptureForm::Resumes => "snapshot",
+            CaptureForm::Ends => "checkpoint",
+            CaptureForm::Held => "checkpoint_held",
+        }
+    }
+
+    /// Whether the guest runs after the capture answers.
+    pub const fn guest_runs_after(self) -> bool {
+        matches!(self, CaptureForm::Resumes)
+    }
+
+    /// What happens to each writable disk.
+    pub const fn disks(self) -> DiskFate {
+        match self {
+            CaptureForm::Resumes => DiskFate::Cut,
+            CaptureForm::Ends | CaptureForm::Held => DiskFate::SealedInPlace,
+        }
+    }
+}
+
+/// What a capture does to a writable disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DiskFate {
+    /// Its delta is cut: a new writer goes on.
+    Cut,
+    /// Its delta is sealed where it is.
+    SealedInPlace,
+}
+
+/// How a capture writes the guest's memory (`memory_form`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MemoryForm {
+    /// Every page.
+    Image,
+    /// The pages written since the guest was paged in.
+    Diff,
+    /// A sealed layer over the base the VM was restored from.
+    Layered,
+}
+
+/// What a capture asks.
+#[derive(Clone, Copy, Debug)]
+pub struct CaptureRequest<'a> {
+    /// The checkpoint's directory, made empty by the node.
+    pub dir: &'a Path,
+    pub memory: MemoryForm,
+    pub deadline: Instant,
+}
+
+/// One file a capture wrote.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CapturedFile {
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+/// One writable disk at a capture.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CapturedDisk {
+    /// The drive's index in the device layout.
+    pub drive: usize,
+    pub fate: DiskFate,
+}
+
+/// A capture's result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Capture {
+    pub form: CaptureForm,
+    pub dir: PathBuf,
+    pub files: Vec<CapturedFile>,
+    pub memory: MemoryForm,
+    pub memory_bytes: u64,
+    pub disks: Vec<CapturedDisk>,
+    /// The VM's description at the capture, its size included.
+    pub description: VmDescription,
+}
+
+/// A checkpoint that ended its VM.
+#[derive(Debug)]
+pub struct Checkpointed {
+    pub capture: Capture,
+    /// The VMM's exit. A process still alive after its `SIGKILL` keeps the VM's launch
+    /// reserved until this fires; the checkpoint stands either way.
+    pub exit: ExitWatch,
+}
+
+/// A VM that ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ended {
+    pub status: ExitStatus,
+    /// Whether the VMM had already exited when the call came.
+    pub already_exited: bool,
+}
+
+/// A resize: the target size, the deadline, and the limits the request names.
+#[derive(Clone, Copy, Debug)]
+pub struct ResizeRequest {
+    pub target: Size,
+    pub deadline: Instant,
+    pub limits: Option<SandboxLimits>,
+}
+
+/// What a resize reached: a shrink the guest cannot complete answers a larger size than asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Resized {
+    pub reached: Size,
+}
+
+/// A VM's shape and the size it runs at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmShape {
+    pub boot: BootShape,
+    pub size: Size,
+}
+
+/// A round of the guest's written pages, copied while it runs.
+#[derive(Clone, Copy, Debug)]
+pub struct RoundRequest<'a> {
+    pub dir: &'a Path,
+    pub deadline: Instant,
+}
+
+/// What one round copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Round {
+    /// The round's number, from 1.
+    pub number: u32,
+    pub pages: u64,
+}
+
+/// A root cut: the root's sealed delta and the writer that goes on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootCut {
+    pub sealed: HostPath,
+    pub writer: HostPath,
+}
+
+/// A balloon's target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BalloonRequest {
+    pub target_mib: u64,
+}
+
+/// A checkpoint as its backend describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotDescription {
+    pub format_key: RestoreFormatKey,
+    pub description: VmDescription,
+    pub template: String,
+    pub memory_bytes: u64,
+}
+
+/// A jail's TAP queues lent to a stocked process.
+#[derive(Debug)]
+pub struct JailClaim<'a> {
+    pub jail: u32,
+    pub queues: Vec<BorrowedEndpoint<'a>>,
+}
+
+/// What the VM uses now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmUsage {
+    pub cpu_usec: u64,
+    pub memory_bytes: u64,
+}
+
+/// One host feature the driver probed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeLine {
+    pub feature: &'static str,
+    pub available: bool,
+    pub detail: String,
+}
+
+/// What a driver's probe found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProbeReport {
+    pub lines: Vec<ProbeLine>,
+}
+
+/// One sample a driver reports.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MetricSample {
+    pub name: &'static str,
+    pub labels: Vec<(&'static str, String)>,
+    pub value: f64,
+}
+
+fn unsupported<T>(operation: &'static str) -> Result<T> {
+    Err(DriverError::unsupported(
+        operation,
+        "the backend does not offer it",
+    ))
+}
+
+/// The driver interface.
+pub trait Driver: Send + Sync {
+    /// The backend's VM handle.
+    type Vm: Vm;
+
+    // ---- facts
+
+    /// What the backend offers.
+    fn capabilities(&self) -> &CapabilityMatrix;
+
+    /// The restore format this node writes and reads.
+    fn restore_format_key(&self) -> RestoreFormatKey;
+
+    /// The CPU templates this host presents: with no catalog, the template derived from the
+    /// host's identity; with one, the qualified entries and the pinned one.
+    fn cpu_templates(&self, catalog: Option<&CpuTemplateCatalog>) -> Result<CpuTemplateSet>;
+
+    /// What the host supports, probed at start.
+    fn probe(&self) -> ProbeReport {
+        ProbeReport::default()
+    }
+
+    /// The one guest runtime the node boots, where the backend fixes one.
+    fn guest_runtime(&self) -> Option<GuestRuntime> {
+        None
+    }
+
+    /// The VM's boot shape and current size.
+    fn vm_shape(&self, vm: &Self::Vm) -> VmShape;
+
+    /// A descriptor that becomes readable when the VMM exits (a pidfd).
+    fn exit_fd<'a>(&self, vm: &'a Self::Vm) -> Option<BorrowedFd<'a>> {
+        let _ = vm;
+        None
+    }
+
+    /// What the VM uses now.
+    fn vm_usage(&self, vm: &Self::Vm) -> Option<VmUsage> {
+        let _ = vm;
+        None
+    }
+
+    /// How many times the kernel's OOM killer acted in the VM's leaf.
+    fn vm_oom_kills(&self, vm: &Self::Vm) -> Option<u64> {
+        let _ = vm;
+        None
+    }
+
+    /// The driver's samples.
+    fn collect_metrics(&self, out: &mut Vec<MetricSample>) {
+        let _ = out;
+    }
+
+    // ---- lifecycle
+
+    /// Boots a VM.
+    fn create(&self, op: OperationId, request: CreateRequest<'_>) -> Result<Self::Vm>;
+
+    /// Restores a VM from a checkpoint; the guest stays paused until `resume_restored`.
+    fn restore(&self, op: OperationId, request: RestoreRequest<'_>) -> Result<Self::Vm>;
+
+    /// Advice: the runs a guest restored from an image reads first.
+    fn read_ahead(&self, image: &Path, runs: &[ByteRun]) {
+        let _ = (image, runs);
+    }
+
+    /// Reconnects a restored VM's I/O before its vCPUs run.
+    fn reconnect_io(&self, op: OperationId, vm: &Self::Vm) -> Result<()>;
+
+    /// Runs a restored VM's vCPUs.
+    fn resume_restored(&self, op: OperationId, vm: &Self::Vm) -> Result<()>;
+
+    /// The guest answered (a cold boot's or a restore's agent answer): the VM is owed its CPU
+    /// share now.
+    fn guest_answered(&self, vm: &Self::Vm) {
+        let _ = vm;
+    }
+
+    /// Pauses the guest's vCPUs.
+    fn suspend(&self, op: OperationId, vm: &Self::Vm) -> Result<()>;
+
+    /// Runs a suspended guest again.
+    fn unsuspend(&self, op: OperationId, vm: &Self::Vm) -> Result<()>;
+
+    /// Starts the VM's end (`SIGKILL`) and answers at once.
+    fn end(&self, op: OperationId, vm: &Self::Vm) -> Result<()>;
+
+    /// Waits up to `timeout` for the VMM to exit; none if it still runs.
+    fn wait_ended(&self, vm: &Self::Vm, timeout: Duration) -> Option<ExitStatus>;
+
+    /// A watch of the VMM's exit.
+    fn when_ended(&self, vm: &Self::Vm) -> ExitWatch;
+
+    /// Ends the VM and releases its handle once the VMM exited. A process that survives
+    /// `SIGKILL` for the kill exit bound answers `still_running` and gives the handle back.
+    fn kill(
+        &self,
+        op: OperationId,
+        vm: Self::Vm,
+    ) -> std::result::Result<Ended, HandleBack<Self::Vm>>;
+
+    // ---- capture
+
+    /// Captures the VM; it runs on and each writable disk is cut.
+    fn snapshot(
+        &self,
+        op: OperationId,
+        vm: &Self::Vm,
+        request: CaptureRequest<'_>,
+    ) -> Result<Capture>;
+
+    /// A snapshot that also observes the pages the guest wrote since the last one.
+    fn snapshot_observed(
+        &self,
+        op: OperationId,
+        vm: &Self::Vm,
+        request: CaptureRequest<'_>,
+    ) -> Result<Capture> {
+        let _ = (op, vm, request);
+        unsupported("snapshot_observed")
+    }
+
+    /// Captures the VM and ends it; the answer comes once the VMM has `SIGKILL`. A `SIGKILL`
+    /// that cannot be sent fails the checkpoint and gives the handle back.
+    fn checkpoint(
+        &self,
+        op: OperationId,
+        vm: Self::Vm,
+        request: CaptureRequest<'_>,
+    ) -> std::result::Result<Checkpointed, HandleBack<Self::Vm>>;
+
+    /// Captures the VM and keeps it paused.
+    fn checkpoint_held(
+        &self,
+        op: OperationId,
+        vm: &Self::Vm,
+        request: CaptureRequest<'_>,
+    ) -> Result<Capture>;
+
+    /// Runs a held VM again: gives back the rounds and the capture's pages, unpauses, unseals
+    /// each writer the capture sealed where no other chain links it, and removes the checkpoint.
+    /// A VM that cannot take its pages back answers `not_applied` and does not run.
+    fn resume_held(&self, op: OperationId, vm: &Self::Vm, capture: &Capture) -> Result<()>;
+
+    /// Ends the VM and keeps its disks for a capture of the disks alone.
+    fn end_keeping_disks(
+        &self,
+        op: OperationId,
+        vm: Self::Vm,
+    ) -> std::result::Result<Ended, HandleBack<Self::Vm>> {
+        let _ = op;
+        Err(HandleBack::keep(
+            vm,
+            DriverError::unsupported("end_keeping_disks", "the backend does not offer it"),
+        ))
+    }
+
+    /// Cuts the root's delta while the guest runs.
+    fn cut_root(&self, op: OperationId, vm: &Self::Vm) -> Result<RootCut> {
+        let _ = (op, vm);
+        unsupported("cut_root")
+    }
+
+    /// Builds each writer's parent index again where it no longer names the files its names
+    /// give; the guest runs on.
+    fn index_disks(&self, op: OperationId, vm: &Self::Vm) -> Result<()> {
+        let _ = (op, vm);
+        unsupported("index_disks")
+    }
+
+    // ---- snapshot artifacts
+
+    /// Describes a checkpoint the backend wrote.
+    fn describe_snapshot(&self, dir: &Path) -> Result<Option<SnapshotDescription>> {
+        let _ = dir;
+        Ok(None)
+    }
+
+    /// Checks that this node can restore a checkpoint.
+    fn validate_snapshot(&self, dir: &Path) -> Result<()> {
+        let _ = dir;
+        unsupported("validate_snapshot")
+    }
+
+    /// Repairs a checkpoint a crash left half written.
+    fn recover_snapshot(&self, op: OperationId, dir: &Path) -> Result<()> {
+        let _ = (op, dir);
+        unsupported("recover_snapshot")
+    }
+
+    /// Deletes a checkpoint's backend files.
+    fn delete_snapshot(&self, op: OperationId, dir: &Path) -> Result<()> {
+        let _ = (op, dir);
+        unsupported("delete_snapshot")
+    }
+
+    /// Records another template reference in a checkpoint.
+    fn rebind_snapshot_template(&self, op: OperationId, dir: &Path, template: &str) -> Result<()> {
+        let _ = (op, dir, template);
+        unsupported("rebind_snapshot_template")
+    }
+
+    /// Writes a flat checkpoint (one memory image) from a layered one.
+    fn derive_flat_snapshot(&self, op: OperationId, source: &Path, target: &Path) -> Result<()> {
+        let _ = (op, source, target);
+        unsupported("derive_flat_snapshot")
+    }
+
+    // ---- devices
+
+    /// Attaches a filesystem device to a running VM.
+    fn attach_fs(
+        &self,
+        op: OperationId,
+        vm: &Self::Vm,
+        fs: &FsAttachment,
+        socket: BorrowedEndpoint<'_>,
+    ) -> Result<()> {
+        let _ = (op, vm, fs, socket);
+        unsupported("attach_fs")
+    }
+
+    /// Detaches a filesystem device by its tag.
+    fn detach_fs(&self, op: OperationId, vm: &Self::Vm, tag: &str) -> Result<()> {
+        let _ = (op, vm, tag);
+        unsupported("detach_fs")
+    }
+
+    /// Sets the balloon's target.
+    fn balloon(&self, op: OperationId, vm: &Self::Vm, request: BalloonRequest) -> Result<()> {
+        let _ = (op, vm, request);
+        unsupported("balloon")
+    }
+
+    // ---- size
+
+    /// Resizes a running VM within its boot shape.
+    fn resize(&self, op: OperationId, vm: &Self::Vm, request: ResizeRequest) -> Result<Resized> {
+        let _ = (op, vm, request);
+        unsupported("resize")
+    }
+
+    // ---- rounds
+
+    /// Whether the VM copies its written pages in rounds while it runs.
+    fn takes_rounds(&self, vm: &Self::Vm) -> bool {
+        let _ = vm;
+        false
+    }
+
+    /// Copies one round.
+    fn take_round(
+        &self,
+        op: OperationId,
+        vm: &Self::Vm,
+        request: RoundRequest<'_>,
+    ) -> Result<Round> {
+        let _ = (op, vm, request);
+        unsupported("take_round")
+    }
+
+    /// Gives back what the rounds hold.
+    fn give_back_rounds(&self, op: OperationId, vm: &Self::Vm) -> Result<()> {
+        let _ = (op, vm);
+        unsupported("give_back_rounds")
+    }
+
+    // ---- inventory
+
+    /// Lists the backend's run directories: each VM whose owner claim matches its process, each
+    /// live API socket with no valid claim, and each run directory whose VMM is gone.
+    fn discover(&self) -> Result<Discovery>;
+
+    /// Checks a discovered VM's claim, block engine and tracking mode again and binds a handle.
+    fn adopt(&self, found: &DiscoveredVm, expect: &AdoptionExpectation) -> Result<Self::Vm>;
+
+    /// Takes a copy of each TAP queue back from a running VMM.
+    fn tap_queues(&self, vm: &Self::Vm) -> Result<Vec<OwnedFd>> {
+        let _ = vm;
+        Ok(Vec::new())
+    }
+
+    /// Ends the pool stock a previous process left; answers how many units it ended.
+    fn reclaim_pool_leftovers(&self) -> Result<usize> {
+        unsupported("reclaim_pool_leftovers")
+    }
+
+    /// Lends a jail's TAP queues to a stocked process.
+    fn claim_jail(&self, op: OperationId, claim: JailClaim<'_>) -> Result<()> {
+        let _ = (op, claim);
+        unsupported("claim_jail")
+    }
+
+    /// Starts the background refill of the process pool.
+    fn start_pool_refill(&self) -> Result<()> {
+        unsupported("start_pool_refill")
+    }
+}
+
+#[cfg(test)]
+#[path = "driver.test.rs"]
+mod tests;

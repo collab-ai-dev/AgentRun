@@ -1,0 +1,38 @@
+[package]
+name = "agentrun-sentry"
+description = "The sentry binary: its command line, start and confinement, its own seccomp filter, the control server, the end-wait thread, the memory watch, the log and metrics, and the Linux implementations of the core's two platform interfaces"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "agentrun-sentry"
+path = "src/main.rs"
+
+[features]
+# Test guests only: a call the sentry's own filter refuses traps and is reported, status 77.
+report-refused-calls = []
+# Test guests only: the core's lock-order record.
+lock-order = ["agentrun-sentry-kernel/lock-order"]
+
+[dependencies]
+agentrun-allocator.workspace = true
+agentrun-aspace-sys.workspace = true
+agentrun-error.workspace = true
+agentrun-metrics.workspace = true
+agentrun-sentry-control.workspace = true
+agentrun-sentry-kernel.workspace = true
+agentrun-sentry-memory.workspace = true
+parking_lot.workspace = true
+snafu.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["net", "pipe", "event", "process"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

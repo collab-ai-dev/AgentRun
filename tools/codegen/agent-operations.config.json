@@ -1,0 +1,28 @@
+{
+  "schema": "specs/json/agent-operations.schema.json",
+  "crate": "crates/common/guest-wire",
+  "generated": "src/operations",
+  "inputs": [
+    "package-lock.json",
+    "tools/codegen/agent-operations.config.json",
+    "tools/codegen/agent-operations.mjs",
+    "tools/codegen/lib/document.mjs",
+    "tools/codegen/lib/manifest.mjs",
+    "tools/codegen/lib/postpass.mjs",
+    "tools/codegen/lib/validator.mjs"
+  ],
+  "types": {
+    "AgentWire": { "rust": "crate::GuestWireVersion", "copy": true }
+  },
+  "fieldTypes": {
+    "HostFrame/request/idempotency_key": { "rust": "crate::IdempotencyKey", "copy": false }
+  },
+  "names": {
+    "HostFrame/hello": "Hello",
+    "HostFrame/keepalive": "Keepalive",
+    "GuestFrame/hello_ack": "HelloAck",
+    "GuestFrame/ready": "Ready",
+    "GuestFrame/response": "Response",
+    "GuestFrame/keepalive": "Keepalive"
+  }
+}

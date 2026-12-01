@@ -1,0 +1,383 @@
+//! Uploads: one object stored as a new physical copy.
+//!
+//! - A stat first: an equal size answers already present.
+//! - An object of at most one part is one put; a larger one is a multipart upload whose part size
+//!   is raised to `ceil(size / 10,000)`, with at most `max_concurrent_parts` parts in flight.
+//! - A content name's SHA-256 is computed while the object is read, in order, and a mismatch is
+//!   refused before any completion; an assigned name is held to its size.
+//! - A resumable put returns its upload ID when it stops ([`OriginError::resumable_upload`]); a
+//!   resume lists the upload's parts and reuses a part only if both its number and its length
+//!   match (every part is still read to hash it); a vanished upload opens a new one.
+//! - An object already present at completion aborts the upload.
+//! - Every part takes a place from the caller's [`PartPermits`] while it is read and sent.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io;
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+
+use agentrun_artifact_format::ObjectName;
+use agentrun_error::BoxError;
+use bytes::Bytes;
+use sha2::{Digest, Sha256};
+use snafu::{IntoError, ResultExt};
+use tokio::task::JoinSet;
+
+use crate::error::{
+    IntegritySnafu, IoSnafu, OriginError, Result, TaskSnafu, UploadStoppedSnafu, VanishedSnafu,
+};
+use crate::key::PhysicalCopy;
+use crate::metrics::METRICS;
+use crate::origin::{CompleteOutcome, MAX_PARTS, Origin, PutOutcome};
+
+/// The bytes of one object to upload, read at offsets.
+pub trait UploadBody: Send + Sync + 'static {
+    /// The number of bytes.
+    fn size(&self) -> u64;
+
+    /// Fills `buf` from `offset`.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+}
+
+impl UploadBody for std::fs::File {
+    fn size(&self) -> u64 {
+        self.metadata().map(|m| m.len()).unwrap_or(0)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.read_exact_at(buf, offset)
+    }
+}
+
+impl UploadBody for Bytes {
+    fn size(&self) -> u64 {
+        self.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let start = usize::try_from(offset).map_err(|_| io::ErrorKind::UnexpectedEof)?;
+        let bytes = start
+            .checked_add(buf.len())
+            .and_then(|end| self.get(start..end))
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        buf.copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// Places a part waits for before it is read and sent (the remote scheduler's Publish class).
+pub trait PartPermits: Send + Sync + 'static {
+    /// What a part holds while in flight.
+    type Permit: Send + 'static;
+
+    /// Waits for a place.
+    fn acquire(&self) -> impl Future<Output = Self::Permit> + Send;
+}
+
+/// No places: parts are bounded by `max_concurrent_parts` alone.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoPermits;
+
+impl PartPermits for NoPermits {
+    type Permit = ();
+
+    async fn acquire(&self) {}
+}
+
+/// How an upload ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadOutcome {
+    /// The copy is stored.
+    Stored,
+    /// The copy was already present.
+    AlreadyPresent,
+}
+
+/// What an upload did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadReport {
+    /// How it ended.
+    pub outcome: UploadOutcome,
+    /// The parts it sent (0 for a single put or an object already present).
+    pub sent_parts: u32,
+    /// The parts a resume reused.
+    pub reused_parts: u32,
+    /// The multipart upload it completed, if any.
+    pub upload_id: Option<String>,
+}
+
+/// One object to store as a new physical copy.
+#[derive(Debug)]
+pub struct Upload<'a> {
+    /// The origin.
+    pub origin: &'a Origin,
+    /// The copy to store.
+    pub copy: PhysicalCopy,
+    /// The object's size, as the record that names it says.
+    pub size: u64,
+    /// The upload the job's row kept from an earlier attempt.
+    pub resume: Option<String>,
+}
+
+impl Upload<'_> {
+    /// Stores `body` as the copy.
+    pub async fn send<B: UploadBody, P: PartPermits>(
+        &self,
+        body: Arc<B>,
+        permits: Arc<P>,
+    ) -> Result<UploadReport> {
+        let key = self.copy.key();
+        if body.size() != self.size {
+            return IntegritySnafu {
+                reason: format!(
+                    "{} holds {} bytes, not the {} its record names",
+                    self.copy.name,
+                    body.size(),
+                    self.size
+                ),
+            }
+            .fail();
+        }
+        if let Some(meta) = self.origin.head(&key).await? {
+            if meta.size != self.size {
+                return IntegritySnafu {
+                    reason: format!("{key} is stored at {} bytes, not {}", meta.size, self.size),
+                }
+                .fail();
+            }
+            if let Some(upload) = &self.resume {
+                self.origin.abort_upload(&key, upload).await?;
+            }
+            METRICS.already_present_total.inc();
+            return Ok(UploadReport {
+                outcome: UploadOutcome::AlreadyPresent,
+                sent_parts: 0,
+                reused_parts: 0,
+                upload_id: None,
+            });
+        }
+        let settings = self.origin.upload_settings();
+        let part_bytes = part_size(settings.part_bytes, self.size);
+        if self.size <= part_bytes {
+            return self.single(&key, body, permits).await;
+        }
+        self.multipart(
+            &key,
+            body,
+            permits,
+            part_bytes,
+            settings.max_concurrent_parts.max(1),
+        )
+        .await
+    }
+
+    async fn single<B: UploadBody, P: PartPermits>(
+        &self,
+        key: &str,
+        body: Arc<B>,
+        permits: Arc<P>,
+    ) -> Result<UploadReport> {
+        let _permit = permits.acquire().await;
+        let bytes = read_part(&body, 0, self.size).await?;
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        check_name(self.copy.name, hasher)?;
+        let outcome = match self.origin.put(key, bytes).await? {
+            PutOutcome::Stored => UploadOutcome::Stored,
+            PutOutcome::AlreadyPresent => {
+                METRICS.already_present_total.inc();
+                UploadOutcome::AlreadyPresent
+            }
+        };
+        if let Some(upload) = &self.resume {
+            // The object went up whole this time; the earlier upload is left over.
+            let _ = self.origin.abort_upload(key, upload).await;
+        }
+        Ok(UploadReport {
+            outcome,
+            sent_parts: 0,
+            reused_parts: 0,
+            upload_id: None,
+        })
+    }
+
+    async fn multipart<B: UploadBody, P: PartPermits>(
+        &self,
+        key: &str,
+        body: Arc<B>,
+        permits: Arc<P>,
+        part_bytes: u64,
+        concurrency: usize,
+    ) -> Result<UploadReport> {
+        let mut held: HashMap<u32, (u64, String)> = HashMap::new();
+        let upload = match &self.resume {
+            Some(upload) => match self.origin.list_parts(key, upload).await {
+                Ok(Some(parts)) => {
+                    held = parts
+                        .into_iter()
+                        .map(|p| (p.number, (p.size, p.tag)))
+                        .collect();
+                    upload.clone()
+                }
+                Ok(None) => self.origin.create_upload(key).await?,
+                Err(error) => return Err(stopped(upload, error)),
+            },
+            None => self.origin.create_upload(key).await?,
+        };
+        let parts = self.size.div_ceil(part_bytes);
+        let mut hasher = Sha256::new();
+        let mut tags: Vec<Option<String>> = vec![None; usize::try_from(parts).unwrap_or(0)];
+        let mut in_flight: JoinSet<(u32, Result<String>)> = JoinSet::new();
+        let mut sent = 0u32;
+        let mut reused = 0u32;
+        let outcome: Result<()> = async {
+            for index in 0..parts {
+                let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
+                let offset = index * part_bytes;
+                let length = part_bytes.min(self.size - offset);
+                while in_flight.len() >= concurrency {
+                    join_one(&mut in_flight, &mut tags).await?;
+                }
+                let permit = permits.acquire().await;
+                let bytes = read_part(&body, offset, length).await?;
+                hasher.update(&bytes);
+                if let Some((size, tag)) = held.get(&number)
+                    && *size == length
+                {
+                    if let Some(slot) = tags.get_mut(index as usize) {
+                        *slot = Some(tag.clone());
+                    }
+                    reused += 1;
+                    continue;
+                }
+                let origin = self.origin.clone();
+                let key = key.to_owned();
+                let upload = upload.clone();
+                sent += 1;
+                in_flight.spawn(async move {
+                    let _permit = permit;
+                    (
+                        number,
+                        origin.upload_part(&key, &upload, number, bytes).await,
+                    )
+                });
+            }
+            while !in_flight.is_empty() {
+                join_one(&mut in_flight, &mut tags).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = outcome {
+            in_flight.abort_all();
+            return Err(stopped(&upload, error));
+        }
+        if let Err(error) = check_name(self.copy.name, hasher) {
+            // The bytes are not the object's: nothing of this upload may complete.
+            let _ = self.origin.abort_upload(key, &upload).await;
+            return Err(error);
+        }
+        let list: Vec<(u32, String)> = tags
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, tag)| Some((u32::try_from(i + 1).ok()?, tag?)))
+            .collect();
+        if list.len() as u64 != parts {
+            return Err(stopped(
+                &upload,
+                IntegritySnafu {
+                    reason: "a part has no tag",
+                }
+                .build(),
+            ));
+        }
+        let outcome = match self.origin.complete_upload(key, &upload, &list).await {
+            Ok(CompleteOutcome::Stored) => UploadOutcome::Stored,
+            Ok(CompleteOutcome::AlreadyPresent) => {
+                self.origin
+                    .abort_upload(key, &upload)
+                    .await
+                    .map_err(|e| stopped(&upload, e))?;
+                METRICS.already_present_total.inc();
+                UploadOutcome::AlreadyPresent
+            }
+            Ok(CompleteOutcome::Vanished) => {
+                // A completion whose answer was lost, or an upload aborted meanwhile.
+                match self.origin.head(key).await {
+                    Ok(Some(meta)) if meta.size == self.size => UploadOutcome::Stored,
+                    // The next attempt opens a new upload: nothing to resume.
+                    Ok(_) => return VanishedSnafu { upload_id: upload }.fail(),
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(stopped(&upload, error)),
+        };
+        Ok(UploadReport {
+            outcome,
+            sent_parts: sent,
+            reused_parts: reused,
+            upload_id: Some(upload),
+        })
+    }
+}
+
+/// The part size of an object of `size` bytes: the configured size, raised to
+/// `ceil(size / 10,000)` so no upload has more than 10,000 parts.
+pub fn part_size(configured: u64, size: u64) -> u64 {
+    configured.max(size.div_ceil(MAX_PARTS)).max(1)
+}
+
+fn stopped(upload: &str, error: OriginError) -> OriginError {
+    if error.resumable_upload().is_some() {
+        return error;
+    }
+    UploadStoppedSnafu {
+        upload_id: upload.to_owned(),
+    }
+    .into_error(BoxError::new(error))
+}
+
+async fn join_one(
+    in_flight: &mut JoinSet<(u32, Result<String>)>,
+    tags: &mut [Option<String>],
+) -> Result<()> {
+    let Some(joined) = in_flight.join_next().await else {
+        return Ok(());
+    };
+    let (number, tag) = joined.context(TaskSnafu)?;
+    let tag = tag?;
+    if let Some(slot) = tags.get_mut(number as usize - 1) {
+        *slot = Some(tag);
+    }
+    Ok(())
+}
+
+async fn read_part<B: UploadBody>(body: &Arc<B>, offset: u64, length: u64) -> Result<Bytes> {
+    let body = Arc::clone(body);
+    tokio::task::spawn_blocking(move || {
+        let mut buf = vec![0u8; usize::try_from(length).unwrap_or(usize::MAX)];
+        body.read_at(offset, &mut buf).context(IoSnafu {
+            what: "read",
+            path: format!("the upload's body at {offset}"),
+        })?;
+        Ok(Bytes::from(buf))
+    })
+    .await
+    .context(TaskSnafu)?
+}
+
+fn check_name(name: ObjectName, hasher: Sha256) -> Result<()> {
+    let digest: [u8; 32] = hasher.finalize().into();
+    match name {
+        ObjectName::Content(expected) if expected.as_bytes() != &digest => IntegritySnafu {
+            reason: format!("the bytes of {name} hash to sha256:{}", hex::encode(digest)),
+        }
+        .fail(),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[path = "upload.test.rs"]
+mod tests;

@@ -1,0 +1,16 @@
+[package]
+name = "agentrun-desktop-web"
+description = "The browser client of the desktop gateway, for WebAssembly: launch data, the first frame, the gateway's answer and the session"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-desktop-protocol.workspace = true
+agentrun-error.workspace = true
+snafu.workspace = true
+
+[lints]
+workspace = true

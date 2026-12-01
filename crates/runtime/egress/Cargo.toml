@@ -1,0 +1,42 @@
+[package]
+name = "agentrun-egress"
+description = "An egress worker: interception, DNS judged by answers, the audit, forwards, usage and the export server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-error.workspace = true
+agentrun-identity.workspace = true
+agentrun-metrics.workspace = true
+agentrun-network-policy.workspace = true
+agentrun-node-channel.workspace = true
+agentrun-node-config.workspace = true
+ahash.workspace = true
+bytes.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+parking_lot.workspace = true
+rustix = { workspace = true, features = ["net", "thread"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+socket2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

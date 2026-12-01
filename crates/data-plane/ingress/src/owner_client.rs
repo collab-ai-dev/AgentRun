@@ -1,0 +1,126 @@
+//! The connections to owners. For a cleartext owner, one of 8 HTTP/1.1 client pools picked by the
+//! owner's origin (at most 64 idle connections to an owner, each at most 30 s); for a TLS owner, one
+//! of 8 pooled HTTP/2 clients over mutual TLS picked by owner and sandbox, an upgrade being an
+//! extended CONNECT stream. Every connection sets `TCP_NODELAY`.
+
+use std::time::Duration;
+
+use agentrun_identity::SandboxId;
+use agentrun_tls::{ConnectorSettings, HopIdentity, PooledConnector};
+use http::{Request, Response};
+use hyper::body::Incoming;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
+
+use crate::body::LentBody;
+
+/// The client pools of each transport.
+pub const POOLS: usize = 8;
+
+/// Idle connections kept to one cleartext owner.
+pub const IDLE_PER_OWNER: usize = 64;
+
+/// How long an idle connection to a cleartext owner is kept.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How one send ended.
+#[derive(Debug)]
+pub enum Sent {
+    /// The owner answered with this head.
+    Answered(Response<Incoming>),
+    /// No connection opened: nothing was sent.
+    NeverConnected(String),
+    /// The request went, and no answer came.
+    Failed(String),
+}
+
+/// The pools of connections to owners.
+pub struct OwnerClients {
+    cleartext: Vec<Client<HttpConnector, LentBody>>,
+    tls: Option<Vec<PooledConnector<LentBody>>>,
+    hasher: ahash::RandomState,
+}
+
+impl std::fmt::Debug for OwnerClients {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OwnerClients")
+            .field("cleartext", &self.cleartext.len())
+            .field("tls", &self.tls.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+impl OwnerClients {
+    /// Pools whose connections open within `connect_timeout`; a TLS owner needs `identity`.
+    pub fn new(identity: Option<HopIdentity>, connect_timeout: Duration) -> Self {
+        let cleartext = (0..POOLS)
+            .map(|_| {
+                let mut connector = HttpConnector::new();
+                connector.set_nodelay(true);
+                connector.set_connect_timeout(Some(connect_timeout));
+                Client::builder(TokioExecutor::new())
+                    .timer(TokioTimer::new())
+                    .pool_timer(TokioTimer::new())
+                    .pool_max_idle_per_host(IDLE_PER_OWNER)
+                    .pool_idle_timeout(IDLE_TIMEOUT)
+                    .build(connector)
+            })
+            .collect();
+        let tls = identity.map(|identity| {
+            (0..POOLS)
+                .map(|_| {
+                    PooledConnector::new(
+                        identity.clone(),
+                        ConnectorSettings {
+                            connect_timeout,
+                            ..ConnectorSettings::default()
+                        },
+                    )
+                })
+                .collect()
+        });
+        OwnerClients {
+            cleartext,
+            tls,
+            hasher: ahash::RandomState::new(),
+        }
+    }
+
+    fn pick(&self, key: impl std::hash::Hash) -> usize {
+        usize::try_from(self.hasher.hash_one(key) % POOLS as u64).unwrap_or(0)
+    }
+
+    /// Whether `origin` is a TLS owner.
+    pub fn is_tls(origin: &str) -> bool {
+        origin.starts_with("https://")
+    }
+
+    /// Sends `request` (its URI absolute, at `origin`) for `sandbox`.
+    pub async fn send(
+        &self,
+        origin: &str,
+        sandbox: &SandboxId,
+        request: Request<LentBody>,
+    ) -> Sent {
+        let result = if Self::is_tls(origin) {
+            let Some(pools) = &self.tls else {
+                return Sent::NeverConnected("a TLS owner needs a transport identity".to_owned());
+            };
+            let Some(pool) = pools.get(self.pick((origin, sandbox))) else {
+                return Sent::NeverConnected("no pool".to_owned());
+            };
+            pool.request(request).await
+        } else {
+            let Some(pool) = self.cleartext.get(self.pick(origin)) else {
+                return Sent::NeverConnected("no pool".to_owned());
+            };
+            pool.request(request).await
+        };
+        match result {
+            Ok(response) => Sent::Answered(response),
+            Err(error) if error.is_connect() => Sent::NeverConnected(error.to_string()),
+            Err(error) => Sent::Failed(error.to_string()),
+        }
+    }
+}

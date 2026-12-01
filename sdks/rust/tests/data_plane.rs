@@ -1,0 +1,289 @@
+//! The data plane through a local mock of owner ingress: the upgrade with a connect ticket, the
+//! agent stream (exec, PTY, files) and a guest port, and how a refused upgrade is retried.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::time::Duration;
+
+use agentrun_sdk::data_plane::{
+    DataPlaneTarget, ExecRequest, SessionEvent, SessionRequest, UploadOptions,
+};
+use agentrun_sdk::{BodyCode, Client, DataPlaneCode, Endpoint, Error, RetryPolicy, SandboxId};
+use serde_json::json;
+use support::agent::{HELLO_FILE, Hello};
+use support::{Counter, Mock, Reply, SANDBOX, error, ok, retry_after, ticket};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn client(endpoint: String) -> Client {
+    Client::builder(endpoint)
+        .token("tenant-token")
+        .retry_policy(RetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::from_millis(5),
+            max_backoff: Duration::from_millis(20),
+            max_retry_after: Duration::from_secs(5),
+        })
+        .build()
+        .unwrap()
+}
+
+fn id() -> SandboxId {
+    SandboxId::parse(SANDBOX).unwrap()
+}
+
+/// A record whose data plane is `endpoint`.
+fn record(endpoint: &str) -> serde_json::Value {
+    let mut sandbox = serde_json::to_value(agentrun_sdk::models::Sandbox {
+        sandbox_id: SANDBOX.to_string(),
+        ..agentrun_sdk::models::Sandbox::default()
+    })
+    .unwrap();
+    sandbox["data_plane"] = json!({"mode": "redirect", "endpoint": endpoint,
+        "protocol": "sandbox-vsock-http-upgrade-v1"});
+    sandbox
+}
+
+/// A mock that is both the API and the owner's data plane.
+async fn node(upgrade: impl Fn(usize) -> Reply + Send + Sync + 'static) -> Mock {
+    let endpoint = std::sync::Arc::new(parking_lot::Mutex::new(String::new()));
+    let seen_endpoint = std::sync::Arc::clone(&endpoint);
+    let upgrades = Counter::default();
+    let mock = Mock::start(move |request| {
+        if request.header("upgrade").is_some() {
+            return upgrade(upgrades.next());
+        }
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", _) => ok(record(&seen_endpoint.lock())),
+            ("POST", path) if path.ends_with("/connect") => ok(ticket(SANDBOX)),
+            _ => error(404, "not_found", false),
+        }
+    })
+    .await;
+    *endpoint.lock() = mock.endpoint();
+    mock
+}
+
+#[tokio::test]
+async fn the_agent_stream_runs_a_command_a_pty_and_a_file_transfer() {
+    let mock = node(|_| Reply::Agent(Hello::Ready)).await;
+    let client = client(mock.endpoint());
+    let agent = client.agent(&id()).await.unwrap();
+    assert_eq!(agent.agent_build(), "mock-agent/1");
+
+    let output = agent
+        .run(&ExecRequest::new(["echo", "through", "ingress"]))
+        .await
+        .unwrap();
+    assert_eq!(output.stdout, b"through ingress\n");
+
+    let mut session = agent
+        .open_session(&SessionRequest::pty(["/bin/sh"], 24, 80))
+        .await
+        .unwrap();
+    session.next().await.unwrap();
+    session.write(b"exit\n").await.unwrap();
+    assert!(matches!(
+        session.next().await.unwrap(),
+        Some(SessionEvent::Exit(_))
+    ));
+
+    let uploaded = agent
+        .upload_bytes(
+            "/tmp/in",
+            b"some bytes for the guest",
+            &UploadOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(uploaded.bytes, 24);
+    assert_eq!(
+        mock.seen.lock().uploads["/tmp/in"],
+        b"some bytes for the guest"
+    );
+    assert_eq!(
+        agent.download_bytes("/etc/hello").await.unwrap(),
+        HELLO_FILE
+    );
+
+    let requests = mock.requests();
+    let paths: Vec<_> = requests
+        .iter()
+        .map(|r| format!("{} {}", r.method, r.path))
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            format!("GET /v1/sandboxes/{SANDBOX}"),
+            format!("POST /v1/sandboxes/{SANDBOX}/connect"),
+            format!("GET /v1/sandboxes/{SANDBOX}/agent"),
+        ]
+    );
+    let upgrade = &requests[2];
+    assert_eq!(
+        upgrade.header("authorization"),
+        Some("Bearer atk1.renewed.ticket")
+    );
+    assert_eq!(upgrade.header("upgrade"), Some("agentrun-vsock"));
+    assert_eq!(upgrade.header("connection"), Some("upgrade"));
+    assert_eq!(
+        upgrade.header("host"),
+        Some(mock.address.to_string().as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_create_s_ticket_opens_the_stream_without_another_call() {
+    let mock = Mock::start(|_| Reply::Agent(Hello::Ready)).await;
+    let client = client("http://127.0.0.1:1".to_string());
+    let mut target = DataPlaneTarget::new(
+        id(),
+        Endpoint::parse(&mock.endpoint()).unwrap(),
+        "atk1.first.ticket",
+        u64::MAX,
+    );
+    let agent = client.connect_agent(&mut target).await.unwrap();
+    agent.probe().await.unwrap();
+    let recorded = mock.only();
+    assert_eq!(
+        recorded.header("authorization"),
+        Some("Bearer atk1.first.ticket")
+    );
+}
+
+#[tokio::test]
+async fn a_port_stream_carries_bytes_both_ways() {
+    let mock = Mock::start(|_| Reply::Echo).await;
+    let client = client("http://127.0.0.1:1".to_string());
+    let mut target = DataPlaneTarget::new(
+        id(),
+        Endpoint::parse(&mock.endpoint()).unwrap(),
+        "atk1.t.t",
+        u64::MAX,
+    );
+    let mut stream = client.connect_port(&mut target, 8080).await.unwrap();
+    stream.write_all(b"ping over the port").await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut back = Vec::new();
+    stream.read_to_end(&mut back).await.unwrap();
+    assert_eq!(back, b"ping over the port");
+    assert_eq!(
+        mock.only().path,
+        format!("/v1/sandboxes/{SANDBOX}/ports/8080")
+    );
+    let error = client.connect_port(&mut target, 0).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument { .. }));
+}
+
+#[tokio::test]
+async fn an_expired_ticket_is_renewed_and_the_upgrade_retried() {
+    let mock = node(|attempt| match attempt {
+        1 => error(401, "capability_expired", false),
+        _ => Reply::Agent(Hello::Ready),
+    })
+    .await;
+    let client = client(mock.endpoint());
+    let mut target = DataPlaneTarget::new(
+        id(),
+        Endpoint::parse(&mock.endpoint()).unwrap(),
+        "atk1.old.ticket",
+        u64::MAX,
+    );
+    let agent = client.connect_agent(&mut target).await.unwrap();
+    agent.probe().await.unwrap();
+    assert_eq!(target.ticket(), "atk1.renewed.ticket");
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some("Bearer atk1.old.ticket")
+    );
+    assert!(requests[1].path.ends_with("/connect"));
+    assert_eq!(
+        requests[2].header("authorization"),
+        Some("Bearer atk1.renewed.ticket")
+    );
+}
+
+#[tokio::test]
+async fn an_unavailable_owner_is_looked_up_again() {
+    let mock = node(|attempt| match attempt {
+        1 => retry_after(503, "owner_unavailable", 10),
+        _ => Reply::Agent(Hello::Ready),
+    })
+    .await;
+    let client = client(mock.endpoint());
+    let mut target = DataPlaneTarget::new(
+        id(),
+        Endpoint::parse(&mock.endpoint()).unwrap(),
+        "atk1.t.t",
+        u64::MAX,
+    );
+    client.connect_agent(&mut target).await.unwrap();
+    let paths: Vec<_> = mock
+        .requests()
+        .iter()
+        .map(|r| r.method.to_string())
+        .collect();
+    assert_eq!(paths, vec!["GET", "GET", "GET"]);
+    assert!(mock.requests()[1].header("upgrade").is_none());
+}
+
+#[tokio::test]
+async fn a_refusal_that_cannot_pass_is_returned_with_its_data_plane_code() {
+    let mock = node(|_| error(403, "capability_scope_denied", false)).await;
+    let client = client(mock.endpoint());
+    let error = client.agent(&id()).await.unwrap_err();
+    assert_eq!(
+        error.code(),
+        Some(BodyCode::DataPlane(DataPlaneCode::CapabilityScopeDenied))
+    );
+    assert_eq!(error.status(), Some(403));
+    let upgrades = mock
+        .requests()
+        .iter()
+        .filter(|r| r.header("upgrade").is_some())
+        .count();
+    assert_eq!(upgrades, 1);
+}
+
+#[tokio::test]
+async fn an_upgrade_answered_without_switching_is_an_error() {
+    let mock = Mock::start(|_| Reply::Text {
+        status: 200,
+        body: "not an upgrade",
+    })
+    .await;
+    let client = client("http://127.0.0.1:1".to_string());
+    let mut target = DataPlaneTarget::new(
+        id(),
+        Endpoint::parse(&mock.endpoint()).unwrap(),
+        "atk1.t.t",
+        u64::MAX,
+    );
+    let error = client.connect_agent(&mut target).await.unwrap_err();
+    assert!(
+        matches!(error, Error::UnexpectedAnswer { status: 200, .. }),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_record_without_a_data_plane_cannot_be_reached() {
+    let mock = Mock::start(|request| {
+        if request.method == "GET" {
+            ok(serde_json::to_value(agentrun_sdk::models::Sandbox {
+                sandbox_id: SANDBOX.to_string(),
+                archived: true,
+                ..agentrun_sdk::models::Sandbox::default()
+            })
+            .unwrap())
+        } else {
+            ok(ticket(SANDBOX))
+        }
+    })
+    .await;
+    let error = client(mock.endpoint()).agent(&id()).await.unwrap_err();
+    assert!(error.to_string().contains("names no data plane"), "{error}");
+}

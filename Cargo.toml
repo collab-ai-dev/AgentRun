@@ -1,0 +1,262 @@
+[workspace]
+resolver = "3"
+members = ["crates/*/*", "sdks/rust"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+
+# Every dependency is declared here once, with the reason it is in the workspace. A crate names
+# it with `workspace = true`. A version is a pin: changing one is a reviewed change.
+[workspace.dependencies]
+# ---- first-party crates
+agentrun-allocator = { path = "crates/common/allocator" }
+agentrun-api = { path = "crates/common/api" }
+agentrun-artifact-format = { path = "crates/common/artifact-format" }
+agentrun-domain = { path = "crates/common/domain" }
+agentrun-error = { path = "crates/common/error" }
+agentrun-error-macro = { path = "crates/common/error-macro" }
+agentrun-fact-wire = { path = "crates/common/fact-wire" }
+agentrun-guest-wire = { path = "crates/common/guest-wire" }
+agentrun-identity = { path = "crates/common/identity" }
+agentrun-internal-api = { path = "crates/common/internal-api" }
+agentrun-metrics = { path = "crates/common/metrics" }
+agentrun-metrics-macro = { path = "crates/common/metrics-macro" }
+agentrun-network-policy = { path = "crates/common/network-policy" }
+agentrun-placement-wire = { path = "crates/common/placement-wire" }
+agentrun-scheduling = { path = "crates/common/scheduling" }
+agentrun-ticket = { path = "crates/common/ticket" }
+agentrun-telemetry = { path = "crates/common/telemetry" }
+agentrun-capability = { path = "crates/common/capability" }
+agentrun-tls = { path = "crates/common/tls" }
+agentrun-singleflight = { path = "crates/common/singleflight" }
+agentrun-origin = { path = "crates/common/origin" }
+agentrun-vmm-ir = { path = "crates/vmm/ir" }
+agentrun-vmm-driver = { path = "crates/vmm/driver" }
+agentrun-vmm-simulated = { path = "crates/vmm/simulated" }
+agentrun-vmm-firecracker = { path = "crates/vmm/firecracker" }
+agentrun-vmm-cloud-hypervisor = { path = "crates/vmm/cloud-hypervisor" }
+agentrun-cow = { path = "crates/runtime/cow" }
+agentrun-block-sys = { path = "crates/runtime/block-sys" }
+agentrun-chains = { path = "crates/runtime/chains" }
+agentrun-layer-codec = { path = "crates/runtime/layer-codec" }
+agentrun-node-channel = { path = "crates/runtime/node-channel" }
+agentrun-net = { path = "crates/runtime/net" }
+agentrun-remote-reads = { path = "crates/runtime/remote-reads" }
+agentrun-ublk-sys = { path = "crates/runtime/ublk-sys" }
+agentrun-ublk = { path = "crates/runtime/ublk" }
+agentrun-uffd-sys = { path = "crates/runtime/uffd-sys" }
+agentrun-pager = { path = "crates/runtime/pager" }
+agentrun-publication = { path = "crates/runtime/publication" }
+agentrun-node-store = { path = "crates/runtime/node-store" }
+agentrun-launch = { path = "crates/runtime/launch" }
+agentrun-agent-link = { path = "crates/runtime/agent-link" }
+agentrun-node-config = { path = "crates/runtime/node-config" }
+agentrun-node = { path = "crates/runtime/node" }
+agentrun-node-api = { path = "crates/runtime/node-api" }
+agentrun-remote = { path = "crates/runtime/remote" }
+agentrun-daemon = { path = "crates/runtime/daemon" }
+agentrun-mounts = { path = "crates/runtime/mounts" }
+agentrun-cp-store = { path = "crates/control-plane/store" }
+agentrun-cp-derived = { path = "crates/control-plane/derived" }
+agentrun-cp-e2b = { path = "crates/control-plane/e2b" }
+agentrun-cp-placement = { path = "crates/control-plane/placement" }
+agentrun-cp-api = { path = "crates/control-plane/api" }
+agentrun-cp-admin = { path = "crates/control-plane/admin" }
+agentrun-cp-operator = { path = "crates/control-plane/operator" }
+agentrun-cp-collector = { path = "crates/control-plane/collector" }
+agentrun-cp-sim = { path = "crates/control-plane/sim" }
+agentrun-dp-ingress = { path = "crates/data-plane/ingress" }
+agentrun-codegen = { path = "crates/tools/codegen" }
+agentrun-cli = { path = "crates/tools/cli" }
+agentrun-image-builder = { path = "crates/runtime/image-builder" }
+agentrun-image-tools = { path = "crates/tools/image-tools" }
+agentrun-bench-guest = { path = "crates/tools/bench-guest" }
+agentrun-rtnl = { path = "crates/common/rtnl" }
+agentrun-agent-state = { path = "crates/guest/agent-state" }
+agentrun-agent-core = { path = "crates/guest/agent-core" }
+agentrun-linux-agent = { path = "crates/guest/linux-agent" }
+agentrun-sentry-memory = { path = "crates/sentry/sentry-memory" }
+agentrun-aspace-sys = { path = "crates/sentry/aspace-sys" }
+agentrun-sentry-control = { path = "crates/sentry/sentry-control" }
+agentrun-sentry-kernel = { path = "crates/sentry/sentry-kernel" }
+agentrun-sentry-oci = { path = "crates/sentry/sentry-oci" }
+agentrun-sentry = { path = "crates/sentry/sentry" }
+agentrun-sentry-fuzz = { path = "crates/sentry/sentry-fuzz" }
+agentrun-sdk = { path = "sdks/rust" }
+agentrun-owner-ingress = { path = "crates/runtime/owner-ingress" }
+agentrun-egress = { path = "crates/runtime/egress" }
+agentrun-desktop-protocol = { path = "crates/common/desktop-protocol" }
+agentrun-dp-desktop-gateway = { path = "crates/data-plane/desktop-gateway" }
+agentrun-desktop-web = { path = "crates/tools/desktop-web" }
+agentrun-windows-agent = { path = "crates/guest/windows-agent" }
+agentrun-windows-desktop = { path = "crates/guest/windows-desktop" }
+agentrun-macos-agent = { path = "crates/guest/macos-agent" }
+agentrun-macos-desktop = { path = "crates/guest/macos-desktop" }
+agentrun-macos-sys = { path = "crates/guest/macos-sys" }
+
+# ---- async runtime: one runtime family for every process; no library starts a runtime of its own
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "net", "io-util", "signal", "time", "sync"] }
+tokio-util = "0.7"
+tokio-stream = "0.1"
+# The desktop gateway splits a browser's WebSocket into its two directions (StreamExt::split).
+futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
+
+# ---- HTTP: the node control API, the public API, the facade
+axum = "0.8"
+hyper = "1"
+hyper-util = "0.1"
+http = "1"
+# hyper 1's body adapters: a whole request body and the frames of a response body (the origin's client).
+http-body-util = "0.1"
+# The origin's HTTPS connector: rustls with ring and the host's native roots, HTTP/1 only.
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "native-tokio", "ring", "tls12"] }
+tower = "0.5"
+
+# ---- gRPC and protobuf: generated by a vendored protoc, never a system one
+# Without transport: each process composes its own server and client stack.
+tonic = { version = "0.14", default-features = false, features = ["codegen"] }
+tonic-prost = "0.14"
+prost = "0.14.4"
+prost-types = "0.14.4"
+prost-build = "0.14.4"
+tonic-prost-build = "0.14"
+# Exact: the bundled protoc is part of what the checked-in generated code was produced by.
+protoc-bin-vendored = "=3.2.0"
+# Tests only: reads a generated message through its descriptor to compare it with a vector's value.
+prost-reflect = "0.16"
+bytes = "1"
+
+# ---- TLS: rustls with ring as the only provider; no OpenSSL
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+
+# ---- signatures and digests: tickets, peer identity, content names
+ed25519-dalek = "2"
+sha2 = "0.10"
+hmac = "0.12"
+subtle = "2"
+
+# ---- compression and checksums: the portable formats
+lz4_flex = { version = "0.11", default-features = false, features = ["std", "safe-decode", "safe-encode"] }
+crc32c = "0.6"
+crc-fast = "1.10"
+# The node store's shard bodies: zstd at level 1 against a dictionary shipped with the binary.
+# No default features: a test adds `zdict_builder` to train the dictionary.
+zstd = { version = "0.14", default-features = false }
+# OCI image layers are tar streams: the image builder reads them entry by entry into its staging tree.
+tar = { version = "0.4", default-features = false }
+# OCI image layers compressed with gzip, decoded by the pure-Rust zlib-rs backend.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+
+# ---- the node store: SQLite bundled and built with the flags of `.cargo/config.toml`
+rusqlite = { version = "0.41", features = ["bundled", "backup"] }
+
+# ---- the control store in production: PostgreSQL, synchronous, called on the store's blocking threads
+postgres = "0.19.14"
+
+# ---- derived state: the directory and the deadline mirror in Redis, one Lua script per key
+redis = { version = "1.4", default-features = false, features = ["tokio-comp", "connection-manager", "script"] }
+
+# ---- kernel interfaces: safe wrappers of the file, seek, lock and ioctl calls of the disk engine
+# Positional I/O, SEEK_DATA/SEEK_HOLE, flock, fallocate and the block-device ioctls of block-sys.
+rustix = { version = "1.1.6", features = ["fs", "std"] }
+# The host probes' calls rustix does not wrap (landlock, clone3, cachestat, the KVM and
+# userfaultfd ioctls), and the flag that opens a secret file without following a symlink.
+libc = "0.2"
+# The host probe of io_uring and of the ublk driver's feature word (a control command on a ring).
+io-uring = "0.7"
+# The Windows guest's agent and desktop helper: raw Win32 bindings (Winsock, processes and jobs,
+# services, IP Helper, accounts, certificates), each crate naming the features it calls.
+windows-sys = { version = "0.61", default-features = false }
+# The egress worker's safe socket options rustix lacks: SO_MARK, IP_TRANSPARENT, SO_ORIGINAL_DST.
+socket2 = { version = "0.6", features = ["all"] }
+
+# ---- concurrency: the lock and hashing rules
+parking_lot = "0.12"
+arc-swap = "1"
+crossbeam-utils = "0.8"
+ahash = "0.8.12"
+memchr = "2.8.3"
+
+# ---- errors, logs, CLI
+snafu = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+clap = { version = "4", features = ["derive"] }
+# The simulator's CLI and harness only (the one library the anyhow rule exempts): a run's setup error with its context.
+anyhow = "1"
+
+# ---- identity and data
+uuid = { version = "1", features = ["v4", "v5", "v7"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+jiff = "0.2"
+ipnet = "2"
+idna = "1"
+# Hexadecimal text of digests, MACs and UUIDs in contracts and vectors.
+hex = "0.4"
+# The base64url text of a data-plane ticket.
+base64 = "0.22"
+# The patterns of the generated boundary validation of the OpenAPI models.
+regex = "1"
+
+# ---- Kubernetes: the operator only (the dependency policy refuses them anywhere else)
+# The client, the resource derive and the controller runtime, over rustls with ring.
+kube = { version = "4.2.0", default-features = false, features = ["client", "derive", "runtime", "rustls-tls", "ring"] }
+# The Kubernetes API types, fixed at one API version.
+k8s-openapi = { version = "0.28.0", default-features = false, features = ["std", "v1_36"] }
+# The OpenAPI schema of the operator's custom resources, as the resource derive asks.
+schemars = "1"
+# YAML: the operator's resource definitions are written as YAML, and every manifest is read back.
+serde-saphyr = "2.2"
+
+# ---- allocator: jemalloc is the process's malloc, so the bundled SQLite shares its heap
+tikv-jemallocator = { version = "0.7", features = ["unprefixed_malloc_on_supported_platforms"] }
+
+# ---- procedural macros: the error stack derive and the metrics derives
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "extra-traits"] }
+
+# ---- tests
+proptest = "1"
+loom = "0.7"
+tempfile = "3"
+# Tests only: generated CAs and certificates for the mutual-TLS handshakes of the transport tests.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+# Tests only: the browser's WebSocket client of the desktop gateway's tests (the version axum's `ws` uses).
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"
+
+[profile.guest-agent]
+inherits = "release"
+lto = "fat"
+opt-level = 3
+
+[profile.release-sentry]
+inherits = "release"
+lto = "fat"
+opt-level = 3
+debug = "line-tables-only"
+strip = "none"

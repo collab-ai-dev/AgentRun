@@ -1,0 +1,511 @@
+//! The engine's create of a start the wire names: the node control API's workload (a node-local
+//! create, a placed create) and the public create of a standalone node.
+//!
+//! A start binds its live mounts and, on a node with native networking, its network beside the
+//! create; a registered template or a published snapshot is resolved into what the engine
+//! fetches first. A toolkit, an export, a start environment or protection is refused as
+//! unsupported here, before anything is admitted.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use agentrun_api::models as public;
+use agentrun_domain::{MemResize, SandboxClass, SandboxLimits, Size, VcpusResize};
+use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, canon};
+use agentrun_internal_api::models as internal;
+use agentrun_mounts::{Declaration, LiveFsCapture};
+use agentrun_node::subsystems::LiveMounts;
+use agentrun_node::{CreateRequest, LifecyclePolicy, NetworkBinding, StartOptions, StartSource};
+use agentrun_node_store::ExpiryAction;
+use snafu::ResultExt;
+
+use crate::error::{DomainSnafu, EncodeSnafu, IdentitySnafu, NodeApiError, Result};
+use crate::record::same_shape;
+
+/// The default and the ceiling of a create's wait.
+pub(crate) const CREATE_WAIT: Duration = Duration::from_secs(60);
+
+/// The semantic digest of a request body: its canonical JSON.
+pub(crate) fn digest_of<T: serde::Serialize>(
+    what: &'static str,
+    body: &T,
+) -> Result<SemanticDigest> {
+    let value = serde_json::to_value(body).context(EncodeSnafu { what })?;
+    let bytes = canon(&value).map_err(|error| NodeApiError::invalid(error.to_string()))?;
+    Ok(SemanticDigest::of_bytes(&bytes))
+}
+
+/// The artifact an authorized descriptor names.
+pub(crate) fn descriptor_artifact(
+    descriptor: &internal::AuthorizedArtifactDescriptor,
+) -> Result<ArtifactId> {
+    let text = descriptor
+        .held
+        .as_ref()
+        .map(|held| held.artifact_id.as_str())
+        .or_else(|| {
+            descriptor
+                .ready
+                .as_ref()
+                .map(|ready| ready.artifact_id.as_str())
+        })
+        .or_else(|| {
+            descriptor
+                .committed
+                .as_ref()
+                .map(|committed| committed.artifact_id.as_str())
+        })
+        .or_else(|| {
+            descriptor
+                .sealed
+                .as_ref()
+                .map(|sealed| sealed.artifact_id.as_str())
+        })
+        .ok_or_else(|| NodeApiError::invalid("the artifact descriptor names no artifact"))?;
+    ArtifactId::parse(text).context(IdentitySnafu { what: "artifact" })
+}
+
+fn refuse_some<T>(value: &Option<T>, what: &str) -> Result<()> {
+    match value {
+        Some(_) => Err(NodeApiError::unsupported(format!(
+            "{what} is not offered by this node"
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn refuse_items<T>(value: &Option<Vec<T>>, what: &str) -> Result<()> {
+    match value {
+        Some(items) if !items.is_empty() => Err(NodeApiError::unsupported(format!(
+            "{what} is not offered by this node"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// The lifecycle policy of the wire's effective lifecycle.
+pub(crate) fn lifecycle_policy(policy: &internal::LifecyclePolicy) -> LifecyclePolicy {
+    LifecyclePolicy {
+        ttl_secs: policy.ttl_secs,
+        on_expiry: match policy.on_expiry {
+            Some(internal::ExpiryAction::Pause) => ExpiryAction::Pause,
+            _ => ExpiryAction::Kill,
+        },
+        expiry_pause_kind: policy.expiry_pause_kind.map(|kind| {
+            match kind {
+                internal::PauseKind::Memory => "memory",
+                internal::PauseKind::FilesystemOnly => "filesystem_only",
+            }
+            .to_owned()
+        }),
+        auto_resume: policy.auto_resume.unwrap_or(true),
+        idle_timeout_secs: policy.idle_timeout_secs,
+    }
+}
+
+/// The sandbox limits of the wire's limits.
+pub(crate) fn limits(limits: &internal::SandboxLimits) -> Result<SandboxLimits> {
+    let public: public::SandboxLimits = same_shape("limits", limits)?;
+    SandboxLimits::try_from(&public).context(DomainSnafu)
+}
+
+fn class(class: internal::SandboxClass) -> SandboxClass {
+    match class {
+        internal::SandboxClass::LatencySensitive => SandboxClass::LatencySensitive,
+        internal::SandboxClass::BestEffort => SandboxClass::BestEffort,
+    }
+}
+
+fn mem_resize(resize: &internal::MemResize) -> Result<MemResize> {
+    let public: public::MemResize = same_shape("a memory resize", resize)?;
+    MemResize::try_from(&public).context(DomainSnafu)
+}
+
+/// What a create runs under besides its start.
+#[derive(Clone, Debug)]
+pub(crate) struct Attempt {
+    /// The sandbox the attempt creates.
+    pub(crate) sandbox: SandboxId,
+    /// The create's placement operation, for a placed create.
+    pub(crate) placement_operation_id: Option<OperationId>,
+    /// The incarnation the request targets.
+    pub(crate) target_instance: Option<agentrun_identity::InstanceId>,
+    /// The last admission instant, Unix milliseconds.
+    pub(crate) not_after_ms: Option<i64>,
+    /// The create's semantic digest.
+    pub(crate) digest: SemanticDigest,
+}
+
+/// A registered artifact a start names, which a resolver turns into what the engine fetches.
+#[derive(Clone, Debug)]
+pub(crate) enum Registered {
+    /// A boot of a registered template the node may not hold.
+    Template(Box<internal::RegisteredTemplateRef>),
+    /// A restore of a published snapshot the node may not hold.
+    Snapshot(Box<internal::AuthorizedArtifactDescriptor>),
+}
+
+/// What a node workload starts: the engine's create, what it binds beside its request, and
+/// the registered artifact it names.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkloadStart {
+    pub(crate) create: CreateRequest,
+    pub(crate) options: StartOptions,
+    pub(crate) registered: Option<Registered>,
+}
+
+/// The live mounts a start declares: its mounts bound by the engine's mount plane and the
+/// capture policy of its live filesystem.
+pub(crate) fn live_mounts(
+    mounts: Option<&Vec<internal::NodeMountDeclaration>>,
+    live_fs: Option<&internal::NodeLiveFs>,
+) -> Result<LiveMounts> {
+    let mounts = mounts
+        .map(|mounts| {
+            mounts
+                .iter()
+                .map(|mount| same_shape::<_, Declaration>("a mount declaration", mount))
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    if mounts.len() > MAX_MOUNTS {
+        return Err(NodeApiError::invalid(format!(
+            "at most {MAX_MOUNTS} mounts"
+        )));
+    }
+    let live_fs = live_fs
+        .map(|live_fs| {
+            same_shape::<_, LiveFsCapture>("a live filesystem capture", &live_fs.capture)
+        })
+        .transpose()?;
+    Ok(LiveMounts { mounts, live_fs })
+}
+
+/// The network a start's egress is admitted under: on a node with native networking, the
+/// network's policy, named by its canonical digest; elsewhere none, and a start that requires
+/// a capability of the native network is refused.
+pub(crate) fn network_binding(
+    network: &internal::NodeNetworkInput,
+    native: bool,
+) -> Result<Option<NetworkBinding>> {
+    if !native {
+        if !network.required_capabilities.is_empty() {
+            return Err(NodeApiError::unsupported(
+                "a network the node's native network would serve",
+            ));
+        }
+        return Ok(None);
+    }
+    Ok(Some(NetworkBinding {
+        policy_digest: digest_of("a network policy", &network.policy)?.to_string(),
+    }))
+}
+
+/// The most mounts a start declares.
+const MAX_MOUNTS: usize = 16;
+
+/// The engine's start of a node workload, sized by `resources` where the start boots: its
+/// live mounts and its network beside the create, and the registered artifact a resolver
+/// resolves first.
+pub(crate) fn workload_start(
+    workload: &internal::NodeWorkload,
+    resources: Option<&internal::ResourceRequest>,
+    attempt: Attempt,
+    max_budget: Duration,
+    native_network: bool,
+) -> Result<WorkloadStart> {
+    if workload.restart_application == Some(true) {
+        return Err(NodeApiError::unsupported(
+            "replacing the template's application",
+        ));
+    }
+    refuse_some(&workload.diagnostics, "guest diagnostics")?;
+    refuse_some(&workload.memory_guard, "a memory guard")?;
+    refuse_some(&workload.archive_after_secs, "an archive timer")?;
+    refuse_some(&workload.replica_period_secs, "protection replicas")?;
+    if workload.env.as_ref().is_some_and(|env| !env.is_empty()) {
+        return Err(NodeApiError::unsupported("a start environment"));
+    }
+    let network = network_binding(&workload.network, native_network)?;
+    if !workload.rootfs.is_empty()
+        && !workload
+            .rootfs
+            .contains(&internal::RootfsRealization::Assembled)
+    {
+        return Err(NodeApiError::unsupported(
+            "a root realization other than an assembled one",
+        ));
+    }
+    let tenant = attempt.sandbox.tenant();
+    if workload.tenant_id != tenant.as_str() {
+        return Err(NodeApiError::invalid(
+            "the workload's tenant is not the sandbox's",
+        ));
+    }
+    let (source, vcpus_max, resize, mounts, registered) = match &workload.start {
+        internal::NodeStart::NodeBootConfigured(boot) => {
+            refuse_items(&boot.toolkit_mounts, "a toolkit mount")?;
+            refuse_some(&boot.export_path, "an export")?;
+            refuse_some(&boot.warm, "warm stock")?;
+            (
+                StartSource::Template {
+                    reference: boot.template_ref.clone(),
+                },
+                boot.vcpus_max,
+                boot.mem_resize.as_ref(),
+                live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?,
+                None,
+            )
+        }
+        internal::NodeStart::NodeRestoreSnapshotConfigured(restore) => (
+            StartSource::Checkpoint {
+                artifact_id: descriptor_artifact(&restore.source)?,
+            },
+            None,
+            None,
+            live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
+            None,
+        ),
+        internal::NodeStart::NodeBootRegistered(boot) => {
+            refuse_items(&boot.toolkit_mounts, "a toolkit mount")?;
+            refuse_some(&boot.export_path, "an export")?;
+            refuse_some(&boot.warm, "warm stock")?;
+            refuse_some(&boot.application, "an application of a registered template")?;
+            (
+                StartSource::Template {
+                    reference: boot.registered.artifact_id.clone(),
+                },
+                boot.vcpus_max,
+                boot.mem_resize.as_ref(),
+                live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?,
+                Some(Registered::Template(Box::new(boot.registered.clone()))),
+            )
+        }
+        internal::NodeStart::NodeRestoreSnapshotRegistered(restore) => {
+            refuse_some(
+                &restore.application,
+                "an application of a registered template",
+            )?;
+            (
+                StartSource::Checkpoint {
+                    artifact_id: descriptor_artifact(&restore.source)?,
+                },
+                None,
+                None,
+                live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
+                Some(Registered::Snapshot(Box::new(restore.source.clone()))),
+            )
+        }
+        internal::NodeStart::NodeRestoreStartupLocal(_)
+        | internal::NodeStart::NodeRestoreStartupRegistered(_) => {
+            return Err(NodeApiError::unsupported(
+                "a start from a startup checkpoint",
+            ));
+        }
+    };
+    let boot = matches!(source, StartSource::Template { .. });
+    let size = match resources.filter(|_| boot) {
+        Some(resources) => {
+            Some(Size::new(resources.vcpus, resources.mem_mib).context(DomainSnafu)?)
+        }
+        None => None,
+    };
+    let budget = Duration::from_millis(workload.budget_ms);
+    if budget.is_zero() || budget > max_budget {
+        return Err(NodeApiError::invalid(
+            "budget_ms is above 0 and at most the node's longest create budget",
+        ));
+    }
+    let create = CreateRequest {
+        sandbox_id: attempt.sandbox,
+        placement_operation_id: attempt.placement_operation_id,
+        target_instance: attempt.target_instance,
+        not_after_ms: attempt.not_after_ms,
+        budget,
+        digest: attempt.digest,
+        source,
+        size,
+        vcpus_resize: vcpus_max
+            .map(VcpusResize::new)
+            .transpose()
+            .context(DomainSnafu)?,
+        mem_resize: resize.map(mem_resize).transpose()?,
+        class: class(workload.class),
+        limits: limits(&workload.limits)?,
+        lifecycle: lifecycle_policy(&workload.effective_lifecycle),
+        labels: workload
+            .labels
+            .clone()
+            .into_iter()
+            .collect::<BTreeMap<_, _>>(),
+        metadata: BTreeMap::new(),
+        disk_mib: resources
+            .filter(|_| boot)
+            .map(|resources| resources.disk_mib)
+            .filter(|disk| *disk > 0),
+    };
+    Ok(WorkloadStart {
+        create,
+        options: StartOptions {
+            mounts,
+            network,
+            ..StartOptions::default()
+        },
+        registered,
+    })
+}
+
+/// The engine's create of a node workload that binds nothing beside its request and names no
+/// registered artifact: what a placed create runs.
+pub(crate) fn workload_create(
+    workload: &internal::NodeWorkload,
+    resources: Option<&internal::ResourceRequest>,
+    attempt: Attempt,
+    max_budget: Duration,
+) -> Result<CreateRequest> {
+    let start = workload_start(workload, resources, attempt, max_budget, false)?;
+    if start.registered.is_some() {
+        return Err(NodeApiError::unsupported(
+            "a registered template: a placed create starts what the node holds",
+        ));
+    }
+    if !start.options.is_empty() {
+        return Err(NodeApiError::unsupported(
+            "a mount is not offered by a placed create",
+        ));
+    }
+    Ok(start.create)
+}
+
+/// The engine's create of a standalone public create.
+pub(crate) fn public_create(
+    request: &public::CreateSandboxRequest,
+    sandbox: SandboxId,
+    digest: SemanticDigest,
+    budget: Duration,
+) -> Result<CreateRequest> {
+    if request.restart_application == Some(true) {
+        return Err(NodeApiError::unsupported(
+            "replacing the template's application",
+        ));
+    }
+    refuse_some(&request.delivery, "a delivery")?;
+    refuse_some(&request.network, "a network input")?;
+    refuse_some(&request.live_fs, "a live filesystem")?;
+    refuse_some(&request.exports, "an export")?;
+    refuse_some(&request.diagnostics, "guest diagnostics")?;
+    refuse_some(&request.memory_guard, "a memory guard")?;
+    refuse_some(&request.source_policy, "a source policy")?;
+    refuse_items(&request.mounts, "a mount")?;
+    refuse_items(&request.toolkits, "a toolkit")?;
+    if request.env.as_ref().is_some_and(|env| !env.is_empty()) {
+        return Err(NodeApiError::unsupported("a start environment"));
+    }
+    if let Some(labels) = &request.labels {
+        agentrun_domain::check_labels(labels.len()).context(DomainSnafu)?;
+    }
+    let (source, size, vcpus_resize, mem_resize) = match &request.source {
+        public::CreateSource::BootSource(boot) => {
+            let size = match (boot.vcpus, boot.mem_mib) {
+                (None, None) => None,
+                (Some(vcpus), Some(mem_mib)) => {
+                    Some(Size::new(vcpus, mem_mib).context(DomainSnafu)?)
+                }
+                _ => {
+                    return Err(NodeApiError::invalid(
+                        "a boot names vcpus and mem_mib together or neither",
+                    ));
+                }
+            };
+            (
+                StartSource::Template {
+                    reference: boot.template.clone(),
+                },
+                size,
+                boot.vcpus_resize
+                    .as_ref()
+                    .map(VcpusResize::try_from)
+                    .transpose()
+                    .context(DomainSnafu)?,
+                boot.mem_resize
+                    .as_ref()
+                    .map(MemResize::try_from)
+                    .transpose()
+                    .context(DomainSnafu)?,
+            )
+        }
+        public::CreateSource::RestoreSource(restore) => match &restore.from {
+            public::RestoreFrom::SnapshotRestore(snapshot) => (
+                StartSource::Checkpoint {
+                    artifact_id: ArtifactId::parse(&snapshot.snapshot)
+                        .context(IdentitySnafu { what: "snapshot" })?,
+                },
+                None,
+                None,
+                None,
+            ),
+            public::RestoreFrom::StartupRestore(_) => {
+                return Err(NodeApiError::unsupported(
+                    "a start from a startup checkpoint",
+                ));
+            }
+        },
+    };
+    let lifecycle = match &request.lifecycle {
+        Some(asked) => LifecyclePolicy {
+            ttl_secs: asked.ttl_secs,
+            on_expiry: match asked.on_expiry {
+                Some(public::ExpiryAction::Pause) => ExpiryAction::Pause,
+                _ => ExpiryAction::Kill,
+            },
+            expiry_pause_kind: asked.expiry_pause_kind.map(|kind| {
+                match kind {
+                    public::PauseKind::Memory => "memory",
+                    public::PauseKind::FilesystemOnly => "filesystem_only",
+                }
+                .to_owned()
+            }),
+            auto_resume: asked.auto_resume.unwrap_or(true),
+            idle_timeout_secs: asked.idle_timeout_secs,
+        },
+        None => LifecyclePolicy::default(),
+    };
+    let limits = match &request.limits {
+        Some(asked) if asked.disk.is_some() || asked.egress.is_some() => {
+            return Err(NodeApiError::unsupported(
+                "rate limits: this node enforces none",
+            ));
+        }
+        _ => SandboxLimits::UNLIMITED,
+    };
+    Ok(CreateRequest {
+        sandbox_id: sandbox,
+        placement_operation_id: None,
+        target_instance: None,
+        not_after_ms: None,
+        budget,
+        digest,
+        source,
+        size,
+        vcpus_resize,
+        mem_resize,
+        class: request
+            .class
+            .map_or(SandboxClass::LatencySensitive, SandboxClass::from),
+        limits,
+        lifecycle,
+        labels: request
+            .labels
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .collect(),
+        metadata: BTreeMap::new(),
+        disk_mib: None,
+    })
+}
+
+#[cfg(test)]
+#[path = "start.test.rs"]
+mod tests;

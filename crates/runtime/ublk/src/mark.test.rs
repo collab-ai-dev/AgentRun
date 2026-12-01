@@ -1,0 +1,121 @@
+use std::fs;
+
+use agentrun_ublk_sys::abi::{UBLK_S_DEV_LIVE, UBLK_S_DEV_QUIESCED};
+
+use super::*;
+
+#[test]
+fn a_mark_spells_its_file_name() {
+    let mark = DeviceMark::new(0xabc).unwrap();
+    assert_eq!(mark.file_name(), "0000000000000abc");
+    assert_eq!(DeviceMark::parse("0000000000000abc"), Some(mark));
+    assert_eq!(DeviceMark::parse("0000000000000ABC"), None);
+    assert_eq!(DeviceMark::parse("abc"), None);
+    assert_eq!(DeviceMark::parse("0000000000000000"), None);
+    assert_eq!(DeviceMark::new(0), None);
+    assert_ne!(DeviceMark::mint().unwrap().value(), 0);
+}
+
+#[test]
+fn a_created_mark_is_held_and_leaves_no_staging_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = MarkFile::create(dir.path()).unwrap();
+    let names: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, vec![held.mark().file_name()]);
+    // Another open of the file finds the lock held.
+    assert!(matches!(
+        probe_mark(dir.path(), held.mark()).unwrap(),
+        MarkState::Held
+    ));
+    let mark = held.mark();
+    drop(held);
+    // Its holder gone, the lock is free and taken.
+    let MarkState::Free(taken) = probe_mark(dir.path(), mark).unwrap() else {
+        panic!("the mark's lock is not free");
+    };
+    assert!(matches!(
+        probe_mark(dir.path(), mark).unwrap(),
+        MarkState::Held
+    ));
+    taken.remove().unwrap();
+    assert!(matches!(
+        probe_mark(dir.path(), mark).unwrap(),
+        MarkState::NoFile
+    ));
+}
+
+#[test]
+fn a_held_mark_is_looked_at_five_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = MarkFile::create(dir.path()).unwrap();
+    let mut sleeps = Vec::new();
+    let state = take_mark(dir.path(), held.mark(), |d| sleeps.push(d)).unwrap();
+    assert!(matches!(state, MarkState::Held));
+    assert_eq!(sleeps, vec![MARK_LOCK_GAP; 4]);
+    let mark = held.mark();
+    drop(held);
+    let mut slept = 0;
+    let state = take_mark(dir.path(), mark, |_| slept += 1).unwrap();
+    assert!(matches!(state, MarkState::Free(_)));
+    assert_eq!(slept, 0);
+}
+
+fn device(state: u16, pid: i32, mark: u64) -> ObservedDevice {
+    ObservedDevice {
+        dev_id: 1,
+        state,
+        ublksrv_pid: pid,
+        mark,
+    }
+}
+
+#[test]
+fn the_sweep_deletes_only_unstarted_devices_of_free_marks() {
+    let own = DeviceMark::new(1).unwrap();
+    let free = |_| MarkView::Free;
+    assert_eq!(
+        sweep_verdict(&device(UBLK_S_DEV_LIVE, 10, 2), own, free),
+        SweepVerdict::Started
+    );
+    assert_eq!(
+        sweep_verdict(&device(UBLK_S_DEV_QUIESCED, 10, 2), own, free),
+        SweepVerdict::Started
+    );
+    assert_eq!(
+        sweep_verdict(&device(UBLK_S_DEV_DEAD, 77, 2), own, free),
+        SweepVerdict::Started
+    );
+    assert_eq!(
+        sweep_verdict(&device(UBLK_S_DEV_DEAD, 0, 0), own, free),
+        SweepVerdict::Unmarked
+    );
+    assert_eq!(
+        sweep_verdict(&device(UBLK_S_DEV_DEAD, -1, 1), own, free),
+        SweepVerdict::Own
+    );
+    assert_eq!(
+        sweep_verdict(&device(UBLK_S_DEV_DEAD, 0, 2), own, |_| MarkView::NoFile),
+        SweepVerdict::NoMarkFile
+    );
+    assert_eq!(
+        sweep_verdict(&device(UBLK_S_DEV_DEAD, 0, 2), own, |_| MarkView::Held),
+        SweepVerdict::Held
+    );
+    assert_eq!(
+        sweep_verdict(&device(UBLK_S_DEV_DEAD, 0, 2), own, free),
+        SweepVerdict::Delete
+    );
+}
+
+#[test]
+fn devices_are_listed_by_their_character_devices() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["ublkc12", "ublkc3", "ublkb3", "ublkcx", "other"] {
+        fs::create_dir(dir.path().join(name)).unwrap();
+    }
+    assert_eq!(list_devices(dir.path()).unwrap(), vec![3, 12]);
+    assert!(list_devices(&dir.path().join("none")).unwrap().is_empty());
+}

@@ -1,0 +1,380 @@
+//! The Linux address space: a space descriptor of the switcher, a serial unique over the
+//! sentry's life, the vDSO text, and the first descriptor of the space, whose record's address
+//! is the key of the space's private futexes. Every enter comes through the calling thread's
+//! page, which each sentry thread maps through the spare space.
+
+use std::cell::RefCell;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use agentrun_aspace_sys::abi::{
+    Iovec, MAP_ANONYMOUS, MAP_FIXED, MAP_NORESERVE, MAP_POPULATE, MAP_SHARED, MREMAP_MAY_MOVE,
+    Madvise, Map, Mremap, Prot, Unmap,
+};
+use agentrun_aspace_sys::device::{self, PageMapping, Via};
+use agentrun_aspace_sys::page::{CALL_NOT_RUN, offsets};
+use agentrun_aspace_sys::request::{ENTER_CALL, ENTER_FPU};
+use agentrun_aspace_sys::{ExitReason, FaultCode, RegisterFile};
+use agentrun_sentry_kernel::fs::SpaceFs;
+use agentrun_sentry_kernel::futex::{AtomicOp, SpaceFutex};
+use agentrun_sentry_kernel::io::SpaceIo;
+use agentrun_sentry_kernel::mm::{SpaceMap, SpaceMm};
+use agentrun_sentry_kernel::platform::{Errno, Exit, Regs, Space, SpaceCore, SysResult};
+use parking_lot::Mutex;
+
+/// Serials of spaces: no two spaces of the sentry's life share one.
+static SERIAL: AtomicU64 = AtomicU64::new(1);
+
+/// What every space shares with the host: the spare space and the sentry's text.
+#[derive(Debug)]
+pub struct Shared {
+    /// The spare space: no vDSO, nothing mapped.
+    pub spare: OwnedFd,
+    pub spare_serial: u64,
+    /// The text range `ATTACH` names; `None` refuses every enter.
+    pub text: Option<(u64, u64)>,
+    /// Host thread ID to the address of its page, for the watchdog's reads.
+    pub pages: Mutex<Vec<(i32, usize)>>,
+}
+
+/// The first descriptor's record of a space.
+#[derive(Debug)]
+pub struct Record {
+    fd: OwnedFd,
+    serial: u64,
+    vdso: u64,
+}
+
+/// One handle of a Linux address space.
+#[derive(Debug)]
+pub struct LinuxSpace {
+    first: Arc<Record>,
+    /// A handle of its own, for a thread's clone; else the first descriptor serves.
+    own: Option<OwnedFd>,
+    shared: Arc<Shared>,
+}
+
+/// The calling thread's state: its page and the space it bound last.
+struct ThreadPage {
+    mapping: PageMapping,
+    bound: u64,
+}
+
+thread_local! {
+    static PAGE: RefCell<Option<ThreadPage>> = const { RefCell::new(None) };
+}
+
+impl LinuxSpace {
+    /// A space of a new descriptor `CREATE` answered.
+    pub fn new(fd: OwnedFd, vdso: u64, shared: Arc<Shared>) -> LinuxSpace {
+        LinuxSpace {
+            first: Arc::new(Record {
+                fd,
+                serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+                vdso,
+            }),
+            own: None,
+            shared,
+        }
+    }
+
+    fn fd(&self) -> BorrowedFd<'_> {
+        self.own.as_ref().unwrap_or(&self.first.fd).as_fd()
+    }
+
+    fn via(&self) -> Via<'_> {
+        Via::Ioctl(self.fd())
+    }
+}
+
+/// The calling thread's page, made at its first enter: `ATTACH` with the sentry's text on the
+/// spare space (an `EBUSY` means the pages exist), then the 8 KiB mapping.
+fn attach(shared: &Shared) -> SysResult<ThreadPage> {
+    let (start, end) = shared.text.ok_or(Errno::EPERM)?;
+    match device::attach(shared.spare.as_fd(), start, end) {
+        Ok(()) => {}
+        Err(e) if e == Errno::EBUSY => {}
+        Err(e) => return Err(e),
+    }
+    let mapping = PageMapping::thread_pages(shared.spare.as_fd())?;
+    shared
+        .pages
+        .lock()
+        .push((super::sys::gettid(), mapping.as_ptr().as_ptr() as usize));
+    Ok(ThreadPage { mapping, bound: 0 })
+}
+
+/// A thread whose tenant thread ended binds the spare space and records no bound space: the
+/// spare holds no application memory.
+pub fn release_thread(shared: &Shared) -> SysResult<()> {
+    PAGE.with(|p| {
+        if let Some(page) = p.borrow_mut().as_mut() {
+            device::bind(shared.spare.as_fd())?;
+            page.bound = shared.spare_serial;
+        }
+        Ok(())
+    })
+}
+
+/// The calling thread's page goes with the thread: the registry forgets it first.
+pub fn forget_thread(shared: &Shared) {
+    let tid = super::sys::gettid();
+    shared.pages.lock().retain(|&(t, _)| t != tid);
+    PAGE.with(|p| drop(p.borrow_mut().take()));
+}
+
+fn store_regs(m: &PageMapping, regs: &Regs) -> SysResult<()> {
+    for (i, w) in regs.words().iter().enumerate() {
+        m.word64(offsets::REGS + 8 * i)
+            .ok_or(Errno::EIO)?
+            .store(*w, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+fn load_regs(m: &PageMapping) -> SysResult<Regs> {
+    let mut w = [0u64; 20];
+    for (i, slot) in w.iter_mut().enumerate() {
+        *slot = m
+            .word64(offsets::REGS + 8 * i)
+            .ok_or(Errno::EIO)?
+            .load(Ordering::Relaxed);
+    }
+    Ok(RegisterFile::from_words(w))
+}
+
+fn word32(m: &PageMapping, at: usize) -> SysResult<u32> {
+    Ok(m.word32(at).ok_or(Errno::EIO)?.load(Ordering::Relaxed))
+}
+
+fn word64(m: &PageMapping, at: usize) -> SysResult<u64> {
+    Ok(m.word64(at).ok_or(Errno::EIO)?.load(Ordering::Relaxed))
+}
+
+/// Whether an address is canonical in a 48-bit address space.
+pub fn canonical(addr: u64) -> bool {
+    let top = addr >> 47;
+    top == 0 || top == 0x1_ffff
+}
+
+impl SpaceCore for LinuxSpace {
+    fn enter(&self, regs: &mut Regs) -> SysResult<Exit> {
+        PAGE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(attach(&self.shared)?);
+            }
+            let page = slot.as_mut().ok_or(Errno::EIO)?;
+            if page.bound != self.first.serial {
+                device::bind(self.fd())?;
+                page.bound = self.first.serial;
+            }
+            if !canonical(regs.gsbase) {
+                return Err(Errno::EINVAL);
+            }
+            store_regs(&page.mapping, regs)?;
+            super::cpu::set_gs_base(regs.gsbase);
+            let answer = device::enter();
+            let m = &page.mapping;
+            match answer {
+                Ok(0) => {}
+                Ok(ENTER_FPU) => return Ok(Exit::FrameFailed),
+                Ok(ENTER_CALL) => {
+                    let state = m.word32(offsets::CALL_STATE).ok_or(Errno::EIO)?;
+                    let was = state.swap(0, Ordering::Relaxed);
+                    if was == CALL_NOT_RUN {
+                        return Ok(Exit::CallNotRun);
+                    }
+                    let result = word64(m, offsets::CALL_RESULT)? as i64;
+                    return Ok(if result >= 0 {
+                        Exit::CallShort {
+                            count: result as u64,
+                        }
+                    } else {
+                        Exit::CallFailed {
+                            errno: (-result) as i32,
+                        }
+                    });
+                }
+                Ok(_) => return Err(Errno::EIO),
+                Err(e) => return Err(e),
+            }
+            let gs = super::cpu::gs_base();
+            *regs = load_regs(m)?;
+            regs.gsbase = gs;
+            let reason = word32(m, offsets::EXIT_REASON)?;
+            let code = word32(m, offsets::EXIT_CODE)?;
+            match ExitReason::from_raw(reason) {
+                Some(ExitReason::Syscall) => Ok(Exit::Syscall {
+                    nr: u64::from(code),
+                }),
+                Some(ExitReason::Fault) => {
+                    let f = FaultCode::decode(code);
+                    Ok(Exit::Fault {
+                        signo: f.signo,
+                        code: f.si_code,
+                        trap: f.trap,
+                        addr: word64(m, offsets::EXIT_ADDR)?,
+                        error: word64(m, offsets::EXIT_ERROR)?,
+                    })
+                }
+                Some(ExitReason::Signal) => Ok(Exit::Signal),
+                Some(ExitReason::Kick) => Ok(Exit::Kick),
+                None => Err(Errno::EIO),
+            }
+        })
+    }
+
+    fn kick(&self, tid: i32) -> SysResult<()> {
+        device::kick(self.fd(), tid)
+    }
+
+    fn read(&self, addr: u64, buf: &mut [u8]) -> SysResult<()> {
+        device::read(self.via(), addr, buf)
+    }
+
+    fn write(&self, addr: u64, buf: &[u8]) -> SysResult<()> {
+        device::write(self.via(), addr, buf)
+    }
+
+    fn stat(&self) -> SysResult<(u64, u64)> {
+        let s = device::stat(self.fd())?;
+        Ok((s.resident, s.swapped))
+    }
+
+    fn id(&self) -> usize {
+        Arc::as_ptr(&self.first) as usize
+    }
+}
+
+impl SpaceMm for LinuxSpace {
+    fn map(&self, req: &SpaceMap) -> SysResult<()> {
+        let mut flags = MAP_FIXED;
+        if req.fd.is_none() {
+            flags |= MAP_ANONYMOUS;
+        }
+        if req.shared {
+            flags |= MAP_SHARED;
+        }
+        if req.noreserve {
+            flags |= MAP_NORESERVE;
+        }
+        if req.populate {
+            flags |= MAP_POPULATE;
+        }
+        let mut arg = Map {
+            addr: req.addr,
+            length: req.len,
+            offset: req.offset,
+            prot: req.prot,
+            flags,
+            fd: req.fd.unwrap_or(-1),
+            pad: 0,
+        };
+        device::map(self.via(), &mut arg)
+    }
+
+    fn unmap(&self, addr: u64, len: u64) -> SysResult<()> {
+        device::unmap(self.via(), Unmap { addr, length: len })
+    }
+
+    fn protect(&self, addr: u64, len: u64, prot: u32) -> SysResult<()> {
+        device::protect(
+            self.via(),
+            Prot {
+                addr,
+                length: len,
+                prot,
+                pad: 0,
+            },
+        )
+    }
+
+    fn advise(&self, addr: u64, len: u64, advice: i32) -> SysResult<()> {
+        device::madvise(
+            self.via(),
+            Madvise {
+                addr,
+                length: len,
+                advice,
+                pad: 0,
+            },
+        )
+    }
+
+    fn remap(&self, old: u64, old_len: u64, new_addr: Option<u64>, new_len: u64) -> SysResult<()> {
+        device::mremap(
+            self.via(),
+            Mremap {
+                old_addr: old,
+                old_length: old_len,
+                new_addr: new_addr.unwrap_or(0),
+                new_length: new_len,
+                flags: if new_addr.is_some() {
+                    MREMAP_MAY_MOVE
+                } else {
+                    0
+                },
+                pad: 0,
+            },
+        )
+    }
+
+    fn set_exe(&self, fd: i32) -> SysResult<()> {
+        device::set_exe(self.fd(), fd)
+    }
+
+    fn fork(&self) -> SysResult<Arc<dyn Space>> {
+        let fd = device::clone_space(self.fd())?;
+        let copy = LinuxSpace::new(fd, self.first.vdso, Arc::clone(&self.shared));
+        Ok(Arc::new(copy))
+    }
+
+    fn handle(&self) -> SysResult<Arc<dyn Space>> {
+        let fd = device::handle(self.fd()).map_err(|_| Errno::EAGAIN)?;
+        Ok(Arc::new(LinuxSpace {
+            first: Arc::clone(&self.first),
+            own: Some(fd),
+            shared: Arc::clone(&self.shared),
+        }))
+    }
+
+    fn vdso(&self) -> u64 {
+        self.first.vdso
+    }
+}
+
+impl SpaceFs for LinuxSpace {}
+
+impl SpaceIo for LinuxSpace {
+    fn io(&self, op: u32, fd: i32, ranges: &[(u64, u64)], offset: u64) -> SysResult<u64> {
+        let offset = i64::try_from(offset).map_err(|_| Errno::EINVAL)?;
+        let list: Vec<Iovec> = ranges
+            .iter()
+            .map(|&(addr, length)| Iovec { addr, length })
+            .collect();
+        device::io_file(self.via(), op, fd, &list, offset)
+    }
+}
+
+impl SpaceFutex for LinuxSpace {
+    fn futex_atomic(&self, addr: u64, op: AtomicOp) -> SysResult<u32> {
+        let op = match op {
+            AtomicOp::CompareExchange { expected, new } => {
+                device::AtomicOp::CompareExchange { expected, new }
+            }
+            AtomicOp::Set(v) => device::AtomicOp::Set(v),
+            AtomicOp::Add(v) => device::AtomicOp::Add(v),
+            AtomicOp::Or(v) => device::AtomicOp::Or(v),
+            AtomicOp::AndNot(v) => device::AtomicOp::AndNot(v),
+            AtomicOp::Xor(v) => device::AtomicOp::Xor(v),
+        };
+        device::atomic(self.via(), addr, op)
+    }
+}
+
+/// The raw number of a space's descriptor, for a test of the record.
+pub fn raw_fd(space: &LinuxSpace) -> i32 {
+    space.fd().as_raw_fd()
+}

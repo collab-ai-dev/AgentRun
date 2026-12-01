@@ -1,0 +1,400 @@
+//! Native egress admissions: one lifetime of one run's permission to use the network, named by
+//! a mark unique within the network epoch.
+//!
+//! The marks come from the mark ledger, which hands out only marks of a block the store records
+//! as reserved (shard 0's `native_marks`), so a successor burns the reserved block and never
+//! repeats a mark within the epoch. An open records the admission `open` in the sandbox's shard
+//! before the network plane is told, and queues the admission, which nothing waits on. A close
+//! records `closing`, has the plane retire the admission, and records `retired`; a run that
+//! goes on after its network closed gets another admission with another mark. At a restart,
+//! every admission recorded open of a run the node holds is told to the plane again, and every
+//! other one is retired.
+
+use agentrun_identity::{OperationId, SandboxId};
+use agentrun_net::{AdmissionPhase, LedgerState, MarkLedger, MarkRange, NetworkEpoch, Take};
+use agentrun_node_store::{BodyCodec, NativeAdmission, NativeMarks, NodeState, WriterUse};
+use agentrun_vmm_driver::Driver;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use snafu::ResultExt;
+
+use crate::engine::Core;
+use crate::error::{EngineError, Result, StoreSnafu};
+use crate::kp;
+use crate::subsystems::EgressAdmission;
+
+/// The shard table an admission's record is encoded for.
+const TABLE: &str = "native_admissions";
+
+/// The network an egress is admitted under: the effective policy digest, fixed for the
+/// admission's life.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NetworkBinding {
+    /// The effective policy digest.
+    pub policy_digest: String,
+}
+
+/// The row's `network` section: the binding its run's egress is admitted under.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct NetworkSection {
+    policy_digest: String,
+}
+
+/// The binding a row's run is admitted under, where it names one.
+pub(crate) fn binding_of(entry: &agentrun_node_store::SandboxEntry) -> Option<NetworkBinding> {
+    let section = entry.record.network.as_ref()?;
+    let decoded: NetworkSection = section.decode().ok()?;
+    Some(NetworkBinding {
+        policy_digest: decoded.policy_digest,
+    })
+}
+
+/// The `network` section of a binding.
+pub(crate) fn network_section(
+    binding: Option<&NetworkBinding>,
+) -> Result<Option<agentrun_node_store::Section>> {
+    match binding {
+        Some(binding) => crate::engine::section(&NetworkSection {
+            policy_digest: binding.policy_digest.clone(),
+        }),
+        None => Ok(None),
+    }
+}
+
+/// An admission's record beside its row's columns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdmissionRecord {
+    epoch: u64,
+    admission: u64,
+    policy_digest: String,
+    #[serde(default)]
+    forwards: Vec<(u16, u16)>,
+}
+
+/// The mark ledger, resumed from the store at its first use.
+#[derive(Debug)]
+pub(crate) struct Marks {
+    range: MarkRange,
+    ledger: Mutex<Option<MarkLedger>>,
+}
+
+impl Marks {
+    /// The ledger of the node's range `(prefix, mask)`.
+    pub(crate) fn new(prefix: u32, mask: u32) -> Result<Self> {
+        let range = MarkRange::new(prefix, mask)
+            .map_err(|error| EngineError::invalid(format!("the native mark range: {error}")))?;
+        Ok(Marks {
+            range,
+            ledger: Mutex::new(None),
+        })
+    }
+}
+
+fn stored_marks<D: Driver + 'static>(core: &Core<D>) -> Result<Option<LedgerState>> {
+    let stored = core.store.shards()[0]
+        .read(|view| view.marks())
+        .context(StoreSnafu)?;
+    Ok(stored.and_then(|marks| {
+        Some(LedgerState {
+            epoch: NetworkEpoch::new(marks.epoch).ok()?,
+            boot_id: marks.boot_id,
+            high_water: marks.high_water,
+            retiring: !marks.retiring.is_empty(),
+        })
+    }))
+}
+
+fn put_marks<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    state: &LedgerState,
+) -> Result<()> {
+    let marks = NativeMarks {
+        epoch: state.epoch.get(),
+        boot_id: state.boot_id.clone(),
+        high_water: state.high_water,
+        retiring: Vec::new(),
+    };
+    core.check_alive()?;
+    kp::before_commit(operation);
+    core.store.shards()[0]
+        .write(WriterUse::Network, |txn| txn.put_marks(&marks))
+        .context(StoreSnafu)?;
+    kp::after_commit(operation);
+    Ok(())
+}
+
+/// Takes a mark of the epoch: a reservation the ledger asks for is recorded first.
+fn take_mark<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+) -> Result<(NetworkEpoch, u32)> {
+    let mut ledger = core.marks.ledger.lock();
+    if ledger.is_none() {
+        let stored = stored_marks(core)?;
+        *ledger = Some(MarkLedger::resume(
+            core.marks.range,
+            stored.as_ref(),
+            &core.store.identity().boot_id,
+        ));
+    }
+    let Some(ledger) = ledger.as_mut() else {
+        return Err(EngineError::invalid("the mark ledger did not resume"));
+    };
+    loop {
+        match ledger.take() {
+            Ok(Take::Mark(mark)) => return Ok((ledger.epoch(), mark.get())),
+            Ok(Take::Reserve(state)) => {
+                put_marks(core, operation, &state)?;
+                ledger.reserved(&state);
+            }
+            Err(error) => {
+                return Err(EngineError::refused(agentrun_launch::Refusal::new(
+                    agentrun_launch::RefusalCode::NodeFault,
+                    format!("no admission mark: {error}"),
+                )));
+            }
+        }
+    }
+}
+
+fn record_of(admission: &NativeAdmission) -> Option<AdmissionRecord> {
+    admission.body.decode(TABLE).ok()
+}
+
+fn write_admission<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    sandbox: SandboxId,
+    generation: u64,
+    mark: u32,
+    phase: AdmissionPhase,
+    record: &AdmissionRecord,
+) -> Result<()> {
+    let row = NativeAdmission {
+        sandbox_id: sandbox,
+        generation,
+        mark: u64::from(mark),
+        phase: phase.as_str().to_owned(),
+        body: BodyCodec::shard(TABLE, record).context(StoreSnafu)?,
+    };
+    core.check_alive()?;
+    kp::before_commit(operation);
+    core.store
+        .shard_for(&sandbox)
+        .write(WriterUse::Network, |txn| txn.put_admission(&row))
+        .context(StoreSnafu)?;
+    kp::after_commit(operation);
+    Ok(())
+}
+
+fn grant(
+    sandbox: SandboxId,
+    generation: u64,
+    mark: u32,
+    record: &AdmissionRecord,
+) -> EgressAdmission {
+    EgressAdmission {
+        sandbox,
+        epoch: record.epoch,
+        mark,
+        generation,
+        admission: record.admission,
+        policy_digest: record.policy_digest.clone(),
+        forwards: record.forwards.clone(),
+    }
+}
+
+/// The admission of a sandbox as its record holds it: its phase, mark and digest.
+pub(crate) fn admission_of<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: &SandboxId,
+) -> Result<Option<(AdmissionPhase, u32, String, u64)>> {
+    let stored = core
+        .store
+        .shard_for(sandbox)
+        .read(|view| view.admission(sandbox))
+        .context(StoreSnafu)?;
+    Ok(stored.and_then(|row| {
+        let record = record_of(&row)?;
+        Some((
+            AdmissionPhase::read(&row.phase),
+            u32::try_from(row.mark).ok()?,
+            record.policy_digest,
+            row.generation,
+        ))
+    }))
+}
+
+/// Opens an admission of the run of `sandbox` at `generation` under `binding`, with the live
+/// mounts' `forwards`: a new mark, recorded `open`, then told to the network plane. An admission
+/// that may still be open is closed first. Answers the mark.
+pub(crate) fn open_admission<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    sandbox: SandboxId,
+    generation: u64,
+    binding: &NetworkBinding,
+    forwards: &[(u16, u16)],
+) -> Result<u32> {
+    let previous = core
+        .store
+        .shard_for(&sandbox)
+        .read(|view| view.admission(&sandbox))
+        .context(StoreSnafu)?;
+    let mut count = 1;
+    if let Some(previous) = &previous {
+        if AdmissionPhase::read(&previous.phase) != AdmissionPhase::Retired {
+            close_admission(core, operation, sandbox)?;
+        }
+        if previous.generation == generation
+            && let Some(record) = record_of(previous)
+        {
+            count = record.admission.saturating_add(1);
+        }
+    }
+    let (epoch, mark) = take_mark(core, operation)?;
+    let record = AdmissionRecord {
+        epoch: epoch.get(),
+        admission: count,
+        policy_digest: binding.policy_digest.clone(),
+        forwards: forwards.to_vec(),
+    };
+    write_admission(
+        core,
+        operation,
+        sandbox,
+        generation,
+        mark,
+        AdmissionPhase::Open,
+        &record,
+    )?;
+    if let Err(error) = core
+        .network
+        .admit(&grant(sandbox, generation, mark, &record))
+    {
+        // Nothing waits on the admission: the plane restates it on its next connection.
+        tracing::warn!(%sandbox, mark, %error, "an admission was not queued");
+    }
+    Ok(mark)
+}
+
+/// Opens another admission of a run that goes on, or starts again, under the binding its row
+/// names, with the forwards of its last admission: a pause whose capture failed, a resume, a
+/// rollback. A row that names no network opens none.
+pub(crate) fn reopen_admission<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    entry: &agentrun_node_store::SandboxEntry,
+    generation: u64,
+) -> Result<Option<u32>> {
+    let Some(binding) = binding_of(entry) else {
+        return Ok(None);
+    };
+    let sandbox = entry.sandbox_id;
+    let forwards = core
+        .store
+        .shard_for(&sandbox)
+        .read(|view| view.admission(&sandbox))
+        .context(StoreSnafu)?
+        .and_then(|row| record_of(&row))
+        .map(|record| record.forwards)
+        .unwrap_or_default();
+    open_admission(core, operation, sandbox, generation, &binding, &forwards).map(Some)
+}
+
+/// Closes the sandbox's admission where one may be open: recorded `closing`, retired by the
+/// network plane, recorded `retired`.
+pub(crate) fn close_admission<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    sandbox: SandboxId,
+) -> Result<()> {
+    let stored = core
+        .store
+        .shard_for(&sandbox)
+        .read(|view| view.admission(&sandbox))
+        .context(StoreSnafu)?;
+    let Some(row) = stored else {
+        return Ok(());
+    };
+    let phase = AdmissionPhase::read(&row.phase);
+    if phase == AdmissionPhase::Retired {
+        return Ok(());
+    }
+    let Some(record) = record_of(&row) else {
+        return Err(EngineError::invalid(format!(
+            "the admission record of {sandbox} does not decode"
+        )));
+    };
+    let mark = u32::try_from(row.mark).map_err(|_| EngineError::invalid("an admission mark"))?;
+    write_admission(
+        core,
+        operation,
+        sandbox,
+        row.generation,
+        mark,
+        AdmissionPhase::Closing,
+        &record,
+    )?;
+    if let Err(error) = core.network.retire(sandbox, record.epoch, mark) {
+        tracing::warn!(%sandbox, mark, %error, "an admission's retirement was not queued");
+    }
+    write_admission(
+        core,
+        operation,
+        sandbox,
+        row.generation,
+        mark,
+        AdmissionPhase::Retired,
+        &record,
+    )
+}
+
+/// After a restart: an admission recorded open of a run the node holds is told to the network
+/// plane again; every other admission that may be open is closed. Answers the admissions told.
+pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize {
+    let mut told = 0;
+    for shard in core.store.shards() {
+        let admissions = match shard.read(|view| view.admissions()) {
+            Ok(admissions) => admissions,
+            Err(error) => {
+                tracing::warn!(%error, "the admissions do not read");
+                continue;
+            }
+        };
+        for row in admissions {
+            let sandbox = row.sandbox_id;
+            let phase = AdmissionPhase::read(&row.phase);
+            if phase == AdmissionPhase::Retired {
+                continue;
+            }
+            let runs = core.row(&sandbox).is_some_and(|entry| {
+                matches!(entry.state, NodeState::Running | NodeState::Warm)
+                    && entry.record.execution_generation.0 == row.generation
+            }) && core.live.filed(&sandbox).is_some();
+            match (phase, runs, record_of(&row), u32::try_from(row.mark)) {
+                (AdmissionPhase::Open, true, Some(record), Ok(mark)) => {
+                    if let Err(error) =
+                        core.network
+                            .admit(&grant(sandbox, row.generation, mark, &record))
+                    {
+                        tracing::warn!(%sandbox, %error, "an admission was not restated");
+                    }
+                    told += 1;
+                }
+                _ => {
+                    if let Err(error) = close_admission(core, &OperationId::new_create(), sandbox) {
+                        tracing::warn!(%sandbox, %error, "a stale admission was not closed");
+                    }
+                }
+            }
+        }
+    }
+    told
+}
+
+#[cfg(test)]
+#[path = "admit.test.rs"]
+mod tests;

@@ -1,0 +1,255 @@
+//! Each workload of the simulator, run short with its faults, and the scenarios each one is
+//! about: the reap's tombstones under a long silence, the tenure under a crashed holder and a
+//! store outage, the quota under derived-state outages, weighted fairness, warm stock kept to
+//! its profiles. Every run checks every invariant after every step; one seed is one run.
+//!
+//! The last tests replay, from one seed each, runs in which the simulator found a defect of the
+//! placement engine; each asserts the right behavior.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::time::Duration;
+
+use agentrun_cp_sim::workload::{Episodes, Fault, Faults, Scripted};
+use agentrun_cp_sim::{Report, SimConfig, Simulation, Workload};
+
+fn run(config: SimConfig) -> Report {
+    Simulation::new(config).unwrap().run().unwrap()
+}
+
+fn short(workload: Workload, seed: u64) -> SimConfig {
+    SimConfig {
+        load: Duration::from_secs(20),
+        settle: Duration::from_secs(40),
+        ..SimConfig::of(workload, seed)
+    }
+}
+
+/// Runs `workload` short with its faults: every invariant holds, and every part of the cell
+/// worked.
+fn holds(workload: Workload, seed: u64) -> Report {
+    let report = run(short(workload, seed));
+    assert!(report.passed(), "{report}");
+    assert!(report.stats.arrivals > 0, "{report}");
+    let answered: u64 = report.stats.outcomes.values().sum();
+    assert!(answered > 0, "{report}");
+    assert!(report.stats.admin_rounds > 0, "{report}");
+    assert!(report.stats.reconciles > 0, "{report}");
+    report
+}
+
+#[test]
+fn the_deadline_workload_holds_every_invariant() {
+    let report = holds(Workload::Deadline, 1);
+    assert!(report.stats.silences > 0, "{report}");
+}
+
+#[test]
+fn the_node_workload_holds_every_invariant() {
+    let report = holds(Workload::Node, 3);
+    assert!(report.stats.crashes + report.stats.silences > 0, "{report}");
+    assert!(report.stats.lost_replies > 0, "{report}");
+}
+
+#[test]
+fn the_quota_workload_holds_every_invariant() {
+    let report = holds(Workload::Quota, 1);
+    assert!(report.stats.quota_full > 0, "{report}");
+}
+
+#[test]
+fn the_store_workload_holds_every_invariant() {
+    let report = holds(Workload::Store, 1);
+    assert!(
+        report.store_calls.1 > 0,
+        "the store refused calls: {report}"
+    );
+}
+
+#[test]
+fn the_scheduling_workload_holds_every_invariant() {
+    let report = holds(Workload::Scheduling, 1);
+    assert!(report.stats.ticket_dispatches > 0, "{report}");
+}
+
+#[test]
+fn the_warm_workload_holds_every_invariant() {
+    let report = holds(Workload::Warm, 1);
+    assert!(report.stats.stock_builds > 0, "{report}");
+}
+
+#[test]
+fn one_seed_replays_one_run() {
+    for workload in Workload::ALL {
+        let config = SimConfig {
+            load: Duration::from_secs(10),
+            settle: Duration::from_secs(10),
+            ..SimConfig::of(workload, 11)
+        };
+        let first = run(config.clone());
+        let second = run(config.clone());
+        assert_eq!(first, second, "{workload}");
+        let other = run(SimConfig { seed: 12, ..config });
+        assert_ne!(first.digest, other.digest, "{workload}");
+    }
+}
+
+#[test]
+fn the_reap_writes_tombstones_only_for_expired_sandboxes_of_a_node_silent_past_eviction() {
+    // The silence starts once the deadline mirror holds the node's rows, and outlasts the
+    // eviction window plus a sandbox's life and the snapshot interval.
+    let config = SimConfig {
+        load: Duration::from_secs(140),
+        settle: Duration::from_secs(20),
+        faults: Faults::NONE,
+        scripted: vec![Scripted {
+            at: Duration::from_secs(30),
+            fault: Fault::Silent,
+            target: 2,
+            length: Duration::from_secs(100),
+        }],
+        rate_per_sec: 6,
+        ..SimConfig::of(Workload::Deadline, 2)
+    };
+    let report = run(config);
+    assert!(report.passed(), "{report}");
+    assert!(report.stats.probes_unanswered > 0, "{report}");
+    assert!(report.stats.tombstones > 0, "{report}");
+}
+
+#[test]
+fn a_short_silence_writes_no_tombstone() {
+    let config = SimConfig {
+        load: Duration::from_secs(60),
+        settle: Duration::from_secs(30),
+        faults: Faults::NONE,
+        scripted: vec![Scripted {
+            at: Duration::from_secs(5),
+            fault: Fault::Silent,
+            target: 1,
+            length: Duration::from_secs(40),
+        }],
+        rate_per_sec: 6,
+        ..SimConfig::of(Workload::Deadline, 3)
+    };
+    let report = run(config);
+    assert!(report.passed(), "{report}");
+    assert_eq!(report.stats.tombstones, 0, "{report}");
+}
+
+#[test]
+fn the_tenure_moves_when_its_holder_crashes_and_never_has_two_holders() {
+    let config = SimConfig {
+        load: Duration::from_secs(90),
+        settle: Duration::from_secs(30),
+        faults: Faults {
+            admin_crash: Episodes::NONE,
+            store_outage: Episodes::NONE,
+            ..SimConfig::of(Workload::Store, 4).faults
+        },
+        scripted: vec![
+            Scripted {
+                at: Duration::from_secs(10),
+                fault: Fault::AdminCrash,
+                target: 0,
+                length: Duration::from_secs(40),
+            },
+            Scripted {
+                at: Duration::from_secs(60),
+                fault: Fault::StoreOutage,
+                target: 0,
+                length: Duration::from_secs(20),
+            },
+        ],
+        ..SimConfig::of(Workload::Store, 4)
+    };
+    let report = run(config);
+    assert!(report.passed(), "{report}");
+    assert!(report.tenures.len() >= 2, "{report}");
+    let holders: std::collections::BTreeSet<&String> = report.tenures.values().collect();
+    assert!(
+        holders.len() >= 2,
+        "the other worker took the tenure: {report}"
+    );
+    assert!(report.store_calls.1 > 0, "{report}");
+}
+
+#[test]
+fn the_quota_holds_within_its_margin_through_derived_outages_and_replica_crashes() {
+    let report = run(SimConfig {
+        load: Duration::from_secs(45),
+        settle: Duration::from_secs(30),
+        ..SimConfig::of(Workload::Quota, 5)
+    });
+    assert!(report.passed(), "{report}");
+    assert!(
+        report.stats.quota_full > 0,
+        "the tenants press their limits: {report}"
+    );
+    assert!(
+        report.stats.quota_unanswered > 0,
+        "the derived state failed: {report}"
+    );
+    assert!(report.quota_excess.values().all(|e| *e == 0), "{report}");
+}
+
+#[test]
+fn the_fair_shares_follow_the_weights() {
+    let report = run(SimConfig {
+        load: Duration::from_secs(40),
+        settle: Duration::from_secs(10),
+        ..SimConfig::of(Workload::Scheduling, 3)
+    });
+    assert!(report.passed(), "{report}");
+    let means = report.fairness.means();
+    assert!(report.fairness.samples >= 20, "{report}");
+    assert_eq!(means.len(), 4, "every tenant was backlogged: {report}");
+    let max = *means.values().max().unwrap();
+    let min = *means.values().min().unwrap();
+    // Weighted dominant shares of tenants backlogged at every replica stay within a quarter.
+    assert!(max * 4 <= min * 5, "{means:?}");
+}
+
+#[test]
+fn warm_stock_is_kept_to_its_profiles_and_taken_first() {
+    // The settle outlasts the controller's backoff of a profile whose creates met its quota.
+    let report = run(SimConfig {
+        faults: Faults::NONE,
+        ..SimConfig::of(Workload::Warm, 2)
+    });
+    assert!(report.passed(), "{report}");
+    assert!(report.stats.taken > 0, "{report}");
+    assert!(report.stats.stock_builds > 0, "{report}");
+    let mut counts: Vec<u64> = report.warm_idle.values().copied().collect();
+    counts.sort_unstable();
+    assert_eq!(
+        counts,
+        vec![3, 6],
+        "the controller refilled each profile: {report}"
+    );
+}
+
+/// After a channel ends and is redialled, the engine asks about every create with no end, a
+/// create its node took (`creating`) whose `create_settled` went with the old channel among them.
+#[test]
+fn a_create_accepted_before_its_channel_ended_is_asked_after_the_redial() {
+    let report = run(SimConfig::of(Workload::Node, 4));
+    assert!(report.passed(), "{report}");
+}
+
+/// A `creating` attempt on an incarnation the membership replaced ends, and its local charge no
+/// longer waits for a report of that incarnation.
+#[test]
+fn a_creating_charge_on_a_crashed_node_is_released() {
+    let report = run(SimConfig::of(Workload::Warm, 4));
+    assert!(report.passed(), "{report}");
+}
+
+/// A caller that leaves while an offer is redeemed is answered with the redeem's node in its
+/// ledger; a `ready` answer to the attempt's cancel is killed as a stray; and past the deadline
+/// the attempt is cancelled until its node answers, not again every round.
+#[test]
+fn a_create_cancelled_during_its_redeem_leaves_no_sandbox() {
+    let report = run(SimConfig::of(Workload::Node, 1));
+    assert!(report.passed(), "{report}");
+}

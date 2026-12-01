@@ -1,0 +1,15 @@
+[package]
+name = "agentrun-macos-sys"
+description = "Raw macOS bindings of the desktop helper: Core Foundation's types, the Accessibility API's AXUIElement and AXValue, and Core Graphics keyboard events; empty off macOS"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# No dependency: hand-written `extern "C"` declarations of the system's frameworks, linked by
+# `#[link(kind = "framework")]`, over `core::ffi` types alone.
+[dependencies]
+
+[lints]
+workspace = true

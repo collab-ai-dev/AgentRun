@@ -1,0 +1,525 @@
+use agentrun_placement_wire::convert::{NodeReply, reply};
+use agentrun_scheduling::{AdmissionGeneration, DomainId, PlacementConstraints, WaitTicketParts};
+
+use super::*;
+
+const NOW: UnixMs = UnixMs(1_767_225_600_000);
+
+fn tenant() -> TenantId {
+    TenantId::from_value(77).unwrap()
+}
+
+fn scheduler() -> SchedulerInstanceId {
+    SchedulerInstanceId::from_uuid(Uuid::from_bytes([3; 16]))
+}
+
+fn node(class: FailureClass) -> SimNode {
+    let spec = NodeSpec {
+        vcpus: 4,
+        memory_mib: 4_096,
+        slots: 4,
+        beat_secs: 1,
+    };
+    SimNode::new(
+        0,
+        NodeId::parse("node-0").unwrap(),
+        NodeTag::from_value(1).unwrap(),
+        InstanceId::from_boot(1_767_225_600, Uuid::from_bytes([1; 16])),
+        spec,
+        class,
+        SimRng::new(1),
+        NOW,
+    )
+}
+
+fn op(n: u8) -> OperationId {
+    OperationId::from_uuid(Uuid::from_bytes([n; 16]))
+}
+
+fn request(memory_mib: u64) -> ResourceVector {
+    ResourceVector::of(&[(MEMORY, memory_mib << 20), (SANDBOX, 1), (VCPU, 1_000)]).unwrap()
+}
+
+fn start(warm: Option<&str>) -> Vec<u8> {
+    Start {
+        tenant: tenant().to_string(),
+        ttl_secs: 30,
+        warm_key: warm.map(str::to_owned),
+    }
+    .encode()
+}
+
+fn try_create(
+    node: &SimNode,
+    operation: OperationId,
+    memory_mib: u64,
+    not_after: UnixMs,
+) -> wire::TryCreateRequest {
+    wire::TryCreateRequest {
+        version: None,
+        operation_id: operation.to_string(),
+        node_id: node.node_id.to_string(),
+        instance_uid: node.incarnation.to_string(),
+        generation: 1,
+        not_after_unix_ms: not_after.0,
+        domain_id: String::new(),
+        resource_request: Some(agentrun_fact_wire::convert::wire_resource_vector(&request(
+            memory_mib,
+        ))),
+        workload: start(None),
+        meanings: Vec::new(),
+        constraints: None,
+        scheduler_instance_id: scheduler().to_string(),
+        budget_ms: 10_000,
+    }
+}
+
+fn replies(outs: &[NodeOut]) -> Vec<(u64, NodeReply)> {
+    outs.iter()
+        .filter_map(|out| match out {
+            NodeOut::Reply { call, reply: r } => {
+                let operation = OperationId::parse(&r.operation_id).unwrap();
+                Some((
+                    *call,
+                    reply(r, operation, RejectionPhase::DirectCreate).unwrap(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn timers(outs: &[NodeOut]) -> Vec<NodeTimer> {
+    outs.iter()
+        .filter_map(|out| match out {
+            NodeOut::Timer { timer, .. } => Some(timer.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn slow() -> FailureClass {
+    FailureClass {
+        start_min_ms: 200,
+        start_max_ms: 200,
+        ..FailureClass::HEALTHY
+    }
+}
+
+#[test]
+fn a_create_is_admitted_named_by_its_attempt_and_settled_by_a_push() {
+    let mut n = node(slow());
+    let out = n.try_create(1, &try_create(&n, op(1), 512, NOW.plus(5_000)), NOW);
+    let answers = replies(&out);
+    assert_eq!(answers.len(), 1);
+    let NodeReply::Creating(accepted) = &answers[0].1 else {
+        panic!("{answers:?}");
+    };
+    let named = SandboxId::create_attempt(tenant(), op(1), n.incarnation, n.tag);
+    assert_eq!(accepted.sandbox, named);
+    assert_eq!(accepted.capacity_revision, n.capacity_revision());
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, NodeOut::Admitted { sandbox, .. } if *sandbox == named))
+    );
+    let [NodeTimer::StartDone(id)] = timers(&out)[..] else {
+        panic!("one start timer");
+    };
+    let done = n.timer(NodeTimer::StartDone(id), NOW.plus(200));
+    let settled: Vec<_> = done
+        .iter()
+        .filter_map(|o| match o {
+            NodeOut::Settled {
+                scheduler: s,
+                reply: r,
+            } => Some((*s, r.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].0, scheduler());
+    assert!(matches!(
+        reply(&settled[0].1, op(1), RejectionPhase::DirectCreate).unwrap(),
+        NodeReply::Ready(_)
+    ));
+    assert_eq!(n.sandbox(&named).unwrap().state, SandboxState::Running);
+    assert!(n.sandbox(&named).unwrap().expires_at.is_some());
+    // The query answers the record; a repeated create answers it again, admitting nothing.
+    assert!(matches!(
+        reply(
+            &n.query(op(1)).unwrap(),
+            op(1),
+            RejectionPhase::DirectCreate
+        )
+        .unwrap(),
+        NodeReply::Ready(_)
+    ));
+    let again = n.try_create(
+        2,
+        &try_create(&n, op(1), 512, NOW.plus(5_000)),
+        NOW.plus(300),
+    );
+    assert!(matches!(replies(&again)[0].1, NodeReply::Ready(_)));
+    assert_eq!(n.sandboxes().count(), 1);
+}
+
+#[test]
+fn a_short_start_is_answered_ready_on_its_own_call() {
+    let fast = FailureClass {
+        start_min_ms: 10,
+        start_max_ms: 10,
+        ..FailureClass::HEALTHY
+    };
+    let mut n = node(fast);
+    let out = n.try_create(9, &try_create(&n, op(1), 512, NOW.plus(5_000)), NOW);
+    assert!(replies(&out).is_empty(), "the call waits for the start");
+    let [NodeTimer::StartDone(id)] = timers(&out)[..] else {
+        panic!();
+    };
+    let done = n.timer(NodeTimer::StartDone(id), NOW.plus(10));
+    let answers = replies(&done);
+    assert_eq!(answers.len(), 1);
+    assert_eq!(answers[0].0, 9);
+    assert!(matches!(answers[0].1, NodeReply::Ready(_)));
+    assert!(!done.iter().any(|o| matches!(o, NodeOut::Settled { .. })));
+}
+
+#[test]
+fn the_ledger_refuses_what_it_cannot_hold() {
+    let mut n = node(slow());
+    for i in 0..4 {
+        let out = n.try_create(
+            i,
+            &try_create(&n, op(i as u8 + 1), 512, NOW.plus(5_000)),
+            NOW,
+        );
+        assert!(matches!(replies(&out)[0].1, NodeReply::Creating(_)));
+    }
+    let out = n.try_create(9, &try_create(&n, op(9), 512, NOW.plus(5_000)), NOW);
+    let NodeReply::Rejected(refusal) = &replies(&out)[0].1 else {
+        panic!();
+    };
+    assert_eq!(refusal.code, RejectionCode::CapacityUnavailable);
+    assert!(n.free().get(SANDBOX) == 0);
+}
+
+#[test]
+fn a_late_or_misaddressed_create_is_refused() {
+    let mut n = node(slow());
+    let late = n.try_create(1, &try_create(&n, op(1), 512, NOW), NOW.plus(1));
+    let NodeReply::Rejected(r) = &replies(&late)[0].1 else {
+        panic!()
+    };
+    assert_eq!(r.code, RejectionCode::RequestDeadlineExceeded);
+    let mut other = try_create(&n, op(2), 512, NOW.plus(5_000));
+    other.instance_uid = InstanceId::from_boot(1, Uuid::from_bytes([9; 16])).to_string();
+    let wrong = n.try_create(2, &other, NOW);
+    let NodeReply::Rejected(r) = &replies(&wrong)[0].1 else {
+        panic!()
+    };
+    assert_eq!(r.code, RejectionCode::NodeIncarnationMismatch);
+    n.set_draining(true, NOW);
+    let draining = n.try_create(3, &try_create(&n, op(3), 512, NOW.plus(5_000)), NOW);
+    let NodeReply::Rejected(r) = &replies(&draining)[0].1 else {
+        panic!()
+    };
+    assert_eq!(r.code, RejectionCode::NodeDraining);
+}
+
+#[test]
+fn a_start_past_its_budget_fails_and_frees_its_room() {
+    let mut n = node(slow());
+    let out = n.try_create(1, &try_create(&n, op(1), 512, NOW.plus(100)), NOW);
+    let [NodeTimer::StartDone(id)] = timers(&out)[..] else {
+        panic!()
+    };
+    let done = n.timer(NodeTimer::StartDone(id), NOW.plus(200));
+    assert!(done.iter().any(|o| matches!(
+        o,
+        NodeOut::Ended {
+            why: EndReason::StartFailed,
+            ..
+        }
+    )));
+    assert_eq!(n.sandboxes().count(), 0);
+    let failed = done
+        .iter()
+        .find_map(|o| match o {
+            NodeOut::Settled { reply: r, .. } => {
+                Some(reply(r, op(1), RejectionPhase::DirectCreate).unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(matches!(
+        failed,
+        NodeReply::Failed {
+            class: agentrun_scheduling::FailureClass::Refused,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_cancel_ends_a_start_and_answers_ready_for_a_run() {
+    let mut n = node(slow());
+    let out = n.try_create(1, &try_create(&n, op(1), 512, NOW.plus(5_000)), NOW);
+    let (answer, ended) = n.cancel_create(op(1), NOW);
+    assert_eq!(answer, agentrun_cp_placement::client::CancelAnswer::Ended);
+    assert!(ended.iter().any(|o| matches!(
+        o,
+        NodeOut::Ended {
+            why: EndReason::Cancelled,
+            ..
+        }
+    )));
+    let [NodeTimer::StartDone(id)] = timers(&out)[..] else {
+        panic!()
+    };
+    assert!(n.timer(NodeTimer::StartDone(id), NOW.plus(200)).is_empty());
+    let out = n.try_create(2, &try_create(&n, op(2), 512, NOW.plus(5_000)), NOW);
+    let [NodeTimer::StartDone(id)] = timers(&out)[..] else {
+        panic!()
+    };
+    n.timer(NodeTimer::StartDone(id), NOW.plus(200));
+    let (answer, _) = n.cancel_create(op(2), NOW.plus(300));
+    assert_eq!(answer, agentrun_cp_placement::client::CancelAnswer::Ready);
+    let (answer, _) = n.cancel_create(op(3), NOW.plus(300));
+    assert_eq!(answer, agentrun_cp_placement::client::CancelAnswer::Ended);
+}
+
+fn ticket(n: &SimNode, operation: OperationId, memory_mib: u64, not_after: UnixMs) -> WaitTicket {
+    WaitTicket::new(WaitTicketParts {
+        ticket_id: WaitTicketId::from_uuid(Uuid::from_bytes(*operation.as_bytes())),
+        operation,
+        node: n.key(),
+        scheduler: scheduler(),
+        tenant: tenant(),
+        domain: DomainId::default_domain(),
+        generation: AdmissionGeneration::FIRST,
+        not_after,
+        arrival: NOW,
+        request: request(memory_mib),
+        meanings: Vec::new(),
+        constraints: PlacementConstraints::default(),
+        warm_key: None,
+    })
+    .unwrap()
+}
+
+fn offer_of(outs: &[NodeOut]) -> Option<wire::ReadyOffer> {
+    outs.iter().find_map(|o| match o {
+        NodeOut::Offer { offer, .. } => Some(offer.clone()),
+        _ => None,
+    })
+}
+
+fn redeem(offer: &wire::ReadyOffer, not_after: UnixMs) -> wire::CreateWithOfferRequest {
+    wire::CreateWithOfferRequest {
+        version: None,
+        offer: Some(offer.clone()),
+        resource_request: None,
+        workload: start(None),
+        meanings: Vec::new(),
+        constraints: None,
+        budget_ms: 1_000,
+        not_after_unix_ms: not_after.0,
+        scheduler_instance_id: scheduler().to_string(),
+    }
+}
+
+#[test]
+fn a_ticket_gets_an_offer_that_a_redeem_turns_into_a_sandbox() {
+    let mut n = node(slow());
+    let out = n.enqueue_ticket(ticket(&n, op(1), 512, NOW.plus(5_000)), NOW);
+    let offer = offer_of(&out).expect("room is free: an offer");
+    let parsed = agentrun_placement_wire::convert::offer(&offer).unwrap();
+    assert_eq!(parsed.operation, op(1));
+    // The offer holds its room.
+    assert_eq!(n.report(NOW).offered.get(SANDBOX), 1);
+    let created = n.create_with_offer(4, &redeem(&offer, NOW.plus(5_000)), NOW.plus(10));
+    let answers: Vec<_> = created
+        .iter()
+        .filter_map(|o| match o {
+            NodeOut::Reply { reply: r, .. } => {
+                Some(reply(r, op(1), RejectionPhase::CreateWithOffer).unwrap())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(matches!(answers[..], [NodeReply::Creating(_)]));
+    assert_eq!(n.report(NOW).offered.get(SANDBOX), 0);
+    assert_eq!(n.report(NOW).committed.get(SANDBOX), 1);
+    // The same offer again answers the record, not a second sandbox.
+    let again = n.create_with_offer(5, &redeem(&offer, NOW.plus(5_000)), NOW.plus(20));
+    assert_eq!(replies(&again).len(), 1);
+    assert_eq!(n.sandboxes().count(), 1);
+}
+
+#[test]
+fn an_expired_or_declined_offer_frees_its_room_for_the_next_ticket() {
+    let mut n = node(slow());
+    for i in 0..3 {
+        n.try_create(
+            i,
+            &try_create(&n, op(10 + i as u8), 512, NOW.plus(60_000)),
+            NOW,
+        );
+    }
+    let first = n.enqueue_ticket(ticket(&n, op(1), 512, NOW.plus(60_000)), NOW);
+    let offer = offer_of(&first).unwrap();
+    let second = n.enqueue_ticket(ticket(&n, op(2), 512, NOW.plus(60_000)), NOW);
+    assert!(offer_of(&second).is_none(), "the last slot is offered");
+    let declined = n.decline_offer(op(1), OfferId::parse(&offer.offer_id).unwrap(), NOW.plus(5));
+    let next = offer_of(&declined).expect("the declined room goes to the next ticket");
+    assert_eq!(next.operation_id, op(2).to_string());
+    let expiry = NOW.plus(OFFER_TTL_MS + OFFER_TTL_JITTER_MS + 1);
+    n.timer(
+        NodeTimer::OfferExpire(OfferId::parse(&next.offer_id).unwrap()),
+        expiry,
+    );
+    let late = n.create_with_offer(1, &redeem(&next, NOW.plus(60_000)), expiry);
+    let r = match &late[..] {
+        [NodeOut::Reply { reply: r, .. }, ..] => {
+            reply(r, op(2), RejectionPhase::CreateWithOffer).unwrap()
+        }
+        other => panic!("{other:?}"),
+    };
+    assert!(
+        matches!(r, NodeReply::Rejected(ref x) if x.code == RejectionCode::OfferInvalidOrExpired)
+    );
+}
+
+#[test]
+fn a_ticket_ends_at_its_lateness_bound() {
+    let mut n = node(slow());
+    for i in 0..4 {
+        n.try_create(
+            i,
+            &try_create(&n, op(10 + i as u8), 512, NOW.plus(60_000)),
+            NOW,
+        );
+    }
+    let t = ticket(&n, op(1), 512, NOW.plus(1_000));
+    let id = t.parts().ticket_id;
+    let out = n.enqueue_ticket(t, NOW);
+    assert!(offer_of(&out).is_none());
+    let ended = n.timer(NodeTimer::TicketExpire(id), NOW.plus(1_000));
+    assert!(matches!(ended[..], [NodeOut::TicketTerminated { .. }]));
+}
+
+#[test]
+fn warm_stock_is_idle_until_taken_and_killed_only_while_idle() {
+    let mut n = node(slow());
+    let mut stock = try_create(&n, op(1), 512, NOW.plus(5_000));
+    stock.workload = start(Some("k-1"));
+    let out = n.try_create(1, &stock, NOW);
+    let [NodeTimer::StartDone(id)] = timers(&out)[..] else {
+        panic!()
+    };
+    n.timer(NodeTimer::StartDone(id), NOW.plus(200));
+    assert_eq!(n.sandbox(&id).unwrap().state, SandboxState::Idle);
+    assert_eq!(
+        n.sandbox(&id).unwrap().expires_at,
+        None,
+        "idle stock has no expiry"
+    );
+    let report = n.report(NOW.plus(5_200));
+    let count = report.warm.values().next().unwrap();
+    assert_eq!((count.ready, count.oldest_ready_age_secs), (1, Some(5)));
+    assert_eq!(n.idle_stock(tenant(), "k-1", NOW.plus(5_200)).len(), 1);
+    let key = WarmKeyText::parse("k-1").unwrap();
+    let (taken, outs) = n.take(tenant(), &key, op(2), 30_000, NOW.plus(300));
+    assert_eq!(taken, Some(id));
+    assert!(
+        outs.iter()
+            .any(|o| matches!(o, NodeOut::Taken { operation, .. } if *operation == op(2)))
+    );
+    assert_eq!(n.take(tenant(), &key, op(3), 30_000, NOW.plus(300)).0, None);
+    // Asked again, a take answers what it took, and only that.
+    assert_eq!(
+        n.take(tenant(), &key, op(2), 30_000, NOW.plus(350)).0,
+        Some(id)
+    );
+    let mut placed = try_create(&n, op(2), 512, NOW.plus(5_000));
+    placed.operation_id = op(4).to_string();
+    n.try_create(7, &placed, NOW.plus(360));
+    assert_eq!(n.take(tenant(), &key, op(4), 30_000, NOW.plus(370)).0, None);
+    assert_eq!(n.kill_idle(tenant(), &id, NOW.plus(400)).0, WarmKill::Taken);
+    assert_eq!(n.kill(&id, NOW.plus(500)).len(), 1);
+    assert_eq!(
+        n.kill_idle(tenant(), &id, NOW.plus(600)).0,
+        WarmKill::NotFound
+    );
+}
+
+#[test]
+fn a_crash_loses_the_ledger_and_a_boot_starts_a_new_incarnation() {
+    let mut n = node(slow());
+    n.try_create(1, &try_create(&n, op(1), 512, NOW.plus(5_000)), NOW);
+    let lost = n.crash(NOW.plus(10));
+    assert_eq!(lost.len(), 1);
+    assert!(!n.runs());
+    assert!(n.query(op(1)).is_none());
+    let next = InstanceId::from_boot(1_767_225_700, Uuid::from_bytes([2; 16]));
+    n.boot(next, NOW.plus(100));
+    assert!(n.reachable());
+    assert_eq!(n.key().incarnation, next);
+    assert_eq!(n.restarts, 1);
+    n.set_silent(true, NOW.plus(200));
+    assert!(n.runs() && !n.reachable());
+}
+
+#[test]
+fn faults_draw_their_failures() {
+    let failing = FailureClass {
+        host_fault_ppm: 1_000_000,
+        ..slow()
+    };
+    let mut n = node(failing);
+    let out = n.try_create(1, &try_create(&n, op(1), 512, NOW.plus(5_000)), NOW);
+    let [NodeTimer::StartDone(id)] = timers(&out)[..] else {
+        panic!()
+    };
+    let done = n.timer(NodeTimer::StartDone(id), NOW.plus(200));
+    let failure = done
+        .iter()
+        .find_map(|o| match o {
+            NodeOut::Settled { reply: r, .. } => {
+                Some(reply(r, op(1), RejectionPhase::DirectCreate).unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(matches!(
+        failure,
+        NodeReply::Failed {
+            class: agentrun_scheduling::FailureClass::HostFault,
+            ..
+        }
+    ));
+    let busy = FailureClass {
+        busy_ppm: 1_000_000,
+        ..slow()
+    };
+    let mut n = node(busy);
+    let out = n.try_create(1, &try_create(&n, op(1), 512, NOW.plus(5_000)), NOW);
+    let NodeReply::Rejected(r) = &replies(&out)[0].1 else {
+        panic!()
+    };
+    assert_eq!(
+        (r.code, r.retry_after_ms),
+        (RejectionCode::NodeBusy, BUSY_RETRY_AFTER_MS)
+    );
+}
+
+#[test]
+fn the_start_encodes_and_decodes() {
+    let s = Start {
+        tenant: "abc".to_owned(),
+        ttl_secs: 5,
+        warm_key: Some("k".to_owned()),
+    };
+    assert_eq!(Start::decode(&s.encode()), Some(s));
+    assert_eq!(Start::decode(b"not json"), None);
+}

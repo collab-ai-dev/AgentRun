@@ -1,0 +1,87 @@
+# The collector: two replicas, one holding each origin's tenure. Shipped in `dry_run`; an operator
+# moves each origin through `observe` to `enforce` as its rollout completes.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: agentrun-collector
+data:
+  collector.toml: |
+    store_url = "http://agentrun-store:2671"
+
+    [collector]
+    mode = "dry_run"
+
+    [origin]
+    kind = "s3"
+    id = "primary"
+    endpoint = "https://s3.example.internal"
+    region = "us-east-1"
+    bucket = "agentrun-artifacts"
+    credentials = { kind = "file", path = "/etc/agentrun-cp/secrets/origin-credentials" }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agentrun-collector
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agentrun-collector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agentrun-collector
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: collector
+          image: agentrun/agentrun-collector:latest
+          args:
+            - --config=/etc/agentrun-cp/collector.toml
+            - --worker-id=$(POD_NAME)
+            - --metrics-listen=0.0.0.0:2673
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          envFrom:
+            - secretRef:
+                name: agentrun-collector-tokens
+          ports:
+            - name: metrics
+              containerPort: 2673
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/agentrun-cp/collector.toml
+              subPath: collector.toml
+              readOnly: true
+            - name: secrets
+              mountPath: /etc/agentrun-cp/secrets
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: agentrun-collector
+        - name: secrets
+          secret:
+            secretName: agentrun-collector
+            defaultMode: 0400

@@ -1,0 +1,343 @@
+//! The planes that arrive at later milestones, each behind the calls the lifecycle makes of it,
+//! with a type that does nothing for a node that runs no such plane.
+
+use agentrun_error::BoxError;
+use agentrun_identity::{ArtifactId, OperationId, SandboxId};
+use agentrun_mounts::live::GuestLiveMount;
+use agentrun_mounts::{Declaration, LiveFsCapture};
+
+/// An admission the network plane serves: one lifetime of one run's permission to use the
+/// network, named by its mark within its epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EgressAdmission {
+    /// The sandbox.
+    pub sandbox: SandboxId,
+    /// The network epoch the mark was handed out in.
+    pub epoch: u64,
+    /// The socket mark.
+    pub mark: u32,
+    /// The run of the sandbox's network record.
+    pub generation: u64,
+    /// The count of admissions within that run, from 1.
+    pub admission: u64,
+    /// The effective policy digest, fixed for the admission's life.
+    pub policy_digest: String,
+    /// The live mounts' forwards: the gateway port the guest dials, the server's loopback port.
+    pub forwards: Vec<(u16, u16)>,
+}
+
+/// The native network as the lifecycle drives it: a slot's egress closes before a capture or a
+/// kill and opens again where the guest runs on; the network is handed to a started VM and
+/// released after its VMM exited.
+pub trait NetworkPlane: Send + Sync {
+    /// Hands the network to a started VM.
+    fn hand_over(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+    /// Closes the sandbox's egress.
+    fn close_egress(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+    /// Opens the sandbox's egress again: a capture failed with the guest running.
+    fn open_egress(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+    /// Releases the sandbox's network after its run ended.
+    fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+
+    /// Queues an admission the node recorded open; nothing waits for it to be served.
+    fn admit(&self, _admission: &EgressAdmission) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    /// Retires the admission of `sandbox` named by `mark` in `epoch`: its gates close and the
+    /// network process is told to stop serving it.
+    fn retire(&self, _sandbox: SandboxId, _epoch: u64, _mark: u32) -> Result<(), BoxError> {
+        Ok(())
+    }
+}
+
+/// A node with no native network.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoNetwork;
+
+impl NetworkPlane for NoNetwork {
+    fn hand_over(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn close_egress(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn open_egress(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn release(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+}
+
+/// The live mounts a start or a take binds: the request's declarations and the capture policy of
+/// its live filesystems.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LiveMounts {
+    /// The request's live mounts, bound to the version's slots.
+    pub mounts: Vec<Declaration>,
+    /// The `live_fs` capture policy; none takes the plane's default.
+    pub live_fs: Option<LiveFsCapture>,
+}
+
+impl LiveMounts {
+    /// Whether the start binds no live mount.
+    pub fn is_empty(&self) -> bool {
+        self.mounts.is_empty()
+    }
+}
+
+/// What a start's live mounts give it once set up: the forwards its network admission opens
+/// (the guest's gateway port to the mount's server on the node's loopback) and what the guest
+/// mounts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MountedLive {
+    /// Each forward: the gateway port the guest dials, the server's loopback port.
+    pub forwards: Vec<(u16, u16)>,
+    /// What the guest mounts.
+    pub guest: Vec<GuestLiveMount>,
+}
+
+/// Why a start's or a take's live mounts were refused.
+#[derive(Debug)]
+pub enum MountRefusal {
+    /// A provider has no room for them now: a take gives its stock back.
+    NoRoom {
+        /// The provider.
+        provider: String,
+        /// Why.
+        reason: String,
+    },
+    /// The node can never serve them: another node may.
+    Infeasible {
+        /// What was refused.
+        reason: String,
+    },
+    /// The plane failed.
+    Failed(BoxError),
+}
+
+impl std::fmt::Display for MountRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MountRefusal::NoRoom { provider, reason } => {
+                write!(f, "provider {provider} has no room: {reason}")
+            }
+            MountRefusal::Infeasible { reason } => write!(f, "{reason}"),
+            MountRefusal::Failed(error) => write!(f, "the mount plane failed: {error}"),
+        }
+    }
+}
+
+/// The mount plane as the lifecycle drives it: whether a sandbox can be captured, the detach of
+/// its filesystem mounts around a capture, and their release.
+pub trait MountPlane: Send + Sync {
+    /// Refuses a capture of a sandbox whose mounts cannot be captured.
+    fn capturable(&self, sandbox: SandboxId) -> Result<(), String>;
+    /// Detaches the sandbox's filesystem mounts before a capture.
+    fn detach(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+    /// Attaches them again after a capture the guest runs on from.
+    fn reattach(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+    /// Releases the sandbox's mount sessions after its run ended.
+    fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+
+    /// Admits a start's or a take's live mounts before anything is written: each provider is
+    /// registered and has room, which the sandbox holds until its release.
+    fn admit_live(&self, _sandbox: SandboxId, mounts: &LiveMounts) -> Result<(), MountRefusal> {
+        if mounts.is_empty() {
+            Ok(())
+        } else {
+            Err(MountRefusal::Infeasible {
+                reason: "this node runs no mount plane".to_owned(),
+            })
+        }
+    }
+
+    /// Sets up the admitted live mounts under `operation`: their rows, their servers, armed for
+    /// the run at `generation` of `tenancy`.
+    fn set_up_live(
+        &self,
+        _sandbox: SandboxId,
+        _operation: OperationId,
+        _tenancy: agentrun_identity::Tenancy,
+        _generation: agentrun_identity::ExecutionGeneration,
+    ) -> Result<MountedLive, BoxError> {
+        Ok(MountedLive::default())
+    }
+
+    /// The guest mounted its live mounts: they are active.
+    fn activate(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+}
+
+/// A node with no mount plane: no sandbox declares a mount.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoMounts;
+
+impl MountPlane for NoMounts {
+    fn capturable(&self, _sandbox: SandboxId) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn detach(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn reattach(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    fn release(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+}
+
+/// The data-plane sessions of a sandbox, as the network process reports them: idle pause reads
+/// them.
+pub trait SessionActivity: Send + Sync {
+    /// Whether a data-plane session of the sandbox is open.
+    fn has_open_session(&self, sandbox: SandboxId) -> bool;
+    /// When the sandbox's last data-plane session closed, in Unix milliseconds.
+    fn last_session_close_ms(&self, sandbox: SandboxId) -> Option<i64>;
+}
+
+/// A node with no data plane: no session is ever open.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoSessions;
+
+impl SessionActivity for NoSessions {
+    fn has_open_session(&self, _sandbox: SandboxId) -> bool {
+        false
+    }
+
+    fn last_session_close_ms(&self, _sandbox: SandboxId) -> Option<i64> {
+        None
+    }
+}
+
+/// Publication and archives as the lifecycle drives them: a kill and a resume stop a sandbox's
+/// publication in flight; a publication's steps run through the remote process.
+pub trait Publication: Send + Sync {
+    /// Stops the sandbox's publication or archive in flight, if one runs.
+    fn stop(&self, sandbox: SandboxId) -> Result<(), BoxError>;
+
+    /// Carries out one step of the publication of `artifact` (a checkpoint of `sandbox`) under
+    /// the job's `fence`; answers the step's outcome record.
+    fn publish(
+        &self,
+        _sandbox: SandboxId,
+        _artifact: ArtifactId,
+        _fence: u64,
+        _step: &serde_json::Value,
+    ) -> Result<serde_json::Value, BoxError> {
+        Err(BoxError::new(crate::error::EngineError::Unsupported {
+            what: "a publication on a node that publishes nothing".to_owned(),
+            location: snafu::location!(),
+        }))
+    }
+
+    /// The node recorded the outcome of the job's last step: the publisher forgets it.
+    fn acknowledge(&self, _artifact: ArtifactId, _fence: u64) -> Result<(), BoxError> {
+        Ok(())
+    }
+
+    /// Stops whatever step of the job of `artifact` runs under `fence` or below: the job was
+    /// cancelled.
+    fn cancel(&self, _artifact: ArtifactId, _fence: u64) -> Result<(), BoxError> {
+        Ok(())
+    }
+}
+
+/// An archive's attempt as the node commits or abandons it in the control store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveAttempt {
+    /// The paused sandbox.
+    pub sandbox: SandboxId,
+    /// The checkpoint archived.
+    pub artifact: ArtifactId,
+    /// The run's tenancy.
+    pub tenancy: u64,
+    /// The attempt's number.
+    pub attempt: u32,
+    /// The archived pause's operation, where an operation owns the archive.
+    pub operation: Option<OperationId>,
+    /// The attempt's `commit_not_after`, Unix milliseconds.
+    pub commit_not_after_ms: i64,
+    /// The publication's root, where it is stored.
+    pub location: Option<String>,
+    /// The copies the root binds.
+    pub copies: Vec<agentrun_publication::SentCopy>,
+    /// The manifest's digest.
+    pub manifest_digest: Option<agentrun_identity::ContentDigest>,
+}
+
+/// A decoded answer of the control store to an archive's commit or abandon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArchiveAnswer {
+    /// The archive committed: the sandbox is archived.
+    Committed,
+    /// Another archive superseded this one: the sandbox stays paused.
+    Superseded,
+    /// The sandbox was deleted: the node kills it.
+    Deleted,
+    /// The attempt was abandoned.
+    Abandoned,
+    /// The attempt passed its `commit_not_after`: settled through an abandon.
+    Expired,
+}
+
+/// The node-to-cell calls of an archive. A transport error is never an answer: the node sends
+/// the call again.
+pub trait ArchiveAuthority: Send + Sync {
+    /// Whether the node archives at all: a managed node that reaches its control store.
+    fn available(&self) -> bool;
+    /// `archives:commit`.
+    fn commit(&self, attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError>;
+    /// `archives:abandon`.
+    fn abandon(&self, attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError>;
+    /// `archives:fail`, best effort: tells the archive's operation why it ended.
+    fn fail(&self, attempt: &ArchiveAttempt, reason: &str) -> Result<(), BoxError>;
+}
+
+/// A node with no control store to archive to: a standalone node.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoArchives;
+
+impl ArchiveAuthority for NoArchives {
+    fn available(&self) -> bool {
+        false
+    }
+
+    fn commit(&self, _attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError> {
+        Err(no_archives())
+    }
+
+    fn abandon(&self, _attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError> {
+        Err(no_archives())
+    }
+
+    fn fail(&self, _attempt: &ArchiveAttempt, _reason: &str) -> Result<(), BoxError> {
+        Ok(())
+    }
+}
+
+fn no_archives() -> BoxError {
+    BoxError::new(crate::error::EngineError::Unsupported {
+        what: "an archive on a node with no control store".to_owned(),
+        location: snafu::location!(),
+    })
+}
+
+/// A node that publishes nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoPublication;
+
+impl Publication for NoPublication {
+    fn stop(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+        Ok(())
+    }
+}

@@ -1,0 +1,38 @@
+[package]
+name = "agentrun-origin"
+description = "The one client of a durable origin: object keys and physical copies, the S3-compatible and directory backends, uploads, fenced deletes, the origin's HTTP client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-artifact-format.workspace = true
+agentrun-error.workspace = true
+agentrun-identity.workspace = true
+agentrun-metrics.workspace = true
+bytes.workspace = true
+crc32c.workspace = true
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-rustls.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+jiff.workspace = true
+parking_lot.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,199 @@
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentrun_origin::{DirectoryOrigin, Origin, PhysicalCopy};
+use agentrun_remote_reads::{Engine, EngineSettings, OriginSource, RemoteSource};
+use bytes::Bytes;
+use tokio::runtime::Handle;
+use tokio::time::Instant;
+
+use super::{DurableOrigin, FetchInto, StoreSource, check_root, parse_object};
+use crate::documents::DocumentFetches;
+use crate::fill::{FillSettings, FillSources, Fills, StoreDirs};
+use crate::testkit::{artifact, content, copy};
+
+fn durable(root: &std::path::Path) -> DurableOrigin {
+    let origin = Origin::Directory(DirectoryOrigin::new("drill", &root.join("origin")).unwrap());
+    let engine = Engine::new(EngineSettings::default());
+    let fills = Fills::new(
+        Arc::new(StoreDirs::new(vec![root.join("hydrated")], 95)),
+        None,
+        FillSources {
+            engine: Arc::clone(&engine),
+            cache: None,
+            sources: vec![Arc::new(OriginSource::new(origin.clone())) as Arc<dyn RemoteSource>],
+            peers: None,
+        },
+        FillSettings {
+            verify_digest: false,
+        },
+        Handle::current(),
+    );
+    DurableOrigin::new(
+        origin,
+        engine.scheduler().clone(),
+        DocumentFetches::default(),
+        fills,
+    )
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(30)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn objects_are_stored_once_and_found_present_after() {
+    let dir = tempfile::tempdir().unwrap();
+    let durable = durable(dir.path());
+    let body = vec![7u8; 70_000];
+    let name = content(&body);
+    let file = dir.path().join("object");
+    std::fs::write(&file, &body).unwrap();
+    let key = PhysicalCopy::new(name, copy()).key();
+    let objects = || {
+        vec![
+            (
+                key.clone(),
+                StoreSource::File {
+                    path: file.clone(),
+                    size: body.len() as u64,
+                    digest: name.to_string(),
+                },
+            ),
+            (
+                "documents/a".to_string(),
+                StoreSource::Bytes {
+                    data: Bytes::from_static(b"document"),
+                    digest: String::new(),
+                },
+            ),
+        ]
+    };
+    let first = durable.store(objects()).await.unwrap();
+    assert_eq!(first.objects, 2);
+    assert_eq!(first.sent_bytes, body.len() as u64 + 8);
+    let again = durable.store(objects()).await.unwrap();
+    assert_eq!(again.present_bytes, body.len() as u64 + 8);
+    let forged = vec![(
+        "documents/b".to_string(),
+        StoreSource::Bytes {
+            data: Bytes::from_static(b"forged"),
+            digest: content(b"other").to_string(),
+        },
+    )];
+    assert!(
+        durable.store(forged).await.is_err(),
+        "bytes that are not their digest"
+    );
+    let missing = vec![(
+        "documents/c".to_string(),
+        StoreSource::File {
+            path: dir.path().join("absent"),
+            size: 1,
+            digest: String::new(),
+        },
+    )];
+    assert!(durable.store(missing).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_are_fetched_whole_and_a_failed_fetch_leaves_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let durable = durable(dir.path());
+    let body: Vec<u8> = (0..(5 << 20)).map(|i| (i % 251) as u8).collect();
+    let name = content(&body);
+    let key = PhysicalCopy::new(name, copy()).key();
+    durable
+        .store(vec![(
+            key.clone(),
+            StoreSource::Bytes {
+                data: Bytes::from(body.clone()),
+                digest: String::new(),
+            },
+        )])
+        .await
+        .unwrap();
+    let target = dir.path().join("restore").join("memory");
+    let bytes = durable
+        .fetch_files(
+            vec![FetchInto {
+                object: key.clone(),
+                size: body.len() as u64,
+                path: target.clone(),
+            }],
+            soon(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bytes, body.len() as u64);
+    assert_eq!(std::fs::read(&target).unwrap(), body);
+    let absent = dir.path().join("restore").join("absent");
+    let error = durable
+        .fetch_files(
+            vec![FetchInto {
+                object: PhysicalCopy::new(content(b"nothing"), copy()).key(),
+                size: 7,
+                path: absent.clone(),
+            }],
+            soon(),
+        )
+        .await;
+    assert!(error.is_err());
+    assert!(!absent.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path().join("restore"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(
+        leftovers.len(),
+        1,
+        "every file a failed fetch began is gone: {leftovers:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_document_is_fetched_whole_and_bounded_by_its_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let durable = durable(dir.path());
+    durable
+        .store(vec![(
+            "chains/doc".to_string(),
+            StoreSource::Bytes {
+                data: Bytes::from_static(b"{\"chain\":1}"),
+                digest: String::new(),
+            },
+        )])
+        .await
+        .unwrap();
+    let document = durable.fetch_document("chains/doc", soon()).await.unwrap();
+    assert_eq!(document.bytes().as_ref(), b"{\"chain\":1}");
+    assert!(
+        durable
+            .fetch_document("chains/absent", soon())
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn a_root_is_checked_against_its_name_before_it_is_read() {
+    let agentrun_artifact_format::ObjectName::Content(name) = content(b"not a root") else {
+        unreachable!()
+    };
+    let manifest = agentrun_identity::ContentDigest::of_bytes(b"m");
+    assert!(check_root(b"other bytes", &name, &artifact(), &manifest).is_err());
+    let error = check_root(b"not a root", &name, &artifact(), &manifest).unwrap_err();
+    assert!(!error.refusal().1);
+}
+
+#[test]
+fn an_object_is_named_by_its_copy_key_or_its_name() {
+    let name = content(b"x");
+    let key = PhysicalCopy::new(name, copy()).key();
+    let object = parse_object(&key, 1).unwrap();
+    assert_eq!(object.copy, Some(copy()));
+    let object = parse_object(&name.to_string(), 1).unwrap();
+    assert_eq!(object.copy, None);
+    assert!(parse_object("junk", 1).is_err());
+}

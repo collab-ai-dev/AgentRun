@@ -1,0 +1,55 @@
+[
+  {
+    "name": "subscribe",
+    "message": "agentrun.node.v1.FactRequest",
+    "value": {
+      "subscribe": {
+        "version": {
+          "major": 1
+        },
+        "consumer_id": "scheduler-1",
+        "sections": [
+          "STATE_SECTION_TOTALS",
+          "STATE_SECTION_HOST"
+        ]
+      }
+    },
+    "bytes_hex": "0a150a020801120b7363686564756c65722d3122020103"
+  },
+  {
+    "name": "a roster delta",
+    "message": "agentrun.node.v1.NodeFact",
+    "value": {
+      "sequence": 7,
+      "roster": {
+        "from_seq": 3,
+        "to_seq": 9,
+        "upserts": [
+          {
+            "sandbox_key": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+            "state": "SANDBOX_STATE_RUNNING",
+            "expires_at_bucket": 1767226200,
+            "tenancy": 1,
+            "seq": 9
+          }
+        ],
+        "count": 1,
+        "digest": "00000000000000000000000000000000"
+      }
+    },
+    "bytes_hex": "0807223b0803100922210a100190f1e2d3c47a5b8c6d7e8f90a1b2c320032958bb556900000000380140093801421000000000000000000000000000000000"
+  },
+  {
+    "name": "a compressed state",
+    "message": "agentrun.node.v1.NodeFact",
+    "value": {
+      "sequence": 8,
+      "compressed": {
+        "kind": "FACT_KIND_STATE",
+        "uncompressed_bytes": 600,
+        "data": "789c"
+      }
+    },
+    "bytes_hex": "08082a09080210d8041a02789c"
+  }
+]

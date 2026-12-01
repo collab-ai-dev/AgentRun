@@ -1,0 +1,197 @@
+[
+  {
+    "name": "attempt_id from a v7 operation",
+    "inputs": {
+      "tenant": "t0a1b2c3",
+      "operation": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "target_instance": "0190f000aaaa7bbb8ccc0dddeeeefff0",
+      "tag": "n9x8y7w6"
+    },
+    "expect": "ar1-t0a1b2c3-03c61udfy6ro45jtbq61g27uw-n9x8y7w6"
+  },
+  {
+    "name": "attempt_id from a v8 operation",
+    "inputs": {
+      "tenant": "t0a1b2c3",
+      "operation": "6f1d2c3b4a5948e7a6b5c4d3e2f10a9b",
+      "target_instance": "0190f000aaaa7bbb8ccc0dddeeeefff0",
+      "tag": "n9x8y7w6"
+    },
+    "expect": "ar1-t0a1b2c3-6ktd7dksnohi2z5e99yuc554h-n9x8y7w6"
+  },
+  {
+    "name": "fork child",
+    "inputs": {
+      "tenant": "t0a1b2c3",
+      "operation": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "accepted_at_ms": 1767225600123,
+      "slot": 3,
+      "target_instance": "0190f000aaaa7bbb8ccc0dddeeeefff0",
+      "tag": "n9x8y7w6"
+    },
+    "expect": "ar1-t0a1b2c3-03fbjv6g2uz3xxipknk2hs7it-n9x8y7w6"
+  },
+  {
+    "name": "mutation operation",
+    "inputs": {
+      "tenant": "t0a1b2c3",
+      "resource": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+      "key": "retry-key-1"
+    },
+    "expect": "92c74adb219f8a198ccf2ea75181a4af"
+  },
+  {
+    "name": "mutation operation, same key on another resource",
+    "inputs": {
+      "tenant": "t0a1b2c3",
+      "resource": "templates",
+      "key": "retry-key-1"
+    },
+    "expect": "4894cf14d5d18f5685da8f08afa43a62"
+  },
+  {
+    "name": "resume attempt",
+    "inputs": {
+      "request_operation": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "tenancy": 7
+    },
+    "expect": "67ac40b1168d8667806cb8646d6ad037"
+  },
+  {
+    "name": "resume execution",
+    "inputs": {
+      "attempt_operation": "6f1d2c3b4a5948e7a6b5c4d3e2f10a9b"
+    },
+    "expect": "5e947c5dcb90863c823651301c23e855"
+  },
+  {
+    "name": "archive artifact",
+    "inputs": {
+      "sandbox": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+      "tenancy": 7,
+      "pause_operation": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3"
+    },
+    "expect": "art1-t0a1b2c3-ecd9f8ab3546847b803c9cfcd8ad1b93"
+  },
+  {
+    "name": "traffic resume",
+    "inputs": {
+      "sandbox": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+      "tenancy": 2,
+      "execution": "0190f00011117222833304445555aaaa"
+    },
+    "expect": "6cdca8adba21889b8015e82af45180ac"
+  },
+  {
+    "name": "own pause",
+    "inputs": {
+      "sandbox": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+      "cause": "expiry-pause",
+      "anchor": 1795000000,
+      "attempt": 0
+    },
+    "expect": "c000095ca1a18ca2ae0c53fd60ea7e1a"
+  },
+  {
+    "name": "replica round",
+    "inputs": {
+      "sandbox": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+      "tenancy": 2,
+      "round": 5
+    },
+    "expect": "c6cae3de0f188f47a966517269d4d9e9"
+  },
+  {
+    "name": "mutation operation, migration",
+    "inputs": {
+      "tenant": "t0a1b2c3",
+      "resource": "migrations",
+      "key": "mig-1"
+    },
+    "expect": "808b713a589a83f59c5378f0616a3523"
+  },
+  {
+    "name": "handoff pause",
+    "inputs": {
+      "migration_operation": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3"
+    },
+    "expect": "f44a6bc28b80817e8c848a0899c81c47"
+  },
+  {
+    "name": "build recorder",
+    "inputs": {
+      "tenant": "t0a1b2c3",
+      "operation": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "target_instance": "0190f000aaaa7bbb8ccc0dddeeeefff0",
+      "tag": "n9x8y7w6"
+    },
+    "expect": "ar1-t0a1b2c3-03c61udfy6z3rijg4ytj6q6xp-n9x8y7w6"
+  },
+  {
+    "name": "local fork child",
+    "inputs": {
+      "tenant": "t0a1b2c3",
+      "operation": "6f1d2c3b4a5948e7a6b5c4d3e2f10a9b",
+      "slot": 2,
+      "node_instance": "0190f000aaaa7bbb8ccc0dddeeeefff0",
+      "tag": "n9x8y7w6"
+    },
+    "expect": "ar1-t0a1b2c3-6ktd7dksnoeu6obbyhzabz6b6-n9x8y7w6"
+  },
+  {
+    "name": "operation artifact, fork-source",
+    "inputs": {
+      "operation": "6f1d2c3b4a5948e7a6b5c4d3e2f10a9b",
+      "purpose": "fork-source"
+    },
+    "expect": "82d8bdf9a0868862b3130cae59df9585"
+  },
+  {
+    "name": "operation artifact, startup-checkpoint",
+    "inputs": {
+      "operation": "6f1d2c3b4a5948e7a6b5c4d3e2f10a9b",
+      "purpose": "startup-checkpoint"
+    },
+    "expect": "904800ceb5b9835b8eb612cfcb788a6f"
+  },
+  {
+    "name": "operation artifact, template-publish",
+    "inputs": {
+      "operation": "6f1d2c3b4a5948e7a6b5c4d3e2f10a9b",
+      "purpose": "template-publish"
+    },
+    "expect": "00d3f7bae5408c7ba8a36dc1086156aa"
+  },
+  {
+    "name": "operation artifact, template-publish-startup",
+    "inputs": {
+      "operation": "6f1d2c3b4a5948e7a6b5c4d3e2f10a9b",
+      "purpose": "template-publish-startup"
+    },
+    "expect": "10ca1df6fc508400915cf4b201ede7db"
+  },
+  {
+    "name": "operation artifact, toolkit",
+    "inputs": {
+      "operation": "6f1d2c3b4a5948e7a6b5c4d3e2f10a9b",
+      "purpose": "toolkit"
+    },
+    "expect": "644eb7654ef58dd790a954de9b55230f"
+  },
+  {
+    "name": "warm refill after a v7 take",
+    "inputs": {
+      "source": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "fallback_ms": 1767225600123
+    },
+    "expect": "0190f1e2d3c478d4b7312931cfaed4c7"
+  },
+  {
+    "name": "warm refill after a v8 take",
+    "inputs": {
+      "source": "6f1d2c3b4a5948e7a6b5c4d3e2f10a9b",
+      "fallback_ms": 1767225600123
+    },
+    "expect": "019b76daa87b7081a38729fb4040201f"
+  }
+]

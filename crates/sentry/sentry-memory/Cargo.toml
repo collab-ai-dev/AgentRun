@@ -1,0 +1,18 @@
+[package]
+name = "agentrun-sentry-memory"
+description = "The rules that end a process before the guest's OOM killer, shared by the sentry and the Linux agent's memory guard; the read-ahead of a program's loadable segments"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-error.workspace = true
+snafu.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+[lints]
+workspace = true

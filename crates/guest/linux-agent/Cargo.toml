@@ -1,0 +1,48 @@
+[package]
+name = "agentrun-linux-agent"
+description = "agentrun-agent, PID 1 of a Linux guest: the Linux platform under the agent core, its start, the vsock listeners, processes and PTYs, the network init, the memory guard, the OOM record and the SDK daemon's metadata"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "agentrun-agent"
+path = "src/main.rs"
+
+# Every dependency here runs in every tenant VM:
+# - agent-core, agent-state, guest-wire: the protocol engine, its state and the wire;
+# - rtnl: the network init's rtnetlink requests, with no `ip` process;
+# - sentry-memory: the memory guard's rules, shared with the sentry;
+# - error, snafu: the error stack;
+# - tokio: the one runtime (no `fs`, no `process`);
+# - bytes, serde, parking_lot: frames, the guard's report and the lock rule;
+# - rustix: safe system calls (processes, PTYs, pidfds, credentials, the clock, polls);
+# - libc: the vsock address and the BPF call rustix does not wrap.
+# The agent is exempt from the allocator rule: it links the system allocator.
+[dependencies]
+agentrun-agent-core.workspace = true
+agentrun-agent-state.workspace = true
+agentrun-error.workspace = true
+agentrun-guest-wire.workspace = true
+agentrun-rtnl.workspace = true
+agentrun-sentry-memory.workspace = true
+bytes.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "net", "process", "pty", "stdio", "termios", "time", "system", "thread", "pipe"] }
+serde.workspace = true
+snafu.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+prost.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

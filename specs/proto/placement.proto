@@ -1,0 +1,337 @@
+// The placement protocol: a scheduler replica to a node.
+// This file fixes types and field numbers. Rules: proto3; unknown fields are ignored; every unary
+// request carries `version` as field 1; the channel carries it in Hello. Another major fails `failed_precondition`.
+syntax = "proto3";
+
+package agentrun.placement.v1;
+
+import "common.proto";
+import "facts.proto";
+
+service NodePlacement {
+  rpc PlacementChannel(stream SchedulerFrame) returns (stream NodeFrame);
+  rpc TryCreate(TryCreateRequest) returns (CreateReply);
+  rpc CreateWithOffer(CreateWithOfferRequest) returns (CreateReply);
+  rpc TakeWarm(TakeWarmRequest) returns (CreateReply);
+  rpc QueryOperation(QueryOperationRequest) returns (QueryOperationReply);
+  rpc CancelCreate(CancelCreateRequest) returns (CancelCreateReply);
+}
+
+// ---- The channel ----
+
+message SchedulerFrame {
+  uint64 sequence = 1; // rises strictly
+  oneof payload {
+    Hello hello = 2;                      // first and only once
+    WaitTicket enqueue_ticket = 3;
+    CancelTicket cancel_ticket = 4;
+    OfferDisposition decline_offer = 5;
+    agentrun.node.v1.StateResync resync = 6;
+  }
+}
+
+message NodeFrame {
+  uint64 sequence = 1;
+  oneof payload {
+    Hello hello_ack = 2;                  // the same identity as the hello
+    TicketAck ticket_ack = 3;
+    Rejection ticket_rejected = 4;
+    TicketTerminated ticket_terminated = 5;
+    CreateReply ticket_committed = 6;
+    ReadyOffer ready_offer = 7;
+    CreateReply create_settled = 8;        // pushed only to the replica that sent the create
+    agentrun.node.v1.NodeInventory inventory = 9;
+    agentrun.node.v1.StateReport state = 10;
+    agentrun.node.v1.CompressedFact compressed_fact = 11;
+  }
+}
+
+message Hello {
+  agentrun.common.v1.ContractVersion version = 1;
+  string scheduler_instance_id = 2;  // UUID text
+  string node_id = 3;
+  string instance_uid = 4;
+  uint64 stream_epoch = 5;           // non-zero, rising per scheduler instance
+  repeated agentrun.node.v1.StateSection sections = 6; // at least one
+}
+
+message WaitTicket {
+  string ticket_id = 1;                // UUID text
+  string operation_id = 2;             // UUID text
+  string node_id = 3;
+  string instance_uid = 4;
+  string scheduler_instance_id = 5;
+  agentrun.node.v1.ResourceVector resource_request = 6;
+  repeated ResourceMeaning meanings = 7;
+  PlacementConstraints constraints = 8;
+  string warm_key = 9;                 // empty for a create that is not warm stock
+  uint64 generation = 10;
+  uint64 not_after_unix_ms = 11;
+  string domain_id = 12;
+  string tenant_id = 13;
+  uint64 arrival_unix_ms = 14;
+}
+
+message CancelTicket { string operation_id = 1; string ticket_id = 2; }
+// Ends only the live offer whose ID is offer_id; anything else changes nothing.
+message OfferDisposition { string operation_id = 1; string offer_id = 2; }
+
+message TicketAck {
+  string operation_id = 1;
+  string ticket_id = 2;
+  uint64 queue_revision = 3;
+  uint64 arrival_unix_ms = 4;
+  uint64 effective_deadline_unix_ms = 5;
+}
+
+message TicketTerminated {
+  string operation_id = 1;
+  string ticket_id = 2;
+  TicketTerminalReason reason = 3;
+}
+
+enum TicketTerminalReason {
+  TICKET_TERMINAL_REASON_UNSPECIFIED = 0;
+  TICKET_TERMINAL_REASON_CANCELLED = 1;
+  TICKET_TERMINAL_REASON_TICKET_EXPIRED = 2;
+  TICKET_TERMINAL_REASON_GENERATION_SUPERSEDED = 3;
+  TICKET_TERMINAL_REASON_NODE_DRAINING = 4;
+}
+
+message ReadyOffer {
+  string offer_id = 1;
+  uint64 offer_fence = 2;
+  string operation_id = 3;
+  string node_id = 4;
+  string instance_uid = 5;
+  bytes resource_digest = 6;      // 32 bytes: SHA-256 of the canonical resource request
+  uint64 generation = 7;
+  uint64 remaining_ttl_ms = 8;
+  string warm_sandbox_id = 9;     // an offer of warm stock; empty otherwise
+}
+
+// ---- Shared request parts ----
+
+message ResourceMeaning {
+  string name = 1;
+  bytes descriptor_digest = 2;    // 32 bytes: SHA-256 of the descriptor's canonical form in the node's catalog
+}
+
+message PlacementConstraints {
+  repeated string required_capabilities = 1;
+  string pinned_node_id = 2;
+  string cpu_template = 3;
+  agentrun.node.v1.RestoreFormat restore_format = 4;     // unset: any
+  string template = 5;               // "owner/name@N": a filter only against a node that has published its holdings and lacks it; never beside registered_template
+  string origin = 6;
+  repeated agentrun.node.v1.MemoryBackend memory_backends = 7;
+  repeated agentrun.node.v1.RootRealization root_realizations = 8;
+  string memory_image = 9;           // a checkpoint whose decoded image the node should hold
+  string agent_wire_major = 10;      // e.g. "1"
+  string virt = 11;                  // "any", "hardware" or "pvm"
+  repeated MountDemand mounts = 12;
+  string registered_template = 13;   // a registered template's artifact ID: a node that lacks it pulls it, so holdings only rank, never exclude
+  string memory_base = 14;           // the startup snapshot whose image is the restored memory's base: a rank only, relieves no filter
+}
+
+message MountDemand {
+  string provider = 1;
+  uint32 count = 2;
+}
+
+// ---- Unary calls ----
+
+message TryCreateRequest {
+  agentrun.common.v1.ContractVersion version = 1;
+  string operation_id = 2;
+  string node_id = 3;
+  string instance_uid = 4;
+  uint64 generation = 5;
+  uint64 not_after_unix_ms = 6;      // never moves across retries
+  string domain_id = 7;
+  agentrun.node.v1.ResourceVector resource_request = 8;
+  // The start: the canonical JSON (keys sorted by byte value, no insignificant whitespace, integers only) of the node
+  // control API's start body (NodeStart), built by the API server and carried byte for byte; the scheduler never decodes it.
+  bytes workload = 9;
+  repeated ResourceMeaning meanings = 10;
+  PlacementConstraints constraints = 11;
+  string scheduler_instance_id = 12;
+  uint64 budget_ms = 13;
+}
+
+message CreateWithOfferRequest {
+  agentrun.common.v1.ContractVersion version = 1;
+  ReadyOffer offer = 2;              // the exact live offer: its ID, fence, incarnation and generation
+  agentrun.node.v1.ResourceVector resource_request = 3; // its digest must equal the offer's
+  bytes workload = 4;                // as in TryCreateRequest
+  repeated ResourceMeaning meanings = 5;
+  PlacementConstraints constraints = 6;
+  uint64 budget_ms = 7;
+  uint64 not_after_unix_ms = 8;
+  string scheduler_instance_id = 9;
+}
+
+message TakeWarmRequest {
+  agentrun.common.v1.ContractVersion version = 1;
+  string operation_id = 2;
+  string node_id = 3;
+  string instance_uid = 4;
+  // The take: canonical JSON of the node control API's NodeTake, carried byte for byte.
+  bytes take = 5;
+  string sandbox_id = 6;             // an offered warm sandbox, or empty for any idle stock of the key
+}
+
+message QueryOperationRequest {
+  agentrun.common.v1.ContractVersion version = 1;
+  string operation_id = 2;
+}
+
+message QueryOperationReply {
+  string operation_id = 1;
+  CreateReply outcome = 2;           // unset: the node knows nothing of the operation
+}
+
+message CancelCreateRequest {
+  agentrun.common.v1.ContractVersion version = 1;
+  string operation_id = 2;
+  string node_id = 3;
+  string instance_uid = 4;
+  string tenant_id = 5;
+}
+
+message CancelCreateReply {
+  string operation_id = 1;
+  CancelOutcome outcome = 2;
+}
+
+enum CancelOutcome {
+  CANCEL_OUTCOME_UNSPECIFIED = 0;
+  CANCEL_OUTCOME_ENDED = 1;
+  CANCEL_OUTCOME_READY = 2;          // too late: the sandbox is ready
+}
+
+// ---- Outcomes ----
+
+message CreateReply {
+  string operation_id = 1;
+  oneof outcome {
+    CreateAccepted creating = 2;
+    CreateAccepted ready = 3;
+    Rejection rejected = 4;
+    CreateIndeterminate indeterminate = 5;
+    CreateFailed failed = 6;
+    TakeNoWarm no_warm = 7;
+  }
+}
+
+message CreateAccepted {
+  string node_operation_id = 1;
+  uint64 capacity_revision = 2;
+  ServedFrom served_from = 3;
+  string sandbox_id = 4;
+  // Ready only, and required there: the node's sandbox record as JSON (the node control API's NodeRecord).
+  bytes record = 5;
+}
+
+enum ServedFrom {
+  SERVED_FROM_UNSPECIFIED = 0;
+  SERVED_FROM_WARM = 1;
+  SERVED_FROM_SNAPSHOT = 2;
+  SERVED_FROM_TEMPLATE = 3;
+}
+
+message CreateIndeterminate {}
+message TakeNoWarm {
+  bool stock_held = 1;  // true: idle stock of the key exists but a probe holds all of it; false: no idle stock fits
+}
+
+message CreateFailed {
+  FailureClass class = 1;
+  NodeErrorCode code = 2;
+  RejectionPhase phase = 3;
+  string detail = 4;                  // for logs only
+}
+
+message Rejection {
+  string operation_id = 1;
+  RejectionCode code = 2;
+  RejectionPhase phase = 3;           // a code illegal in its phase is read as REJECTION_CODE_INVALID_REQUEST
+  string detail = 4;
+  RejectionSubject subject = 5;       // optional
+  uint64 holdings_revision = 6;
+  uint64 retry_after_ms = 7;          // node_busy only
+}
+
+message RejectionSubject {
+  oneof kind {
+    string template = 1;
+    string template_identity = 2;
+    string artifact = 3;
+    string origin = 4;
+    string cpu_template = 5;
+    string restore_format = 6;
+    string constraint = 7;
+    string memory_backend = 8;
+    string root_realization = 9;
+    string mount_provider = 10;
+  }
+}
+
+enum RejectionPhase {
+  REJECTION_PHASE_UNSPECIFIED = 0;
+  REJECTION_PHASE_DIRECT_CREATE = 1;
+  REJECTION_PHASE_TICKET_ADMISSION = 2;
+  REJECTION_PHASE_CREATE_WITH_OFFER = 3;
+}
+
+// Each code is legal only in the phases where the node can refuse for that reason.
+enum RejectionCode {
+  REJECTION_CODE_UNSPECIFIED = 0;
+  REJECTION_CODE_CAPACITY_UNAVAILABLE = 1;
+  REJECTION_CODE_NODE_BUSY = 2;
+  REJECTION_CODE_NODE_DRAINING = 3;
+  REJECTION_CODE_STATIC_INFEASIBLE = 4;
+  REJECTION_CODE_STALE_GENERATION = 5;
+  REJECTION_CODE_SENDER_MISMATCH = 6;
+  REJECTION_CODE_CATALOG_INCOMPATIBLE = 7;
+  REJECTION_CODE_INVALID_REQUEST = 8;
+  REJECTION_CODE_OFFER_INVALID_OR_EXPIRED = 9;
+  REJECTION_CODE_DUPLICATE_CONFLICT = 10;
+  REJECTION_CODE_NODE_INCARNATION_MISMATCH = 11;
+  REJECTION_CODE_NODE_INFEASIBLE = 12;
+  REJECTION_CODE_REQUEST_DEADLINE_EXCEEDED = 13;
+  REJECTION_CODE_CREATE_CANCELLED = 14;
+  REJECTION_CODE_WARM_CEILING = 15;
+  REJECTION_CODE_SNAPSHOT_NOT_READY = 16;
+  REJECTION_CODE_NODE_FAULT = 17;
+}
+
+enum FailureClass {
+  FAILURE_CLASS_UNSPECIFIED = 0;
+  FAILURE_CLASS_REFUSED = 1;
+  FAILURE_CLASS_HOST_FAULT = 2;
+  FAILURE_CLASS_GUEST_FAULT = 3;
+  FAILURE_CLASS_INVALID = 4;
+  FAILURE_CLASS_AMBIGUOUS = 5;
+}
+
+// Each maps to a public code by the table of internal codes.
+enum NodeErrorCode {
+  NODE_ERROR_CODE_UNSPECIFIED = 0;
+  NODE_ERROR_CODE_INVALID_REQUEST = 1;
+  NODE_ERROR_CODE_UNSUPPORTED = 2;
+  NODE_ERROR_CODE_NODE_INFEASIBLE = 3;
+  NODE_ERROR_CODE_CAPACITY_UNAVAILABLE = 4;
+  NODE_ERROR_CODE_ARTIFACT_UNAVAILABLE = 5;
+  NODE_ERROR_CODE_REMOTE_UNAVAILABLE = 6;
+  NODE_ERROR_CODE_NETWORK_UNAVAILABLE = 7;
+  NODE_ERROR_CODE_BACKING_FAILED = 8;
+  NODE_ERROR_CODE_STORE_FAILED = 9;
+  NODE_ERROR_CODE_VMM_FAILED = 10;
+  NODE_ERROR_CODE_GUEST_NOT_READY = 11;
+  NODE_ERROR_CODE_START_FAILED = 12;
+  NODE_ERROR_CODE_BUDGET_EXHAUSTED = 13;
+  NODE_ERROR_CODE_CANCELLED = 14;
+  NODE_ERROR_CODE_CONFLICT = 15;
+  NODE_ERROR_CODE_AMBIGUOUS = 16;
+}

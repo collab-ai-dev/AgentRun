@@ -1,0 +1,601 @@
+//! The publication store: laid-out closures under `published/`, and the objects a publication
+//! stores under `published/objects/<name>`.
+//!
+//! - A closure is laid out by copying the checkpoint directory's data extents into
+//!   `published/.<artifact>.<operation>.staging/`, then one rename makes it
+//!   `published/<artifact>/`. A retried step that finds that directory answers from it and never
+//!   reads the source again.
+//! - An object goes in by a hard link; a link that fails for any reason but an existing name
+//!   falls back to a copy checked at its size. A name found at another size before the link is
+//!   moved aside as torn and published again; a name that appears at another size while this
+//!   node links refuses the step. The store holds an object where a regular file of its size
+//!   stands under its name.
+//! - Nothing here syncs: a retried step redoes what a crash lost.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::unix::fs::{FileExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+use agentrun_artifact_format::{ChainObject, ObjectName, SizedObject};
+use agentrun_block_sys::ExtentCopy;
+use agentrun_identity::{ArtifactId, OperationId, Uuid};
+use agentrun_layer_codec::ByteSource;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use snafu::ResultExt;
+
+use crate::error::{
+    CopySnafu, EncodeSnafu, GoneSnafu, IoSnafu, ReadSnafu, RecordSnafu, Result, SourceError,
+    TornSnafu, changed,
+};
+use crate::metrics::METRICS;
+use crate::record::LayoutEntry;
+
+/// The directory of a store's objects.
+pub const OBJECTS_DIR: &str = "objects";
+/// The directory of objects in the making and of torn names moved aside.
+const STAGING_DIR: &str = ".staging";
+
+/// How an object reached the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placed {
+    /// A hard link of the source.
+    Linked,
+    /// A copy of the source, checked at its size.
+    Copied,
+    /// The store held it already.
+    Present,
+}
+
+/// An object the store holds for a publication.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredObject {
+    /// Its name.
+    #[serde(with = "crate::record::object_name_text")]
+    pub name: ObjectName,
+    /// Its size.
+    pub size: u64,
+    /// Its media type.
+    pub media_type: String,
+}
+
+impl StoredObject {
+    /// The object named with its size, as a root names it.
+    pub fn sized(&self) -> SizedObject {
+        SizedObject {
+            name: self.name,
+            size: self.size,
+        }
+    }
+
+    /// The object as a chain document names it.
+    pub fn chain_object(&self) -> ChainObject {
+        ChainObject {
+            media_type: self.media_type.clone(),
+            name: self.name,
+            size: self.size,
+        }
+    }
+}
+
+/// A laid-out closure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaidOut {
+    /// `published/<artifact>/`.
+    pub dir: PathBuf,
+    /// Whether an earlier attempt laid it out.
+    pub reused: bool,
+    /// The bytes of data extents this attempt copied.
+    pub copied_bytes: u64,
+}
+
+/// The publication store of one artifact root.
+#[derive(Clone, Debug)]
+pub struct PublicationStore {
+    root: PathBuf,
+}
+
+impl PublicationStore {
+    /// Opens the store at `root` (`<artifact root>/published`), making its directories.
+    pub fn open(root: &Path) -> Result<Self> {
+        let store = PublicationStore {
+            root: root.to_path_buf(),
+        };
+        for dir in [store.root.clone(), store.objects(), store.staging()] {
+            fs::create_dir_all(&dir).context(IoSnafu {
+                op: "make the directory",
+                path: &dir,
+            })?;
+        }
+        Ok(store)
+    }
+
+    /// The store's root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The directory of objects.
+    pub fn objects(&self) -> PathBuf {
+        self.root.join(OBJECTS_DIR)
+    }
+
+    fn staging(&self) -> PathBuf {
+        self.objects().join(STAGING_DIR)
+    }
+
+    /// Where the store holds `name`.
+    pub fn object_path(&self, name: &ObjectName) -> PathBuf {
+        self.objects().join(name.to_string())
+    }
+
+    /// Whether the store holds `name` at `size`.
+    pub fn holds(&self, name: &ObjectName, size: u64) -> bool {
+        fs::symlink_metadata(self.object_path(name))
+            .is_ok_and(|meta| meta.is_file() && meta.len() == size)
+    }
+
+    /// The laid-out closure of `artifact`.
+    pub fn closure_dir(&self, artifact: &ArtifactId) -> PathBuf {
+        self.root.join(artifact.to_string())
+    }
+
+    /// The record of what `encode` made of `artifact`'s closure.
+    pub fn encoded_path(&self, artifact: &ArtifactId) -> PathBuf {
+        self.root.join(format!("{artifact}.encoded.json"))
+    }
+
+    fn staging_closure(&self, artifact: &ArtifactId, operation: &OperationId) -> PathBuf {
+        self.root.join(format!(".{artifact}.{operation}.staging"))
+    }
+
+    /// Lays out `artifact`'s closure from `source`, checking it against the seal's `layout`
+    /// before anything is copied, and the copy after.
+    pub fn lay_out(
+        &self,
+        artifact: &ArtifactId,
+        operation: &OperationId,
+        source: &Path,
+        layout: &[LayoutEntry],
+    ) -> Result<LaidOut> {
+        let dir = self.closure_dir(artifact);
+        if dir.is_dir() {
+            compare_layout(&dir, layout)?;
+            return Ok(LaidOut {
+                dir,
+                reused: true,
+                copied_bytes: 0,
+            });
+        }
+        if !source.is_dir() {
+            return GoneSnafu {
+                what: format!("the checkpoint directory {}", source.display()),
+            }
+            .fail();
+        }
+        compare_layout(source, layout)?;
+        let staging = self.staging_closure(artifact, operation);
+        if staging.exists() {
+            fs::remove_dir_all(&staging).context(IoSnafu {
+                op: "remove the stale staging directory",
+                path: &staging,
+            })?;
+        }
+        fs::create_dir(&staging).context(IoSnafu {
+            op: "make the staging directory",
+            path: &staging,
+        })?;
+        let mut copied_bytes = 0u64;
+        let copy = ExtentCopy::new();
+        for entry in layout {
+            let from = source.join(&entry.name);
+            let to = staging.join(&entry.name);
+            if let Some(parent) = to.parent() {
+                fs::create_dir_all(parent).context(IoSnafu {
+                    op: "make the directory",
+                    path: parent,
+                })?;
+            }
+            let source_file = File::open(&from).context(IoSnafu {
+                op: "open",
+                path: &from,
+            })?;
+            let target = File::options()
+                .write(true)
+                .create_new(true)
+                .open(&to)
+                .context(IoSnafu {
+                    op: "create",
+                    path: &to,
+                })?;
+            let report = copy
+                .copy(&source_file, &target)
+                .context(CopySnafu { path: &from })?;
+            if report.length != entry.size {
+                return changed(format!(
+                    "{} was {} bytes when sealed and {} when copied",
+                    entry.name, entry.size, report.length
+                ));
+            }
+            copied_bytes += report.data_bytes;
+        }
+        compare_layout(&staging, layout)?;
+        match fs::rename(&staging, &dir) {
+            Ok(()) => {}
+            // Another attempt laid it out meanwhile: its copy stands.
+            Err(error) if dir.is_dir() => {
+                tracing::warn!(%artifact, %error, "a laid-out closure appeared during the layout");
+                let _ = fs::remove_dir_all(&staging);
+                compare_layout(&dir, layout)?;
+            }
+            Err(error) => {
+                return Err(error).context(IoSnafu {
+                    op: "rename the laid-out closure",
+                    path: &dir,
+                });
+            }
+        }
+        METRICS.laid_out_bytes_total.add(copied_bytes);
+        Ok(LaidOut {
+            dir,
+            reused: false,
+            copied_bytes,
+        })
+    }
+
+    /// Puts the file `from` (`size` bytes) into the store as `name`.
+    pub fn link_object(&self, name: &ObjectName, from: &Path, size: u64) -> Result<Placed> {
+        let target = self.object_path(name);
+        if self.clear_torn(&target, size)? {
+            return Ok(Placed::Present);
+        }
+        match fs::hard_link(from, &target) {
+            Ok(()) => {
+                let length = fs::metadata(&target)
+                    .context(IoSnafu {
+                        op: "stat",
+                        path: &target,
+                    })?
+                    .len();
+                if length != size {
+                    // The source is not the object it names.
+                    let _ = fs::remove_file(&target);
+                    return changed(format!(
+                        "{} holds {length} bytes, not the {size} of {name}",
+                        from.display()
+                    ));
+                }
+                Ok(Placed::Linked)
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                self.existing(&target, size)
+            }
+            Err(error) => {
+                tracing::debug!(%name, %error, "a link into the store failed; copying");
+                self.copy_object(name, from, size)
+            }
+        }
+    }
+
+    /// Writes `bytes` into the store as `name`.
+    pub fn write_object(&self, name: &ObjectName, bytes: &[u8]) -> Result<Placed> {
+        let target = self.object_path(name);
+        if self.clear_torn(&target, bytes.len() as u64)? {
+            return Ok(Placed::Present);
+        }
+        let staged = self.staged_path("object");
+        let outcome = (|| {
+            let mut file = File::options()
+                .write(true)
+                .create_new(true)
+                .open(&staged)
+                .context(IoSnafu {
+                    op: "create",
+                    path: &staged,
+                })?;
+            file.write_all(bytes).context(IoSnafu {
+                op: "write",
+                path: &staged,
+            })?;
+            self.place(&staged, &target, bytes.len() as u64)
+        })();
+        let _ = fs::remove_file(&staged);
+        outcome
+    }
+
+    /// A new file in the store's staging directory, for an object whose name is known once it
+    /// is written; [`PublicationStore::commit`] names it.
+    pub fn create_staged(&self, what: &str) -> Result<(PathBuf, File)> {
+        let path = self.staged_path(what);
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .context(IoSnafu {
+                op: "create",
+                path: &path,
+            })?;
+        Ok((path, file))
+    }
+
+    /// Names the staged file at `staged` (`size` bytes) as `name`; the staged name goes either
+    /// way.
+    pub fn commit(&self, staged: &Path, name: &ObjectName, size: u64) -> Result<Placed> {
+        let target = self.object_path(name);
+        let outcome = match self.clear_torn(&target, size) {
+            Ok(true) => Ok(Placed::Present),
+            Ok(false) => self.place(staged, &target, size),
+            Err(error) => Err(error),
+        };
+        let _ = fs::remove_file(staged);
+        outcome
+    }
+
+    /// Links `staged` to `target`; an existing name is checked at `size`.
+    fn place(&self, staged: &Path, target: &Path, size: u64) -> Result<Placed> {
+        match fs::hard_link(staged, target) {
+            Ok(()) => Ok(Placed::Copied),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                self.existing(target, size)
+            }
+            Err(error) => Err(error).context(IoSnafu {
+                op: "name the object",
+                path: target,
+            }),
+        }
+    }
+
+    fn copy_object(&self, name: &ObjectName, from: &Path, size: u64) -> Result<Placed> {
+        let staged = self.staged_path("copy");
+        let outcome = (|| {
+            let report = ExtentCopy::new()
+                .copy_to(from, &staged)
+                .context(CopySnafu { path: from })?;
+            if report.length != size {
+                return changed(format!(
+                    "{} holds {} bytes, not the {size} of {name}",
+                    from.display(),
+                    report.length
+                ));
+            }
+            self.place(&staged, &self.object_path(name), size)
+        })();
+        let _ = fs::remove_file(&staged);
+        outcome
+    }
+
+    /// A name that stands at `size` answers present; one at another size while this node
+    /// links refuses the step.
+    fn existing(&self, target: &Path, size: u64) -> Result<Placed> {
+        let meta = fs::symlink_metadata(target).context(IoSnafu {
+            op: "stat",
+            path: target,
+        })?;
+        if meta.is_file() && meta.len() == size {
+            return Ok(Placed::Present);
+        }
+        TornSnafu { path: target }.fail()
+    }
+
+    /// Whether the store already holds `target` at `size`; a name at another size is moved
+    /// aside to `.staging/<name>.<uuidv7>.torn`, with a warning.
+    fn clear_torn(&self, target: &Path, size: u64) -> Result<bool> {
+        let meta = match fs::symlink_metadata(target) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(error).context(IoSnafu {
+                    op: "stat",
+                    path: target,
+                });
+            }
+        };
+        if meta.is_file() && meta.len() == size {
+            return Ok(true);
+        }
+        let file_name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let aside = self
+            .staging()
+            .join(format!("{file_name}.{}.torn", Uuid::now_v7()));
+        tracing::warn!(
+            path = %target.display(),
+            found = meta.len(),
+            expected = size,
+            "an object of another size stands under its name; moved aside"
+        );
+        fs::rename(target, &aside).context(IoSnafu {
+            op: "move aside the torn object",
+            path: target,
+        })?;
+        METRICS.torn_objects_total.inc();
+        Ok(false)
+    }
+
+    fn staged_path(&self, what: &str) -> PathBuf {
+        self.staging()
+            .join(format!("{what}.{}.partial", Uuid::now_v7()))
+    }
+
+    /// Reads the JSON record at `path`; `None` where there is none.
+    pub(crate) fn read_record<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).context(IoSnafu { op: "read", path });
+            }
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .context(RecordSnafu { path })
+    }
+
+    /// Writes the JSON record at `path` whole: a staged file renamed over it.
+    pub(crate) fn write_record<T: Serialize>(path: &Path, record: &T) -> Result<()> {
+        let bytes = serde_json::to_vec(record).context(EncodeSnafu)?;
+        write_whole(path, &bytes)
+    }
+
+    /// Removes the laid-out closure of `artifact` and its record; the objects stay while
+    /// anything names them.
+    pub fn release(&self, artifact: &ArtifactId) -> Result<()> {
+        let dir = self.closure_dir(artifact);
+        match fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).context(IoSnafu {
+                    op: "remove the laid-out closure",
+                    path: &dir,
+                });
+            }
+        }
+        remove_if_present(&self.encoded_path(artifact))
+    }
+}
+
+/// Writes `bytes` at `path` whole: a staged file beside it, renamed over it.
+pub(crate) fn write_whole(path: &Path, bytes: &[u8]) -> Result<()> {
+    let staged = path.with_extension(format!("{}.partial", Uuid::now_v7()));
+    let outcome = (|| {
+        let mut file = File::create(&staged).context(IoSnafu {
+            op: "create",
+            path: &staged,
+        })?;
+        file.write_all(bytes).context(IoSnafu {
+            op: "write",
+            path: &staged,
+        })?;
+        fs::rename(&staged, path).context(IoSnafu { op: "rename", path })
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    outcome
+}
+
+/// Removes `path` where it stands.
+pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context(IoSnafu { op: "remove", path }),
+    }
+}
+
+/// Compares the files under `dir` with the seal's `layout`: the same names, each a regular file
+/// of its sealed length. A file gone, added or of another length, a symlink or a special file
+/// ends the step.
+pub fn compare_layout(dir: &Path, layout: &[LayoutEntry]) -> Result<()> {
+    let mut found = BTreeSet::new();
+    walk(dir, dir, &mut found)?;
+    let expected: BTreeSet<&str> = layout.iter().map(|e| e.name.as_str()).collect();
+    if let Some(extra) = found.iter().find(|n| !expected.contains(n.as_str())) {
+        return changed(format!("{extra} was added"));
+    }
+    for entry in layout {
+        if !found.contains(&entry.name) {
+            return changed(format!("{} is gone", entry.name));
+        }
+        let path = dir.join(&entry.name);
+        let length = fs::symlink_metadata(&path)
+            .context(IoSnafu {
+                op: "stat",
+                path: &path,
+            })?
+            .len();
+        if length != entry.size {
+            return changed(format!(
+                "{} was {} bytes when sealed and is {length}",
+                entry.name, entry.size
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn walk(root: &Path, dir: &Path, found: &mut BTreeSet<String>) -> Result<()> {
+    let entries = fs::read_dir(dir).context(IoSnafu {
+        op: "list",
+        path: dir,
+    })?;
+    for entry in entries {
+        let entry = entry.context(IoSnafu {
+            op: "list",
+            path: dir,
+        })?;
+        let path = entry.path();
+        let kind = entry.file_type().context(IoSnafu {
+            op: "stat",
+            path: &path,
+        })?;
+        let relative = path
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if kind.is_dir() {
+            walk(root, &path, found)?;
+        } else if kind.is_file() {
+            found.insert(relative);
+        } else {
+            return changed(format!("{relative} is a symlink or a special file"));
+        }
+    }
+    Ok(())
+}
+
+/// The descriptor-derived key of an immutable file: `<dev>-<ino>-<len>-<mtime>.<mtime_nsec>`.
+pub(crate) fn file_key(path: &Path) -> Result<String> {
+    let meta = fs::metadata(path).context(IoSnafu { op: "stat", path })?;
+    Ok(format!(
+        "{}-{}-{}-{}.{}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    ))
+}
+
+/// A local file read through the layer codec.
+#[derive(Debug)]
+pub struct FileSource {
+    file: File,
+    len: u64,
+}
+
+impl FileSource {
+    /// Opens the file at `path`.
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path).context(IoSnafu { op: "open", path })?;
+        let len = file.metadata().context(IoSnafu { op: "stat", path })?.len();
+        Ok(FileSource { file, len })
+    }
+}
+
+impl ByteSource for FileSource {
+    type Error = SourceError;
+
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+        self.file.read_exact_at(buf, offset).context(ReadSnafu {
+            offset,
+            length: buf.len() as u64,
+            size: self.len,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "store.test.rs"]
+mod tests;

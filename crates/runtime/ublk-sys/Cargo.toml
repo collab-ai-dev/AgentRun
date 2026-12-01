@@ -1,0 +1,16 @@
+[package]
+name = "agentrun-ublk-sys"
+description = "The raw ublk interface: the kernel driver's control and I/O structures and command encodings, and the io_uring submissions, descriptor mappings and block calls that carry them"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true
+libc.workspace = true
+rustix = { workspace = true, features = ["param"] }
+
+[lints]
+workspace = true

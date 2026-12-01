@@ -1,0 +1,65 @@
+use std::time::Duration;
+
+use super::Liveness;
+use crate::records::backing::Progress;
+use crate::records::load;
+
+#[tokio::test(start_paused = true)]
+async fn a_unit_whose_guest_asks_nothing_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker.progress.json");
+    let liveness = Liveness::new();
+    let writer = tokio::spawn(
+        liveness
+            .clone()
+            .write_loop(path.clone(), Duration::from_secs(1)),
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    liveness.end();
+    writer.await.unwrap();
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn the_count_is_written_at_most_once_an_interval_and_once_at_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("worker.progress.json");
+    let liveness = Liveness::new();
+    let writer = tokio::spawn(
+        liveness
+            .clone()
+            .write_loop(path.clone(), Duration::from_millis(200)),
+    );
+    liveness.add(1);
+    for _ in 0..50 {
+        if path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let loaded = load::<Progress>(&path);
+    let first = match loaded {
+        crate::records::Loaded::Record(progress) => progress.count,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(first, 1);
+    liveness.add(5);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        load::<Progress>(&path).record().unwrap().count,
+        1,
+        "a second write waits for the interval"
+    );
+    liveness.add(2);
+    liveness.end();
+    writer.await.unwrap();
+    assert_eq!(load::<Progress>(&path).record().unwrap().count, 8);
+}
+
+#[test]
+fn a_replacement_counts_on_from_its_predecessor() {
+    let liveness = Liveness::starting_at(41);
+    liveness.add(1);
+    liveness.add(0);
+    assert_eq!(liveness.count(), 42);
+}

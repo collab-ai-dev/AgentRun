@@ -1,0 +1,289 @@
+//! What the engine runs with: its directories, bounds, timers and the capacity it sells.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use agentrun_launch::{
+    BackendProfile, Charge, ChargePolicy, HostMemorySettings, MAX_SANDBOXES_LIMIT, Overcommit,
+    Overhead,
+};
+use agentrun_node_config::ControlSection;
+use snafu::ResultExt;
+
+use crate::error::{LaunchSnafu, Result};
+
+/// The places of each lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LaneBounds {
+    /// Reads: gets, queries, metrics.
+    pub reads: usize,
+    /// Mutations: kill, delete, touch, pause, snapshot, cancel.
+    pub mutations: usize,
+    /// Everything that starts a guest.
+    pub starts: usize,
+    /// Work after an answer.
+    pub background: usize,
+}
+
+impl Default for LaneBounds {
+    fn default() -> Self {
+        LaneBounds {
+            reads: 16,
+            mutations: 64,
+            starts: 32,
+            background: 8,
+        }
+    }
+}
+
+/// The engine's settings. [`EngineSettings::new`] gives the defaults for a system directory;
+/// [`EngineSettings::from_control`] reads the node file.
+#[derive(Clone, Debug)]
+pub struct EngineSettings {
+    /// `node.system_dir`: the node store, `owner.key`, `vms/`.
+    pub system_dir: PathBuf,
+    /// `node.run_dir`: `unrecorded-kills/` and other small files a host reset clears.
+    pub run_dir: PathBuf,
+    /// The first data directory: `snapshots/` holds the checkpoints.
+    pub data_dir: PathBuf,
+    /// `node.managed`.
+    pub managed: bool,
+    /// `node.max_sandboxes`.
+    pub max_sandboxes: u64,
+    /// `node.max_concurrent_restores`: the restore gate's bound.
+    pub max_concurrent_restores: u64,
+    /// The lanes' places.
+    pub lanes: LaneBounds,
+    /// `lifecycle.terminal_retention_secs`.
+    pub terminal_retention: Duration,
+    /// `lifecycle.sweep_interval_secs`.
+    pub sweep_interval: Duration,
+    /// `lifecycle.agent_probe_period_secs`.
+    pub agent_probe_period: Duration,
+    /// The bound of one probe of an agent.
+    pub agent_probe_check_bound: Duration,
+    /// Missed probes in a row after which an agent is reported unresponsive.
+    pub agent_probe_misses: u32,
+    /// `lifecycle.orphan_age_guard_secs`: unclaimed files younger than this stay.
+    pub orphan_age_guard: Duration,
+    /// `lifecycle.expire_ttl`: a standalone create that names no TTL runs this long.
+    pub default_ttl_secs: u64,
+    /// `lifecycle.idle_pause_ttl`: a standalone sandbox that names no idle timeout pauses after
+    /// this long with no data-plane session.
+    pub default_idle_secs: u64,
+    /// `lifecycle.max_create_budget_secs`.
+    pub max_create_budget: Duration,
+    /// `lifecycle.create_operation_lifetime_secs`.
+    pub create_operation_lifetime: Duration,
+    /// `recovery.settle_deadline_secs`: the settling phase ends at the latest after this long.
+    pub settle_deadline: Duration,
+    /// Guests the settling phase asks at once.
+    pub settle_concurrency: usize,
+    /// How long a resume waits for the release of its previous VMM's launch.
+    pub resume_release_wait: Duration,
+    /// Attempts of a seal's preparation.
+    pub seal_attempts: u32,
+    /// The gap between two attempts of a seal's preparation.
+    pub seal_retry_gap: Duration,
+    /// The longest an own pause waits for the guest's hook.
+    pub own_pause_hook_wait: Duration,
+    /// The first wait before an own pause that left its VM running is tried again.
+    pub own_pause_retry_first: Duration,
+    /// The longest wait between two tries of an own pause.
+    pub own_pause_retry_max: Duration,
+    /// Threads that release launches after their VMM exits.
+    pub launch_release_workers: usize,
+    /// The bound of a resize.
+    pub resize_bound: Duration,
+    /// The bound of a capture's hook where the request names none.
+    pub hook_bound: Duration,
+    /// The bound of an `after_restore` hook.
+    pub after_restore_bound: Duration,
+    /// The longest wait between two discoveries that failed retryably.
+    pub discovery_retry_max: Duration,
+    /// The ceiling of each resource the node sells.
+    pub ceiling: Charge,
+    /// The one function that charges a sandbox.
+    pub charge_policy: ChargePolicy,
+    /// Host memory admission.
+    pub host_memory: HostMemorySettings,
+    /// The backend's per-VM host objects the launch ledger counts.
+    pub launch_profile: BackendProfile,
+    /// The largest guest whose mappings fit the host's map count, in MiB.
+    pub mapping_bound_mib: u64,
+    /// `warm.max_fraction`: idle and building stock's share of the vCPUs and memory the node
+    /// sells.
+    pub warm_max_fraction: f64,
+    /// `warm.probe_period_secs`: how often each idle running guest of stock is probed.
+    pub warm_probe_period: Duration,
+    /// The bound of one probe of a guest of stock.
+    pub warm_probe_bound: Duration,
+    /// The bound of a take's owed `after_restore` hook of running stock.
+    pub take_hook_bound: Duration,
+    /// `publication.concurrent_jobs`: publication jobs that run at once.
+    pub publication_jobs: usize,
+    /// `publication.retry_after_secs`: the wait, jittered, before a failed step is tried again.
+    pub publication_retry_after: Duration,
+    /// `publication.reprobe_after_secs`: how often a job blocked for an operator is asked
+    /// again.
+    pub publication_reprobe_after: Duration,
+    /// How many templates the node pulls at once from one origin.
+    pub template_pulls: usize,
+    /// The node's durable origin: a pull from another origin is infeasible here. None checks
+    /// nothing: the remote process reads from the one origin it is configured with.
+    pub durable_origin: Option<String>,
+    /// `network.native.marks`: the admission marks' `(prefix, mask)`.
+    pub native_marks: (u32, u32),
+    /// `lifecycle.publication_deadline_secs`: an archive attempt's `commit_not_after`.
+    pub publication_deadline: Duration,
+    /// `lifecycle.kept_copy_max_age_secs`: how long a committed archive's checkpoint is kept.
+    pub kept_copy_max_age: Duration,
+    /// The first wait of an archive call a transport error failed.
+    pub archive_retry_first: Duration,
+    /// The longest wait of an archive call.
+    pub archive_retry_max: Duration,
+    /// The most children a standalone fork restores.
+    pub fork_max: u32,
+}
+
+impl EngineSettings {
+    /// The defaults for a node whose system, run and data directories are given, selling
+    /// `ceiling`.
+    pub fn new(
+        system_dir: impl Into<PathBuf>,
+        run_dir: impl Into<PathBuf>,
+        data_dir: impl Into<PathBuf>,
+        ceiling: Charge,
+    ) -> Self {
+        EngineSettings {
+            system_dir: system_dir.into(),
+            run_dir: run_dir.into(),
+            data_dir: data_dir.into(),
+            managed: false,
+            max_sandboxes: 4_096,
+            max_concurrent_restores: 1_024,
+            lanes: LaneBounds::default(),
+            terminal_retention: Duration::from_secs(86_400),
+            sweep_interval: Duration::from_secs(10),
+            agent_probe_period: Duration::from_secs(60),
+            agent_probe_check_bound: Duration::from_millis(5_000),
+            agent_probe_misses: 3,
+            orphan_age_guard: Duration::from_secs(600),
+            default_ttl_secs: 86_400,
+            default_idle_secs: 30 * 60,
+            max_create_budget: Duration::from_secs(3_600),
+            create_operation_lifetime: Duration::from_secs(3_600),
+            settle_deadline: Duration::from_secs(30),
+            settle_concurrency: 16,
+            resume_release_wait: Duration::from_millis(5_000),
+            seal_attempts: 3,
+            seal_retry_gap: Duration::from_millis(200),
+            own_pause_hook_wait: Duration::from_millis(30_000),
+            own_pause_retry_first: Duration::from_secs(10),
+            own_pause_retry_max: Duration::from_secs(300),
+            launch_release_workers: 32,
+            resize_bound: Duration::from_secs(60),
+            hook_bound: Duration::from_secs(600),
+            after_restore_bound: Duration::from_secs(60),
+            discovery_retry_max: Duration::from_secs(30),
+            ceiling,
+            charge_policy: ChargePolicy::new(Overhead::default(), Overcommit::ONE, Overcommit::ONE),
+            host_memory: HostMemorySettings::default(),
+            launch_profile: BackendProfile {
+                sockets_per_vm: 2,
+                descriptors_per_vm: 8,
+                ..BackendProfile::default()
+            },
+            mapping_bound_mib: u64::MAX,
+            warm_max_fraction: 0.25,
+            warm_probe_period: Duration::from_secs(30),
+            warm_probe_bound: Duration::from_secs(5),
+            take_hook_bound: Duration::from_secs(60),
+            publication_jobs: 4,
+            publication_retry_after: Duration::from_secs(15),
+            publication_reprobe_after: Duration::from_secs(300),
+            template_pulls: 8,
+            durable_origin: None,
+            native_marks: (0x8000_0000, 0x8000_0000),
+            publication_deadline: Duration::from_secs(1_800),
+            kept_copy_max_age: Duration::from_secs(300),
+            archive_retry_first: Duration::from_secs(2),
+            archive_retry_max: Duration::from_secs(300),
+            fork_max: 16,
+        }
+    }
+
+    /// The settings the node file gives the control process on a host of `cpus` CPUs, selling
+    /// `ceiling` (derived from the host at start).
+    pub fn from_control(control: &ControlSection<'_>, cpus: u32, ceiling: Charge) -> Result<Self> {
+        let node = control.node;
+        let data_dir = node
+            .data_dirs()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| node.system_dir.clone());
+        let mut settings = EngineSettings::new(&node.system_dir, &node.run_dir, data_dir, ceiling);
+        let lifecycle = control.lifecycle;
+        let capacity = control.capacity;
+        settings.managed = node.managed;
+        settings.max_sandboxes = node.max_sandboxes.min(MAX_SANDBOXES_LIMIT);
+        settings.max_concurrent_restores = node.max_concurrent_restores.max(1);
+        settings.lanes = LaneBounds {
+            reads: count(node.lanes.reads),
+            mutations: count(node.lanes.mutations),
+            starts: count(node.starts_lane(cpus)),
+            background: count(node.lanes.background),
+        };
+        settings.terminal_retention = Duration::from_secs(lifecycle.terminal_retention_secs);
+        settings.sweep_interval = Duration::from_secs(lifecycle.sweep_interval_secs);
+        settings.agent_probe_period = Duration::from_secs(lifecycle.agent_probe_period_secs);
+        settings.orphan_age_guard = Duration::from_secs(lifecycle.orphan_age_guard_secs);
+        settings.default_ttl_secs = lifecycle.expire_ttl.secs();
+        settings.default_idle_secs = lifecycle.idle_pause_ttl.secs();
+        settings.max_create_budget = Duration::from_secs(lifecycle.max_create_budget_secs);
+        settings.create_operation_lifetime =
+            Duration::from_secs(lifecycle.create_operation_lifetime_secs);
+        settings.publication_deadline = Duration::from_secs(lifecycle.publication_deadline_secs);
+        settings.kept_copy_max_age = Duration::from_secs(lifecycle.kept_copy_max_age_secs);
+        let overhead = Overhead {
+            memory_base_mib: capacity.overhead.memory_base_mib,
+            memory_per_guest_gib_mib: capacity.overhead.memory_per_guest_gib_mib,
+            memory_per_vcpu_mib: capacity.overhead.memory_per_vcpu_mib,
+            memory_remote_mib: capacity.overhead.memory_remote_mib,
+            cpu_millicores: capacity.overhead.cpu_millicores,
+        };
+        let cpu = Overcommit::from_factor(capacity.cpu.overcommit, Overcommit::CPU_MAX)
+            .context(LaunchSnafu)?;
+        let memory = Overcommit::from_factor(capacity.memory.overcommit, Overcommit::MEMORY_MAX)
+            .context(LaunchSnafu)?;
+        settings.charge_policy = ChargePolicy::new(overhead, cpu, memory);
+        settings.warm_max_fraction = control.warm.max_fraction;
+        settings.warm_probe_period = Duration::from_secs(control.warm.probe_period_secs.max(1));
+        settings.publication_jobs = count(control.publication.concurrent_jobs);
+        settings.publication_retry_after =
+            Duration::from_secs(control.publication.retry_after_secs.max(1));
+        settings.host_memory = HostMemorySettings {
+            min_available_mib: capacity.memory.min_available_mib.max(1),
+            start_reserve_mib: capacity.memory.start_reserve_mib.max(1),
+        };
+        Ok(settings)
+    }
+
+    /// The directory of the checkpoints.
+    pub fn snapshots_dir(&self) -> PathBuf {
+        self.data_dir.join("snapshots")
+    }
+
+    /// The directory of the kills the store could not record.
+    pub fn unrecorded_kills_dir(&self) -> PathBuf {
+        self.run_dir.join("unrecorded-kills")
+    }
+}
+
+fn count(places: u32) -> usize {
+    usize::try_from(places.max(1)).unwrap_or(usize::MAX)
+}
+
+#[cfg(test)]
+#[path = "settings.test.rs"]
+mod tests;

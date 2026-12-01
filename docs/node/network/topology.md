@@ -1,0 +1,238 @@
+# Network topology
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | The hub namespace, slots and slot generations, host-wide names, building, adopting, releasing and recycling a slot, the slot stock, the TAP queue a slot holds, the sweep of retired generations, restart takeover, host requirements and measured costs |
+| Owner area | node |
+| Depends on | [node/network/README.md](README.md), [vmm/jail.md](../../vmm/jail.md), [node/network/enforcement.md](enforcement.md) |
+
+## The hub
+
+A node has **one hub**: one network namespace that holds the TAP of every guest of the node. The hub
+joins the root namespace by one veth pair, the **uplink**. The root namespace holds one link of the
+node, the uplink's root end, made once: no slot's build, recycle or removal changes a link, an address
+or a route there, and the host's udev hears no uevent of a TAP in the hub.
+
+| Object | Value |
+|---|---|
+| Hub | `arhub-<tag>`. Made at the control process's first start and ensured at every later start over what is there (settings, links, routes, base tables), keeping every slot's elements. It holds the TAPs, the uplink's hub end, the steer device and the listener addresses, and nothing else |
+| Uplink | Root end `av<tag>0000000000` (MAC `02:53:42:00:00:03`), hub end `hup` (MAC `02:53:42:00:00:04`), one queue each, made with their MTU. In the first transit subnet of each family the root end holds the first address and the hub end the second (`nodad` for IPv6); each end holds the other as a permanent neighbour. Before the root end comes up it gets `addr_gen_mode=1`, `accept_dad=0` and `router_solicitations=0`, or `disable_ipv6=1` where the profile has no IPv6, so it announces no link-local address and takes no router's advertisement |
+| Routes | In the hub: the default route via the root end's address on the uplink; each guest address as a `/32` and a `/128` to `steer0` (every reply to a guest goes through the steer device to its slot's TAP); each transit pool to `steer0`. In the root namespace: each transit pool via the hub end's address |
+| Steer device | `steer0`, a dummy device with no ARP. The hub routes every packet for a guest to it; its `netdev` egress chain writes the gateway and guest MACs and forwards the frame to the TAP of the packet's generation mark (map `steer`) |
+| Guest link | Fixed per node and snapshot ABI: an IPv4 /30 and an IPv6 /126; the guest has the first usable address, the gateway the second. **Every guest of the node has the same addresses** |
+| Gateway MAC | `02:53:42:00:00:01`; every TAP presents it, so a restored guest's neighbour cache stays valid; the guest holds its gateway under it as a permanent neighbour |
+| Guest MAC | `02:53:42:00:00:02`, given to the NIC on a cold boot and recorded in a snapshot's specification; a restore whose snapshot recorded another is refused as a different shape |
+| TAP | `at<tag><10 hex>` in the hub, made with the virtio header, its MTU, the gateway MAC and its up state in one request, and **no address** (an address is an `rtnl` change that costs more with each link of the hub) |
+| Listener addresses | The hub's loopback holds `192.0.0.8` and `100::1` (a discard-only prefix). Every generation's listeners are on them, on the port of its zone; no packet with either address leaves the hub, so every node uses the same two; a transit pool or guest link that holds either is refused |
+| Guest protocols | After defragmentation, TCP, UDP and ICMP for IPv4 and TCP, UDP and ICMPv6 for IPv6; every other transport is dropped |
+| Translation | The hub SNATs the guest's address to its generation's transit address (`snat4`, `snat6` by generation mark); the root table masquerades the transit pools that are masquerade sources (IPv4 unless `network.native.ipv4_masquerade` is false; IPv6 in `nat66` mode, not in `routed`), with fully random ports for direct TCP and identifiers for ICMP |
+| Neighbours | The hub resolves no guest: the steer device keeps one entry per guest address, shared by every slot, and the uplink's two entries are permanent. A slot counts no entry against the host's neighbour limits |
+| Guest configuration | `agentrun_net_v1_*` kernel arguments on a fresh boot only, applied by the guest agent's network init ([contracts/guest-wire.md](../../contracts/guest-wire.md#boot-arguments)) |
+| Settings | Written before anything in the hub is addressed or up; every link takes them from `default`. IPv4: forwarding, `arp_ignore` 2, `arp_accept` 0, no redirects or source routes, `rp_filter` 0 (the slot chain checks the source instead), the kernel's ICMP limits off and `fwmark_reflect` on (the hub limits each generation itself). IPv4 also `send_redirects=0` and `icmp_ratemask=0`; IPv6 `accept_ra`, `accept_redirects`, `accept_source_route` and `accept_dad` 0, `router_solicitations` 0, `addr_gen_mode=1` (no link-local address on any link of the hub: without it each TAP would take an automatic address and run duplicate address detection, an `rtnl` change per TAP) and `icmp.ratemask=0`. A hub whose profile carries no IPv6 has `disable_ipv6` on `all` and `default` before any link is made |
+
+## Slots
+
+A **slot** is one guest's TAP in the hub. It serves one **slot generation** at a time:
+
+| Part of a generation | Value |
+|---|---|
+| Conntrack zone | Unique on the node |
+| Generation mark | A mark derived from the zone, outside the admission marks |
+| Transit addresses | One IPv4 /31 and one IPv6 /126 from the transit pools, of which the generation uses the second address of each |
+| Listener port | The port of its listeners, which is its zone |
+
+IPAM hands the four out together and takes them back together, after the sweep. **Every element of a
+tenancy, in the hub and in the policy table, is keyed by its generation.** The transit pools hold room
+for the generations that wait for the sweep and then for the reuse delay, beside the live slots, the
+stocked slots and the uplink. Both families track the same count of subnets, the smaller of what the smaller pool offers and
+`max_network_slots` + the pooled jails (the process pool's high watermark plus the jail stock's) + 1 (the uplink) +
+512 × the seconds a released subnet is held (the sweep's 10 s plus `reuse_delay_secs`), and never more than 2^20. Zones run
+from 1 to 65,535 from a round-robin cursor; zone 0 is the uplink's.
+
+### Names
+
+Host-wide names derive from `node.node_id`, stable across restarts, so a restarted daemon finds the hub
+its live guests are in and the table they are bound into.
+
+| Name | Form |
+|---|---|
+| Policy table | `ar_policy_<node id>` |
+| Claim table | `ar_marks_<node id>` |
+| Hub | `arhub-<tag>`; the tag is three base-36 characters hashed from the node ID |
+| Uplink's root end | `av<tag>0000000000` |
+| TAP | `at<tag><10 hex>`: for a stocked slot hashed from its stock name, for a create's own slot from the sandbox ID and generation |
+| Empty namespace of every VMM | `ariso-<tag>` ([vmm/jail.md](../../vmm/jail.md#network-namespace)) |
+
+The node refuses to start beside another node's table that derives the same tag: each wildcard would
+drop the other node's traffic. Two nodes on one host have two hubs, two uplinks and two tables.
+
+## Build, adopt and release
+
+1. A refill worker of the slot stock reserves a generation and **builds** a slot: the TAP, its link
+settings, and one nf_tables transaction of its TAP's mark and zone and its generation's elements. It
+keeps the descriptor that made the TAP as the slot's queue. Before it makes the TAP, the build asks the
+hub over rtnetlink (`RTM_GETLINK` by name, answered `ENODEV` for a free name) that no link has the TAP's
+name: resolving a missing name through the socket interface makes the kernel start a module load, one
+`modprobe` for each build. The check that an adopted slot's TAP is there resolves the name, which takes no
+`rtnl`. **Refills yield to starts**: they build
+one slot at a time while a restore or a create runs and for 100 ms after the last, unless the stock is
+below its urgent floor (a sixteenth of the low watermark, 1 to 64): a TAP's build takes `rtnl`. A build
+is slow only above 20 ms and four times the fast baseline (which drifts a sixty-fourth of the difference
+toward each slower build): a slow build sets the allowed builds to half of those running (at least 1) and
+holds new builds back for its lateness; every other build raises the allowance by one. The stock's
+depths are measured: a stock of 64 answered only 462 and 548 of a burst of 1,000 restores, 1,024 answered
+998 (M-46).
+
+2. A create claims a pooled slot with its pooled VMM process; without one it takes a slot from the stock
+and its VMM is spawned for it; a node with no stock builds the create's own slot.
+
+3. The control process journals the plan as `prepared`. Where the slot stands already, pooled or stocked,
+and egress is open, the same write records the start's admission `open`: such a slot has its hub
+before it is armed ([enforcement.md](enforcement.md#open-and-close)). The write permits nothing. The
+process then builds or adopts the slot, adds its generation to the interception set of its binding,
+and binds the sandbox in the policy table. The journal stays `prepared`; only recovery writes `armed`.
+
+4. It opens the admission's gates and hands the admission to the network process, with no write of its
+own. A slot this start built gets its admission recorded `open` first, in a write of its own. The
+process then lends the VMM a copy of the slot's queue, and writes nothing. The write that records the
+guest running records the network `active`: a create's `running` commit, a restore's or a cold boot's
+last step, or the quarantine write of a create whose VM may run. A failed restore or cold boot whose
+VM may be running records `active` in a write of its own. A native create therefore commits three
+times to its shard: its row, its network with its admission, and its row running with its network
+active.
+
+5. On **release**, it closes the admission once, before the VMM is stopped, and passes that close to the
+release, which removes the sandbox's elements and hands the slot back to the stock. A slot the
+release destroys instead (no stock, a failed hand-back) is destroyed only after the VMM has exited.
+A pause runs this step behind its answer ([enforcement.md](enforcement.md#the-release-behind-a-pause)).
+
+6. A released slot is ready once its egress worker says its admission is retired and its VMM has exited.
+A refill worker destroys a slot that is not ready within 5 s, and the oldest released slot while more
+than the larger of the high watermark and 64 wait.
+
+7. A refill worker **recycles** a ready slot into a stock below its high watermark, and destroys it
+otherwise.
+
+8. A recycle and a destroy retire the slot's generation; IPAM gives its zone and addresses out again only
+after the sweep, and its addresses only after `network.native.reuse_delay_secs` more.
+
+A destroy removes the TAP's mark and zone and its generation's elements in one transaction, then the TAP,
+and closes the queue: one detach under `rtnl`. Every slot the stock does not keep waits in a queue that
+the refill workers destroy from one at a time, 100 ms apart, and not while a restore or create runs or
+within 100 ms of the last, unless more than 256 wait.
+
+### The slot stock
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `pool.slot.low_watermark` | 1,024 | Slots kept ready |
+| `pool.slot.high_watermark` | 2,048 | The most the stock grows to |
+| `pool.slot.refill_workers` | 8 | Build, recycle and destroy; at most 256. Measured: 1, 8 and 64 workers built 392, 2,242 and 2,111 slots a second beside 256 slots, so 8 is the peak (M-47) |
+| `pool.slot.inline_builds` | 8 | Creates that may build their own slot at once |
+
+| Event | Effect on the target |
+|---|---|
+| A create finds no ready slot | One more, up to the high watermark |
+| The VMM process pool's refill takes a slot | None; the process pool grows its own target |
+| No take for 300 s | Back to the low watermark; ready slots past it are destroyed, oldest first |
+
+The stock serves a create with a ready slot at once. A create that finds none waits for the first of: a
+slot a refill stocks, or an inline build permit. A create that gets neither by its deadline is
+`unavailable`; a resume waits 10 s. Nothing the stock holds idle passes its target.
+
+## The TAP queue
+
+**A slot holds its TAP's queue for its whole life, and its VMM inherits a copy outside the hub.** No VMM
+enters the hub or opens its TAP by name.
+
+| When | What the node does | `rtnl` |
+|---|---|---|
+| Build | Make the TAP with the virtio header; keep the descriptor that made it, attached; set the header size and the offloads a VMM's device offers | The build's own and two short holds |
+| Start | The VMM runs in the node's empty namespace and inherits a copy at descriptor 3, after the node drops what waits on the queue. Firecracker's NIC names it `fd:3`; Cloud Hypervisor receives its copy over its API socket. A Cloud Hypervisor restore states that the queue is its owner's, so its device sends no TUN command but an offload change ([vmm/cloud-hypervisor.md](../../vmm/cloud-hypervisor.md)); a Cloud Hypervisor cold boot adds the device to a booting VM, which sends the TUN commands of attaching a queue | Firecracker and a Cloud Hypervisor restore: none where the guest acknowledges at least the offloads the node set. A Cloud Hypervisor cold boot: one short hold for each TUN command |
+| Exit | The VMM's copy closes; the slot keeps the file open | None |
+| Recycle | One hub transaction moves the TAP's mark and zone and every element to the new generation's keys; drain the queue after setting `O_NONBLOCK` again; set the header size and offloads again | Two short holds |
+| Destroy | The TAP goes, then the queue closes | One hold, paced |
+
+No recycle step walks a table: no conntrack dump and no socket count. A step that fails destroys the slot
+and retires both generations. A slot whose VMM outlived a restart of the control process holds no queue of
+the new process: the recycle attaches to its TAP again first.
+
+## The sweep
+
+A thread of the control process deletes what retired generations left in the kernel, many generations a
+pass:
+
+1. The hub's TCP sockets on their listeners' ports, in any state, in one dump per family (a `TIME_WAIT`
+would otherwise meet the first connection a later generation of the port takes from a guest of the same
+address and source port).
+
+2. The hub's conntrack entries of their zones, in one dump of the hub's table.
+
+3. The root namespace's conntrack entries from their transit addresses, in dumps shared with every delete
+asked meanwhile.
+
+4. Whatever a failed release left of their elements in the policy table, in one transaction.
+
+Then IPAM releases them. A pass runs when 64 generations wait, when the oldest has waited 10 s, or at once
+when an allocation finds the pool spent while generations wait. A failed pass puts its generations back for
+the next, a second later. Every conntrack dump walks the host's whole hash table under a ctnetlink lock that
+every node of the host takes, so the executor coalesces the deletes asked while one dump runs into the next
+dump, one per family. The IPv4 sources of one dump share a dump of the whole IPv4 table when the table's entries × 96 is
+below (sources − 1) × its buckets (a dump returns every entry, while a filtered dump only walks every bucket); otherwise each
+source takes a filtered dump of its own, as it does where the table's shape cannot be read. Linux 6.8 inverts the IPv6 address match of a filtered dump, so the IPv6 dump reads the
+whole table and the executor checks each entry's source itself before it deletes it.
+
+## Restart
+
+A control process that stops destroys no slot of its stock: it leaves each slot in the hub and records its
+specification and generation in `<system_dir>/slot-stock.json`. The next process reads the record once,
+removes it, and takes the slots over before it reclaims those of earlier processes:
+
+1. It holds each slot's generation again before it takes the slot.
+
+2. It takes a stocked slot as it is, up to the high watermark, where the record's plan digest matches its
+own build plan and the name, MTU, guest link, generation and TAP check out.
+
+3. It queues the other slots for paced destruction.
+
+4. It attaches to the TAP of each stocked slot again: the stopping process's exit closed the queue.
+
+The reclamation at start removes every TAP of the node's prefix that no record and no stock accounts for; the
+seal at start makes the hub's elements exactly those of the live and stocked slots; the purge deletes the
+hub's conntrack entries of every zone, and the root namespace's entries from every pool address, that no held
+generation accounts for.
+
+## Host requirements
+
+| Requirement | Check |
+|---|---|
+| Linux 6.3 or later, `/dev/net/tun`, the forwarding sysctls of the profile's families | The host probe at start |
+| `nft` and `ss` installed | The policy table's install and seal at start and a policy activation use `nft`; an epoch's retirement uses `ss`. No create or release starts either |
+| `net.ipv4.ip_nonlocal_bind` and `net.ipv6.ip_nonlocal_bind` are 0 | The network process refuses to start otherwise: it asks the kernel whether the node holds an address by binding it |
+| The neighbour table's hard limit (`gc_thresh3`) holds 1,024 entries of the host's own per family, plus the stock | Refused below; a warning below the soft limit (`gc_thresh2`). The shipped sysctl file sets `gc_thresh1/2/3` to 4,096 / 16,384 / 32,768 for IPv4 and 4,096 / 65,536 / 131,072 for IPv6 (not measured); `gc_thresh1` stays low so the kernel collects stale entries |
+| A kernel built with `CONFIG_INET_DIAG_DESTROY` | A recycle's sweep sends one `SOCK_DESTROY` a TCP socket in-process (each within 5 s); without it the recycle fails and the slot is destroyed |
+| The hub's sysctls | `ip_unprivileged_port_start=0` (zone ports can be below 1024) and the fragment limits of [enforcement.md](enforcement.md#the-hubs-packet-path) |
+| No route overlaps the node's address pools | Refused, except routes on the node's own links and a route whose device went while the routes were read |
+| Another table's forward chain that drops by policy (Docker's `FORWARD`) | A warning from `--doctor`: the operator admits the uplink's root end in both directions |
+
+The probe builds a namespace with a TAP, a steer device and the hub's base tables with the node's own
+netlink requests and removes it, reads the conntrack table once and dumps the routes; it starts no program.
+`agentrund --setup-host` (once, as root) raises the neighbour limits and never lowers them, installs the
+sysctl file for the next boot, a networkd file that keeps networkd off the uplink's root end, and a udev rule
+that makes the program list final for the uplink's root end and every ublk disk (no device unit, no
+NetworkManager, no storage probe or watch, the device-mapper flag set).
+
+## Costs
+
+| Quantity | Value |
+|---|---|
+| A slot's build | About 2.5 ms at one worker beside 256 or 4,096 slots; 1,481 to 2,242 builds a second at 8 and 64 workers |
+| A recycle | One transaction, 0.079 ms at one worker at both scales; 12,411 to 27,837 a second |
+| Kernel memory of a slot (TAP and elements) | About 116 KB |
+| One sweep pass | One dump of the hub's table: 37 to 46 ms for 1 to 512 zones beside 40,960 entries |
+| A root conntrack dump | About 2.9 ms with 262,144 buckets; a pass of 4,096 generations 555 to 674 ms with the hub's deletes |
+| udev CPU per uplink-like link made and removed, with the rule | 2.1 to 3.0 ms, against 7.5 ms without |
+
+Evidence (sandbox-lab): every row is a measurement on a shared lab host, an upper bound
+([provenance.md](../../provenance.md#measurements), M-10).

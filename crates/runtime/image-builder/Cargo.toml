@@ -1,0 +1,29 @@
+[package]
+name = "agentrun-image-builder"
+description = "Builds of template images: OCI layers into a staging tree, EROFS layers and images of metadata, the writable disk, explicit bases, and the remote image encode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-artifact-format.workspace = true
+agentrun-error.workspace = true
+agentrun-identity.workspace = true
+agentrun-layer-codec.workspace = true
+base64.workspace = true
+crc32c.workspace = true
+flate2.workspace = true
+hex.workspace = true
+rustix.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+tar.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

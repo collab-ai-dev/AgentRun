@@ -1,0 +1,254 @@
+use std::fs;
+use std::path::PathBuf;
+
+use agentrun_artifact_format::MAX_ROOT_BYTES;
+use agentrun_origin::{DirectoryOrigin, Origin};
+
+use super::*;
+use crate::FailureClass;
+use crate::encode::encode;
+use crate::record::Compression;
+use crate::target::OriginTarget;
+use crate::testkit::{Checkpoint, Registry};
+
+struct Bed {
+    _root: tempfile::TempDir,
+    checkpoint: Checkpoint,
+    store: PublicationStore,
+    journal: StepJournal,
+    origin_dir: PathBuf,
+    origin: Arc<OriginTarget>,
+    registry: Registry,
+    encoded: EncodedPublication,
+}
+
+fn bed(adjust: impl FnOnce(&mut Checkpoint)) -> Bed {
+    let root = tempfile::tempdir().unwrap();
+    let mut checkpoint = Checkpoint::new(root.path());
+    adjust(&mut checkpoint);
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let journal = StepJournal::open(&root.path().join("state")).unwrap();
+    let origin_dir = root.path().join("origin");
+    let origin = Arc::new(OriginTarget::new(Origin::Directory(
+        DirectoryOrigin::new("o1", &origin_dir).unwrap(),
+    )));
+    let encoded = encode(
+        &store,
+        &checkpoint.encode_order(Compression::Lz4),
+        "agentrun-test 1",
+        &Stop::new(),
+    )
+    .unwrap();
+    Bed {
+        _root: root,
+        checkpoint,
+        store,
+        journal,
+        origin_dir,
+        origin,
+        registry: Registry::default(),
+        encoded,
+    }
+}
+
+impl Bed {
+    fn order(&self) -> SendOrder {
+        SendOrder {
+            artifact_id: self.checkpoint.artifact,
+            manifest_digest: self.encoded.manifest_digest,
+            uploads: BTreeMap::new(),
+        }
+    }
+
+    async fn send(&self, order: &SendOrder) -> std::result::Result<Sent, SendFailed> {
+        let stop = Stop::new();
+        let ctx = SendContext {
+            store: &self.store,
+            journal: &self.journal,
+            origin: &self.origin,
+            registry: &self.registry,
+            stop: &stop,
+        };
+        send(&ctx, order).await
+    }
+
+    fn origin_holds(&self, key: &str) -> Option<u64> {
+        fs::metadata(self.origin_dir.join(key))
+            .ok()
+            .map(|m| m.len())
+    }
+}
+
+fn set_size(checkpoint: &mut Checkpoint, name: &str, bytes: Vec<u8>) {
+    fs::write(checkpoint.dir.join(name), &bytes).unwrap();
+    for entry in &mut checkpoint.row.layout {
+        if entry.name == name {
+            entry.size = bytes.len() as u64;
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_object_goes_to_its_copy_and_the_root_last() {
+    let bed = bed(|_| {});
+    let sent = bed.send(&bed.order()).await.unwrap();
+    assert_eq!(sent.objects.len(), bed.encoded.objects().len());
+    for copy in &sent.objects {
+        assert!(copy.new);
+        let key = PhysicalCopy::new(copy.name, copy.copy).key();
+        assert_eq!(bed.origin_holds(&key), Some(copy.size), "{key}");
+    }
+    let root_key = sent.location.root().key();
+    let stored = fs::read(bed.origin_dir.join(&root_key)).unwrap();
+    assert_eq!(root_name(&stored), sent.location.root().root);
+    assert_eq!(sent.location.origin(), "o1");
+    let decoded = PublicationRoot::decode(&stored).unwrap();
+    let root = decoded.root();
+    assert_eq!(root.artifact_id, bed.checkpoint.artifact);
+    assert_eq!(root.manifest_digest(), bed.encoded.manifest_digest);
+    for copy in &sent.objects {
+        assert_eq!(root.copy_of(&copy.name), Some(copy.copy));
+    }
+    // The bundle carries what a restore reads first, in order, each the object's own bytes.
+    let order: Vec<ObjectName> = root.bundle.iter().map(|o| o.name).collect();
+    assert_eq!(
+        order[0],
+        bed.encoded.rootfs_chain.as_ref().unwrap().document.name
+    );
+    assert_eq!(
+        order[1],
+        bed.encoded.memory_chain.as_ref().unwrap().document.name
+    );
+    assert_eq!(order[2], bed.encoded.manifest_object);
+    for (object, bytes) in decoded.carried() {
+        assert_eq!(
+            bytes,
+            fs::read(bed.store.object_path(&object.name)).unwrap()
+        );
+    }
+    let total: u64 = sent.objects.iter().map(|c| c.size).sum::<u64>() + stored.len() as u64;
+    assert_eq!(sent.sent_bytes + sent.present_bytes, total);
+}
+
+#[tokio::test]
+async fn a_present_copy_is_reused_and_not_stored_again() {
+    let bed = bed(|_| {});
+    let blob = bed.encoded.blobs[0].name;
+    let present = CopyId::new_v7();
+    bed.registry.insert(blob, present);
+    let sent = bed.send(&bed.order()).await.unwrap();
+    let copy = sent.objects.iter().find(|c| c.name == blob).unwrap();
+    assert_eq!(copy.copy, present);
+    assert!(!copy.new);
+    assert_eq!(
+        bed.origin_holds(&PhysicalCopy::new(blob, present).key()),
+        None
+    );
+    assert!(sent.present_bytes >= copy.size);
+}
+
+#[tokio::test]
+async fn a_resumed_send_replaces_a_reused_copy_condemned_since() {
+    let bed = bed(|_| {});
+    let blob = bed.encoded.blobs[0].name;
+    bed.registry.insert(blob, CopyId::new_v7());
+    let first = bed.send(&bed.order()).await.unwrap();
+    bed.registry.condemn(&blob);
+    let second = bed.send(&bed.order()).await.unwrap();
+    let copy = second.objects.iter().find(|c| c.name == blob).unwrap();
+    assert!(copy.new);
+    assert_eq!(
+        bed.origin_holds(&PhysicalCopy::new(blob, copy.copy).key()),
+        Some(copy.size)
+    );
+    // Every other copy is the one the first attempt chose.
+    for (a, b) in first.objects.iter().zip(&second.objects) {
+        if a.name != blob {
+            assert_eq!(a, b);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_manifest_other_than_the_encoded_one_is_refused() {
+    let bed = bed(|_| {});
+    let mut order = bed.order();
+    order.manifest_digest = agentrun_identity::ContentDigest::of_bytes(b"another");
+    let failed = bed.send(&order).await.unwrap_err();
+    assert_eq!(
+        failed.error.class(),
+        FailureClass::Blocked,
+        "{}",
+        failed.error
+    );
+    assert!(
+        !bed.origin_dir.join("roots").exists()
+            || fs::read_dir(bed.origin_dir.join("roots"))
+                .unwrap()
+                .next()
+                .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_publication_the_node_no_longer_holds_is_gone() {
+    let bed = bed(|_| {});
+    bed.store.release(&bed.checkpoint.artifact).unwrap();
+    let failed = bed.send(&bed.order()).await.unwrap_err();
+    assert!(
+        matches!(failed.error, PublicationError::Gone { .. }),
+        "{}",
+        failed.error
+    );
+}
+
+#[test]
+fn a_root_leaves_out_the_groups_that_do_not_fit() {
+    let bed = bed(|checkpoint| set_size(checkpoint, "vmstate.bin", vec![0x5A; 5 << 20]));
+    let plan = SendPlan {
+        manifest_digest: bed.encoded.manifest_digest,
+        root_copy: CopyId::new_v7(),
+        copies: bed
+            .encoded
+            .objects()
+            .iter()
+            .map(|o| SentCopy {
+                name: o.name,
+                copy: CopyId::new_v7(),
+                size: o.size,
+                new: true,
+            })
+            .collect(),
+    };
+    let stored = build_root(&bed.store, &bed.encoded, &plan).unwrap();
+    assert!(stored.len() <= MAX_ROOT_BYTES);
+    let decoded = PublicationRoot::decode(&stored).unwrap();
+    let bundle: Vec<ObjectName> = decoded.root().bundle.iter().map(|o| o.name).collect();
+    // The documents and the manifest fit; the closure's other files do not, and nothing after.
+    assert_eq!(bundle.len(), 3, "{bundle:?}");
+    assert_eq!(bundle[2], bed.encoded.manifest_object);
+}
+
+#[test]
+fn a_root_body_above_four_mib_ends_the_publication() {
+    let bed = bed(|checkpoint| {
+        checkpoint.row.toolkits = Some(format!("{{\"mounts\":\"{}\"}}", "a".repeat(5 << 20)));
+    });
+    let plan = SendPlan {
+        manifest_digest: bed.encoded.manifest_digest,
+        root_copy: CopyId::new_v7(),
+        copies: bed
+            .encoded
+            .objects()
+            .iter()
+            .map(|o| SentCopy {
+                name: o.name,
+                copy: CopyId::new_v7(),
+                size: o.size,
+                new: true,
+            })
+            .collect(),
+    };
+    let error = build_root(&bed.store, &bed.encoded, &plan).unwrap_err();
+    assert_eq!(error.class(), FailureClass::Terminal, "{error}");
+}

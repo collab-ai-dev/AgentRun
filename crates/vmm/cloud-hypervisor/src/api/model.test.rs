@@ -1,0 +1,80 @@
+use serde_json::json;
+
+use super::*;
+
+#[test]
+fn bodies_name_only_what_the_node_sets() {
+    assert_eq!(
+        serde_json::to_value(LocalCowUpdate::seal("d1")).unwrap(),
+        json!({"id": "d1", "seal": true})
+    );
+    assert_eq!(
+        serde_json::to_value(LocalCowUpdate::switch("d1", "/c/drive-1.1.cow")).unwrap(),
+        json!({"id": "d1", "switch": true, "path": "/c/drive-1.1.cow"})
+    );
+    assert_eq!(
+        serde_json::to_value(MemoryRoundBody {
+            verb: RoundVerb::GiveBack,
+            memory_zero_base: false
+        })
+        .unwrap(),
+        json!({"verb": "give_back"})
+    );
+    assert_eq!(
+        serde_json::to_value(WrittenPagesBody {
+            source: WrittenPagesSource::DirtyLog
+        })
+        .unwrap(),
+        json!({"source": "dirty_log"})
+    );
+    assert_eq!(
+        serde_json::to_value(MemoryReadAdviceBody {
+            advice: ReadAdvice::Random
+        })
+        .unwrap(),
+        json!({"advice": "random"})
+    );
+    assert_eq!(
+        serde_json::to_value(RateLimitBody {
+            id: "net0".into(),
+            rate_limiter_config: RateLimiterConfig::default()
+        })
+        .unwrap(),
+        json!({"id": "net0", "rate_limiter_config": {}})
+    );
+    assert_eq!(
+        serde_json::to_value(ResizeBody::default()).unwrap(),
+        json!({})
+    );
+}
+
+#[test]
+fn threads_ahead_are_the_threads_every_guest_has() {
+    let threads = ThreadsAhead::every_guest(true, true);
+    assert_eq!(threads.total(), 8);
+    assert_eq!(
+        serde_json::to_value(threads).unwrap(),
+        json!({"vcpus": 1, "block": 2, "net": 1, "net_ctl": 1, "vsock": 1, "rng": 1, "balloon": 1})
+    );
+    assert_eq!(ThreadsAhead::every_guest(false, false).total(), 6);
+}
+
+#[test]
+fn vm_info_is_read_leniently() {
+    let info: VmInfo = serde_json::from_value(json!({
+        "state": "Running",
+        "memory_actual_size": 3221225472u64,
+        "config": {"memory": {"hotplugged_size": 1073741824u64}, "fs": [{"id": "fs-work"}]},
+        "device_tree": {"_disk0": {}},
+        "unknown": 1
+    }))
+    .unwrap();
+    assert_eq!(info.state, VmState::Running);
+    assert_eq!(info.requested_plugged(), Some(1 << 30));
+    assert!(info.has_device("fs-work"));
+    assert!(info.has_device("_disk0"));
+    assert!(!info.has_device("fs-data"));
+    let bare: VmInfo = serde_json::from_value(json!({"state": "Paused"})).unwrap();
+    assert_eq!(bare.memory_actual_size, None);
+    assert!(serde_json::from_value::<VmInfo>(json!({"state": "Sleeping"})).is_err());
+}

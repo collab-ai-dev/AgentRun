@@ -1,0 +1,20 @@
+[
+  {
+    "name": "a truncated length-delimited field",
+    "message": "agentrun.placement.v1.SchedulerFrame",
+    "bytes_hex": "080112550a020801122030313930663030306161616137626262386363633064646465656565666666301a066e6f64652d612220303139306630303031313131373232323833333330343434353535356161616128033201",
+    "expect": "refused"
+  },
+  {
+    "name": "a varint of 11 bytes",
+    "message": "agentrun.placement.v1.SchedulerFrame",
+    "bytes_hex": "08ffffffffffffffffffff01",
+    "expect": "refused"
+  },
+  {
+    "name": "wire type 2 for a varint or enum field",
+    "message": "agentrun.placement.v1.SchedulerFrame",
+    "bytes_hex": "0a0100",
+    "expect": "refused"
+  }
+]

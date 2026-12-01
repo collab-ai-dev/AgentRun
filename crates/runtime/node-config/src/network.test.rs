@@ -1,0 +1,337 @@
+use super::*;
+
+fn keys(f: impl FnOnce(&mut Check)) -> Vec<String> {
+    let mut check = Check::default();
+    f(&mut check);
+    check.keys()
+}
+
+fn native() -> NativeSettings {
+    NativeSettings {
+        enabled: true,
+        net_uid: Some(990),
+        control_uid: Some(0),
+        marks: Some("0x10000-0x1ffff".into()),
+        claim_directory: Some("/run/agentrun-host".into()),
+        ..NativeSettings::default()
+    }
+}
+
+#[test]
+fn the_defaults_are_the_documented_ones_and_valid() {
+    let n = NetworkSettings::default();
+    assert!(!n.native.enabled);
+    assert_eq!(n.native.guest_profile, GuestProfile::DualStack);
+    assert_eq!(n.native.ipv4_cidr, "10.240.0.0/16");
+    assert_eq!(n.native.ipv6_cidr, "fd42:7362:6e61::/48");
+    assert_eq!(n.native.guest_ipv4_cidr, "169.254.0.20/30");
+    assert_eq!(n.native.guest_ipv6_cidr, "fd42:7362:6e62:ffff::/126");
+    assert_eq!(n.native.dns_resolver.to_string(), "1.1.1.1:53");
+    assert_eq!(n.native.mtu, 1_500);
+    let w = n.native.workers;
+    assert_eq!(
+        (
+            w.max_executions,
+            w.max_processes,
+            w.max_flows,
+            w.memory_max_mib
+        ),
+        (50, 256, 8_192, 256)
+    );
+    assert_eq!(n.serving_threads, 16);
+    assert_eq!(n.metrics_listen.to_string(), "127.0.0.1:2676");
+    let i = &n.ingress;
+    assert_eq!(i.listen.to_string(), "127.0.0.1:8443");
+    assert_eq!(i.transport, Transport::LoopbackCleartext);
+    assert_eq!(
+        (i.max_node_connections, i.max_sandbox_connections),
+        (65_536, 1_024)
+    );
+    assert_eq!(
+        (i.handshake_timeout_ms, i.response_header_timeout_ms),
+        (5_000, 30_000)
+    );
+    assert_eq!(i.stream_idle_timeout_secs, 610);
+    assert_eq!(i.agent_silence_secs, 45);
+    assert_eq!(
+        i.forwarded_metadata_key_file,
+        PathBuf::from("/etc/agentrun/ingress-forwarding.key")
+    );
+    assert_eq!(i.forwarded_metadata_max_age_secs, 30);
+    assert_eq!(
+        (
+            n.audit.file.as_ref(),
+            n.audit.rotate_mib,
+            n.audit.queue_records
+        ),
+        (None, 64, 8_192)
+    );
+    assert!(keys(|c| n.check(c)).is_empty());
+    let p = PoolSettings::default();
+    assert_eq!(p.refill_concurrency, 16);
+    assert_eq!(p.ublk.high_watermark, 4_096);
+    assert_eq!(
+        (
+            p.ublk.disk.low_watermark,
+            p.ublk.disk.started_high_watermark,
+            p.ublk.disk.started_idle_secs
+        ),
+        (128, 1_024, 600)
+    );
+    assert_eq!(p.ublk.memory.low_watermark, 128);
+    assert_eq!(
+        (
+            p.slot.low_watermark,
+            p.slot.high_watermark,
+            p.slot.refill_workers,
+            p.slot.inline_builds
+        ),
+        (1_024, 2_048, 8, 8)
+    );
+    assert_eq!(
+        (
+            p.process.low_watermark,
+            p.process.high_watermark,
+            p.process.ready_leaves,
+            p.process.resizable_percent
+        ),
+        (1_024, 2_048, 1_024, 10)
+    );
+    assert!(keys(|c| p.check(c)).is_empty());
+}
+
+#[test]
+fn native_networking_needs_its_accounts_marks_and_claims() {
+    assert!(keys(|c| native().check(c)).is_empty());
+    let bare = NativeSettings {
+        enabled: true,
+        ..NativeSettings::default()
+    };
+    assert_eq!(
+        keys(|c| bare.check(c)),
+        [
+            "network.native.net_uid",
+            "network.native.control_uid",
+            "network.native.marks",
+            "network.native.claim_directory"
+        ]
+    );
+    let same = NativeSettings {
+        control_uid: Some(990),
+        ..native()
+    };
+    assert_eq!(keys(|c| same.check(c)), ["network.native.net_uid"]);
+}
+
+#[test]
+fn pools_and_links_are_cidrs_of_their_family_and_size() {
+    type Set = fn(&mut NativeSettings);
+    let cases: [(&str, Set); 6] = [
+        ("network.native.ipv4_cidr", |n| {
+            n.ipv4_cidr = "fd00::/48".into()
+        }),
+        ("network.native.ipv6_cidr", |n| {
+            n.ipv6_cidr = "10.0.0.0/8".into()
+        }),
+        ("network.native.ipv4_cidr", |n| {
+            n.ipv4_cidr = "10.0.0.0/33".into()
+        }),
+        ("network.native.guest_ipv4_cidr", |n| {
+            n.guest_ipv4_cidr = "169.254.0.20/29".into()
+        }),
+        ("network.native.guest_ipv6_cidr", |n| {
+            n.guest_ipv6_cidr = "fd42::/64".into()
+        }),
+        ("network.native.trusted_direct", |n| {
+            n.trusted_direct = vec!["10.1.0.0/16".into(), "example.com".into()]
+        }),
+    ];
+    for (key, set) in cases {
+        let mut n = native();
+        set(&mut n);
+        assert_eq!(keys(|c| n.check(c)), [key], "{key}");
+    }
+}
+
+#[test]
+fn mtu_and_marks_are_bounded() {
+    for (mtu, ok) in [(1_279, false), (1_280, true), (9_216, true), (9_217, false)] {
+        let n = NativeSettings { mtu, ..native() };
+        assert_eq!(keys(|c| n.check(c)).is_empty(), ok, "{mtu}");
+    }
+    for (marks, ok) in [
+        ("100-200", true),
+        ("0x100-0x100", true),
+        ("200-100", false),
+        ("100", false),
+        ("x-200", false),
+    ] {
+        let n = NativeSettings {
+            marks: Some(marks.into()),
+            ..native()
+        };
+        assert_eq!(keys(|c| n.check(c)).is_empty(), ok, "{marks}");
+    }
+}
+
+#[test]
+fn transit_capacity_counts_generations_of_the_carried_families() {
+    let n = native();
+    // A /16 holds 32,768 IPv4 /31s; a /48 holds far more IPv6 /126s.
+    assert_eq!(n.transit_capacity(), Some(32_768));
+    let v6 = NativeSettings {
+        guest_profile: GuestProfile::Ipv6Only,
+        ipv6_cidr: "fd00::/112".into(),
+        ..native()
+    };
+    assert_eq!(v6.transit_capacity(), Some(1 << 14));
+    let v4 = NativeSettings {
+        guest_profile: GuestProfile::Ipv4Only,
+        ipv4_cidr: "10.0.0.0/31".into(),
+        ..native()
+    };
+    assert_eq!(v4.transit_capacity(), Some(1));
+    let none = NativeSettings {
+        ipv4_cidr: "10.0.0.1/32".into(),
+        ..native()
+    };
+    assert_eq!(none.transit_capacity(), Some(0));
+    let bad = NativeSettings {
+        ipv4_cidr: "nope".into(),
+        ..native()
+    };
+    assert_eq!(bad.transit_capacity(), None);
+    assert!(GuestProfile::DualStack.ipv4() && GuestProfile::DualStack.ipv6());
+    assert!(!GuestProfile::Ipv4Only.ipv6() && !GuestProfile::Ipv6Only.ipv4());
+}
+
+#[test]
+fn ingress_transport_suits_its_listener() {
+    let public = IngressSettings {
+        listen: "0.0.0.0:8443".parse().unwrap(),
+        ..IngressSettings::default()
+    };
+    assert_eq!(keys(|c| public.check(c)), ["network.ingress.transport"]);
+    let tls = IngressSettings {
+        transport: Transport::Tls,
+        ..public.clone()
+    };
+    assert_eq!(keys(|c| tls.check(c)), ["network.ingress.tls"]);
+    let with_identity = IngressSettings {
+        tls: Some(IngressTls {
+            cert_file: "/etc/agentrun/net.crt".into(),
+            key_file: "/etc/agentrun/net.key".into(),
+            ca_file: "/etc/agentrun/ca.crt".into(),
+        }),
+        ..tls
+    };
+    assert!(keys(|c| with_identity.check(c)).is_empty());
+    let proxy = IngressSettings {
+        transport: Transport::TrustedProxy,
+        ..public
+    };
+    assert!(keys(|c| proxy.check(c)).is_empty());
+}
+
+#[test]
+fn ingress_bounds_are_checked() {
+    let base = IngressSettings::default();
+    let silent = IngressSettings {
+        agent_silence_secs: 2 * AGENT_KEEPALIVE_SECS - 1,
+        ..base.clone()
+    };
+    assert_eq!(
+        keys(|c| silent.check(c)),
+        ["network.ingress.agent_silence_secs"]
+    );
+    let edge = IngressSettings {
+        agent_silence_secs: 2 * AGENT_KEEPALIVE_SECS,
+        ..base.clone()
+    };
+    assert!(keys(|c| edge.check(c)).is_empty());
+    let connections = IngressSettings {
+        max_sandbox_connections: 65_537,
+        ..base.clone()
+    };
+    assert_eq!(
+        keys(|c| connections.check(c)),
+        ["network.ingress.max_node_connections"]
+    );
+    let zeros = IngressSettings {
+        handshake_timeout_ms: 0,
+        response_header_timeout_ms: 0,
+        stream_idle_timeout_secs: 0,
+        forwarded_metadata_max_age_secs: 0,
+        forwarded_metadata_key_file: "relative.key".into(),
+        advertise: Some("no-port".into()),
+        ..base
+    };
+    assert_eq!(keys(|c| zeros.check(c)).len(), 6);
+}
+
+#[test]
+fn each_pools_low_watermark_is_at_most_its_high() {
+    type Set = fn(&mut PoolSettings, bool);
+    let cases: [(&str, Set); 7] = [
+        ("pool.ublk.disk.low_watermark", |p, bad| {
+            p.ublk.disk.low_watermark = p.ublk.high_watermark + u32::from(bad)
+        }),
+        ("pool.ublk.memory.low_watermark", |p, bad| {
+            p.ublk.memory.low_watermark = p.ublk.high_watermark + u32::from(bad)
+        }),
+        ("pool.slot.low_watermark", |p, bad| {
+            p.slot.low_watermark = p.slot.high_watermark + u32::from(bad)
+        }),
+        ("pool.process.low_watermark", |p, bad| {
+            p.process.low_watermark = p.process.high_watermark + u32::from(bad)
+        }),
+        ("pool.process.resizable_percent", |p, bad| {
+            p.process.resizable_percent = 100 + u32::from(bad)
+        }),
+        ("pool.slot.refill_workers", |p, bad| {
+            p.slot.refill_workers = 256 + u32::from(bad)
+        }),
+        ("pool.refill_concurrency", |p, bad| {
+            p.refill_concurrency = 256 + u32::from(bad)
+        }),
+    ];
+    for (key, set) in cases {
+        let mut good = PoolSettings::default();
+        set(&mut good, false);
+        assert!(keys(|c| good.check(c)).is_empty(), "{key}");
+        let mut bad = PoolSettings::default();
+        set(&mut bad, true);
+        assert_eq!(keys(|c| bad.check(c)), [key], "{key}");
+    }
+}
+
+#[test]
+fn probe_endpoints_are_of_their_family() {
+    let mut n = NetworkSettings::default();
+    n.probes.ipv4_endpoint = Some("[::1]:80".parse().unwrap());
+    n.probes.ipv6_endpoint = Some("127.0.0.1:80".parse().unwrap());
+    assert_eq!(
+        keys(|c| n.check(c)),
+        [
+            "network.probes.ipv4_endpoint",
+            "network.probes.ipv6_endpoint"
+        ]
+    );
+}
+
+#[test]
+fn the_spare_groups_default_to_one_for_every_group_of_restores() {
+    let workers = WorkerSettings::default();
+    assert_eq!(workers.spare_groups, 0);
+    assert_eq!(
+        workers.spares(1_024),
+        21,
+        "1,024 restores fill 21 groups of 50"
+    );
+    assert_eq!(workers.spares(50), 1);
+    let fixed = WorkerSettings {
+        spare_groups: 3,
+        ..WorkerSettings::default()
+    };
+    assert_eq!(fixed.spares(1_024), 3);
+}

@@ -1,0 +1,131 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use agentrun_error::Disposition;
+use agentrun_launch::{RefusalCode, RefusalSubject};
+use agentrun_node_store::NodeState;
+
+use crate::KillOutcome;
+use crate::subsystems::TemplateHooks;
+use crate::testing::{
+    FakeFault, FakeNode, LIVE_PROVIDER, live_mount, live_mounts, mounted, mutation, sandbox,
+};
+
+fn node(max: u32) -> FakeNode {
+    // Live mounts write no file of the plane's directories.
+    let dir = tempfile::tempdir().unwrap();
+    FakeNode::with_mounts(TemplateHooks::default(), live_mounts(dir.path(), max))
+}
+
+#[test]
+fn a_create_sets_up_its_live_mounts_and_the_guest_mounts_them() {
+    let node = node(4);
+    let id = sandbox();
+    let created = node
+        .engine()
+        .create_with_options(
+            node.boot_request(id),
+            mounted(vec![live_mount("data", "/data", "vol-a")]),
+        )
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    let script = node.guest.script.lock();
+    assert_eq!(script.mounted.len(), 1);
+    assert_eq!(script.mounted[0].0, id);
+    drop(script);
+    // The run's live mounts make it a sandbox a pause may detach and reattach.
+    assert!(matches!(
+        node.engine().kill(id, mutation()).unwrap(),
+        KillOutcome::Ended(_)
+    ));
+}
+
+#[test]
+fn a_provider_with_no_room_refuses_the_create_until_a_sandbox_gives_its_room_back() {
+    let node = node(1);
+    let first = sandbox();
+    node.engine()
+        .create_with_options(
+            node.boot_request(first),
+            mounted(vec![live_mount("data", "/data", "vol-a")]),
+        )
+        .unwrap();
+    let second = sandbox();
+    let options = mounted(vec![live_mount("data", "/data", "vol-b")]);
+    let error = node
+        .engine()
+        .create_with_options(node.boot_request(second), options.clone())
+        .unwrap_err();
+    let refusal = error.refusal().unwrap();
+    assert_eq!(refusal.code(), RefusalCode::CapacityUnavailable);
+    assert_eq!(
+        refusal.subject(),
+        Some(&RefusalSubject::MountProvider(LIVE_PROVIDER.to_owned()))
+    );
+    assert!(node.engine().get(second).is_err(), "nothing was written");
+    node.engine().kill(first, mutation()).unwrap();
+    node.engine()
+        .create_with_options(node.boot_request(second), options)
+        .unwrap();
+}
+
+#[test]
+fn a_start_that_fails_gives_its_live_mounts_back() {
+    let node = node(1);
+    node.host
+        .inject(FakeFault::CreateFails(Disposition::NotApplied));
+    let id = sandbox();
+    let options = mounted(vec![live_mount("data", "/data", "vol-a")]);
+    assert!(
+        node.engine()
+            .create_with_options(node.boot_request(id), options.clone())
+            .is_err()
+    );
+    // The room the failed start held is free again.
+    let again = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(again), options)
+        .unwrap();
+}
+
+#[test]
+fn a_node_with_no_mount_plane_refuses_live_mounts_as_infeasible() {
+    let node = FakeNode::new();
+    let error = node
+        .engine()
+        .create_with_options(
+            node.boot_request(sandbox()),
+            mounted(vec![live_mount("data", "/data", "vol-a")]),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.refusal().unwrap().code(),
+        RefusalCode::NodeInfeasible,
+        "{error}"
+    );
+}
+
+#[test]
+fn a_restore_binds_live_mounts_too() {
+    let node = node(4);
+    let source = node.create();
+    let artifact = node
+        .engine()
+        .snapshot(
+            source,
+            crate::SnapshotRequest {
+                mutation: mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    let id = sandbox();
+    let mut request = node.boot_request(id);
+    request.source = crate::StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    node.engine()
+        .create_with_options(request, mounted(vec![live_mount("data", "/data", "vol-a")]))
+        .unwrap();
+    assert_eq!(node.guest.script.lock().mounted.len(), 1);
+}

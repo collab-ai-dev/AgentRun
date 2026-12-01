@@ -1,0 +1,638 @@
+//! The VMM backend behind the engine, chosen by the node file: Firecracker or Cloud Hypervisor on
+//! a qualified host, the first of them the host qualifies for `auto`, and the simulated backend
+//! only for the development profile.
+//!
+//! Each backend is composed from the node file, the capabilities the control process decided at
+//! its start, the host's facts read once ([`HostFacts`]) and the owner lease key. The VMMs run in
+//! the node's empty network namespace, made at the node's first start and opened at every later
+//! one so VMMs that outlive a restart stay in it.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use agentrun_capability::{
+    Access, CapabilityKind, HostCapabilities, HostCapability, PathAccess, ProbeContext,
+    ProbeSource, Process, Setting,
+};
+use agentrun_node_config::{Backend as Configured, Choice, GuestProfile, NodeConfiguration};
+use agentrun_vmm_cloud_hypervisor::CloudHypervisorDriver;
+use agentrun_vmm_cloud_hypervisor::features::BinaryVersion;
+use agentrun_vmm_driver::Driver;
+use agentrun_vmm_driver::jail::account::AccountConfig;
+use agentrun_vmm_driver::jail::cgroup::{CgroupTree, MemoryOverhead};
+use agentrun_vmm_driver::jail::ruleset::RulesetInputs;
+use agentrun_vmm_driver::pool::PoolConfig;
+use agentrun_vmm_driver::timeouts::Timeouts;
+use agentrun_vmm_firecracker::FirecrackerDriver;
+use agentrun_vmm_firecracker::config::{
+    BinaryFacts, CaptureWrites, FirecrackerConfig, NodeFeatures,
+};
+use agentrun_vmm_firecracker::host::{NodeHost, NodeHostConfig};
+use agentrun_vmm_ir::{HostPath, KvmAbiClass, OwnerKey};
+use agentrun_vmm_simulated::{SimBackend, SimConfig, SimHost};
+
+use crate::error::{DaemonError, Result, boxed};
+
+/// A VMM backend the binary composes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BackendKind {
+    /// Firecracker.
+    Firecracker,
+    /// Cloud Hypervisor.
+    CloudHypervisor,
+    /// The simulated backend: no KVM, no isolation, no guest.
+    Simulated,
+}
+
+impl BackendKind {
+    /// The backend's name in the node file.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            BackendKind::Firecracker => "firecracker",
+            BackendKind::CloudHypervisor => "cloud-hv",
+            BackendKind::Simulated => "simulated",
+        }
+    }
+
+    /// The capability that qualifies the backend's binary.
+    pub const fn capability(self) -> Option<HostCapability> {
+        match self {
+            BackendKind::Firecracker => Some(HostCapability::Firecracker),
+            BackendKind::CloudHypervisor => Some(HostCapability::CloudHypervisor),
+            BackendKind::Simulated => None,
+        }
+    }
+}
+
+/// The backend of `configuration`: the development profile runs the simulated backend and only
+/// it; a node file names a real backend, or `auto` for the first one whose binary the node file
+/// names and the host qualifies (`qualified`), Firecracker first.
+pub fn choose(
+    configuration: &NodeConfiguration,
+    dev: bool,
+    qualified: impl Fn(BackendKind) -> bool,
+) -> Result<BackendKind> {
+    let vmm = &configuration.vmm;
+    match (vmm.backend, dev) {
+        (Some(Configured::Simulated), true) => Ok(BackendKind::Simulated),
+        (_, true) => Err(DaemonError::refused(
+            "the development profile runs the simulated backend",
+        )),
+        (Some(Configured::Simulated), false) => Err(DaemonError::refused(
+            "the simulated backend runs only in the development profile (agentrund --dev)",
+        )),
+        (Some(Configured::Firecracker), false) => Ok(BackendKind::Firecracker),
+        (Some(Configured::CloudHv), false) => Ok(BackendKind::CloudHypervisor),
+        (Some(Configured::Auto), false) => [
+            (BackendKind::Firecracker, vmm.firecracker.binary.is_some()),
+            (BackendKind::CloudHypervisor, vmm.cloud_hv.binary.is_some()),
+        ]
+        .into_iter()
+        .find(|(kind, named)| *named && qualified(*kind))
+        .map(|(kind, _)| kind)
+        .ok_or_else(|| {
+            DaemonError::refused(
+                "vmm.backend = auto: the host qualifies no backend whose binary the node file names",
+            )
+        }),
+        (None, false) => Err(DaemonError::refused("vmm.backend is required")),
+    }
+}
+
+/// The probes' context of a node file: its binaries, the network profile's families, and the
+/// paths a VMM account must use.
+pub fn probe_context(configuration: Option<&NodeConfiguration>) -> ProbeContext {
+    let mut context = ProbeContext::default();
+    let Some(configuration) = configuration else {
+        return context;
+    };
+    let vmm = &configuration.vmm;
+    if let Some(binary) = &vmm.firecracker.binary {
+        context.firecracker.clone_from(binary);
+    }
+    if let Some(binary) = &vmm.cloud_hv.binary {
+        context.cloud_hypervisor.clone_from(binary);
+    }
+    let profile = configuration.network.native.guest_profile;
+    context.ipv4 = profile != GuestProfile::Ipv6Only;
+    context.ipv6 = profile != GuestProfile::Ipv4Only;
+    context.neighbour_stock = u64::from(configuration.pool.slot.high_watermark);
+    let read = Access {
+        read: true,
+        write: false,
+        execute: false,
+    };
+    let run = Access {
+        execute: true,
+        ..read
+    };
+    let open = Access {
+        write: true,
+        ..read
+    };
+    let mut paths: Vec<PathAccess> = Vec::new();
+    for (binary, kernel) in [
+        (&vmm.firecracker.binary, &vmm.firecracker.kernel),
+        (&vmm.cloud_hv.binary, &vmm.cloud_hv.kernel),
+    ] {
+        paths.extend(binary.iter().map(|path| PathAccess {
+            path: path.clone(),
+            access: run,
+        }));
+        paths.extend(kernel.iter().map(|path| PathAccess {
+            path: path.clone(),
+            access: read,
+        }));
+    }
+    paths.push(PathAccess {
+        path: PathBuf::from("/dev/kvm"),
+        access: open,
+    });
+    let node = &configuration.node;
+    for dir in std::iter::once(node.system_dir.clone()).chain(node.data_dirs()) {
+        paths.push(PathAccess {
+            path: dir,
+            access: run,
+        });
+    }
+    context.vmm_paths = paths;
+    context
+}
+
+fn setting(choice: Choice) -> Setting {
+    match choice {
+        Choice::Auto => Setting::Auto,
+        Choice::On => Setting::On,
+        Choice::Off => Setting::Off,
+    }
+}
+
+/// The node file's setting of an optional capability, where the node file has one.
+fn configured_setting(
+    configuration: &NodeConfiguration,
+    capability: HostCapability,
+    key: Option<&str>,
+) -> Option<Setting> {
+    let vmm = &configuration.vmm;
+    let choice = match (capability, key) {
+        (HostCapability::CgroupIo, _) => vmm.cgroup_io,
+        (HostCapability::CgroupPids, _) => vmm.cgroup_pids,
+        (_, Some("vmm.firecracker.memory_device")) => vmm.firecracker.memory_device,
+        (_, Some("written_pages")) => vmm.firecracker.written_pages,
+        (_, Some("discard_writable_drives")) => vmm.firecracker.discard_writable_drives,
+        (_, Some("burst_restores_at")) if vmm.firecracker.burst_restores_at == 0 => Choice::Off,
+        (_, Some("remote_memory.userfaultfd")) => configuration.remote_memory.userfaultfd,
+        (_, Some("remote_block.lower_dax")) => configuration.remote_block.lower_dax,
+        (_, Some("node.landlock")) => configuration.node.landlock,
+        _ => return None,
+    };
+    Some(setting(choice))
+}
+
+fn belongs_to(capability: HostCapability, kind: BackendKind) -> bool {
+    let name = capability.as_str();
+    match kind {
+        BackendKind::Firecracker => !name.starts_with("cloud_hypervisor"),
+        BackendKind::CloudHypervisor => !name.starts_with("firecracker"),
+        BackendKind::Simulated => false,
+    }
+}
+
+/// What a process decides of its host at its start: every capability it uses that this crate
+/// probes whole (a kernel or a binary probe), of the backend it runs, with the node file's
+/// setting where it has one. A capability whose proof needs a VMM booted is not decided here,
+/// and the path it would open stays closed. Required capabilities that hold only with native
+/// networking are decided only where it is on.
+pub fn decided_capabilities(
+    process: Process,
+    kind: Option<BackendKind>,
+    configuration: &NodeConfiguration,
+) -> Vec<(HostCapability, Option<Setting>)> {
+    let native = configuration.network.native.enabled;
+    HostCapability::used_by(process)
+        .filter(|capability| {
+            let spec = capability.spec();
+            let probed_whole = matches!(spec.source, ProbeSource::Kernel | ProbeSource::Binary);
+            let applies = match spec.condition {
+                None => true,
+                Some(condition) if condition.contains("native networking") => native,
+                Some(condition) if condition.contains("simulated backend") => {
+                    kind.is_some_and(|kind| kind != BackendKind::Simulated)
+                }
+                // This build serves no device: a capability only a device needs is not decided.
+                Some(_) => false,
+            };
+            let backend = kind.is_none_or(|kind| belongs_to(*capability, kind));
+            probed_whole && applies && backend
+        })
+        .map(|capability| {
+            let setting = match capability.spec().kind {
+                CapabilityKind::Optional { setting, .. } => {
+                    configured_setting(configuration, capability, setting)
+                }
+                CapabilityKind::Required | CapabilityKind::Automatic => None,
+            };
+            (capability, setting)
+        })
+        .collect()
+}
+
+/// How the VMMs of backend `kind` run: the account base, group and core dumps the node file
+/// names under `vmm.<backend>`; the simulated backend takes Firecracker's.
+pub fn vmm_account(
+    configuration: &NodeConfiguration,
+    kind: BackendKind,
+) -> agentrun_node_config::VmmAccount {
+    match kind {
+        BackendKind::CloudHypervisor => configuration.vmm.cloud_hv.account(),
+        BackendKind::Firecracker | BackendKind::Simulated => {
+            configuration.vmm.firecracker.account()
+        }
+    }
+}
+
+/// The cgroup v2 mount.
+pub const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
+
+/// What a real backend reads of its host once, at the control process's start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostFacts {
+    /// The host kernel's KVM ABI class.
+    pub kvm_abi: KvmAbiClass,
+    /// The host CPU's identity, which names the derived CPU template.
+    pub cpu_identity: Vec<u8>,
+    /// The group of `/dev/kvm`.
+    pub kvm_gid: u32,
+    /// The group of every VMM account.
+    pub vmm_gid: u32,
+    /// Whether the process runs as root, and so gives lent files to VMM accounts.
+    pub root: bool,
+}
+
+/// The KVM ABI class of a kernel release (`6.8.0-45-generic`): `linux-<major>.<minor>`, with
+/// `-pvm` on a PVM host.
+pub fn kvm_abi(release: &str, pvm: bool) -> Result<KvmAbiClass> {
+    let mut parts = release.trim().split(['.', '-', '+']);
+    let number = |part: Option<&str>| part.and_then(|part| part.parse::<u32>().ok());
+    match (number(parts.next()), number(parts.next())) {
+        (Some(major), Some(minor)) => Ok(KvmAbiClass::Linux { major, minor, pvm }),
+        _ => Err(DaemonError::refused(format!(
+            "the kernel release {release:?} names no major and minor"
+        ))),
+    }
+}
+
+/// The host CPU's identity from `/proc/cpuinfo`: the first processor's vendor, family, model,
+/// stepping and flags, one per line.
+pub fn cpu_identity(cpuinfo: &str) -> Vec<u8> {
+    let first = cpuinfo.split("\n\n").next().unwrap_or_default();
+    let mut identity = String::new();
+    for key in ["vendor_id", "cpu family", "model", "stepping", "flags"] {
+        let value = first.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            (name.trim() == key).then(|| value.trim())
+        });
+        identity.push_str(key);
+        identity.push('=');
+        identity.push_str(value.unwrap_or_default());
+        identity.push('\n');
+    }
+    identity.into_bytes()
+}
+
+/// The ID of group `name` in an `/etc/group` text.
+pub fn group_id(group_file: &str, name: &str) -> Option<u32> {
+    group_file.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        (fields.next()? == name)
+            .then(|| fields.nth(1)?.parse().ok())
+            .flatten()
+    })
+}
+
+/// The ID of user `name` in an `/etc/passwd` text.
+pub fn user_id(passwd: &str, name: &str) -> Option<u32> {
+    group_id(passwd, name)
+}
+
+/// The Landlock ABI a decided `landlock` capability found.
+pub fn landlock_abi(capabilities: &HostCapabilities) -> Option<u32> {
+    let found = &capabilities
+        .decision(HostCapability::Landlock)?
+        .probe
+        .as_ref()?
+        .found;
+    let after = found.split("ABI ").nth(1)?;
+    after
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn read(path: &str) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|error| DaemonError::io("read", path, error))
+}
+
+impl HostFacts {
+    /// Reads the running host, whose VMM accounts join `vmm_group`.
+    pub fn read(vmm_group: &str) -> Result<HostFacts> {
+        use std::os::unix::fs::MetadataExt;
+        let release = read("/proc/sys/kernel/osrelease")?;
+        let pvm = Path::new("/sys/module/kvm_pvm").exists();
+        let kvm_gid = std::fs::metadata("/dev/kvm")
+            .map_err(|error| DaemonError::io("read", "/dev/kvm", error))?
+            .gid();
+        let vmm_gid = group_id(&read("/etc/group")?, vmm_group).ok_or_else(|| {
+            DaemonError::refused(format!(
+                "the host has no group {vmm_group}: install the sysusers file"
+            ))
+        })?;
+        Ok(HostFacts {
+            kvm_abi: kvm_abi(&release, pvm)?,
+            cpu_identity: cpu_identity(&read("/proc/cpuinfo")?),
+            kvm_gid,
+            vmm_gid,
+            root: rustix::process::geteuid().is_root(),
+        })
+    }
+}
+
+/// What a backend is composed of.
+#[derive(Debug)]
+pub struct BackendInputs<'a> {
+    /// The node file.
+    pub configuration: &'a NodeConfiguration,
+    /// The owner lease key every VMM's claim is verified with.
+    pub owner_key: OwnerKey,
+    /// The control process's runtime.
+    pub runtime: tokio::runtime::Handle,
+    /// What the control process decided of its host.
+    pub capabilities: &'a HostCapabilities,
+    /// The host's facts; `None` for the simulated backend.
+    pub host: Option<&'a HostFacts>,
+    /// The node's empty network namespace, bound under `/run/netns`.
+    pub netns: PathBuf,
+}
+
+impl BackendInputs<'_> {
+    fn host(&self) -> Result<&HostFacts> {
+        self.host
+            .ok_or_else(|| DaemonError::refused("a real backend needs the host's facts"))
+    }
+
+    fn first_data_dir(&self) -> PathBuf {
+        let node = &self.configuration.node;
+        node.data_dirs()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| node.system_dir.clone())
+    }
+
+    fn account(&self, kind: BackendKind, host: &HostFacts) -> AccountConfig {
+        let account = vmm_account(self.configuration, kind);
+        AccountConfig {
+            base: account.account_base,
+            group_gid: host.vmm_gid,
+            kvm_gid: host.kvm_gid,
+            core_dumps: account.core_dumps,
+        }
+    }
+
+    fn cgroups(&self) -> CgroupTree {
+        let node = &self.configuration.node;
+        CgroupTree::new(Path::new(CGROUP_MOUNT), &node.node_id, &node.system_dir)
+    }
+
+    fn pool(&self) -> PoolConfig {
+        let pool = &self.configuration.pool;
+        PoolConfig {
+            low_watermark: pool.process.low_watermark as usize,
+            high_watermark: pool.process.high_watermark as usize,
+            resizable_percent: pool.process.resizable_percent as usize,
+            refill_concurrency: pool.refill_concurrency as usize,
+            ..PoolConfig::default()
+        }
+    }
+
+    /// What every VMM may read beside its own run and delta directories: its kernel's
+    /// directory, and the decoded store and assembled images of each data directory, the first
+    /// one's scratch bases too.
+    fn read_only_dirs(&self, kernel: Option<&Path>) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = kernel
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect();
+        let data_dirs = self.configuration.node.data_dirs();
+        for dir in &data_dirs {
+            dirs.push(dir.join("decoded"));
+            dirs.push(dir.join("materialized"));
+        }
+        if let Some(first) = data_dirs.first() {
+            dirs.push(first.join("scratch-bases"));
+        }
+        dirs
+    }
+}
+
+/// A backend the control process runs: its driver, composed from the node file.
+pub trait Backend: Driver + Sized + 'static {
+    /// Which backend it is.
+    const KIND: BackendKind;
+    /// The file a checkpoint of this backend holds its memory in.
+    const MEMORY_FILE: &'static str;
+
+    /// Composes the driver.
+    fn compose(inputs: &BackendInputs<'_>) -> Result<Self>;
+}
+
+impl Backend for SimBackend {
+    const KIND: BackendKind = BackendKind::Simulated;
+    const MEMORY_FILE: &'static str = agentrun_vmm_simulated::MEMORY_FILE;
+
+    fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
+        SimBackend::new(
+            SimConfig::new(
+                &inputs.configuration.node.system_dir,
+                inputs.owner_key.clone(),
+            ),
+            SimHost::new(),
+        )
+        .map_err(boxed("compose the simulated backend"))
+    }
+}
+
+/// The Firecracker driver's settings of the node file and the host.
+pub fn firecracker_config(
+    inputs: &BackendInputs<'_>,
+) -> Result<(FirecrackerConfig, NodeHostConfig)> {
+    let configuration = inputs.configuration;
+    let settings = &configuration.vmm.firecracker;
+    let host = inputs.host()?;
+    let binary = settings
+        .binary
+        .clone()
+        .ok_or_else(|| DaemonError::refused("vmm.firecracker.binary is required"))?;
+    let facts = BinaryFacts::probe(&binary).map_err(boxed("probe the Firecracker binary"))?;
+    let features = NodeFeatures::from_capabilities(inputs.capabilities);
+    let landlock_abi = landlock_abi(inputs.capabilities)
+        .ok_or_else(|| DaemonError::refused("the host's Landlock ABI is unknown"))?;
+    let netns_path =
+        HostPath::from_path(&inputs.netns).map_err(boxed("name the VMMs' network namespace"))?;
+    let disk_queues = u16::try_from(settings.disk_queues)
+        .map_err(|_| DaemonError::refused("vmm.firecracker.disk_queues is too large"))?;
+    let data_dir = inputs.first_data_dir();
+    let node = &configuration.node;
+    let host_config = NodeHostConfig {
+        system_dir: node.system_dir.clone(),
+        binary: binary.clone(),
+        cgroups: inputs.cgroups(),
+        account: inputs.account(BackendKind::Firecracker, host),
+        landlock_abi,
+        ruleset: RulesetInputs {
+            vmm_binary: binary.clone(),
+            read_only_dirs: inputs.read_only_dirs(settings.kernel.as_deref()),
+            devices: vec![PathBuf::from("/dev/kvm")],
+            ..RulesetInputs::default()
+        },
+        delta_vms: Some(data_dir.join("deltas").join("vms")),
+        netns: inputs.netns.clone(),
+        max_sandbox_connections: u64::from(configuration.network.ingress.max_sandbox_connections),
+        direct_io: features.direct_io_block_devices,
+        pool: inputs.pool(),
+        stock: Vec::new(),
+        spawn_threads: configuration.node.lanes.starts.max(1) as usize,
+        api_ready: Timeouts::FIRECRACKER.api_ready,
+        change_owners: host.root,
+    };
+    let config = FirecrackerConfig {
+        system_dir: node.system_dir.clone(),
+        binary,
+        template_helper: settings.cpu_template_helper.clone(),
+        owner_key: inputs.owner_key.clone(),
+        host_cpu_identity: host.cpu_identity.clone(),
+        facts,
+        kvm_abi: host.kvm_abi,
+        features,
+        track_dirty_pages: configuration.snapshot.mode
+            == agentrun_node_config::SnapshotMode::SoftDirty,
+        capture_writes: match configuration.vmm.capture_writes {
+            agentrun_node_config::CaptureWrites::Direct => CaptureWrites::Direct,
+            agentrun_node_config::CaptureWrites::Buffered => CaptureWrites::Buffered,
+        },
+        guest_disk_read_ahead_kib: settings.guest_disk_read_ahead_kib,
+        disk_queues,
+        burst_restores_at: settings.burst_restores_at,
+        netns_path,
+        timeouts: Timeouts::FIRECRACKER,
+        overhead: MemoryOverhead::default(),
+        runtime: inputs.runtime.clone(),
+    };
+    Ok((config, host_config))
+}
+
+impl Backend for FirecrackerDriver {
+    const KIND: BackendKind = BackendKind::Firecracker;
+    const MEMORY_FILE: &'static str = agentrun_vmm_firecracker::manifest::MEMORY_FILE;
+
+    fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
+        let (config, host_config) = firecracker_config(inputs)?;
+        let host = NodeHost::new(host_config, inputs.runtime.clone())
+            .map_err(boxed("prepare the Firecracker host"))?;
+        FirecrackerDriver::new(config, host).map_err(boxed("compose the Firecracker driver"))
+    }
+}
+
+/// The Cloud Hypervisor driver's settings of the node file and the host.
+pub fn cloud_hypervisor_config(
+    inputs: &BackendInputs<'_>,
+) -> Result<agentrun_vmm_cloud_hypervisor::CloudHypervisorConfig> {
+    let configuration = inputs.configuration;
+    let settings = &configuration.vmm.cloud_hv;
+    let host = inputs.host()?;
+    let binary = settings
+        .binary
+        .clone()
+        .ok_or_else(|| DaemonError::refused("vmm.cloud_hv.binary is required"))?;
+    let version =
+        BinaryVersion::read(&binary).map_err(boxed("read the Cloud Hypervisor binary"))?;
+    let mut config = agentrun_vmm_cloud_hypervisor::CloudHypervisorConfig::new(
+        &configuration.node.system_dir,
+        &binary,
+        version,
+        inputs.owner_key.clone(),
+        host.kvm_abi,
+        inputs.cgroups(),
+        inputs.account(BackendKind::CloudHypervisor, host),
+    );
+    config
+        .apply_capabilities(inputs.capabilities)
+        .map_err(boxed("qualify the Cloud Hypervisor binary"))?;
+    if let Some(abi) = landlock_abi(inputs.capabilities) {
+        config.ruleset.landlock_abi = abi;
+    }
+    config.kernel.clone_from(&settings.kernel);
+    config.host_cpu_identity.clone_from(&host.cpu_identity);
+    config.netns_path.clone_from(&inputs.netns);
+    config.disk_queues = settings.disk_queues;
+    config.guest_disk_read_ahead_kib = settings.guest_disk_read_ahead_kib;
+    config.burst_restores_at = settings.burst_restores_at;
+    config.timeouts = Timeouts::cloud_hypervisor(std::time::Duration::from_millis(
+        settings.api_ready_timeout_ms,
+    ));
+    config.pool = inputs.pool();
+    config.balloon_free_page_reporting = configuration.machine.balloon_free_page_reporting;
+    config.max_sandbox_connections =
+        u64::from(configuration.network.ingress.max_sandbox_connections);
+    Ok(config)
+}
+
+impl Backend for CloudHypervisorDriver {
+    const KIND: BackendKind = BackendKind::CloudHypervisor;
+    const MEMORY_FILE: &'static str = agentrun_vmm_cloud_hypervisor::restore::MEMORY_FILE;
+
+    fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
+        let config = cloud_hypervisor_config(inputs)?;
+        let host = cloud_hypervisor_host(&inputs.netns)?;
+        CloudHypervisorDriver::new(config, host)
+            .map_err(boxed("compose the Cloud Hypervisor driver"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cloud_hypervisor_host(
+    netns: &Path,
+) -> Result<Arc<dyn agentrun_vmm_cloud_hypervisor::host::ChHost>> {
+    let host = agentrun_vmm_cloud_hypervisor::linux::LinuxHost::new(netns)
+        .map_err(|error| DaemonError::io("open the VMMs' namespace", netns, error))?;
+    Ok(Arc::new(host))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cloud_hypervisor_host(
+    _netns: &Path,
+) -> Result<Arc<dyn agentrun_vmm_cloud_hypervisor::host::ChHost>> {
+    Err(crate::error::UnsupportedSnafu {
+        what: "Cloud Hypervisor",
+    }
+    .build())
+}
+
+/// Opens the node's empty network namespace, making it at the node's first start.
+pub fn vmm_namespace(configuration: &NodeConfiguration) -> Result<PathBuf> {
+    let node = agentrun_identity::NodeId::parse(&configuration.node.node_id)
+        .map_err(boxed("read node.node_id"))?;
+    let name = agentrun_net::HostNames::new(node).isolated_namespace();
+    // Off Linux there are no network namespaces: the make refuses.
+    #[cfg(target_os = "linux")]
+    let made = agentrun_net::sys::NetNamespace::open_or_create(&name);
+    #[cfg(not(target_os = "linux"))]
+    let made = agentrun_net::sys::NetNamespace::create(&name);
+    made.map_err(boxed("make the VMMs' network namespace"))?;
+    Ok(PathBuf::from("/run/netns").join(name))
+}
+
+#[cfg(test)]
+#[path = "backend.test.rs"]
+mod tests;

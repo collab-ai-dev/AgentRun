@@ -1,0 +1,20 @@
+[
+  {
+    "name": "a truncated length-delimited field",
+    "message": "agentrun.peer.v1.RangeRead",
+    "bytes_hex": "0a02080112100190f1e2d3c47a5b8c6d7e8f90a1b2c31a2e617274312d74306131623263332d30313930663165326433633437613562386336643765386639306131623263332220abababababababababababababababababababababababababababababababab2a066d656d6f72793220cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd38808040400248045080800258808004620874306131623263337080800478d00f8001",
+    "expect": "refused"
+  },
+  {
+    "name": "a varint of 11 bytes",
+    "message": "agentrun.peer.v1.RangeRead",
+    "bytes_hex": "08ffffffffffffffffffff01",
+    "expect": "refused"
+  },
+  {
+    "name": "wire type 2 for a varint or enum field",
+    "message": "agentrun.peer.v1.RangeAnswer",
+    "bytes_hex": "1a0100",
+    "expect": "refused"
+  }
+]

@@ -1,0 +1,27 @@
+[package]
+name = "agentrun-capability"
+description = "Host capabilities: each decided once at the start of the process that uses it, logged and exported alike"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-error.workspace = true
+agentrun-metrics.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring.workspace = true
+libc.workspace = true
+rustix = { workspace = true, features = ["fs", "mount", "process", "system"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

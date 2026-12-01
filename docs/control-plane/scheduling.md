@@ -1,0 +1,421 @@
+# Scheduling
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | How a cell places creates: kinds of node, where placement runs, the placement channel, the create flow, the engine's turn and round, fairness, admission grants, candidate analysis, the sample, ranking, refusal memory, fault scores and trials, acquisition pressure, Direct and Queued paths, attempts and retries, approximate quota, what each replica keeps, invariants, failures and settings |
+| Owner area | control-plane |
+| Depends on | [node/admission-and-capacity.md](../node/admission-and-capacity.md), [contracts/placement.md](../contracts/placement.md), [control-plane/facts.md](facts.md), [lifecycle/create.md](../lifecycle/create.md) |
+
+## Two levels
+
+Placement has two levels. **Each API server replica decides, by a fairness policy, which queued create may compete next and where to send it;
+the node decides whether it fits** ([node/admission-and-capacity.md](../node/admission-and-capacity.md)). Replicas share no placement state, no lock
+and no store row: each reads the same facts from every admitted node and keeps its own in-flight work. Two replicas can disagree for a moment about a
+tenant's share; that skew is accepted, because every node still refuses what its own ledger cannot hold.
+
+## Kinds of node
+
+Each node lists one kind as a capability, `virt.hardware` or `virt.pvm`, from its host probe. A tenant policy's `virt` is `any`, `hardware` or `pvm`;
+other than `any`, every placement of the tenant's sandboxes (create, stock build, archived resume, fork, migration, template prepare) requires it. A
+checkpoint's restore format names its kind, and only nodes of that kind read it.
+
+| Case | Answer |
+|---|---|
+| A restore of memory of the other kind, or a fork of a parent on the other kind | `unsupported_combination`, naming both kinds |
+| A migration of a sandbox on a node of the other kind | The migration fails `unmovable` |
+| The view holds no node of the kind | `unsupported_combination` |
+| Nodes of the kind exist and none is live and placeable | `capacity_unavailable`, retryable |
+
+A pause to the disk alone resumes by a boot, which reads no VMM state, so it runs on any node of the tenant's kind.
+
+## Where placement runs
+
+Every replica runs one placement engine with its fairness and one scheduler worker for its domain. Once a second the supervisor reads the admitted nodes
+from the view, hands that exact `(node_id, incarnation)` set to the engine as membership, detaches a node that left or changed its address, dials a
+placement channel to each admitted node not attached (with a rising stream epoch and the node's control token), and sets readiness (one admitted node
+with a fresh report). The channel and its frames are [contracts/placement.md](../contracts/placement.md). **A node is live for three promised beats after
+its channel last delivered a frame of any kind**, whatever the engine has applied.
+
+## Create flow
+
+1. Ask for a take of idle warm stock first ([control-plane/templates.md](templates.md#the-take-first-create-path)); a take spends no admission grant and
+needs no round.
+
+2. Prepare the operation: tenant policy, normalized resources (one `sandbox`, the guest's `vcpu` and `memory`, its `disk`, and for native egress one
+`native_network_slots`), meanings, constraints, the encoded workload, the warm key and the caller's budget. The disk is the template's virtual size, a
+checkpoint's recorded `disk_mib`, or `api_server.default_disk_mib` for a node-configured template.
+
+3. Store it `queued` with `arrival` set to the receipt time, or refuse past the tenant's `max_queued_operations` (`429`), or for a tenant the fairness named
+at its running limit (`429 quota_exceeded`).
+
+4. Wake the engine: the turn it wakes runs a round; creates arriving during a round wait for the next, which takes them all; a round runs at least every
+`round_interval_ms` (100).
+
+5. The round asks the fairness for admission grants, ranks candidates, and starts one dispatch task per grant.
+
+6. A node answers `ready`, `creating`, a refusal or a failure; a `creating` create is settled by the node's `CreateSettled` push to the replica that sent it.
+
+7. Answer the ready sandbox, or a reason that [contracts/errors.md](../contracts/errors.md#node-refusals-in-placement) maps to a public code. A caller that
+leaves cancels the operation.
+
+`agentrun_placement_step_seconds{step}` times `queued` (queue to admission), `sent` (admission to send, including an offer wait) and `accepted` (send to the
+node's `creating` or `ready`); none includes the node's start.
+
+## The turn
+
+The engine and a **fact applier** share the node view and membership under one lock. The applier answers settled creates at once and applies states in batches
+(an idle replica applies a state at once; a busy one spends at most about half its time on states, folding the states that arrive meanwhile into one per node,
+and waits at most 10 ms; a batch yields every 128 slots; M-68: Ready p50 84 to 53 ms and p99 199 to 114 ms against states applied
+one by one, while a batch with no cap raised p99 from 67 to 99 ms at 10,000 creates a second with offers off). Per slot it applies the node's facts, ends the in-flight claims the report reached (after the view
+holds the report, so a reader counts a create twice for a moment and never misses one), puts warm stock on the take board, and moves each create the node
+settled to its outcome by compare-and-set.
+
+The engine runs one turn at a time, a plain function that waits for nothing: apply answers and dispatch results (bounded), handle commands (bounded), then,
+where a tick or an arrival woke it, one admission round. Answers come first so a replica learns what its own earlier work did before it admits. A round waits
+while too many results wait for the engine (only the engine drains them, so no node can hold the gate closed). Readiness closes when the engine has not turned
+for 50 round intervals or the applier ended. Bounds per turn: 8,192 answers and dispatch results, 1,024 commands; at most
+8,192 results waiting for the engine; the fairness pass examines at most 4,096 newly queued operations
+(`queue_load_limit`); each node's connection mailbox holds 1,024 messages.
+
+**An operation's states.** `queued`, `admitted`, `dispatching`, `waiting_node`, `offered`, `committing`, `indeterminate`,
+`ready`, `released`, `cancelled`, `failed`. The legal moves, which every compare-and-set checks:
+
+| From | To |
+|---|---|
+| `queued` | `admitted` |
+| `admitted` | `dispatching`, `queued` |
+| `dispatching` | `waiting_node`, `committing`, `queued` |
+| `waiting_node` | `offered`, `queued` |
+| `offered` | `committing`, `waiting_node`, `queued` |
+| `committing` | `dispatching`, `indeterminate`, `ready`, `queued`, `failed` |
+| `indeterminate` | `committing` (the node turns out to have admitted an attempt whose answer was lost), `ready`, `queued`, `failed` |
+| `ready` | `released` |
+| any state not terminal | `cancelled`, `failed` |
+
+`ready` is settled for the caller but **not terminal**: the running sandbox still holds its fairness charge, which only
+`released` returns to history. `released`, `cancelled` and `failed` are terminal.
+
+## The round
+
+1. Settle local charges whose node report reached the commit's capacity revision.
+
+2. Forget terminal operations older than 10 minutes that hold no charge.
+
+3. Apply pending node answers.
+
+4. Reconcile at most 64 committing operations: end an unknown attempt past its deadline, pass over an attempt on a lost node, ask the node about one that is due.
+
+5. Send due cancels of attempts the operation let go.
+
+6. Take the node list from the view (shared handles: only nodes that changed are rebuilt). With no live admitted node, settle cancellations and stop.
+
+7. Read the headroom and domain usage the view keeps from live, non-stale reports.
+
+8. Ask the fairness for admission grants (it loads only operations it does not hold yet; a cancelled one that holds no charge leaves the fair queue).
+
+9. End each operation larger than every node as `unsupported`.
+
+10. Observe pressure for each grant's shape and start one dispatch task per grant.
+
+A dispatch task calls its node and waits for the answer, up to the call timeout; it sends what it found to the engine, which applies it when it arrives. **A node
+that does not answer holds one task and one grant; no other create waits for it.** The dispatch continues from ticket enqueue through offer consumption without
+waiting for the engine; every wait is bounded by the original request deadline.
+
+## Fairness
+
+The fair scheduler divides by capacity and usage of **live nodes only** (an admitted incarnation whose report arrived within three beats): a silent node holds
+nothing and adds nothing. Headroom is the free room of live nodes not draining. The view keeps the totals as reports arrive, moving them in place by the tenants a
+change report names. Evidence (sandbox-lab): absorbing a report took 42.3 µs with every one of 200 tenants and 230 µs with 1,024 templates as well, and 2.0 to 2.2 µs
+for one tenant moved, on a shared host ([provenance.md](../provenance.md#measurements), M-16).
+
+**The filed order.** The scheduler keeps the tenants with something queued filed in two ordered sets, so a decision's cost
+follows what changed rather than the number of tenants:
+
+| Set | Key |
+|---|---|
+| All tenants | Weighted dominant share, then the earliest arrival among the entries a decision may admit (the head and the backfill scan), then tenant ID |
+| Protected tenants | Deficit, largest first, then the same key |
+
+A decision reads a set best first and stops at the first tenant that no later one can beat. A tenant that
+`max_admitted_operations` or `max_running_sandboxes` stops is not filed, so a decision never reads past tenants at their
+limits. A tenant is filed again when its usage or its queue changes, and every tenant when the capacity changes. Ratios are
+compared by cross products in 256-bit integers, never by division. A test compares each decision of random sequences with a
+decision that compares every tenant. Evidence (sandbox-lab): historical measurement M-26: at 500 nodes and 5,000 creates a
+second the engine's share of a core fell from 0.82 to 0.19-0.20 (shared lab host, upper bounds).
+
+Each round replaces every tenant's `running` term with observed usage; the fairness keeps this replica's own local charges beside it:
+
+| Charge phase | Enters | Leaves |
+|---|---|---|
+| `admitted` | A grant is issued | A definitive refusal, or a cancel before dispatch |
+| `indeterminate` | A dispatched create has an unknown outcome | A definitive node answer, or its node is lost |
+| `creating` | A node accepted the create | A report at or past the commit's capacity revision |
+
+**Order** (no lanes):
+
+1. Tenants below a guaranteed share go first, largest deficit first; a guarantee orders, never filters.
+
+2. Among the rest, the lowest **weighted dominant share** goes first (what the tenant runs, creates and has admitted, over its weight; exact comparison by cross
+products; ties by arrival, then tenant ID; no history).
+
+3. Each tenant's queue is in arrival order (a create requeued after a refusal returns to its place). When the head does not fit the headroom, the first entry within
+`fit_scan_limit` (16) after it that fits is admitted instead: **a head that no room holds stops no request behind it**, and nothing holds room back for it.
+
+4. A candidate stays within the tenant's `max_admitted_operations`, `max_running_sandboxes` and maximum share per resource; a tenant at its running limit has its queued
+creates ended at once (`quota_exceeded`), so none waits for a sandbox to end.
+
+A request larger than every live node is offered to no queue and ended `unsupported_combination` at once (the bound is the most of each resource one node of the
+round's list holds; a bound that shrank withdraws what no longer fits). In production, each tenant has its configured weight and limits, no guaranteed share and a 100 %
+maximum share: weighted DRF with FIFO and backfill. A reload that changes a tenant's terms installs a new policy that the engine takes first; the fair queue is rebuilt
+from the policy, the charges in flight and the queued operations.
+
+## Admission grants
+
+Each admission is a **grant**, unsigned (every component that sends a create is trusted): an admission generation (1, raised each time the operation is admitted
+again), `not_after` (the original request deadline, unchanged across retries) and the domain, carried on every create. A round admits until its room is spent (the
+live headroom less this replica's admitted and creating charges no report shows yet, less each admission of the round); no count caps a round. **There is no admission
+timeout and no expiry scan**: caller cancellation releases a grant that reached no node; a create sent and not answered keeps its charge until its node answers.
+
+## Candidate analysis
+
+A node is **statically feasible** when: it is active and in the domain; it satisfies the constraints (pin, CPU template, a named template where the node has published its holdings and lacks it, origin, restore format, remote
+memory or a held memory image, root realization, agent wire major, required capabilities, live mount providers with room); it has not refused this workload or a subject
+the operation carries; its catalog agrees with the operation's meanings; its allocatable holds the request and it has not refused the shape as infeasible; the operation
+has not tried it (a tried node counts as feasible but is no candidate); and it is not taking trials only, or its trial is free. A feasible node is **immediate** when its
+free room, less this replica's in-flight claims, holds the request, and each provider's limit holds the start's mounts. The selector keeps the best eight of each set.
+
+With no feasible node the operation ends `unsupported`, or is requeued when no active node is in view or a node withdrew the needed backend while its remote process is down;
+with a feasible node whose trial is out it waits as `awaiting_trial`; when every feasible node was tried it ends unplaced: `outcome_ambiguous` when an attempt may be
+unanswered, `host_faults` when an admitted attempt failed or every refusal was a fault, `snapshot_not_ready` or `internal` when the refusals say so, else `no_capacity`.
+
+### The sample
+
+A create looks at a sample, not every node: a pseudo-random walk of the node list picked by the operation ID (no node twice, no allocation) applies the filters and stops at
+the **fourth** node that can host the create now, or at the end of the list; the create ranks what it found. A create ranks the whole list when the list holds 16 nodes or
+fewer, names a memory image, or builds stock. A create that names a template walks the template's **holders** first (an index of nodes whose objects of it are local) until it
+has found the sample size of them, then walks the list and ranks both. A take samples the same way over the nodes holding idle stock of its key (eight of more than 32). Evidence (sandbox-lab): historical measurement M-25: at 5,000 nodes a rank over every node took 1,518 µs, the best of a sample
+of four 1.4 µs.
+
+**Layouts that keep a rank cheap.** Resource names and domain IDs are interned, each in a table of at most 4,096 for the
+process's life: a copy copies a pointer, and two names compare by pointer (a name past the bound keeps its own text). A
+resource vector is a list sorted by name, decoded from the wire by the catalog ordinal of each descriptor, with no sort. A
+node's tenants are one packed row of quantities each, in the node's resource order. The in-flight account and the fault board
+each keep 64 shards on cache lines of their own, so a rank reads a node with one lookup under one shard lock, and a healthy
+cell's fault board answers from one atomic count. A round counts one census per kind of create (request shape, constraints,
+meanings and domain) and reuses it for every create of that kind. An API server's directory rows name their owner by an index
+into an owner table.
+
+### Ranking
+
+| Order | Key | Better |
+|---|---|---|
+| 1 | `traffic_degraded` | false |
+| 2 | Fault band | Lower: the worst of the node's own and each subject the create carries, in eighths |
+| 3 | Host pressure | `normal`, `elevated`, `high`, `critical` |
+| 4 | At warm ceiling (stock builds) | false |
+| 5 | Stock of the key held or sent (stock builds) | Less |
+| 6 | Template distance (from `registered_template` or `template`) | Realized, complete, registered, not held |
+| 7 | Memory distance (from `memory_image` and `memory_base`) | A mapped image, a decoded image, none, of the checkpoint or its memory's base, whichever is nearer |
+| 8 | Fill level | Below `fill_low_percent` (20) lower use; up to `fill_high_percent` (90) higher use; above it lower use again; a node without room now last |
+| 9 | Stable tie | FNV-1a of operation and node ID with a 64-bit mixer, then the node key |
+
+**Pressure, traffic and the fault band rank and never exclude**, so a cell whose every node is pressed or failing still places. Utilization is the larger of dominant sold-
+resource use after placement (with this replica's in-flight claims) and measured physical memory use. Between the fill levels the fullest node takes a create, so other nodes keep
+the room a large create needs. Past bucket 48 of 64, both distances count as the furthest, so the nodes nearest a template do not take every create until full. A stock build
+re-reads the loads of its key and claims its pick under one lock, so creates of one key dispatched in one round each see the picks before them.
+
+### Fault scores and refusal memory
+
+A **fault score** is a level in [0, 1) with the instant it last changed (every value a design goal, not measured):
+
+| Event | Level after, with d the level decayed to now |
+|---|---|
+| None | d = level × 2^(−t / 5 s); below 1/64 reads as none |
+| Fault | d + (1 − d) / 2 |
+| Busy, with a retry-after | d + (1 − d) / 4; band at least 2 until the retry-after (100 ms to 5 s) |
+| Success | d / 8; a trip and a busy hold end |
+
+A level is held in units of 2^-16 with the instant it last changed, a busy hold and a trip flag. The decay is computed, not
+ticked: whole halvings are a shift and the rest is quantized to 1/64 of a half-life from a table of 64 entries; 16 or more
+halvings give none, and an instant before the last change decays nothing. A score's **band** is its level in eighths (0 to 7),
+at least 2 while a busy hold lasts.
+
+**Evidence.**
+
+| Answer | Weighed as | Against |
+|---|---|---|
+| No answer, or `indeterminate` | Fault | The node |
+| Rejection `node_fault` | Fault | Its subject, else the node |
+| Rejection `node_busy` | Busy, with its retry-after | Its subject, else the node |
+| Failure `host_fault` or ambiguous | Fault | The node only |
+| `refused`, `guest_fault`, `invalid` and every other rejection | Nothing | — |
+| `creating` or `ready` | Success | The node and every subject the create carries (template, registered template, origin, memory image, CPU template, restore family, memory backends, roots, agent wire, each mount provider, each capability) |
+| A take: taken | Success | The node |
+| A take: outcome unknown, destroyed, or `node_fault` | Fault | The node |
+| A take: `node_busy` | Busy, retry-after 1,000 ms | The node |
+
+**The board.** One a replica, shared by its scheduler, takes and artifact planner: 64 cache-padded shards by a hash of the node
+ID, and an atomic count of entries, so a healthy cell answers every band, gate and trial query with one load. An entry holds the
+node's incarnation, its own score, at most **8 subject scores** (each with the holdings revision it was raised at), a trial out
+and the last trial's time; an answer about another incarnation replaces the entry. Only subjects that name a read score on
+their own (`origin`, `template`, `template_identity`, `artifact`); an answer naming another subject weighs against the node. A
+ninth subject **replaces the one whose decayed level is lowest now**. A template or artifact subject counts only while the node's
+holdings revision is at or below the one it was raised at, so newer holdings make it ignored; an origin's never expires so.
+Clear subjects are dropped after every write, an entry with nothing left is removed, a node that detaches is forgotten, and a
+replica restart starts every node clear.
+
+**Placement.** A create's band on a node is the highest of the node's band and the bands of the subjects it carries that still
+apply; it is the second rank key, after a degraded network, and never filters. A fault or busy answer that leaves the node's
+own level at 5/8 or more **trips** it (two faults in a row, or four busy answers, from clear); the trip ends at a success, or
+once the level decays below 1/64. A tripped node's gate is a **trial** where no trial is out, a second has passed since the
+last and its busy hold is over, and **shut** otherwise: a shut node counts as feasible but is no candidate, and an operation
+whose feasible nodes are all shut waits (`awaiting_trial`) for a trial to end. A direct attempt walks the immediate nodes best
+first and takes the first not tripped, or the trial of a tripped one (skipping a node whose trial another create holds);
+tickets do the same up to their fan-out. A trial is held until its create's answer is weighed (a ticket's, until the node
+answers the enqueue), and dropping it wakes the operations awaiting a trial. A subject score never trips or gates.
+
+**Refusal memory.** Each node in the view keeps three maps, cleared whole by every inventory the view applies for the node (a
+new channel's included): refusals of a shape digest (`capacity_unavailable`, `static_infeasible`, `catalog_incompatible`),
+`node_infeasible` refusals by subject, and `node_infeasible` refusals of a workload digest with no subject. An entry records the
+code, the incarnation, the node's capacity revision and holdings revision at the time, and expires 60 s later (a constant, not a
+setting). It applies while it has not expired, the incarnation is the same, a template subject's holdings revision has not
+advanced, a mount provider's capacity revision has not advanced, and, for `capacity_unavailable`, the node's capacity revision
+has not advanced. Expired entries are pruned at the start of every admission turn and filtered on every read. Every other code
+is not remembered (`node_busy` and `node_fault` only weigh); a `warm_ceiling` marks the node at its ceiling in the stock spread
+for 5 s or until its next report.
+
+**How a refusal acts.** A live `static_infeasible` or `catalog_incompatible` of the request's shape, or a live `node_infeasible`
+of its workload or of any subject it carries, takes the node out (a memory-backend subject no longer does once the node holds
+the restored memory image decoded). **A live `capacity_unavailable` only makes the node not immediate**: it stays feasible and
+a ticket candidate, so it gets no direct attempt, and the full nodes that tickets and offers wait on are never excluded. A node is
+immediate when it has no live capacity refusal of the request's resources, its free room less this replica's claims in flight
+holds the request, and every mount provider it needs has room.
+
+## Acquisition
+
+**Pressure** is kept per request shape (at most 4,096, forgotten after 600 s idle; an untracked shape is `suspect`). Each grant observes its shape from a census of 256 nodes
+(every node where fewer than 16 could host it, or fewer than 8 now): it goes `high` at once when any danger signal holds (no slot with waiters, demand per slot at least 2,
+capacity refusals at least 30 %, immediate candidates at most 20 % of feasible, coverage at most 50 %); `high` → `suspect` after 5 s and `suspect` → `low` after 1 s with every
+recovery condition (two observations, a fit slot, demand per slot at most 0.5, refusals at most 5 %, immediate at least 60 %, coverage at least 90 %). The
+signals, computed in parts per million so every replica computes the same value: **fit slots**, the sum over immediate nodes
+of whole copies of the request that fit in the node's free room (the scarcest resource decides; a resource the request
+does not use is skipped); **demand**, the operations of this shape parked on tickets plus 1, so demand per slot is demand ÷
+fit slots; **coverage**, the nodes the census listed ÷ the engine's membership (a sampled census is scaled to the whole list);
+**capacity refusals**, an exponentially weighted average with weight 0.25, fed 1 at each node's `capacity_unavailable` and 0 at
+each successful placement, and nothing else (a full ticket queue or a stale fence says nothing about capacity); **immediate**,
+immediate candidates ÷ feasible ones.
+
+| Pressure | Direct when | Otherwise |
+|---|---|---|
+| `low`, `suspect` | At least one immediate candidate | One wait ticket |
+| `high` | Never | Tickets to the best `ticket_fanout` (3) feasible nodes |
+| Any, a large create (above `large_above_vcpus` 32 or `large_above_memory_mib` 65,536) | Never | Tickets to the best `large_ticket_fanout` (8), nodes with room first |
+
+A stock build gets one Direct attempt at `low` and none otherwise. Pressure changes the mechanism only, never order or charge.
+
+**Direct path.** Move the operation to `committing` toward the chosen node before any byte is sent; claim the request against the node in the in-flight account; send `TryCreate`
+with the remaining budget (a call of its own that waits for no other create to the node); a transport error or timeout makes the attempt `indeterminate`. The claim ends when the
+node's report reaches the reply's capacity revision, on a refusal, on detach, or after 10 s.
+
+**Queued path.** Send a `WaitTicket` to each chosen node; an offer arrives on the node's offer pump; offer collection takes the first valid offer, moves the operation to
+`committing` and sends `CreateWithOffer` (or `TakeWarm` for an offer of warm stock); then it cancels the other tickets and declines the other offers, one-way (a node's TTL covers a
+lost one). An operation whose tickets bring no offer within `ticket_reprobe_ms` (5,000) returns to the queue and walks the view again; one whose tickets were all dropped for a reason
+that allows another returns at once.
+
+## Attempts and retries
+
+An operation keeps a ledger of attempts (node, `not_after`, admission knowledge: `sent`, `unknown`, `admitted`, `refused`, moving only forward).
+
+| Node failure class | Decision |
+|---|---|
+| Refused | Replace: queue again, exclude the node, spend no retry |
+| Host fault | Retry while `create_retries` (1) and the budget last; else fail `host_faults` |
+| Guest fault, invalid, ambiguous | Fail |
+
+An unknown attempt waits for its node's answer until its node is lost or the request deadline plus `clock_skew_allowance_ms` (1,000), then ends `outcome_ambiguous` with a cancel
+queued at its node. **A node is lost for an attempt** when it was silent for `node_silent_beats` (3) beats and the direct way to it failed (a `QueryOperation` during the silence got no
+answer, or its channel ended and no dial brought it back). A beat is the period the node states in its inventory (`node.heartbeat_interval_secs`, 5 s), so a node is silent after 15 s at the default; a control process restart keeps the node's incarnation and its channel is dialed again within a second, so a restart shorter than the silence loses no attempt, and the attempt's answer comes from `QueryOperation` once the channel is back. A lost node's attempt is passed over and cancelled, and the create returns to the queue while retries and budget last. The engine asks
+`QueryOperation` only when an answer was lost, when the node attaches, and once a second as a backstop; it sends `CancelCreate` with a backoff from 200 ms to 2 s until answered. A
+ready answer for an attempt the operation went on without is a stray sandbox to kill.
+
+## Approximate quota
+
+Quota is approximate with an O(1) acquire: a create acquires the tenant's charge in the derived state (`{prefix}:quota:{tenant}`) before it is queued, within `quota_margin`; a full
+quota answers `429 quota_exceeded`. **Only the reap tenure holder reconciles** ([control-plane/facts.md](facts.md#quota-reconciliation)): each round counts the tenant's sandboxes from
+the live streams' rosters plus archived anchors, less deleted anchors, and writes the count under its fence; a node admitted and not live holds nothing, so its tenants' quota is
+released at the next round, and a holder with no live stream writes nothing. Without Redis a tenant degrades by its `redis_degrade`: `fail_closed` refuses `503`; `local_rate_limit`
+admits from a token bucket in the replica ([control-plane/store.md](store.md#degradation-per-call)). An unknown create attempt keeps its quota charge until it ends at its node.
+
+## What each replica keeps
+
+| State | Lost with the replica |
+|---|---|
+| Operation table, grants, local charges | Yes; the callers' requests end with it, and a create that reached a node ends there by its own budget |
+| In-flight claims (10 s), warm spread picks (5 s) | Yes |
+| Pressure, refusal memory | Yes; a restart starts at `suspect` |
+| Fault board | Yes; a restart starts every node clear |
+| Node usage and capacity | Rebuilt from the next reports |
+
+Nothing here is written to a store or shared with another replica. Archived resumes and fork children are placed by the API server's **artifact planner**: what a start reads of its
+checkpoint decides what a node must present (a restore of memory: the CPU template, the restore format and the agent wire; a resume of a pause to the disk alone: a realization of the
+disk only). It weighs each restore answer in the fault board.
+
+**Filters.** A node is a target only when: its fact stream has delivered its opening frames (capacity never reported is not
+known to be free); its vitals are at most `placement_max_staleness_secs` (15) old; it is placeable; its live-mount providers
+have room; its reported starts in flight plus this replica's unreported ones are below `max_starting_per_node` (16); free
+vCPU, memory, sold disk and a sandbox slot remain after this replica's own plan reservations are debited; its disk section is
+present and both its free sandbox tree and its free artifact tree hold at least `max(min_free_disk_mib, 1)` MiB; for a memory
+restore it matches the CPU template, the restore format and the agent wire; a registered template is asked only of a node
+that published holdings; it offers a remote memory backend the checkpoint allows (unless it holds the decoded image) and a
+root realization the disk allows; it has the network capabilities; and its `virt` fits.
+
+**Score**, compared field by field, greater first: `(served traffic, fault band inverted, pressure inverted, template locality, memory locality, request fit, headroom MiB, jitter)`, then the lowest node instance. `request fit` is the smallest of
+the CPU fit, the memory fit, the free slots less one and the host fit `(total − used − memory) / memory`; `jitter` is a
+stable hash of the operation and the node, modulo 10,000. Pressure is a rank and never a filter: the only fit is still tried.
+
+**Each caller's preference outranks the score:**
+
+| Caller | Preference, then score |
+|---|---|
+| Archived resume, migration target | `(fault band, pressure, memory locality, node == the origin node)` |
+| Fork children | `(served traffic, placed on the node < max_per_node, fault band, pressure, placed > 0, node == the origin node)`; reservations are spent as each child is assigned, so a node that fills drops back; under `relax` a node at the bound ranks last instead of being left out |
+
+The planner keeps the best `top_n` (3) in a bounded heap rather than sorting every node; the head of a child's list is
+where it is tried, the rest its fallbacks.
+
+## Invariants
+
+1. A node's own ledger decides every admission; placement only chooses.
+
+2. Only live nodes count in fairness, quota and headroom.
+
+3. No placement state is shared across replicas, and no create waits on another create's node.
+
+4. A create sent and not answered keeps its charge until its node answers or is lost; once its call ended with no answer it
+leaves the tenant's `max_admitted_operations` (without this a tenant stalls for as long as a node is being judged). An
+attempt its node has no record of is passed over at once: a node keeps a record from the moment it takes a create.
+
+5. Pressure, traffic and faults rank and never exclude.
+
+## Settings
+
+| Key | Default |
+|---|---|
+| `placement.fill_low_percent`, `fill_high_percent` | 20, 90 (with the large-create path and the ticket re-probe, M-65: timeouts of the largest shape at load 0.95 fell from 346-388 to 0; the fill levels alone changed nothing measurable) |
+| `placement.ticket_fanout`, `large_ticket_fanout` | 3, 8 |
+| `placement.large_above_vcpus`, `large_above_memory_mib` | 32, 65,536 |
+| `placement.ticket_reprobe_ms` | 5,000 |
+| `placement.offers_enabled` | `true` (M-66: node refusals 182 with offers against 2,220 without; ten replicas with offers matched a one-replica ideal up to load 0.95) |
+| `placement.clock_skew_allowance_ms` | 1,000 |
+| `placement.create_retries` | 1 |
+| `placement.node_silent_beats` | 3 (at least 2) |
+| `placement.round_interval_ms` | 100 |
+| `placement.node_connect_timeout_ms`, `node_request_timeout_ms` | 5,000, 5,000 |
+| `placement.create_wait_timeout_secs` | 60 |
+| Per tenant: `scheduling_weight`, `max_queued_operations`, `max_admitted_operations`, `max_running_sandboxes` | 1, 1,000, 1,024, 10,000 (M-67: at 128 admitted operations the first tenant lost up to 32,207 creates at its queue limit; at 1,024 none, p99 163-222 ms) |
+| `api_server.max_starting_per_node` | 16: the artifact planner passes over a node whose reported starts in flight plus this replica's unreported ones reach it; a fork with `relax` ranks such a node last. From the knee of starts at once on one 240-core host: 335 a second at 16 (10.69 ms), 574 at 32 (18.18 ms), 181 at 8 (8.83 ms); re-measure on other hardware |
+
+## Open work
+
+Scheduler concurrency and independent request progress under load are not settled ([decisions/open-questions.md](../decisions/open-questions.md#scheduler-concurrency)).

@@ -1,0 +1,171 @@
+# Metrics and logs
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | Where each process serves its metrics, the families each area owns, the memory gauges, the perf log lines, and the logging rules |
+| Owner area | operations |
+| Depends on | [operations/README.md](README.md) |
+
+## Where metrics are served
+
+**Every process serves its own metrics**; a beat carries none, and no process renders another's.
+
+| Process | Endpoint |
+|---|---|
+| Control | `/metrics` on its control listener |
+| Remote | `remote.metrics_listen` (`127.0.0.1:2677`) |
+| Network | `network.metrics_listen` (`127.0.0.1:2676`) |
+| Egress worker | A private Unix socket beside its management socket |
+| API server | `/internal/v1/metrics` (metrics scraper token) |
+| Admin worker, collector, store | Their own metrics listeners |
+| Public ingress | `--metrics-listen` (`127.0.0.1:2681`), never the public listener |
+
+Families are named `agentrun_<area>_<name>` and owned by the page of their area; a family's labels are bounded sets, never a sandbox ID or a tenant ID, with two exceptions: the five usage families of the control process (`agentrun_sandbox_cpu_seconds_total`, `agentrun_sandbox_memory_bytes`, `agentrun_sandbox_memory_peak_bytes`, `agentrun_sandbox_io_read_bytes_total`, `agentrun_sandbox_io_write_bytes_total`) carry `sandbox_id` and `tenant_id` and read each VMM's cgroup at a scrape, which is why a scrape renders on a blocking thread in the reads lane; and the warm controller's series carry `tenant` and `profile`.
+
+## Control process
+
+| Family | Meaning |
+|---|---|
+| `agentrun_sandboxes{state}` | Rows by state |
+| `agentrun_create_refusals_total{code}`, `agentrun_restores_waiting`, `agentrun_warm_takes_in_flight` | Admission ([node/admission-and-capacity.md](../node/admission-and-capacity.md)) |
+| `agentrun_lane_limit{lane}`, `agentrun_lane_running{lane}`, `agentrun_lane_waiting{lane}`, `agentrun_lane_wait_seconds{lane}` | Each lane's bound, the calls in it and waiting for it, and each call's wait (buckets 10 µs to 10 s, 14 edges) ([node/control-process.md](../node/control-process.md#threads-and-bounds)) |
+| `agentrun_restore_reads_ahead_total{result}` | The driver's reads of a flat image's `read_first` runs at a restore: `started`, `same_image` (left to a reading of the same image within 2 s), `burst` (skipped while the burst gate is shut) ([node/memory/layers.md](../node/memory/layers.md#catalog)) |
+| `agentrun_restores_limit`, `agentrun_restores_held`, `agentrun_restores_held_peak`, `agentrun_restores_refused_total` | The restore gate: admitted restores, running or waiting for a place of the starts lane; refusals include takes that wait for their guest |
+| `agentrun_phase_duration_seconds{phase}` | Each lifecycle phase (boot, restore, readiness, capture, seal, mount, network), and the parts of a create its answer does not time: `create_resume` (VMM start to the agent wait) with `create_memory_fence`, `create_network_activate`, `create_io_reconnect`, `create_guest_resume`; `create_guest_setup` (the agent's answer to the last commit); `rootfs_device_order`, `memory_serving_start`; the node route's `api_create_dispatch`, `api_create_request`, `api_create_answer`; a placed create's `placed_create_dispatch` (the actor's turn to the worker's start, in a lane place) and `placed_create_settle` (the worker's end to the actor taking it); the actor's `placement_actor_wait` and `placement_actor_turn`, by command kind |
+| `agentrun_node_store_bytes{store}` (`database`, `live_database`, `runs`, `block_workers`, `checkpoints`, `snapshots`); `agentrun_store_writer_wait_seconds{use}` and `agentrun_store_writer_hold_seconds{use}` (14 edges, 10 µs to 5 s, one `use` a kind of write); `agentrun_store_checkpoint_seconds` (12 edges, 100 µs to 10 s); `agentrun_store_wal_bytes` | The node store ([node/store.md](../node/store.md)) |
+| `agentrun_memory_encode_*` | Encodes ([artifacts/encode.md](../artifacts/encode.md#metrics)) |
+| `agentrun_condemnations_held`, `agentrun_condemned_reads_refused_total`, `agentrun_condemned_sends_held_total`, `agentrun_condemned_object_touches_total` | Condemnations the node holds and what touched their copies; a collector's rollout waits for the last to stay at zero ([artifacts/collection.md](../artifacts/collection.md#on-the-node)) |
+| `agentrun_hydration_fills`, `agentrun_hydration_waiting`, `agentrun_hydration_missing_bytes`, `agentrun_hydration_filled_bytes_total`, `agentrun_hydration_cached_bytes_total`, `agentrun_hydration_failed_total` | Hydration: fills running, jobs waiting, bytes missing, bytes filled, bytes found cached, fills failed ([node/remote-process.md](../node/remote-process.md#the-hydration-pass)) |
+| `agentrun_hot_budget_bytes`, `agentrun_hot_entries`, `agentrun_hot_held_bytes`, `agentrun_hot_let_go_bytes_total`, `agentrun_hot_reclaimed_bytes_total`, `agentrun_hot_skipped_for_budget_total` | Hot data held ahead of starts ([node/remote-process.md](../node/remote-process.md#hot-data)) |
+| `agentrun_startup_fill_checkpoints{state}` | Pushed startup checkpoints by state: `wanted`, `laying`, `held`, `ready`, `declined` ([node/remote-process.md](../node/remote-process.md#pushed-startup-checkpoints)) |
+| `agentrun_flat_memory_leases`, `agentrun_flat_memory_decoding`, `agentrun_flat_memory_installed_total`, `agentrun_flat_memory_installed_bytes_total`, `agentrun_flat_memory_evicted_total`, `agentrun_flat_memory_evicted_bytes_total`, `agentrun_flat_memory_misses_total` | Flat memory images: leases held, decodes running, images installed and evicted, restores that found none ([node/memory/layers.md](../node/memory/layers.md#flat-memory-images)) |
+| `agentrun_pager_*` | A pager's counters, where one serves: faults, pages served, zero pages, removed ranges, deferred installs, coalesced faults, pages playback installed ([node/memory/layers.md](../node/memory/layers.md#the-fault-loop)) |
+| `agentrun_network_*`, `agentrun_net_up`, `agentrun_net_traffic_degraded` | The network as the control process sees it |
+| `agentrun_mount_*` | Mounts ([node/mounts.md](../node/mounts.md)) |
+| `agentrun_disk_pressure` (0 normal, 1 elevated, 2 high, 3 critical), `agentrun_disk_used_ppm` (the fullest filesystem), `agentrun_disk_evicted_bytes_total`, `agentrun_disk_archived_early_total`, `agentrun_disk_paused_deleted_total`, `agentrun_disk_paused_deleted_bytes_total` | Disk pressure and eviction ([node/disks/roots.md](../node/disks/roots.md)) |
+| `agentrun_node_data_dir_used_bytes{dir}`, `agentrun_node_data_dir_templates{dir}`, `agentrun_node_base_copies_total` | Each data directory's use and homed templates, and bases copied across disks ([node/disks/roots.md](../node/disks/roots.md#data-directories)); `dir` is the data directory's index |
+
+Further control process families, gauges (g), counters (c) and histograms (h):
+
+| Group | Families |
+|---|---|
+| Admission | `create_refusals_total{code}` takes `capacity_unavailable`, `node_busy`, `node_fault`, `node_infeasible`, `node_draining`, `warm_ceiling`, `snapshot_not_ready`, `invalid_request`, `create_cancelled`, `request_deadline_exceeded`, `other`; `restores_waiting` counts fork children waiting in the gate |
+| Launch ledger and backings | g `launch_committed{dimension}` (non-zero dimensions only: what makes a refused create debuggable), `launch_plans`, `launch_remote_rootfs`, `launch_remote_backed`, `memory_backings`, `rootfs_backings`, `remote_up` |
+| Launch release | c `launch_release_slow_exit_total` (30 s), `launch_release_settle_timeout_total` (5 s); g `launch_release_waiting`, `launch_release_oldest_wait_seconds` |
+| Warm | g `warm_takes_in_flight_peak`, `warm_ready`, `warm_creating`, `warm_keys`; c `warm_takes_total`, `warm_take_failures_total`, `warm_stock_built_total`, `warm_probes_total`, `warm_probe_destroyed_total`, `warm_vmm_exits_total`, `warm_no_warm_total{reason}` (`no_stock`, `shape`, `source`, `held`, `network`, `ended`, `mounts`, `capacity`) |
+| Jail stock | g `jail_stock{state}`, `jail_stock_target`; c `jail_stock_takes_total{taker,outcome}`, `jail_stock_create_wait_seconds_total`, `jail_stock_returns_total{outcome}`, `jail_stock_refill_failures_total` |
+| Native network | g `native_admissions`, `native_admissions_retiring`, `native_marks_remaining`, `native_network_journal{phase}`, `native_network_journal_read_error`, `native_network_owned_active`, `native_network_ipam_slots{family,state}`; c `native_admission_answers_total{outcome}`; the probe's `network_probe_healthy{capability}`, `network_probe_generation`, `network_probe_observed_timestamp_seconds`, `network_probe_valid_until_timestamp_seconds`, `network_probe_runs_total`, `network_probe_success_total`; `network_epoch_retiring`, `network_policy_content_reads_total`, `network_release_failures_total`, `network_releases_pending` |
+| Mounts | `mount_sessions{phase}`, `mount_reconciled_sessions_total{class}`, `mount_reconciliation_failures_total`, `mount_ledger_reconciled` |
+| Pauses, archives, replicas | c `own_pause_failures_total`, `archive_rearms_total`, `replica_rounds_total{outcome}` (`captured`, `idle`, `failed`, `committed`, `refused`); g `own_pause_waiting`; h `replica_age_seconds` (15 s, 30 s, 1, 2, 5, 10, 30 min, 1, 6, 24 h) |
+| Guest health | c `vmm_deaths_total{reason}` (`oom_killed`, `vmm_exited`), `agent_checks_total{outcome}` (`answered`, `missed`), `hook_runs_total{point,outcome}` (`ran`, `ignored`, `aborted`, `unanswered`); g `agents_unresponsive` |
+| Captures | `capture_trim_bytes_total`, `capture_trims_unfinished_total`, `capture_trims_failed_total`; `pause_memory_reserved_bytes_total`, `pause_memory_written_bytes_total`, h `pause_memory_written_permille` (10, 50, 100, 250, 500, 750, 1,000) |
+| Caches and holdings | `cache_bytes{cache}`, `cache_evicted_bytes_total`, `cache_held_entries`, `cache_held_bytes`; `sandbox_host_bytes`, `sandboxes_past_their_disk`, `template_targets{state}` |
+| Diagnostics | `diagnostics_drains_total`, `diagnostics_drain_failures_total`, `diagnostics_samples_total`, `diagnostics_dropped_total`, `diagnostics_overwritten_total`, `diagnostics_stored_bytes` |
+| Process | h `operation_duration_seconds{operation}` (12 operations, the phase edges), c `operation_unattributed_seconds{operation}`, `events_total{event}`, `http_requests_total{status_class}`, h `http_request_duration_seconds` (7 edges, 1 ms to 1 s); `log_events_dropped_total`, `capability_enabled{process,capability,choice}`, `durable_origin_fetched_bytes_total`, `metrics_export_timestamp_seconds` |
+| VMM backends | `process_pool_available{jail}`, `process_pool_target{jail}`, `process_pool_refilling{jail}` (per partition: a node-wide sum would hide an empty isolated partition beside a stocked jailed one), `process_pool_claims_total{jail,outcome}` (`hit`, `miss`); `vmm_cpu_seconds_total` and `vmm_memory_bytes` (from the `vms/` group's `cpu.stat` and `memory.current`); `vmm_landlock_abi` (0 where no ruleset holds the VMMs); `vmm_cgroup_leaves_made_inline_total`, `vmm_cgroup_leaves_unremoved_total`; `vmm_restore_reads_total{advice}` (`random`, `normal`: how each restore read until its guest answered); `vmm_read_advice_failures_total` (VMMs that could not be told `normal` and read a page at a time for life); `vmm_slow_restore_steps_total{step,result}` |
+
+`phase_duration_seconds` has 15 edges (100, 250, 500 µs; 1, 2.5, 5, 10, 25, 50, 100, 250 ms; 1, 2.5, 5, 10 s) over 8 shards.
+
+## Network process
+
+| Family | Meaning |
+|---|---|
+| `agentrun_net_session_refusals_total{reason}` (`held`, `state`) | New sessions refused by the route ([node/network/ingress.md](../node/network/ingress.md#the-route-table)) |
+| `agentrun_net_session_route_waits_total{outcome}` (`moved`, `timed_out`) | New sessions that met a route on its way to running and waited ([node/network/ingress.md](../node/network/ingress.md#routes-on-their-way-to-running)) |
+
+## Remote process
+
+| Family | Meaning |
+|---|---|
+| `agentrun_remote_ublk_threads{kind}`, `agentrun_remote_ublk_busy_seconds_total{kind}` | Ring and pool threads, and their busy time |
+| `agentrun_remote_ublk_reads_total{path}` (`ring`, `ring_then_pool`, `pool`) | Where each read was served |
+| `agentrun_remote_ublk_read_pool_wait_seconds` | A read's wait from its ring thread's hand-off to a pool thread's first poll (edges 50, 200, 1,000, 5,000, 20,000 µs) |
+| `agentrun_remote_ublk_read_step_seconds_total{step}`, `agentrun_remote_ublk_read_steps_total{step}` (`ring`, `pool`, `back`, `commit`) | The time reads spent in each step and the reads that took it ([node/remote-process.md](../node/remote-process.md#metrics)) |
+| `agentrun_remote_held_manifests_refused_total` | Held-manifest entries the remote process could not read and did not hold ([node/remote-process.md](../node/remote-process.md#held-manifests)) |
+| `agentrun_remote_disk_*`, `agentrun_remote_read_*_total{kind}`, `agentrun_remote_playback_*{kind}` | What served disks and served images answered, their brokers' reads and their playback: one serving unit for each serve of a device |
+| Process | `backings`; `start_time_seconds` (a change means a restart, and counters restart); `proportional_set_bytes`; `serving_units`; `outstanding_requests`; `memory_image_bytes`, `memory_materialized_bytes`; `background_lag_seconds` (the background runtime's empty-task round trip every second, the larger of the last round trip and the wait outstanding); `unanswered_seconds` |
+| Scheduler | `scheduler_in_flight{class}`, `scheduler_waiting{class}`, `scheduler_started_total{class}`, `scheduler_promoted_total`, `scheduler_queued_total`, `scheduler_budget`, `scheduler_demand_ceiling`, `scheduler_window_budget_bytes`, `scheduler_floor{class}`, `scheduler_startup_floor_holds_total`, `scheduler_floor_changes_total{why}` (`raise`, `cut`), `origin_first_byte_seconds{quantile}`, `fetch_response_buffers`, `fetch_response_buffer_bytes{ended}` |
+| Reads (each `_total`) | `read_faulted_bytes`, `background_bytes`, `fetched_bytes`, `cache_hit_chunks`, `cache_miss_chunks`, `cache_corrupt_chunks`, `cache_read_errors`, `cache_write_failures`, `source_attempts`, `source_retries`, `source_failures`, `single_flight_waits`, `borrowed`, `assembled`, `assembled_bytes`, `handed_off`, `rejected_chunks`, `format_checksum_failures`, `format_checksum_unrecovered` |
+| Memory | `memory_requests_total`, `memory_pages_served_total`, `memory_zero_pages_total`, `memory_prefetched_bytes_total`, `fault_loop_removed_ranges_total`, `fault_loop_deferred_installs_total`, `fault_loop_coalesced_faults_total` |
+| Decoded cache | `decoded_cache_capacity_bytes`, `decoded_cache_held_bytes`, `decoded_cache_blocks`, `decoded_cache_idle_released_blocks_total`, `decoded_cache_idle_released_bytes_total` |
+| Peers | `peer_dials_total`, `peer_dial_micros_total`, `peer_connection_reuses_total`, `peer_seeds_total`, `peer_seeded_reads_total`; `peer_probe_held`, `peer_probe_refused`, `peer_probe_timeouts`; `peer_serve_requests`, `peer_serve_bytes`, `peer_serve_busy`, `peer_serve_busy_background`, `peer_serve_unauthorized`, `peer_serve_not_held`, `peer_serve_read_failures` |
+| Devices | `started_disks`, `started_disk_takes_total{found}`, `started_disks_retired_total`, `started_disk_resizing`, `started_disk_resizes_total{outcome}`, `started_disks_ahead_total`, `started_disk_resize_seconds_total`; `started_memory_devices`, `started_memory_takes_total`, `started_memory_resizes_total`, `started_memory_ahead_total`, `started_memory_resize_seconds_total`; `device_stock_available{shape}`, `device_stock_target{shape}`, `device_stock_hits_total`, `device_stock_misses_total`, `device_stock_refill_failures_total`; `ublk_host_devices`, `ublk_host_device_limit`, `ublk_devices_held`, `ublk_pool_queued_tasks`, `ublk_starts_total{queues}` (`5` for five or more), `ublk_start_enomem_retries_total`, `ublk_elevator_switches_total{outcome}` (`already`, `removed`, `unchanged`), `ublk_elevator_seconds_total{outcome}`, `ublk_start_scan_requests_total`, `ublk_scanned_starts_total` |
+
+The remote process's families are named `agentrun_remote_<name>`; the control process reports `agentrun_remote_up`, the node
+caches (`cache_*{cache}`, `sparse` or `hydration`) and the replica rounds.
+
+## Control plane
+
+| Family | Meaning |
+|---|---|
+| `agentrun_list_nodes_unreached_total`, `agentrun_list_anchors_unread_total` | Nodes a list did not reach and anchors it did not read: the only sign that a list (an E2B one included) was partial |
+| `agentrun_policy_snapshot_age_seconds` | Age of the tenant policy snapshot a replica serves from |
+| `agentrun_template_reads_total`, `agentrun_warm_refill_total` | Template catalog reads; refills a take started |
+| `agentrun_api_rate_limit_requests_total{group,mode,decision}` | Rate limiter checks (`allowed`, `limited`) ([contracts/api/README.md](../contracts/api/README.md#rate-limits)) |
+| `agentrun_placement_node_evidence_total{kind}` (`fault`, `busy`, `success`), `agentrun_placement_degraded_nodes`, `agentrun_placement_tripped_nodes`, `agentrun_placement_fault_subjects` | The fault board; its census walks the shards only while the board is not empty ([control-plane/scheduling.md](../control-plane/scheduling.md#fault-scores-and-refusal-memory)) |
+| `agentrun_placement_fact_slot_oldest_milliseconds`, `agentrun_placement_state_resyncs_total{reason}` (`gap`, `digest`, `unknown_entry`) | The oldest node fact the engine has not applied; state resyncs |
+| `agentrun_placement_step_seconds` | Scheduler steps ([control-plane/scheduling.md](../control-plane/scheduling.md)) |
+| `agentrun_store_calls_running`, `agentrun_store_calls_waiting`, `agentrun_store_calls_refused_total` | The control store's call admission |
+| `agentrun_warm_profile_desired`, `_ready`, `_creating`, `_backoff_seconds`; `agentrun_warm_profile_creates_total`, `_create_failures_total`, `_retires_total`, `_renewals_total`, `_source_moves_total`; `agentrun_warm_rounds_total`, `agentrun_warm_stale_retires_total` | The warm controller, by tenant and profile ([control-plane/workers.md](../control-plane/workers.md#warm-controller)) |
+| `agentrun_collector_tenure_held`, `agentrun_collector_mode`, `agentrun_collector_rounds_total`, `_candidates_total`, `_doomed_total`, `_deleted_total`, `_tenure_lost_total` | The collector ([artifacts/collection.md](../artifacts/collection.md)) |
+
+The API server also counts its node watch (batches, events, failures, recoveries, snapshot reloads) and its policy refresh
+(successes, failures, recoveries) as log event counters.
+
+## Memory
+
+The node's memory is the sum of bounded terms ([architecture/budgets.md](../architecture/budgets.md)); each term has a gauge:
+
+| Gauge | Term |
+|---|---|
+| `agentrun_remote_decoded_cache_bytes` | The remote process's decoded block cache |
+| `agentrun_remote_fetch_document_budget_held_bytes` | Documents in flight |
+| `agentrun_remote_scheduler_write_behind_held_bytes{class}`, `agentrun_remote_scheduler_window_held_bytes` | Write-behind rooms and the window budget |
+| `agentrun_remote_piece_pool_bytes` | Response pieces kept |
+| `agentrun_host_memory_available_bytes`, `agentrun_host_memory_reserved_bytes` | The sampler's reading and the start reservations |
+| `agentrun_vmm_memory_bytes` | The VMM leaves, from the `vms/` group's `memory.current` |
+
+## Logs
+
+| Rule | Detail |
+|---|---|
+| Structured | One line per event, compact text by default, JSON where `AGENTRUN_LOG_FORMAT=json` (or `pretty`): time, level, process, target, message, and the request, operation, sandbox and execution IDs where they exist |
+| Configuration | The filter is the first of `RUST_LOG` and `AGENTRUN_LOG`, else `agentrun=info,warn`; an empty or invalid filter named explicitly fails the start. ANSI is on where standard error is a terminal (`AGENTRUN_LOG_ANSI` overrides; never for JSON); `AGENTRUN_LOG_LOCATION` (off), `AGENTRUN_LOG_TARGET` (on), `AGENTRUN_LOG_THREADS` (off) take 1/true/yes/on or 0/false/no/off, anything else failing the start. The first line is `logging initialized` with the service, version, pid, filter, format and switches |
+| Request IDs | An inbound ID that parses as a UUID is kept; otherwise a UUIDv7 is minted and `events_total{event="invalid_request_id"}` counts it. The ID follows the request through a task-local to every nested client call; background work mints its own |
+| Repeated failures | A failure tracker logs the first failure, then a reminder every period with the count, and on success the count of the incident that recovered |
+| No secrets | No credential, environment value, header, payload or query string of the ingress |
+| Hot paths log nothing | A relay loop, a read path and a fault path log only at an error or an end |
+| `perf=debug` | Each create and restore logs one line of its timed parts (connect, handshake, agent marks, phases), so a burst can be split without a profiler |
+| Rate | A repeated error logs once per interval with a count |
+| Writer | A process writes its log to standard error through one `tracing` subscriber. The processes whose guests set how fast they log (the network process) and every egress worker use the lossy writer: events go through a queue of 8,192 to a writer thread (`log-writer`, which batches what it drains and flushes when the queue is empty), so the thread that logs never waits for the journal; an event that finds the queue full is dropped and counted in `agentrun_log_events_dropped_total`, which every process exports, at zero where nothing drops |
+
+## The metrics library
+
+Every process uses one library. A family is a `static` with a constant descriptor, so an invalid name or bad bucket edges fail
+the build. Labels are closed enums, and a labelled family is an array indexed by them: no lookup, no lock. A counter or gauge
+update is one relaxed atomic; a histogram is two, with no count field (`_count` is the sum of its buckets). A padded cell sits on
+a cache line of its own; a sharded cell keeps one copy a thread, summed at a scrape (8 shards for phases and operations, 16 for
+HTTP); only additive series may be sharded, and the build refuses a sharded gauge. One sorting encoder writes the classic text
+format; a name conflict is counted, not written. Evidence (sandbox-lab): one HTTP request 19.8 ns at 1 and at 16 threads against
+1,690 ns at 16 before; a third-party histogram was rejected at 2,254 against 14 ns at 16 threads (M-355).
+
+**Every service process** exports `events_total{event}` (a closed set of events, each exported at zero from the start so a rate is
+never absent), `http_requests_total{status_class}`, `http_request_duration_seconds` and `log_events_dropped_total`. **Operation
+timing**: phases are closed sets; a timeline emits `phase_duration_seconds{phase}`, `operation_duration_seconds{operation}`
+(`vmm_create`, `vmm_restore`, `vmm_kill`, `vmm_checkpoint`, `volume_refill`, `native_network_attach`, `native_network_release`,
+`rootfs_cut`, `checkpoint_resolve`, `closure_settle`, `sandbox_restore`, `publication_encode`) and
+`operation_unattributed_seconds{operation}` (the total less the phases recorded) when it drops, so a failed operation reports too;
+a lap costs one clock read, a measured phase two, and a nested phase is recorded without adding to the attributed time.
+
+**Export.** `[metrics]`: `exit_snapshot` (`true`) writes the registry once at exit to `exit_file` (`<run_dir>/metrics/exit.prom` by
+default); `[metrics.periodic]` writes it every `interval_secs` (at least 10) to its `file`, off unless named. Both paths are
+absolute and differ.
+
+## Rules
+
+1. A counter only grows while its process runs; a reading is a change between two readings.
+
+2. A gauge that a scrape reads is computed from state the process already holds; no scrape takes a store lock, and only the five usage families read a file per sandbox (a VMM's cgroup), on a blocking thread of the reads lane.
+
+3. An update is one relaxed atomic; a series every worker thread updates is sharded, one copy a thread summed at a scrape, so it does not slow with the thread count ([The metrics library](#the-metrics-library)).

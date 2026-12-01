@@ -1,0 +1,57 @@
+[package]
+name = "agentrun-windows-agent"
+description = "agentrun-agent-windows: the Windows guest's agent service, its own server of the guest wire over the VirtIO Winsock provider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "agentrun-agent-windows"
+path = "src/main.rs"
+
+# Every dependency here runs in every Windows tenant VM:
+# - guest-wire: the wire, its frames, operation models and rules;
+# - desktop-protocol: the fork request a clone sends the desktop helper (no desktop library);
+# - error, snafu: the error stack; allocator: the binary's allocator;
+# - bytes: a stream's bytes sliced from its frame, never copied into another;
+# - serde_json: a control frame's JSON, checked against the schema before it is decoded;
+# - base64: the bytes of a JSON execution input;
+# - sha2: a request's content digest under its key, a transfer's digest, the disk attestation;
+# - parking_lot: the lock rule;
+# - windows-sys (Windows only): the Win32 calls of the platform and the service.
+[dependencies]
+agentrun-allocator.workspace = true
+agentrun-desktop-protocol.workspace = true
+agentrun-error.workspace = true
+agentrun-guest-wire.workspace = true
+base64.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Services",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

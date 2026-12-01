@@ -1,0 +1,698 @@
+//! The fair scheduler: which queued create may compete next.
+//!
+//! Tenants with something queued are filed in one ordered set by their [`FairKey`]: tenants below
+//! a guaranteed share first, largest deficit first; then the lowest weighted dominant share; ties
+//! by the earliest arrival a decision may admit, then by tenant ID. A decision reads the set best
+//! first and stops at the first tenant with an entry the room holds, so its cost follows what
+//! changed rather than the number of tenants. A tenant at its admitted or running limit is not
+//! filed. A tenant is filed again when its usage or its queue changes, and every tenant when the
+//! capacity changes.
+//!
+//! Each tenant's queue is in arrival order; a create requeued after a refusal returns to its
+//! place. When the head does not fit, the first entry within [`FIT_SCAN_LIMIT`] after it that
+//! fits is admitted instead: a head that no room holds stops no request behind it, and nothing
+//! holds room back for it.
+//!
+//! [`FairScheduler::decide_by_scan`] is the reference decision: it compares every tenant from
+//! scratch. Every decision of the filed order equals it.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use agentrun_identity::{OperationId, TenantId};
+use snafu::OptionExt;
+
+use crate::error::{Result, UnknownOperationSnafu, invalid};
+use crate::fairness::{
+    FIT_SCAN_LIMIT, FairKey, FairShare, TenantLoad, TenantStanding, TenantTerms,
+};
+use crate::grant::AdmissionGrant;
+use crate::operation::{ChargeEvent, ChargePhase};
+use crate::resource::ResourceVector;
+use crate::turn::Round;
+use crate::value::{DomainId, UnixMs};
+
+/// A create waiting for an admission grant.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct QueuedCreate {
+    /// The operation.
+    pub operation: OperationId,
+    /// The tenant charged.
+    pub tenant: TenantId,
+    /// When the API server received it; the tenant's queue is in this order.
+    pub arrival: UnixMs,
+    /// The original request deadline.
+    pub not_after: UnixMs,
+    /// The placement domain.
+    pub domain: DomainId,
+    /// The resources the create needs.
+    pub request: ResourceVector,
+}
+
+/// Why the fair scheduler does not queue a create.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EnqueueRefusal {
+    /// The tenant has `max_queued_operations` queued: `429`.
+    QueueFull,
+    /// The tenant is at its running limit: `429 quota_exceeded`.
+    RunningLimit,
+    /// The request is larger than every live node: `unsupported_combination`.
+    LargerThanEveryNode,
+}
+
+/// The decision of one admission: the tenant and the operation that may compete next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Decision {
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The operation.
+    pub operation: OperationId,
+}
+
+/// What a round of the fair scheduler decided.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoundGrants {
+    /// The grants, in the order they were issued.
+    pub grants: Vec<AdmissionGrant>,
+    /// Queued creates of tenants at their running limit, ended `quota_exceeded`.
+    pub quota_exceeded: Vec<OperationId>,
+    /// Queued creates larger than every live node, ended `unsupported_combination`.
+    pub unsupported: Vec<OperationId>,
+}
+
+/// What a cancel found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CancelOutcome {
+    /// The create was queued: it left the queue.
+    LeftQueue,
+    /// The create held an `admitted` charge and was not sent: the charge left.
+    ChargeReleased,
+    /// The create holds a charge a node answer must end; it stays.
+    ChargeHeld(ChargePhase),
+    /// The scheduler does not hold the operation.
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Entry {
+    create: QueuedCreate,
+    /// The last grant, so a readmission raises its generation.
+    grant: Option<AdmissionGrant>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Charge {
+    phase: ChargePhase,
+    entry: Entry,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TenantBook {
+    terms: TenantTerms,
+    /// Usage the live reports show.
+    observed: ResourceVector,
+    /// Sandboxes the live reports show.
+    observed_running: u32,
+    /// The sum of this replica's local charges.
+    charged: ResourceVector,
+    /// Charges in the `admitted` phase.
+    admitted: u32,
+    /// Charges in the `creating` phase: sandboxes no report shows yet.
+    creating: u32,
+    queue: BTreeMap<(UnixMs, OperationId), Entry>,
+    /// The key the tenant is filed under, where it is filed.
+    filed: Option<FairKey>,
+}
+
+impl TenantBook {
+    fn usage(&self) -> Result<ResourceVector> {
+        self.observed.checked_add(&self.charged)
+    }
+
+    fn load(&self) -> TenantLoad {
+        TenantLoad {
+            queued: u32::try_from(self.queue.len()).unwrap_or(u32::MAX),
+            admitted: self.admitted,
+            running: self.observed_running.saturating_add(self.creating),
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.queue.is_empty()
+            && self.charged.is_zero()
+            && self.admitted == 0
+            && self.creating == 0
+            && self.observed.is_zero()
+            && self.observed_running == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    Queued(TenantId, UnixMs),
+    Charged(TenantId),
+}
+
+/// The fair scheduler of one replica's domain: tenants' terms, usage and local charges, their
+/// queues in arrival order, and the filed order its decisions read.
+#[derive(Clone, Debug, Default)]
+pub struct FairScheduler {
+    capacity: ResourceVector,
+    bound: Option<ResourceVector>,
+    tenants: BTreeMap<TenantId, TenantBook>,
+    charges: BTreeMap<OperationId, Charge>,
+    places: BTreeMap<OperationId, Place>,
+    filed: BTreeSet<FairKey>,
+    queued: usize,
+}
+
+impl FairScheduler {
+    /// An empty scheduler: no capacity, no tenant.
+    pub fn new() -> Self {
+        FairScheduler::default()
+    }
+
+    /// Installs a tenant's terms; the tenant is filed again.
+    pub fn set_terms(&mut self, tenant: TenantId, terms: TenantTerms) -> Result<()> {
+        let terms = terms.validate()?;
+        self.tenants.entry(tenant).or_default().terms = terms;
+        self.refile(tenant)
+    }
+
+    /// A tenant's terms; the defaults for a tenant with none installed.
+    pub fn terms(&self, tenant: TenantId) -> TenantTerms {
+        self.tenants
+            .get(&tenant)
+            .map_or_else(TenantTerms::default, |book| book.terms)
+    }
+
+    /// The live capacity shares divide by; every tenant is filed again when it changes.
+    pub fn set_capacity(&mut self, capacity: ResourceVector) -> Result<()> {
+        if capacity == self.capacity {
+            return Ok(());
+        }
+        self.capacity = capacity;
+        let tenants: Vec<TenantId> = self.tenants.keys().copied().collect();
+        for tenant in tenants {
+            self.refile(tenant)?;
+        }
+        Ok(())
+    }
+
+    /// The live capacity.
+    pub fn capacity(&self) -> &ResourceVector {
+        &self.capacity
+    }
+
+    /// The most of each resource one live node holds; `None` while no node is live. A bound
+    /// that shrank withdraws every queued create it no longer holds, which the answer lists.
+    pub fn set_bound(&mut self, bound: Option<ResourceVector>) -> Vec<OperationId> {
+        let shrank = match (&self.bound, &bound) {
+            (Some(old), Some(new)) => !old.fits_in(new),
+            (None, Some(_)) => true,
+            (_, None) => false,
+        };
+        self.bound = bound;
+        if !shrank {
+            return Vec::new();
+        }
+        let Some(bound) = self.bound.clone() else {
+            return Vec::new();
+        };
+        let withdrawn: Vec<OperationId> = self
+            .tenants
+            .values()
+            .flat_map(|book| book.queue.values())
+            .filter(|entry| !entry.create.request.fits_in(&bound))
+            .map(|entry| entry.create.operation)
+            .collect();
+        for operation in &withdrawn {
+            // Each was found queued just above.
+            if let Ok(entry) = self.take_queued(*operation) {
+                self.forget_if_idle(entry.create.tenant);
+            }
+        }
+        withdrawn
+    }
+
+    /// Replaces one tenant's observed usage and running sandboxes; the tenant is filed again
+    /// where they changed.
+    pub fn observe(&mut self, tenant: TenantId, usage: ResourceVector, running: u32) -> Result<()> {
+        let book = self.tenants.entry(tenant).or_default();
+        if book.observed == usage && book.observed_running == running {
+            return Ok(());
+        }
+        book.observed = usage;
+        book.observed_running = running;
+        self.refile(tenant)
+    }
+
+    /// Replaces every tenant's observed usage: a tenant `observed` does not name has none.
+    pub fn observe_all(
+        &mut self,
+        observed: &BTreeMap<TenantId, (ResourceVector, u32)>,
+    ) -> Result<()> {
+        let absent: Vec<TenantId> = self
+            .tenants
+            .iter()
+            .filter(|(tenant, book)| {
+                !observed.contains_key(tenant)
+                    && (!book.observed.is_zero() || book.observed_running != 0)
+            })
+            .map(|(tenant, _)| *tenant)
+            .collect();
+        for tenant in absent {
+            self.observe(tenant, ResourceVector::new(), 0)?;
+        }
+        for (tenant, (usage, running)) in observed {
+            self.observe(*tenant, usage.clone(), *running)?;
+        }
+        Ok(())
+    }
+
+    /// Where a tenant's load stands against its terms.
+    pub fn standing(&self, tenant: TenantId) -> TenantStanding {
+        let terms = self.terms(tenant);
+        terms.standing(self.load(tenant))
+    }
+
+    /// A tenant's counts of queued and admitted operations and running sandboxes.
+    pub fn load(&self, tenant: TenantId) -> TenantLoad {
+        self.tenants
+            .get(&tenant)
+            .map_or_else(TenantLoad::default, TenantBook::load)
+    }
+
+    /// A tenant's usage: what live reports show plus this replica's local charges.
+    pub fn usage(&self, tenant: TenantId) -> Result<ResourceVector> {
+        self.tenants
+            .get(&tenant)
+            .map_or_else(|| Ok(ResourceVector::new()), TenantBook::usage)
+    }
+
+    /// The tenant's fair share now.
+    pub fn share(&self, tenant: TenantId) -> Result<FairShare> {
+        let terms = self.terms(tenant);
+        Ok(FairShare::of(
+            &self.usage(tenant)?,
+            &self.capacity,
+            terms.weight,
+        ))
+    }
+
+    /// How many creates are queued.
+    pub fn queued(&self) -> usize {
+        self.queued
+    }
+
+    /// Whether the scheduler holds the operation, queued or charged.
+    pub fn holds(&self, operation: OperationId) -> bool {
+        self.places.contains_key(&operation)
+    }
+
+    /// The phase of an operation's local charge, where it holds one.
+    pub fn charge_phase(&self, operation: OperationId) -> Option<ChargePhase> {
+        self.charges.get(&operation).map(|charge| charge.phase)
+    }
+
+    /// The sum of the `admitted` and `creating` charges: what this replica has admitted that no
+    /// report shows yet. A round's room is the live headroom less this.
+    pub fn unreported_charges(&self) -> Result<ResourceVector> {
+        self.charges
+            .values()
+            .filter(|charge| matches!(charge.phase, ChargePhase::Admitted | ChargePhase::Creating))
+            .try_fold(ResourceVector::new(), |sum, charge| {
+                sum.checked_add(&charge.entry.create.request)
+            })
+    }
+
+    /// Queues a create behind the tenant's queue at its arrival.
+    pub fn enqueue(&mut self, create: QueuedCreate) -> Result<Option<EnqueueRefusal>> {
+        if self.places.contains_key(&create.operation) {
+            return invalid("queued create", "the operation is already held");
+        }
+        if create.request.is_zero() {
+            return invalid("queued create", "the request asks for nothing");
+        }
+        let terms = self.terms(create.tenant);
+        let load = self.load(create.tenant);
+        if !terms.accepts_queued(load.queued) {
+            return Ok(Some(EnqueueRefusal::QueueFull));
+        }
+        if terms.standing(load) == TenantStanding::AtRunningLimit {
+            return Ok(Some(EnqueueRefusal::RunningLimit));
+        }
+        if let Some(bound) = &self.bound
+            && !create.request.fits_in(bound)
+        {
+            return Ok(Some(EnqueueRefusal::LargerThanEveryNode));
+        }
+        self.put_queued(Entry {
+            create,
+            grant: None,
+        })?;
+        Ok(None)
+    }
+
+    fn put_queued(&mut self, entry: Entry) -> Result<()> {
+        let tenant = entry.create.tenant;
+        let arrival = entry.create.arrival;
+        let operation = entry.create.operation;
+        self.tenants
+            .entry(tenant)
+            .or_default()
+            .queue
+            .insert((arrival, operation), entry);
+        self.places
+            .insert(operation, Place::Queued(tenant, arrival));
+        self.queued += 1;
+        self.refile(tenant)
+    }
+
+    fn take_queued(&mut self, operation: OperationId) -> Result<Entry> {
+        let Some(Place::Queued(tenant, arrival)) = self.places.get(&operation).copied() else {
+            return UnknownOperationSnafu {
+                what: "queued create",
+            }
+            .fail();
+        };
+        let entry = self
+            .tenants
+            .get_mut(&tenant)
+            .and_then(|book| book.queue.remove(&(arrival, operation)))
+            .context(UnknownOperationSnafu {
+                what: "queued create",
+            })?;
+        self.places.remove(&operation);
+        self.queued -= 1;
+        self.refile(tenant)?;
+        Ok(entry)
+    }
+
+    /// Cancels an operation: a queued create leaves the queue, an `admitted` charge not sent
+    /// leaves; a charge a node answer must end stays.
+    pub fn cancel(&mut self, operation: OperationId) -> Result<CancelOutcome> {
+        match self.places.get(&operation).copied() {
+            None => Ok(CancelOutcome::Unknown),
+            Some(Place::Queued(..)) => {
+                let entry = self.take_queued(operation)?;
+                self.forget_if_idle(entry.create.tenant);
+                Ok(CancelOutcome::LeftQueue)
+            }
+            Some(Place::Charged(_)) => {
+                let phase = self
+                    .charge_phase(operation)
+                    .context(UnknownOperationSnafu {
+                        what: "charged operation",
+                    })?;
+                if phase == ChargePhase::Admitted {
+                    self.charge(operation, ChargeEvent::CancelledBeforeDispatch)?;
+                    Ok(CancelOutcome::ChargeReleased)
+                } else {
+                    Ok(CancelOutcome::ChargeHeld(phase))
+                }
+            }
+        }
+    }
+
+    /// Drops a tenant's book once it holds nothing and its terms are the defaults, so a
+    /// tenant that comes and goes leaves no state behind.
+    fn forget_if_idle(&mut self, tenant: TenantId) {
+        if self.tenants.get(&tenant).is_some_and(|book| {
+            book.is_idle() && book.terms == TenantTerms::default() && book.filed.is_none()
+        }) {
+            self.tenants.remove(&tenant);
+        }
+    }
+
+    /// Moves an operation's local charge by `event`; a charge that leaves forgets the operation.
+    /// Answers the phase after the event.
+    pub fn charge(
+        &mut self,
+        operation: OperationId,
+        event: ChargeEvent,
+    ) -> Result<Option<ChargePhase>> {
+        let charge = self
+            .charges
+            .get(&operation)
+            .context(UnknownOperationSnafu {
+                what: "charged operation",
+            })?;
+        let before = charge.phase;
+        let after = before.on(event)?;
+        let tenant = charge.entry.create.tenant;
+        let request = charge.entry.create.request.clone();
+        let book = self.tenants.entry(tenant).or_default();
+        count_phase(book, before, false);
+        match after {
+            Some(phase) => {
+                count_phase(book, phase, true);
+                if let Some(charge) = self.charges.get_mut(&operation) {
+                    charge.phase = phase;
+                }
+            }
+            None => {
+                book.charged = book.charged.saturating_sub(&request);
+                self.charges.remove(&operation);
+                self.places.remove(&operation);
+            }
+        }
+        self.refile(tenant)?;
+        if after.is_none() {
+            self.forget_if_idle(tenant);
+        }
+        Ok(after)
+    }
+
+    /// Returns a charged operation to its place in its tenant's queue: its charge leaves, and
+    /// its next grant raises the generation. A create a node accepted returns only once the
+    /// node failed it (its `creating` charge leaves as its report will show).
+    pub fn requeue(&mut self, operation: OperationId) -> Result<()> {
+        let charge = self
+            .charges
+            .get(&operation)
+            .context(UnknownOperationSnafu {
+                what: "charged operation",
+            })?;
+        let entry = charge.entry.clone();
+        let event = match charge.phase {
+            ChargePhase::Creating => ChargeEvent::ReportReached,
+            ChargePhase::Admitted | ChargePhase::Indeterminate => ChargeEvent::Refused,
+        };
+        self.charge(operation, event)?;
+        self.put_queued(entry)
+    }
+
+    /// Admits a queued operation: it leaves the queue with an `admitted` charge, and the grant
+    /// is its first, or the next of its last.
+    pub fn admit(&mut self, operation: OperationId) -> Result<AdmissionGrant> {
+        let mut entry = self.take_queued(operation)?;
+        let grant = match &entry.grant {
+            Some(previous) => previous.readmit()?,
+            None => AdmissionGrant::first(
+                entry.create.operation,
+                entry.create.tenant,
+                entry.create.not_after,
+                entry.create.domain.clone(),
+            ),
+        };
+        entry.grant = Some(grant.clone());
+        let tenant = entry.create.tenant;
+        let book = self.tenants.entry(tenant).or_default();
+        book.charged = book.charged.checked_add(&entry.create.request)?;
+        count_phase(book, ChargePhase::Admitted, true);
+        self.charges.insert(
+            operation,
+            Charge {
+                phase: ChargePhase::Admitted,
+                entry,
+            },
+        );
+        self.places.insert(operation, Place::Charged(tenant));
+        self.refile(tenant)?;
+        Ok(grant)
+    }
+
+    /// The next decision for `room`, read from the filed order.
+    pub fn decide(&self, room: &ResourceVector) -> Result<Option<Decision>> {
+        for key in &self.filed {
+            let Some(book) = self.tenants.get(&key.tenant) else {
+                continue;
+            };
+            let usage = book.usage()?;
+            if let Some(operation) = admissible(book, &usage, &self.capacity, room)? {
+                return Ok(Some(Decision {
+                    tenant: key.tenant,
+                    operation,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The reference decision for `room`: every tenant with a queue is compared from scratch,
+    /// with no filed state. [`FairScheduler::decide`] always equals it.
+    pub fn decide_by_scan(&self, room: &ResourceVector) -> Result<Option<Decision>> {
+        let mut keys = Vec::with_capacity(self.tenants.len());
+        for (tenant, book) in &self.tenants {
+            let Some(((arrival, _), _)) = book.queue.first_key_value() else {
+                continue;
+            };
+            if book.terms.standing(book.load()) != TenantStanding::Open {
+                continue;
+            }
+            let usage = book.usage()?;
+            let share = FairShare::of(&usage, &self.capacity, book.terms.weight);
+            keys.push((
+                FairKey::new(&share, book.terms.guaranteed_share, *arrival, *tenant),
+                usage,
+            ));
+        }
+        keys.sort_by_key(|(key, _)| *key);
+        for (key, usage) in keys {
+            let Some(book) = self.tenants.get(&key.tenant) else {
+                continue;
+            };
+            // The window is scanned here without the shared helper: the reference checks the
+            // filed order and the scan alike.
+            for entry in book.queue.values().take(1 + FIT_SCAN_LIMIT) {
+                let request = &entry.create.request;
+                if request.fits_in(room)
+                    && book
+                        .terms
+                        .within_max_share(&usage.checked_add(request)?, &self.capacity)
+                {
+                    return Ok(Some(Decision {
+                        tenant: key.tenant,
+                        operation: entry.create.operation,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// One round: withdraws what no live node holds, ends the queued creates of tenants at
+    /// their running limit, then admits until the round's room is spent.
+    pub fn round(&mut self, round: &mut Round) -> Result<RoundGrants> {
+        let mut out = RoundGrants::default();
+        let at_limit: Vec<TenantId> = self
+            .tenants
+            .iter()
+            .filter(|(_, book)| {
+                !book.queue.is_empty()
+                    && book.terms.standing(book.load()) == TenantStanding::AtRunningLimit
+            })
+            .map(|(tenant, _)| *tenant)
+            .collect();
+        for tenant in at_limit {
+            let operations: Vec<OperationId> = self
+                .tenants
+                .get(&tenant)
+                .map(|book| book.queue.keys().map(|(_, op)| *op).collect())
+                .unwrap_or_default();
+            for operation in operations {
+                self.take_queued(operation)?;
+                out.quota_exceeded.push(operation);
+            }
+            self.forget_if_idle(tenant);
+        }
+        if let Some(bound) = self.bound.clone() {
+            let oversized: Vec<OperationId> = self
+                .tenants
+                .values()
+                .flat_map(|book| book.queue.values())
+                .filter(|entry| !entry.create.request.fits_in(&bound))
+                .map(|entry| entry.create.operation)
+                .collect();
+            for operation in oversized {
+                let entry = self.take_queued(operation)?;
+                self.forget_if_idle(entry.create.tenant);
+                out.unsupported.push(operation);
+            }
+        }
+        while let Some(decision) = self.decide(round.room())? {
+            let request = match self.places.get(&decision.operation) {
+                Some(Place::Queued(tenant, arrival)) => self
+                    .tenants
+                    .get(tenant)
+                    .and_then(|book| book.queue.get(&(*arrival, decision.operation)))
+                    .map(|entry| entry.create.request.clone()),
+                _ => None,
+            }
+            .context(UnknownOperationSnafu {
+                what: "queued create",
+            })?;
+            if !round.try_admit(&request) {
+                // `decide` only answers entries the room holds.
+                break;
+            }
+            out.grants.push(self.admit(decision.operation)?);
+        }
+        Ok(out)
+    }
+
+    fn refile(&mut self, tenant: TenantId) -> Result<()> {
+        let Some(book) = self.tenants.get_mut(&tenant) else {
+            return Ok(());
+        };
+        if let Some(old) = book.filed.take() {
+            self.filed.remove(&old);
+        }
+        let Some(((arrival, _), _)) = book.queue.first_key_value() else {
+            return Ok(());
+        };
+        if book.terms.standing(book.load()) != TenantStanding::Open {
+            return Ok(());
+        }
+        let share = FairShare::of(&book.usage()?, &self.capacity, book.terms.weight);
+        let key = FairKey::new(&share, book.terms.guaranteed_share, *arrival, tenant);
+        book.filed = Some(key);
+        self.filed.insert(key);
+        Ok(())
+    }
+
+    /// The tenants filed now, best first.
+    pub fn filed(&self) -> impl Iterator<Item = &FairKey> {
+        self.filed.iter()
+    }
+}
+
+fn count_phase(book: &mut TenantBook, phase: ChargePhase, enter: bool) {
+    let counter = match phase {
+        ChargePhase::Admitted => &mut book.admitted,
+        ChargePhase::Creating => &mut book.creating,
+        ChargePhase::Indeterminate => return,
+    };
+    *counter = if enter {
+        counter.saturating_add(1)
+    } else {
+        counter.saturating_sub(1)
+    };
+}
+
+/// The first entry of the tenant's window (its head and [`FIT_SCAN_LIMIT`] after it) that the
+/// room holds and that keeps the tenant within its maximum share.
+fn admissible(
+    book: &TenantBook,
+    usage: &ResourceVector,
+    capacity: &ResourceVector,
+    room: &ResourceVector,
+) -> Result<Option<OperationId>> {
+    for entry in book.queue.values().take(1 + FIT_SCAN_LIMIT) {
+        let request = &entry.create.request;
+        if !request.fits_in(room) {
+            continue;
+        }
+        if book
+            .terms
+            .within_max_share(&usage.checked_add(request)?, capacity)
+        {
+            return Ok(Some(entry.create.operation));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+#[path = "fair.test.rs"]
+mod tests;

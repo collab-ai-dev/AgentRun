@@ -1,0 +1,137 @@
+use std::path::Path;
+
+use agentrun_domain::{SandboxLimits, TokenRate};
+use agentrun_vmm_ir::test_support::{linux_spec, networked_spec, resizable_spec};
+use agentrun_vmm_ir::{
+    GuestArch, GuestBoot, GuestOs, GuestRuntime, OverlayTransport, VmDescription,
+};
+
+use super::*;
+
+fn translation<'a>(run_dir: &'a Path) -> Translation<'a> {
+    Translation {
+        run_dir,
+        vsock_socket: run_dir.join("vmm/vsock.sock"),
+        kernel: Some(Path::new("/k/vmlinux")),
+        firmware: None,
+        boot_args: "console=off panic=1",
+        cpu_profile: None,
+        max_phys_bits: Some(46),
+        disk_queues: 4,
+        optimal_io_bytes: 524_288,
+        free_page_reporting: true,
+        desktop: None,
+    }
+}
+
+#[test]
+fn a_linux_guest_translates_its_layout() {
+    let description = VmDescription::new(linux_spec("/c").unwrap()).unwrap();
+    let config = vm_config(&description, &translation(Path::new("/r"))).unwrap();
+    assert_eq!(config.disks.len(), 4);
+    assert_eq!(config.disks[0].path, Path::new("/c/tools.erofs"));
+    assert!(config.disks[0].readonly);
+    assert_eq!(config.disks[1].path, Path::new("/r/drive-1"));
+    assert_eq!(config.disks[1].image_type, ImageType::LocalCow);
+    assert_eq!(config.disks[2].path, Path::new("/c/lower-0.erofs"));
+    assert_eq!(config.cpus.max_phys_bits, Some(46));
+    assert!(config.balloon.is_some());
+    assert!(config.pmem.is_empty());
+    assert_eq!(writable_drives(&description).len(), 1);
+    assert_eq!(
+        writer_of(&description, &writable_drives(&description)[0]),
+        Path::new("/c/drive-0.cow")
+    );
+}
+
+#[test]
+fn pmem_lowers_and_limits_translate() {
+    let mut spec = networked_spec("/c").unwrap();
+    if let Some(overlay) = spec.overlay.as_mut() {
+        overlay.transport = OverlayTransport::Pmem;
+    }
+    let rate = TokenRate::new(Some(10 << 20), None, 3).unwrap();
+    spec.limits = SandboxLimits::new(Some(rate), Some(rate));
+    spec.free_page_hinting = false;
+    let description = VmDescription::new(spec).unwrap();
+    let config = vm_config(&description, &translation(Path::new("/r"))).unwrap();
+    assert_eq!(config.pmem.len(), 2);
+    assert!(config.pmem.iter().all(|p| p.discard_writes));
+    assert_eq!(config.disks.len(), 2);
+    let limiter = config.disks[1].rate_limiter_config.unwrap();
+    assert_eq!(
+        limiter.bandwidth,
+        Some(TokenBucket {
+            size: 30 << 20,
+            refill_time: 3000
+        })
+    );
+    assert_eq!(limiter.ops, None);
+    assert!(config.disks[0].rate_limiter_config.is_none());
+    assert!(config.balloon.is_none());
+    let nics = nic_configs(&description);
+    assert_eq!(nics.len(), 1);
+    assert!(nics[0].0.tx_rate_limit_only);
+    assert_eq!(nics[0].1, 1);
+    let cmdline = config.payload.cmdline.unwrap();
+    assert!(
+        cmdline.contains(
+            "agentrun_lower=/dev/pmem0 agentrun_lower_devices=/dev/pmem1 agentrun_lower_dax=1"
+        ),
+        "{cmdline}"
+    );
+}
+
+#[test]
+fn the_command_line_is_bounded_and_ordered() {
+    let description = VmDescription::new(resizable_spec("/c").unwrap()).unwrap();
+    let line = kernel_cmdline(&description, "console=off").unwrap();
+    assert_eq!(
+        line,
+        "console=off maxcpus=2 memhp_default_state=online_movable init=/agentrun/init \
+         agentrun_root=block:/dev/vdb agentrun_disk_atime=noatime agentrun_lower=/dev/vdc \
+         agentrun_lower_devices=/dev/vdd"
+    );
+    let long = "x".repeat(MAX_CMDLINE_BYTES);
+    assert!(kernel_cmdline(&description, &long).is_err());
+}
+
+#[test]
+fn a_firmware_guest_needs_firmware_and_a_macos_one_desktop_devices() {
+    let mut spec = linux_spec("/c").unwrap();
+    spec.runtime = GuestRuntime {
+        os: GuestOs::Windows,
+        architecture: GuestArch::X86_64,
+        boot: GuestBoot::Uefi,
+    };
+    spec.overlay = None;
+    spec.root = agentrun_vmm_ir::Root::Block {
+        layout: agentrun_vmm_ir::RootLayout::WholeDisk,
+        backing: agentrun_vmm_ir::RootBacking::LocalChain {
+            writer: agentrun_vmm_ir::HostPath::new("/c/drive-0.cow").unwrap(),
+            size_bytes: 1 << 30,
+        },
+        block_size: agentrun_vmm_ir::BlockSize::B512,
+    };
+    let windows = VmDescription::new(spec.clone()).unwrap();
+    assert!(vm_config(&windows, &translation(Path::new("/r"))).is_err());
+    let mut with = translation(Path::new("/r"));
+    with.firmware = Some(Path::new("/fw/OVMF.fd"));
+    let config = vm_config(&windows, &with).unwrap();
+    assert!(config.cpus.kvm_hyperv);
+    assert_eq!(config.disks[0].guest_block_size, 512);
+    assert_eq!(config.disks[1].id, "d1");
+    assert!(config.payload.cmdline.is_none());
+    spec.runtime.os = GuestOs::Macos;
+    let mac = VmDescription::new(spec).unwrap();
+    assert!(vm_config(&mac, &with).is_err());
+    with.desktop = Some(DesktopDevices {
+        framebuffer: "/d/fb".into(),
+        framebuffer_bytes: 16 << 20,
+        pointer_socket: "/r/vmm/pointer.sock".into(),
+    });
+    let config = vm_config(&mac, &with).unwrap();
+    assert_eq!(config.display.unwrap().size, 16 << 20);
+    assert_eq!(config.input.len(), 1);
+    assert!(!config.cpus.kvm_hyperv);
+}

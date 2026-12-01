@@ -1,0 +1,20 @@
+[
+  {
+    "name": "a truncated length-delimited field",
+    "message": "agentrun.node.v1.FactRequest",
+    "bytes_hex": "0a150a020801120b7363686564756c65722d31220201",
+    "expect": "refused"
+  },
+  {
+    "name": "a varint of 11 bytes",
+    "message": "agentrun.node.v1.FactRequest",
+    "bytes_hex": "08ffffffffffffffffffff01",
+    "expect": "refused"
+  },
+  {
+    "name": "wire type 2 for a varint or enum field",
+    "message": "agentrun.node.v1.FactAck",
+    "bytes_hex": "0a0100",
+    "expect": "refused"
+  }
+]

@@ -1,0 +1,25 @@
+[package]
+name = "agentrun-agent-state"
+description = "The guest agent's state with no I/O and no runtime: output by offset under one budget, input by offset, remembered answers, processes, uploads, transfer credit, the restore seed, and the bounds a client can make an agent hold"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Every dependency here runs in every tenant VM:
+# - guest-wire: the idempotency key and the restore seed this state keys on;
+# - bytes: output chunks are shared with the frames that carry them, never copied;
+# - ahash: the per-request lookups of keys and processes.
+[dependencies]
+agentrun-error.workspace = true
+agentrun-guest-wire.workspace = true
+ahash.workspace = true
+bytes.workspace = true
+snafu.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,264 @@
+//! The agent's start, in its fixed order:
+//!
+//! 1. Read the command line and the mount table once; write the machine ID; inspect the root.
+//! 2. Raise the descriptor limit to what the caps need when full, and refuse to start without
+//!    it or without pidfds.
+//! 3. Build the runtime and the birth threads; read the kernel log for OOM kills.
+//! 4. Bind the listeners: the ready mark.
+//! 5. Make the workload cgroup, start the memory guard, and move the agent into the cgroup.
+//! 6. Accept.
+
+#[cfg(target_os = "linux")]
+pub use linux::run;
+
+/// The runtime's workers: one per vCPU, 2 to 8.
+pub fn workers(vcpus: usize) -> usize {
+    vcpus.clamp(2, 8)
+}
+
+/// The blocking pool's threads.
+pub const BLOCKING_THREADS: usize = 16;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    use agentrun_agent_core::{Agent, ForwardTimings, Forwarder, GuestPlatform};
+    use agentrun_agent_state::AgentBounds;
+    use parking_lot::Mutex;
+    use tokio::io::AsyncReadExt;
+    use tokio::sync::Notify;
+
+    use agentrun_guest_wire::BootArguments;
+
+    use crate::error::{Error, UnsupportedSnafu, errno, system};
+    use crate::guard::{Guard, GuardShared, workload_limit};
+    use crate::metrics::mem_info;
+    use crate::mounts::{held_by_kernel, parse_mountinfo, rootfs};
+    use crate::oom::{OomRecord, parse_kill};
+    use crate::platform::{LinuxGuest, Metadata, uptime_us, vm_generation_device};
+    use crate::seed::{MACHINE_ID_FILE, SeedTaker, machine_id_of_uuid, write_machine_id};
+    use crate::spawn::{Births, FdStream, Launcher};
+    use crate::vsock::{AGENT_PORT, FORWARD_PORT, VsockListener, accept_loop};
+    use crate::{cgroup, log, reaper};
+
+    /// Starts the agent and serves until the guest ends.
+    pub fn run() -> Result<(), Error> {
+        let started = Instant::now();
+        let agent_start_uptime_us = uptime_us(started);
+        let pid1 = rustix::process::getpid().is_init();
+        let boot = crate::boot_arguments()?;
+        if pid1 {
+            let uuid = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+                .map_err(system("read a random UUID"))?;
+            let id = machine_id_of_uuid(&uuid).ok_or_else(|| {
+                UnsupportedSnafu {
+                    action: "read a machine ID from the kernel's random UUID",
+                }
+                .build()
+            })?;
+            write_machine_id(std::path::Path::new(MACHINE_ID_FILE), &id)
+                .map_err(system("write the machine ID"))?;
+        }
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(system("read the mount table"))?;
+        let rootfs = rootfs(&parse_mountinfo(&mountinfo), &boot, held_by_kernel);
+        raise_descriptor_limit(AgentBounds::DEFAULT.descriptor_need())?;
+        let pidfd = rustix::process::pidfd_open(
+            rustix::process::getpid(),
+            rustix::process::PidfdFlags::empty(),
+        )
+        .map_err(errno("open a pidfd (the kernel has none)"))?;
+        drop(pidfd);
+        let vcpus = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(super::workers(vcpus))
+            .max_blocking_threads(super::BLOCKING_THREADS)
+            .thread_name("agentrun-worker")
+            .on_thread_start(|| {
+                let tid = rustix::thread::gettid();
+                let _ = rustix::process::setpriority_process(Some(tid), -10);
+            })
+            .enable_all()
+            .build()
+            .map_err(system("build the runtime"))?;
+        runtime.block_on(serve(boot, rootfs, started, agent_start_uptime_us, pid1))
+    }
+
+    fn raise_descriptor_limit(need: u64) -> Result<(), Error> {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        let current = getrlimit(Resource::Nofile);
+        if current.current.is_some_and(|limit| limit >= need) {
+            return Ok(());
+        }
+        let maximum = current.maximum.map(|maximum| maximum.max(need));
+        setrlimit(
+            Resource::Nofile,
+            Rlimit {
+                current: Some(need),
+                maximum,
+            },
+        )
+        .map_err(errno("raise the descriptor limit"))
+    }
+
+    async fn serve(
+        boot: BootArguments,
+        rootfs: agentrun_guest_wire::operations::RootfsState,
+        started: Instant,
+        agent_start_uptime_us: u64,
+        pid1: bool,
+    ) -> Result<(), Error> {
+        let children = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let reaped = Arc::new(Notify::new());
+        let oom = Arc::new(OomRecord::default());
+        let guard_shared = Arc::new(GuardShared::default());
+        let guest = Arc::new(LinuxGuest {
+            rootfs,
+            vm_generation_device: vm_generation_device("/sys/bus/platform/drivers/vmgenid"),
+            agent_start_uptime_us,
+            ready_uptime_us: AtomicU64::new(0),
+            births: Births::start().map_err(system("start the birth threads"))?,
+            launcher: Launcher {
+                passwd_path: "/etc/passwd".to_string(),
+                group_path: "/etc/group".to_string(),
+                children: Arc::clone(&children),
+                privileged: rustix::process::geteuid().is_root(),
+                reaped: Arc::clone(&reaped),
+            },
+            seed: SeedTaker {
+                machine_id_file: MACHINE_ID_FILE.into(),
+                reclaim_hold: Arc::new(AtomicBool::new(false)),
+                sets_clock: pid1,
+                reclaim_min_age_ms: Mutex::new(boot.reclaim_min_age_ms),
+            },
+            guard: Arc::clone(&guard_shared),
+            oom: Arc::clone(&oom),
+            metadata: Arc::new(Metadata {
+                cgroup: pid1.then(|| cgroup::ROOT.to_string()),
+                ..Metadata::default()
+            }),
+            started,
+        });
+        let agent = Agent::new(Arc::clone(&guest), AgentBounds::DEFAULT);
+        tokio::spawn(read_kernel_log(agent.clone(), Arc::clone(&oom)));
+        let wire = VsockListener::bind(AGENT_PORT).map_err(system("bind the agent's port"))?;
+        let forwards =
+            VsockListener::bind(FORWARD_PORT).map_err(system("bind the forward port"))?;
+        guest
+            .ready_uptime_us
+            .store(uptime_us(started), Ordering::Release);
+        if pid1 {
+            let meminfo = std::fs::read_to_string("/proc/meminfo")
+                .map_err(system("read the guest's memory"))?;
+            let (mem_total, _) = mem_info(&meminfo);
+            let limit = workload_limit(mem_total);
+            cgroup::make(cgroup::limits(limit, boot.sentry.is_some()))?;
+            let marker = agent.clone();
+            crate::guard::spawn(
+                cgroup::WORKLOAD,
+                Guard::new(limit, mem_total, boot.sentry.is_some()),
+                guard_shared,
+                Arc::clone(&oom),
+                move |pid| {
+                    marker.mark_oom_killed(pid);
+                },
+            )
+            .map_err(system("start the memory guard"))?;
+            cgroup::enter()?;
+            tokio::spawn(reaper::collect_orphans(children, reaped));
+        }
+        log::line(&format!(
+            "ready: {} listening on vsock {AGENT_PORT} and {FORWARD_PORT}",
+            crate::platform::BUILD
+        ));
+        let serving = agent.clone();
+        let wire_loop = supervise(AGENT_PORT, wire, move |stream: FdStream| {
+            let agent = serving.clone();
+            async move {
+                let accepted = agent.platform().uptime_us();
+                if let Some(slot) = agent.admit_connection() {
+                    agent.serve(stream, slot, accepted).await;
+                }
+            }
+        });
+        let forwarder = Forwarder::new(AgentBounds::DEFAULT.forwards, ForwardTimings::default());
+        let forward_loop = supervise(FORWARD_PORT, forwards, move |stream: FdStream| {
+            let forwarder = forwarder.clone();
+            async move { forwarder.serve(stream).await }
+        });
+        tokio::join!(wire_loop, forward_loop);
+        Ok(())
+    }
+
+    /// Runs a listener's accept loop, and starts it again (bound anew) 1 s after it panics.
+    async fn supervise<S, Fut>(port: u32, first: VsockListener, serve: S)
+    where
+        S: Fn(FdStream) -> Fut + Clone + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let mut bound = Some(first);
+        loop {
+            let listener = match bound.take() {
+                Some(listener) => listener,
+                None => match VsockListener::bind(port) {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        log::line(&format!("cannot bind vsock port {port} again: {error}"));
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                },
+            };
+            match tokio::spawn(accept_loop(listener, serve.clone())).await {
+                Ok(()) => return,
+                Err(_) => {
+                    log::line(&format!(
+                        "the listener of vsock port {port} panicked; it starts again in 1 s"
+                    ));
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+
+    /// Reads the kernel's log for OOM kills, from its end.
+    async fn read_kernel_log<P: agentrun_agent_core::GuestPlatform>(
+        agent: Agent<P>,
+        oom: Arc<OomRecord>,
+    ) {
+        use rustix::fs::{Mode, OFlags, SeekFrom, open, seek};
+        let Ok(fd) = open(
+            "/dev/kmsg",
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            log::line("cannot open the kernel log: OOM kills go unread");
+            return;
+        };
+        let _ = seek(&fd, SeekFrom::End(0));
+        let Ok(mut log) = FdStream::new(fd, false) else {
+            return;
+        };
+        let mut record = vec![0u8; 8192];
+        loop {
+            match log.read(&mut record).await {
+                Ok(0) => return,
+                Ok(read) => {
+                    let text = String::from_utf8_lossy(&record[..read]);
+                    if let Some(kill) = parse_kill(&text, crate::unix_ms()) {
+                        if let Ok(pid) = u32::try_from(kill.pid) {
+                            agent.mark_oom_killed(pid);
+                        }
+                        oom.record(kill);
+                    }
+                }
+                // Records overwritten before they were read.
+                Err(error) if error.raw_os_error() == Some(libc::EPIPE) => {}
+                Err(_) => return,
+            }
+        }
+    }
+}

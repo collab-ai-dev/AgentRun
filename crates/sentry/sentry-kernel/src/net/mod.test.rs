@@ -1,0 +1,1093 @@
+use std::sync::Arc;
+
+use super::consts::*;
+use super::*;
+use crate::context::ThreadContext;
+use crate::fs::fd as fds;
+use crate::platform::{Errno, SpaceCore};
+use crate::refusal::RefusalKind;
+use crate::spawn::SpawnRequest;
+use crate::sys::Handler;
+use crate::testhost::World;
+
+const HDR: u64 = 0x1000;
+const IOV: u64 = 0x2000;
+const DATA: u64 = 0x3000;
+const CTL: u64 = 0x4000;
+const NAME: u64 = 0x5000;
+const LEN: u64 = 0x6000;
+const VAL: u64 = 0x7000;
+
+fn context_of(world: &World, uid: u32) -> ThreadContext {
+    let made = world
+        .made_with(&SpawnRequest {
+            argv: vec![b"/bin/true".to_vec()],
+            uid,
+            gid: uid,
+            ..SpawnRequest::default()
+        })
+        .unwrap();
+    ThreadContext::new(
+        Arc::clone(&world.kernel),
+        made.thread,
+        made.process,
+        made.space,
+    )
+}
+
+fn call(ctx: &mut ThreadContext, h: Handler, args: &[u64]) -> SysResult<u64> {
+    let mut a = [0u64; 6];
+    a[..args.len()].copy_from_slice(args);
+    ctx.regs.set_args(a);
+    h(ctx)
+}
+
+fn poke(world: &World, ctx: &ThreadContext, addr: u64, b: &[u8]) {
+    world.space_of(ctx).poke(addr, b);
+}
+
+fn peek(world: &World, ctx: &ThreadContext, addr: u64, len: usize) -> Vec<u8> {
+    let mut b = vec![0u8; len];
+    world.space_of(ctx).read(addr, &mut b).unwrap();
+    b
+}
+
+fn i32_at(b: &[u8], at: usize) -> i32 {
+    i32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+}
+
+fn cmsg(level: i32, ty: i32, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    cmsg::push(&mut out, level, ty, data);
+    out
+}
+
+/// A send's message header: one range of `data`, a name and a control.
+fn send_hdr(world: &World, ctx: &ThreadContext, data: &[u8], name: Option<&[u8]>, control: &[u8]) {
+    poke(world, ctx, DATA, data);
+    let mut iov = DATA.to_le_bytes().to_vec();
+    iov.extend_from_slice(&(data.len() as u64).to_le_bytes());
+    poke(world, ctx, IOV, &iov);
+    if let Some(n) = name {
+        poke(world, ctx, NAME, n);
+    }
+    poke(world, ctx, CTL, control);
+    let mut h = Vec::new();
+    h.extend_from_slice(&(if name.is_some() { NAME } else { 0 }).to_le_bytes());
+    h.extend_from_slice(&(name.map_or(0, <[u8]>::len) as u64).to_le_bytes());
+    h.extend_from_slice(&IOV.to_le_bytes());
+    h.extend_from_slice(&1u64.to_le_bytes());
+    h.extend_from_slice(&(if control.is_empty() { 0 } else { CTL }).to_le_bytes());
+    h.extend_from_slice(&(control.len() as u64).to_le_bytes());
+    h.extend_from_slice(&0u64.to_le_bytes());
+    poke(world, ctx, HDR, &h);
+}
+
+/// A receive's message header: one range of `len` bytes, a name of 128 bytes and `room` bytes of
+/// control.
+fn recv_hdr(world: &World, ctx: &ThreadContext, len: u64, room: u64) {
+    let mut iov = DATA.to_le_bytes().to_vec();
+    iov.extend_from_slice(&len.to_le_bytes());
+    poke(world, ctx, IOV, &iov);
+    let mut h = Vec::new();
+    h.extend_from_slice(&NAME.to_le_bytes());
+    h.extend_from_slice(&128u64.to_le_bytes());
+    h.extend_from_slice(&IOV.to_le_bytes());
+    h.extend_from_slice(&1u64.to_le_bytes());
+    h.extend_from_slice(&(if room == 0 { 0 } else { CTL }).to_le_bytes());
+    h.extend_from_slice(&room.to_le_bytes());
+    h.extend_from_slice(&0u64.to_le_bytes());
+    poke(world, ctx, HDR, &h);
+}
+
+fn pair(world: &World, ctx: &mut ThreadContext, ty: i32) -> (i32, i32) {
+    call(ctx, calls::socketpair, &[AF_UNIX as u64, ty as u64, 0, VAL]).unwrap();
+    let b = peek(world, ctx, VAL, 8);
+    (i32_at(&b, 0), i32_at(&b, 4))
+}
+
+fn setopt(
+    world: &World,
+    ctx: &mut ThreadContext,
+    fd: i32,
+    level: i32,
+    name: i32,
+    v: &[u8],
+) -> SysResult<u64> {
+    poke(world, ctx, VAL, v);
+    call(
+        ctx,
+        calls::setsockopt,
+        &[fd as u64, level as u64, name as u64, VAL, v.len() as u64],
+    )
+}
+
+fn getopt(
+    world: &World,
+    ctx: &mut ThreadContext,
+    fd: i32,
+    level: i32,
+    name: i32,
+    len: i32,
+) -> SysResult<Vec<u8>> {
+    poke(world, ctx, LEN, &len.to_le_bytes());
+    call(
+        ctx,
+        calls::getsockopt,
+        &[fd as u64, level as u64, name as u64, VAL, LEN],
+    )?;
+    let n = i32_at(&peek(world, ctx, LEN, 4), 0);
+    Ok(peek(world, ctx, VAL, n.clamp(0, len) as usize))
+}
+
+fn abstract_addr(name: &[u8]) -> Vec<u8> {
+    let mut a = vec![1, 0, 0];
+    a.extend_from_slice(name);
+    a
+}
+
+fn bind_to(world: &World, ctx: &mut ThreadContext, fd: i32, a: &[u8]) -> SysResult<u64> {
+    poke(world, ctx, NAME, a);
+    call(ctx, calls::bind, &[fd as u64, NAME, a.len() as u64])
+}
+
+fn connect_to(world: &World, ctx: &mut ThreadContext, fd: i32, a: &[u8]) -> SysResult<u64> {
+    poke(world, ctx, NAME, a);
+    call(ctx, calls::connect, &[fd as u64, NAME, a.len() as u64])
+}
+
+fn socket(ctx: &mut ThreadContext, family: i32, ty: i32, protocol: i32) -> SysResult<i32> {
+    call(
+        ctx,
+        calls::socket,
+        &[family as u64, ty as u64, protocol as u64],
+    )
+    .map(|n| n as i32)
+}
+
+#[test]
+fn the_socket_calls_are_registered_once() {
+    let t = crate::sys::CallTable::build();
+    assert!(t.duplicates().is_empty());
+    for n in [nr::SOCKET, nr::RECVMMSG, nr::ACCEPT4, nr::GETSOCKOPT] {
+        assert!(matches!(t.arm(u64::from(n)), crate::sys::Arm::Handler(_)));
+    }
+}
+
+#[test]
+fn socket_installs_a_whole_record_and_answers_the_errno_table() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let fd = socket(&mut ctx, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
+    let file = fds::file(&mut ctx, fd).unwrap();
+    assert_eq!(file.kind, fds::FileKind::Socket);
+    assert_ne!(file.status() & 0o4000, 0);
+    let s = tokens::socket_of(&file).unwrap();
+    assert_eq!(s.kind.family, AF_INET);
+    assert!(s.half.is_none());
+    assert_eq!(socket(&mut ctx, AF_INET, SOCK_RAW, 1), Err(Errno::EPERM));
+    assert_eq!(socket(&mut ctx, 17, SOCK_RAW, 0), Err(Errno::EAFNOSUPPORT));
+    assert_eq!(socket(&mut ctx, AF_UNIX, SOCK_RAW, 0).map(|_| ()), Ok(()));
+    // A call on a descriptor that holds no socket: EBADF, then ENOTSOCK.
+    assert_eq!(call(&mut ctx, calls::listen, &[999, 1]), Err(Errno::EBADF));
+}
+
+#[test]
+fn a_failed_socketpair_leaves_no_descriptor() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let mut limits = ctx.process.state.lock().rlimits;
+    limits
+        .set(crate::task::rlimit::RLIMIT_NOFILE, 1, 1)
+        .unwrap();
+    ctx.process.publish_limits(&limits);
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::socketpair,
+            &[AF_UNIX as u64, SOCK_STREAM as u64, 0, VAL]
+        ),
+        Err(Errno::EMFILE)
+    );
+    assert!(fds::table(&mut ctx).is_empty());
+    let world = World::new();
+    let mut ctx = world.context();
+    world.space_of(&ctx).fault_at(VAL + 4);
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::socketpair,
+            &[AF_UNIX as u64, SOCK_STREAM as u64, 0, VAL]
+        ),
+        Err(Errno::EFAULT)
+    );
+    assert!(fds::table(&mut ctx).is_empty());
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::socketpair,
+            &[AF_INET as u64, SOCK_STREAM as u64, 0, VAL]
+        ),
+        Err(Errno::EOPNOTSUPP)
+    );
+}
+
+#[test]
+fn a_unix_pair_passes_descriptors_and_credentials() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let (a, b) = pair(&world, &mut ctx, SOCK_STREAM);
+    let x = socket(&mut ctx, AF_INET, SOCK_DGRAM, 0).unwrap();
+    setopt(
+        &world,
+        &mut ctx,
+        b,
+        SOL_SOCKET,
+        SO_PASSCRED,
+        &1i32.to_le_bytes(),
+    )
+    .unwrap();
+    // Named credentials of the sender's own PID and IDs, and one descriptor.
+    let pid = ctx.process.id();
+    let mut creds = pid.to_le_bytes().to_vec();
+    creds.extend_from_slice(&0u32.to_le_bytes());
+    creds.extend_from_slice(&0u32.to_le_bytes());
+    let mut control = cmsg(SOL_SOCKET, SCM_RIGHTS, &x.to_le_bytes());
+    control.extend(cmsg(SOL_SOCKET, SCM_CREDENTIALS, &creds));
+    send_hdr(&world, &ctx, b"hi", None, &control);
+    assert_eq!(call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]), Ok(2));
+    // The guest got a file token and a credential token, and no credentials.
+    assert_eq!(world.kernel.net.flight.lock().len(), 1);
+    let testhost_send = world.host.net.last_send().unwrap();
+    let got = cmsg::parse_received(&testhost_send.1);
+    assert_eq!(got.rights.len(), 2);
+    assert!(got.creds.is_none());
+    assert_eq!(
+        testhost_send.2 & (MSG_DONTWAIT | MSG_NOSIGNAL),
+        MSG_DONTWAIT | MSG_NOSIGNAL
+    );
+    // The receiver installs the same open file and reads the sender.
+    recv_hdr(&world, &ctx, 16, 64);
+    assert_eq!(call(&mut ctx, calls::recvmsg, &[b as u64, HDR, 0]), Ok(2));
+    assert_eq!(peek(&world, &ctx, DATA, 2), b"hi");
+    let h = peek(&world, &ctx, HDR, 56);
+    let clen = u64::from_le_bytes(h[40..48].try_into().unwrap()) as usize;
+    let r = cmsg::parse_received(&peek(&world, &ctx, CTL, clen));
+    assert_eq!(r.creds, Some((pid, 0, 0)));
+    assert_eq!(r.rights.len(), 1);
+    let y = r.rights[0];
+    assert_ne!(y, x);
+    let fx = fds::file(&mut ctx, x).unwrap();
+    let fy = fds::file(&mut ctx, y).unwrap();
+    assert!(Arc::ptr_eq(&fx, &fy));
+    assert!(world.kernel.net.flight.lock().is_empty());
+    assert_eq!(i32_at(&h, 48) & MSG_CTRUNC, 0);
+}
+
+#[test]
+fn credentials_are_checked_before_they_go() {
+    let world = World::new();
+    let mut ctx = context_of(&world, 1000);
+    let (a, _) = pair(&world, &mut ctx, SOCK_DGRAM);
+    let own = ctx.process.id();
+    let creds = |pid: i32, uid: u32, gid: u32| {
+        let mut c = pid.to_le_bytes().to_vec();
+        c.extend_from_slice(&uid.to_le_bytes());
+        c.extend_from_slice(&gid.to_le_bytes());
+        cmsg(SOL_SOCKET, SCM_CREDENTIALS, &c)
+    };
+    for (control, want) in [
+        (creds(own, u32::MAX, 1000), Errno::EINVAL),
+        (creds(own + 1, 1000, 1000), Errno::EPERM),
+        (creds(own, 0, 1000), Errno::EPERM),
+        (creds(own, 1000, 0), Errno::EPERM),
+    ] {
+        send_hdr(&world, &ctx, b"x", None, &control);
+        assert_eq!(
+            call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]),
+            Err(want)
+        );
+    }
+    // Root may name another PID, which must name a process.
+    let mut root = world.context();
+    let (r, _) = pair(&world, &mut root, SOCK_DGRAM);
+    send_hdr(&world, &root, b"x", None, &creds(999_999, 0, 0));
+    assert_eq!(
+        call(&mut root, calls::sendmsg, &[r as u64, HDR, 0]),
+        Err(Errno::ESRCH)
+    );
+}
+
+#[test]
+fn a_send_checks_its_flags_and_its_descriptors() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let (a, _) = pair(&world, &mut ctx, SOCK_STREAM);
+    send_hdr(&world, &ctx, b"x", None, &[]);
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::sendmsg,
+            &[999, HDR, MSG_CMSG_COMPAT as u32 as u64]
+        ),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        call(&mut ctx, calls::sendmsg, &[a as u64, HDR, MSG_OOB as u64]),
+        Err(Errno::EOPNOTSUPP)
+    );
+    assert_eq!(
+        call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0x2000_0000]),
+        Err(Errno::EOPNOTSUPP)
+    );
+    // 254 descriptors.
+    let many: Vec<u8> = (0..254).flat_map(|_| a.to_le_bytes()).collect();
+    send_hdr(
+        &world,
+        &ctx,
+        b"x",
+        None,
+        &cmsg(SOL_SOCKET, SCM_RIGHTS, &many),
+    );
+    assert_eq!(
+        call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]),
+        Err(Errno::EINVAL)
+    );
+    // A descriptor that is not open, and a send that failed leaves no token.
+    send_hdr(
+        &world,
+        &ctx,
+        b"x",
+        None,
+        &cmsg(
+            SOL_SOCKET,
+            SCM_RIGHTS,
+            &[a, 777]
+                .iter()
+                .flat_map(|f| f.to_le_bytes())
+                .collect::<Vec<_>>(),
+        ),
+    );
+    assert_eq!(
+        call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]),
+        Err(Errno::EBADF)
+    );
+    world.host.net.fail("send", Errno::ENOBUFS);
+    send_hdr(
+        &world,
+        &ctx,
+        b"x",
+        None,
+        &cmsg(SOL_SOCKET, SCM_RIGHTS, &a.to_le_bytes()),
+    );
+    assert_eq!(
+        call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]),
+        Err(Errno::ENOBUFS)
+    );
+    assert!(world.kernel.net.flight.lock().is_empty());
+    // MSG_OOB on a Unix receive.
+    recv_hdr(&world, &ctx, 4, 0);
+    assert_eq!(
+        call(&mut ctx, calls::recvmsg, &[a as u64, HDR, MSG_OOB as u64]),
+        Err(Errno::EOPNOTSUPP)
+    );
+}
+
+#[test]
+fn a_users_files_in_flight_keep_to_its_limit() {
+    let world = World::new();
+    let mut ctx = context_of(&world, 1000);
+    let (a, _) = pair(&world, &mut ctx, SOCK_DGRAM);
+    ctx.process
+        .state
+        .lock()
+        .rlimits
+        .set(crate::task::rlimit::RLIMIT_NOFILE, 2, 2)
+        .unwrap();
+    let rights = cmsg(SOL_SOCKET, SCM_RIGHTS, &a.to_le_bytes());
+    for _ in 0..3 {
+        send_hdr(&world, &ctx, b"x", None, &rights);
+        assert_eq!(call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]), Ok(1));
+    }
+    send_hdr(&world, &ctx, b"x", None, &rights);
+    assert_eq!(
+        call(&mut ctx, calls::sendmsg, &[a as u64, HDR, 0]),
+        Err(Errno::ETOOMANYREFS)
+    );
+    assert_eq!(world.kernel.net.flight.lock().count(1000), 3);
+}
+
+#[test]
+fn listen_accept_and_connect_keep_peer_identity() {
+    let world = World::new();
+    let mut server = world.context();
+    let mut client = context_of(&world, 1000);
+    let s = socket(&mut server, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    bind_to(&world, &mut server, s, &abstract_addr(b"srv")).unwrap();
+    call(&mut server, calls::listen, &[s as u64, 8]).unwrap();
+    // A listener is its own peer.
+    let own = getopt(&world, &mut server, s, SOL_SOCKET, SO_PEERCRED, 12).unwrap();
+    assert_eq!(i32_at(&own, 0), server.process.id());
+    let c = socket(&mut client, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    let fresh = getopt(&world, &mut client, c, SOL_SOCKET, SO_PEERCRED, 12).unwrap();
+    assert_eq!(fresh, [0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255]);
+    connect_to(&world, &mut client, c, &abstract_addr(b"srv")).unwrap();
+    poke(&world, &server, LEN, &64i32.to_le_bytes());
+    let n = call(
+        &mut server,
+        calls::accept4,
+        &[s as u64, NAME, LEN, SOCK_CLOEXEC as u64],
+    )
+    .unwrap() as i32;
+    assert_eq!(i32_at(&peek(&world, &server, LEN, 4), 0), 2);
+    let peer = getopt(&world, &mut server, n, SOL_SOCKET, SO_PEERCRED, 12).unwrap();
+    assert_eq!(i32_at(&peer, 0), client.process.id());
+    assert_eq!(&peer[4..], &[0xe8, 3, 0, 0, 0xe8, 3, 0, 0]);
+    let theirs = getopt(&world, &mut client, c, SOL_SOCKET, SO_PEERCRED, 4).unwrap();
+    assert_eq!(theirs, server.process.id().to_le_bytes());
+    // The names: the listener's, and the peer's as the client sees it.
+    poke(&world, &client, LEN, &128i32.to_le_bytes());
+    call(&mut client, calls::getpeername, &[c as u64, NAME, LEN]).unwrap();
+    assert_eq!(i32_at(&peek(&world, &client, LEN, 4), 0), 6);
+    assert_eq!(peek(&world, &client, NAME, 6), abstract_addr(b"srv"));
+    poke(&world, &client, LEN, &(-1i32).to_le_bytes());
+    assert_eq!(
+        call(&mut client, calls::getsockname, &[c as u64, NAME, LEN]),
+        Err(Errno::EINVAL)
+    );
+    // Data flows both ways over the accepted socket.
+    poke(&world, &client, DATA, b"ping");
+    assert_eq!(
+        call(&mut client, calls::sendto, &[c as u64, DATA, 4, 0, 0, 0]),
+        Ok(4)
+    );
+    assert_eq!(
+        call(
+            &mut server,
+            calls::recvfrom,
+            &[n as u64, DATA + 0x100, 16, 0, 0, 0]
+        ),
+        Ok(4)
+    );
+    assert_eq!(peek(&world, &server, DATA + 0x100, 4), b"ping");
+    // A non-blocking accept with nothing queued.
+    let nb = socket(&mut server, AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
+    bind_to(&world, &mut server, nb, &abstract_addr(b"nb")).unwrap();
+    call(&mut server, calls::listen, &[nb as u64, 1]).unwrap();
+    assert_eq!(
+        call(&mut server, calls::accept, &[nb as u64, 0, 0]),
+        Err(Errno::EAGAIN)
+    );
+    assert_eq!(
+        call(&mut server, calls::accept4, &[nb as u64, 0, 0, 1]),
+        Err(Errno::EINVAL)
+    );
+}
+
+#[test]
+fn a_blocking_receive_waits_for_data() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let (a, b) = pair(&world, &mut ctx, SOCK_DGRAM);
+    let mut other = ThreadContext::new(
+        Arc::clone(&world.kernel),
+        Arc::clone(&ctx.thread),
+        Arc::clone(&ctx.process),
+        Arc::clone(&ctx.space),
+    );
+    let thread = Arc::clone(&ctx.thread);
+    let handle = std::thread::spawn(move || {
+        call(
+            &mut other,
+            calls::recvfrom,
+            &[b as u64, DATA + 0x100, 16, 0, 0, 0],
+        )
+    });
+    while !thread.waiting() {
+        // A wait that ended before it slept fails here instead of hanging the test.
+        assert!(!handle.is_finished(), "the waiter answered before it slept");
+        std::thread::yield_now();
+    }
+    poke(&world, &ctx, DATA, b"late");
+    // A sender on another context of the same table.
+    let mut sender = ThreadContext::new(
+        Arc::clone(&world.kernel),
+        Arc::clone(&ctx.thread),
+        Arc::clone(&ctx.process),
+        Arc::clone(&ctx.space),
+    );
+    assert_eq!(
+        call(&mut sender, calls::sendto, &[a as u64, DATA, 4, 0, 0, 0]),
+        Ok(4)
+    );
+    assert_eq!(handle.join().unwrap(), Ok(4));
+    // A receive timeout answers EAGAIN, and a datagram socket shut for reading answers 0.
+    let mut tv = 0i64.to_le_bytes().to_vec();
+    tv.extend_from_slice(&1000i64.to_le_bytes());
+    setopt(&world, &mut ctx, b, SOL_SOCKET, SO_RCVTIMEO, &tv).unwrap();
+    assert_eq!(
+        call(&mut ctx, calls::recvfrom, &[b as u64, DATA, 16, 0, 0, 0]),
+        Err(Errno::EAGAIN)
+    );
+    call(&mut ctx, calls::shutdown, &[b as u64, SHUT_RD as u64]).unwrap();
+    assert_eq!(
+        call(&mut ctx, calls::recvfrom, &[b as u64, DATA, 16, 0, 0, 0]),
+        Ok(0)
+    );
+}
+
+#[test]
+fn options_round_trip_and_refuse_in_order() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let t = socket(&mut ctx, AF_INET, SOCK_STREAM, 0).unwrap();
+    let u = socket(&mut ctx, AF_INET, SOCK_DGRAM, 0).unwrap();
+    let (x, _) = pair(&world, &mut ctx, SOCK_STREAM);
+    setopt(
+        &world,
+        &mut ctx,
+        t,
+        SOL_SOCKET,
+        SO_KEEPALIVE,
+        &1i32.to_le_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        getopt(&world, &mut ctx, t, SOL_SOCKET, SO_KEEPALIVE, 4).unwrap(),
+        1i32.to_le_bytes()
+    );
+    setopt(&world, &mut ctx, t, IPPROTO_TCP, 1, &1i32.to_le_bytes()).unwrap();
+    assert_eq!(
+        getopt(&world, &mut ctx, t, IPPROTO_TCP, 1, 4).unwrap(),
+        1i32.to_le_bytes()
+    );
+    // The bytes are cut to the option's size.
+    setopt(
+        &world,
+        &mut ctx,
+        t,
+        SOL_SOCKET,
+        SO_PRIORITY,
+        &[3, 0, 0, 0, 9, 9, 9, 9],
+    )
+    .unwrap();
+    let raw = fds::file(&mut ctx, t).unwrap().raw().unwrap();
+    assert!(world.host.net.options_set().contains(&(
+        raw,
+        SOL_SOCKET,
+        SO_PRIORITY,
+        vec![3, 0, 0, 0]
+    )));
+    // A negative length before the descriptor.
+    assert_eq!(
+        call(
+            &mut ctx,
+            calls::setsockopt,
+            &[999, 1, 2, VAL, u32::MAX as u64]
+        ),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        call(&mut ctx, calls::setsockopt, &[999, 1, 2, VAL, 4]),
+        Err(Errno::EBADF)
+    );
+    // Off the table.
+    assert_eq!(
+        setopt(&world, &mut ctx, t, SOL_SOCKET, 999, &[0; 4]),
+        Err(Errno::ENOPROTOOPT)
+    );
+    assert_eq!(
+        setopt(&world, &mut ctx, x, IPPROTO_IP, 1, &[0; 4]),
+        Err(Errno::EOPNOTSUPP)
+    );
+    assert_eq!(
+        setopt(&world, &mut ctx, x, SOL_SOCKET, 999, &[0; 4]),
+        Err(Errno::ENOPROTOOPT)
+    );
+    assert_eq!(
+        getopt(&world, &mut ctx, x, IPPROTO_TCP, 1, 4),
+        Err(Errno::EOPNOTSUPP)
+    );
+    // The options that need CAP_NET_ADMIN, after their length checks.
+    assert_eq!(
+        setopt(&world, &mut ctx, t, SOL_SOCKET, SO_SNDBUFFORCE, &[1, 0]),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        setopt(
+            &world,
+            &mut ctx,
+            t,
+            SOL_SOCKET,
+            SO_SNDBUFFORCE,
+            &[1, 0, 0, 0]
+        ),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        setopt(
+            &world,
+            &mut ctx,
+            t,
+            SOL_SOCKET,
+            SO_PREFER_BUSY_POLL,
+            &[0; 4]
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        setopt(&world, &mut ctx, t, IPPROTO_TCP, TCP_REPAIR, &[1, 0, 0, 0]),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        setopt(&world, &mut ctx, u, IPPROTO_TCP, TCP_REPAIR, &[1, 0, 0, 0]),
+        Err(Errno::ENOPROTOOPT)
+    );
+    assert_eq!(
+        setopt(&world, &mut ctx, t, IPPROTO_IP, 16, &[0; 4]),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        setopt(&world, &mut ctx, t, IPPROTO_TCP, TCP_ULP, b"tls\0"),
+        Err(Errno::ENOENT)
+    );
+    // Filters never reach the guest.
+    assert_eq!(
+        setopt(&world, &mut ctx, t, SOL_SOCKET, SO_ATTACH_FILTER, &[0; 16]),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        setopt(&world, &mut ctx, u, SOL_SOCKET, SO_ATTACH_FILTER, &[0; 16]),
+        Err(Errno::ENOPROTOOPT)
+    );
+    assert_eq!(
+        world.kernel.stats.refusals.kind(RefusalKind::SocketFilter),
+        2
+    );
+    let mut prog = 1u16.to_le_bytes().to_vec();
+    prog.extend_from_slice(&[0; 6]);
+    prog.extend_from_slice(&(VAL + 0x100).to_le_bytes());
+    assert_eq!(
+        setopt(
+            &world,
+            &mut ctx,
+            u,
+            SOL_SOCKET,
+            SO_ATTACH_REUSEPORT_CBPF,
+            &prog
+        ),
+        Ok(0)
+    );
+    assert!(
+        world
+            .kernel
+            .stats
+            .refusals
+            .kind(RefusalKind::ReuseportFilter)
+            >= 1
+    );
+    // The sentry keeps the timeouts.
+    let tv = |s: i64, us: i64| [s.to_le_bytes(), us.to_le_bytes()].concat();
+    assert_eq!(
+        setopt(
+            &world,
+            &mut ctx,
+            t,
+            SOL_SOCKET,
+            SO_SNDTIMEO,
+            &tv(1, 1_000_000)
+        ),
+        Err(Errno::EDOM)
+    );
+    assert_eq!(
+        setopt(&world, &mut ctx, t, SOL_SOCKET, SO_SNDTIMEO, &tv(1, 0)[..8]),
+        Err(Errno::EINVAL)
+    );
+    setopt(&world, &mut ctx, t, SOL_SOCKET, SO_SNDTIMEO, &tv(-1, 0)).unwrap();
+    let file = fds::file(&mut ctx, t).unwrap();
+    assert_eq!(
+        tokens::socket_of(&file).unwrap().sndtimeo(),
+        Some(socket::Timeout::Now)
+    );
+    // A negative length of getsockopt after the descriptor.
+    assert_eq!(
+        getopt(&world, &mut ctx, t, SOL_SOCKET, SO_TYPE, -1),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        getopt(&world, &mut ctx, t, SOL_SOCKET, SO_TYPE, 2).unwrap(),
+        vec![1, 0]
+    );
+}
+
+#[test]
+fn abstract_names_of_each_namespace_stay_apart() {
+    let world = World::new();
+    let mut first = world.context();
+    let mut made = context_of(&world, 0);
+    let ns = new_namespace(&world.kernel).unwrap();
+    drop(set_namespace(&made.thread, Arc::clone(&ns)));
+    let a = socket(&mut first, AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0).unwrap();
+    bind_to(&world, &mut first, a, &abstract_addr(b"same")).unwrap();
+    call(&mut first, calls::listen, &[a as u64, 4]).unwrap();
+    let b = socket(&mut made, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    bind_to(&world, &mut made, b, &abstract_addr(b"same")).unwrap();
+    call(&mut made, calls::listen, &[b as u64, 4]).unwrap();
+    // The made namespace's name shows without its tag.
+    poke(&world, &made, LEN, &128i32.to_le_bytes());
+    call(&mut made, calls::getsockname, &[b as u64, NAME, LEN]).unwrap();
+    assert_eq!(peek(&world, &made, NAME, 7), abstract_addr(b"same"));
+    // A connect of the made namespace reaches its own listener.
+    let c = socket(&mut made, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    connect_to(&world, &mut made, c, &abstract_addr(b"same")).unwrap();
+    let n = call(&mut made, calls::accept, &[b as u64, 0, 0]).unwrap() as i32;
+    assert!(n >= 0);
+    assert_eq!(
+        call(
+            &mut first,
+            calls::accept4,
+            &[a as u64, 0, 0, SOCK_NONBLOCK as u64]
+        ),
+        Err(Errno::EAGAIN)
+    );
+    // An IP socket of the made namespace comes from its helper.
+    socket(&mut made, AF_INET6, SOCK_STREAM, 0).unwrap();
+    assert!(
+        world
+            .host
+            .net
+            .helper_sockets()
+            .contains(&(AF_INET6, SOCK_STREAM, 0))
+    );
+    // An autobind of the made namespace takes the tag.
+    let d = socket(&mut made, AF_UNIX, SOCK_DGRAM, 0).unwrap();
+    bind_to(&world, &mut made, d, &[1, 0]).unwrap();
+    poke(&world, &made, LEN, &128i32.to_le_bytes());
+    call(&mut made, calls::getsockname, &[d as u64, NAME, LEN]).unwrap();
+    assert_eq!(i32_at(&peek(&world, &made, LEN, 4), 0), 8);
+    // The ping range of a made namespace is empty.
+    assert_eq!(
+        socket(&mut made, AF_INET, SOCK_DGRAM, IPPROTO_ICMP),
+        Err(Errno::EACCES)
+    );
+}
+
+#[test]
+fn route_sockets_are_written_anew() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let r = socket(&mut ctx, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE).unwrap();
+    let mut a = netlink::address(0, 0x2).to_vec();
+    assert_eq!(bind_to(&world, &mut ctx, r, &a), Err(Errno::EPERM));
+    assert_eq!(world.kernel.stats.refusals.kind(RefusalKind::RouteGroup), 1);
+    a = netlink::address(0, 0x1).to_vec();
+    bind_to(&world, &mut ctx, r, &a).unwrap();
+    let pid = ctx.process.id() as u32;
+    assert!(
+        world
+            .host
+            .net
+            .binds()
+            .iter()
+            .any(|(_, b)| b[4..8] == pid.to_le_bytes())
+    );
+    // A change goes with its family byte alone.
+    let mut m = Vec::new();
+    m.extend_from_slice(&24u32.to_le_bytes());
+    m.extend_from_slice(&16u16.to_le_bytes());
+    m.extend_from_slice(&5u16.to_le_bytes());
+    m.extend_from_slice(&[0; 8]);
+    m.extend_from_slice(&[2, 0, 0, 0, 1, 0, 0, 0]);
+    poke(&world, &ctx, DATA, &m);
+    assert_eq!(
+        call(&mut ctx, calls::sendto, &[r as u64, DATA, 24, 0, 0, 0]),
+        Ok(24)
+    );
+    assert_eq!(
+        world.kernel.stats.refusals.kind(RefusalKind::RouteChange),
+        1
+    );
+    let last = world.host.net.last_send().map(|(d, _, _)| d);
+    assert_eq!(last.map(|d| d.len()), Some(20));
+    // A group off the list.
+    assert_eq!(
+        setopt(
+            &world,
+            &mut ctx,
+            r,
+            SOL_NETLINK,
+            NETLINK_ADD_MEMBERSHIP,
+            &2u32.to_le_bytes()
+        ),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        setopt(
+            &world,
+            &mut ctx,
+            r,
+            SOL_NETLINK,
+            NETLINK_ADD_MEMBERSHIP,
+            &40u32.to_le_bytes()
+        ),
+        Err(Errno::EINVAL)
+    );
+    setopt(
+        &world,
+        &mut ctx,
+        r,
+        SOL_NETLINK,
+        NETLINK_ADD_MEMBERSHIP,
+        &5u32.to_le_bytes(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn device_event_sockets_keep_their_groups_and_drop_sends() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let e = socket(&mut ctx, AF_NETLINK, SOCK_DGRAM, NETLINK_KOBJECT_UEVENT).unwrap();
+    assert_eq!(
+        getopt(&world, &mut ctx, e, SOL_SOCKET, SO_PROTOCOL, 4).unwrap(),
+        15i32.to_le_bytes()
+    );
+    bind_to(&world, &mut ctx, e, &netlink::address(0, 1)).unwrap();
+    setopt(
+        &world,
+        &mut ctx,
+        e,
+        SOL_NETLINK,
+        NETLINK_ADD_MEMBERSHIP,
+        &3u32.to_le_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        getopt(
+            &world,
+            &mut ctx,
+            e,
+            SOL_NETLINK,
+            NETLINK_LIST_MEMBERSHIPS,
+            4
+        )
+        .unwrap(),
+        5u32.to_le_bytes()
+    );
+    poke(&world, &ctx, LEN, &12i32.to_le_bytes());
+    call(&mut ctx, calls::getsockname, &[e as u64, NAME, LEN]).unwrap();
+    assert_eq!(&peek(&world, &ctx, NAME, 12)[8..], &5u32.to_le_bytes());
+    poke(&world, &ctx, DATA, &[1; 40]);
+    assert_eq!(
+        call(&mut ctx, calls::sendto, &[e as u64, DATA, 40, 0, 0, 0]),
+        Ok(40)
+    );
+    assert_eq!(
+        setopt(&world, &mut ctx, e, SOL_SOCKET, SO_DETACH_FILTER, &[0; 4]),
+        Err(Errno::ENOENT)
+    );
+    let mut prog = 1u16.to_le_bytes().to_vec();
+    prog.extend_from_slice(&[0; 6]);
+    prog.extend_from_slice(&(VAL + 0x100).to_le_bytes());
+    setopt(&world, &mut ctx, e, SOL_SOCKET, SO_ATTACH_FILTER, &prog).unwrap();
+    assert_eq!(
+        setopt(&world, &mut ctx, e, SOL_SOCKET, SO_DETACH_FILTER, &[0; 4]),
+        Ok(0)
+    );
+    assert_eq!(
+        setopt(
+            &world,
+            &mut ctx,
+            e,
+            SOL_SOCKET,
+            SO_ATTACH_REUSEPORT_CBPF,
+            &prog
+        ),
+        Err(Errno::ENOPROTOOPT)
+    );
+}
+
+#[test]
+fn a_connected_unix_sendto_resolves_no_address() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let (a, _) = pair(&world, &mut ctx, SOCK_STREAM);
+    poke(&world, &ctx, NAME, &abstract_addr(b"nowhere"));
+    poke(&world, &ctx, DATA, b"x");
+    assert_eq!(
+        call(&mut ctx, calls::sendto, &[a as u64, DATA, 1, 0, NAME, 10]),
+        Ok(1)
+    );
+    assert_eq!(
+        call(&mut ctx, calls::sendto, &[a as u64, DATA, 1, 0, NAME, 129]),
+        Err(Errno::EINVAL)
+    );
+}
+
+#[test]
+fn a_write_goes_through_the_send_where_the_sentry_must_see_it() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let (a, b) = pair(&world, &mut ctx, SOCK_STREAM);
+    let fa = fds::file(&mut ctx, a).unwrap();
+    assert!(!calls::write_needs_send(&fa));
+    setopt(
+        &world,
+        &mut ctx,
+        b,
+        SOL_SOCKET,
+        SO_PASSCRED,
+        &1i32.to_le_bytes(),
+    )
+    .unwrap();
+    assert!(calls::write_needs_send(&fa));
+    let r = socket(&mut ctx, AF_NETLINK, SOCK_RAW, NETLINK_ROUTE).unwrap();
+    let fr = fds::file(&mut ctx, r).unwrap();
+    assert!(calls::write_needs_send(&fr));
+    let mut m = Vec::new();
+    m.extend_from_slice(&24u32.to_le_bytes());
+    m.extend_from_slice(&17u16.to_le_bytes());
+    m.extend_from_slice(&1u16.to_le_bytes());
+    m.extend_from_slice(&[0; 8]);
+    m.extend_from_slice(&[10, 0, 0, 0, 0, 0, 0, 0]);
+    poke(&world, &ctx, DATA, &m);
+    assert_eq!(
+        calls::write_as_send(&mut ctx, r, vec![(DATA, 12), (DATA + 12, 12)]),
+        Ok(24)
+    );
+    assert_eq!(
+        world.host.net.last_send().map(|(d, _, _)| d.len()),
+        Some(20)
+    );
+    // The write to the Unix end carries a credential token the reader resolves.
+    poke(&world, &ctx, DATA, b"hey");
+    assert_eq!(calls::write_as_send(&mut ctx, a, vec![(DATA, 3)]), Ok(3));
+    recv_hdr(&world, &ctx, 8, 64);
+    assert_eq!(call(&mut ctx, calls::recvmsg, &[b as u64, HDR, 0]), Ok(3));
+    let h = peek(&world, &ctx, HDR, 56);
+    let clen = u64::from_le_bytes(h[40..48].try_into().unwrap()) as usize;
+    let got = cmsg::parse_received(&peek(&world, &ctx, CTL, clen));
+    assert_eq!(got.creds, Some((ctx.process.id(), 0, 0)));
+    assert!(got.rights.is_empty());
+}
+
+/// A Unix path address of `path`.
+fn path_addr(path: &[u8]) -> Vec<u8> {
+    let mut a = vec![1, 0];
+    a.extend_from_slice(path);
+    a.push(0);
+    a
+}
+
+#[test]
+fn unix_paths_resolve_in_the_view_and_go_to_the_guest_by_descriptor() {
+    use crate::fs::types::{MNT_RDONLY, S_IFSOCK};
+    use crate::testhost::fs::Caller;
+    let c = Caller::with_binds(|fs, dev| {
+        fs.dir(dev, b"tmp", 0o777);
+        fs.dir(dev, b"data", 0o755);
+        fs.node(dev, b"tmp/sock", S_IFSOCK | 0o755);
+        fs.link(dev, b"tmp/l", b"sock");
+        let root = fs.mount(dev, b"", false, false);
+        fs.bind(b"/", root, 0);
+        let data = fs.mount(dev, b"data", true, false);
+        fs.bind(b"/ro", data, MNT_RDONLY);
+    });
+    let world = c.world;
+    let mut ctx = c.ctx;
+    let s = socket(&mut ctx, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    // The last name is made as the kernel makes a new name.
+    assert_eq!(
+        bind_to(&world, &mut ctx, s, &path_addr(b"/ro/x")),
+        Err(Errno::EROFS)
+    );
+    assert_eq!(
+        bind_to(&world, &mut ctx, s, &path_addr(b"/tmp/sock")),
+        Err(Errno::EADDRINUSE)
+    );
+    assert_eq!(
+        bind_to(&world, &mut ctx, s, &path_addr(b"/tmp/l")),
+        Err(Errno::EADDRINUSE)
+    );
+    assert_eq!(
+        bind_to(&world, &mut ctx, s, &path_addr(b"/tmp/new/")),
+        Err(Errno::ENOENT)
+    );
+    assert!(world.host.net.binds().is_empty());
+    // The guest binds the name below the parent's descriptor.
+    assert_eq!(bind_to(&world, &mut ctx, s, &path_addr(b"/tmp/new")), Ok(0));
+    let binds = world.host.net.binds();
+    let guest = String::from_utf8_lossy(&binds[0].1[2..]).into_owned();
+    assert!(
+        guest.starts_with("/proc/self/fd/") && guest.ends_with("/new\0"),
+        "{guest}"
+    );
+    // Its own name reads as the tenant gave it.
+    poke(&world, &ctx, LEN, &128i32.to_le_bytes());
+    call(&mut ctx, calls::getsockname, &[s as u64, NAME, LEN]).unwrap();
+    let n = i32_at(&peek(&world, &ctx, LEN, 4), 0) as usize;
+    assert_eq!(peek(&world, &ctx, NAME, n), path_addr(b"/tmp/new"));
+    // A connect follows the last link and names the socket by its open descriptor.
+    let c2 = socket(&mut ctx, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    let _ = connect_to(&world, &mut ctx, c2, &path_addr(b"/tmp/l"));
+    let connects = world.host.net.connects();
+    let to = String::from_utf8_lossy(&connects[0].1[2..]).into_owned();
+    assert!(
+        to.starts_with("/proc/self/fd/") && !to[14..].contains('/'),
+        "{to}"
+    );
+    assert_eq!(
+        connect_to(&world, &mut ctx, c2, &path_addr(b"/tmp/sock/")),
+        Err(Errno::ENOTDIR)
+    );
+}
+
+#[test]
+fn socket_ioctls_reach_the_guest_or_the_namespaces_helper() {
+    use crate::testhost::net::NetCall;
+    const SIOCGIFINDEX: u32 = 0x8933;
+    let world = World::new();
+    let mut ctx = world.context();
+    let s = socket(&mut ctx, AF_INET, SOCK_DGRAM, 0).unwrap();
+    let ioctl = |ctx: &mut ThreadContext, fd: i32, req: u32, arg: u64| {
+        crate::testhost::io::call(
+            ctx,
+            crate::sys::nr::IOCTL,
+            &[fd as u64, u64::from(req), arg],
+        )
+    };
+    poke(&world, &ctx, VAL, &[0u8; 40]);
+    assert_eq!(ioctl(&mut ctx, s, SIOCGIFINDEX, VAL), Ok(0));
+    assert_eq!(i32_at(&peek(&world, &ctx, VAL, 40), 16), 1);
+    assert_eq!(ioctl(&mut ctx, s, 0x8946, VAL), Err(Errno::EOPNOTSUPP));
+    assert_eq!(ioctl(&mut ctx, s, 0x8914, VAL), Err(Errno::ENOTTY));
+    // SIOCGIFCONF with no buffer answers the length.
+    poke(&world, &ctx, VAL, &[0u8; 16]);
+    assert_eq!(ioctl(&mut ctx, s, 0x8912, VAL), Ok(0));
+    assert_eq!(i32_at(&peek(&world, &ctx, VAL, 4), 0), 40);
+    // The owner requests set and read the O_ASYNC owner.
+    poke(&world, &ctx, VAL, &ctx.process.id().to_ne_bytes());
+    assert_eq!(ioctl(&mut ctx, s, 0x8901, VAL), Ok(0));
+    poke(&world, &ctx, VAL, &[0u8; 4]);
+    assert_eq!(ioctl(&mut ctx, s, 0x8903, VAL), Ok(0));
+    assert_eq!(i32_at(&peek(&world, &ctx, VAL, 4), 0), ctx.process.id());
+    // A Unix socket of a made namespace asks the namespace's query socket.
+    let ns = new_namespace(&world.kernel).unwrap();
+    drop(set_namespace(&ctx.thread, ns));
+    let u = socket(&mut ctx, AF_UNIX, SOCK_STREAM, 0).unwrap();
+    let raw = fds::file(&mut ctx, u).unwrap().raw().unwrap();
+    poke(&world, &ctx, VAL, &[0u8; 40]);
+    assert_eq!(ioctl(&mut ctx, u, SIOCGIFINDEX, VAL), Ok(0));
+    let asked: Vec<i32> = world
+        .host
+        .net
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            NetCall::Ioctl(fd, SIOCGIFINDEX) => Some(fd),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(asked.len(), 2);
+    assert_ne!(asked[1], raw);
+}

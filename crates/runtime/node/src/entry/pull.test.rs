@@ -1,0 +1,256 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use agentrun_launch::{RefusalCode, RefusalSubject};
+use agentrun_node_store::NodeState;
+
+use super::TemplateDisk;
+use crate::EngineError;
+use crate::subsystems::{RemoteFile, StartAssembly};
+use crate::testing::{FakeNode, sandbox};
+
+const PULLED: &str = "t0a1b2c3/pulled:1";
+const ORIGIN: &str = "origin-1";
+
+fn refusal(error: &EngineError) -> (RefusalCode, Option<RefusalSubject>) {
+    let refusal = error
+        .refusal()
+        .unwrap_or_else(|| panic!("not a refusal: {error}"));
+    (refusal.code(), refusal.subject().cloned())
+}
+
+#[test]
+fn a_template_the_node_does_not_hold_is_pulled_then_booted() {
+    let node = FakeNode::local();
+    let pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Holes);
+    let id = sandbox();
+    let created = node
+        .engine()
+        .create_pulling(node.template_request(id, PULLED), pull.clone())
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    // The node holds it now, its record read again after a restart: a second create pulls
+    // nothing.
+    let local = node.local.as_ref().unwrap();
+    assert_eq!(local.resolve_template(PULLED).unwrap(), pull.template);
+    let again = sandbox();
+    node.engine()
+        .create_pulling(node.template_request(again, PULLED), pull)
+        .unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_chained_template_disk_is_decoded_into_the_decoded_store() {
+    let node = FakeNode::local();
+    let (disk, shown) = node.publish_chain(1 << 30, 1, false);
+    let pull = node.template_pull(
+        PULLED,
+        ORIGIN,
+        TemplateDisk::Chain {
+            document: disk.document,
+        },
+    );
+    let id = sandbox();
+    node.engine()
+        .create_pulling(node.template_request(id, PULLED), pull)
+        .unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    let base = node
+        .local
+        .as_ref()
+        .unwrap()
+        .template(PULLED)
+        .unwrap()
+        .disk_base
+        .clone()
+        .unwrap();
+    assert!(base.starts_with(node.dir.path().join("decoded")));
+    assert_eq!(std::fs::metadata(&base).unwrap().len(), 1 << 30);
+    let bytes = std::fs::read(&base).unwrap();
+    assert!(
+        bytes[..shown.len()] == shown[..],
+        "the image reads as the chain"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(node.dir.path().join("decoded"))
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn an_image_disk_is_fetched_once_into_the_decoded_store() {
+    let node = FakeNode::local();
+    let path = node.dir.path().join("origin-image");
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(1 << 30).unwrap();
+    node.remote
+        .objects
+        .lock()
+        .insert("sha256:image".to_owned(), path);
+    let image = RemoteFile {
+        digest: "sha256:image".to_owned(),
+        size: 1 << 30,
+        name: String::new(),
+    };
+    let pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Image(image));
+    node.engine()
+        .create_pulling(node.template_request(sandbox(), PULLED), pull)
+        .unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    let base = node
+        .local
+        .as_ref()
+        .unwrap()
+        .template(PULLED)
+        .unwrap()
+        .disk_base
+        .clone()
+        .unwrap();
+    assert_eq!(
+        base,
+        node.dir.path().join("decoded").join("sha256-image.img")
+    );
+}
+
+#[test]
+fn a_template_of_another_origin_is_infeasible_before_any_place() {
+    let node = FakeNode::with(Default::default(), |settings| {
+        settings.durable_origin = Some(ORIGIN.to_owned());
+    });
+    let pull = node.template_pull(PULLED, "origin-2", TemplateDisk::Holes);
+    let error = node
+        .engine()
+        .create_pulling(node.template_request(sandbox(), PULLED), pull)
+        .unwrap_err();
+    assert_eq!(
+        refusal(&error),
+        (
+            RefusalCode::NodeInfeasible,
+            Some(RefusalSubject::Origin("origin-2".to_owned()))
+        )
+    );
+}
+
+#[test]
+fn an_object_the_origin_lacks_is_a_node_fault_and_writes_nothing() {
+    let node = FakeNode::new();
+    let image = RemoteFile {
+        digest: "sha256:missing".to_owned(),
+        size: 1 << 30,
+        name: String::new(),
+    };
+    let pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Image(image));
+    let id = sandbox();
+    let error = node
+        .engine()
+        .create_pulling(node.template_request(id, PULLED), pull)
+        .unwrap_err();
+    assert_eq!(refusal(&error).0, RefusalCode::NodeFault);
+    assert!(node.engine().get(id).is_err());
+    assert!(node.assembly.pulled.lock().is_empty());
+}
+
+#[test]
+fn starts_of_one_template_share_its_pull() {
+    let node = Arc::new(FakeNode::with(Default::default(), |_| {}));
+    let path = node.dir.path().join("origin-image");
+    std::fs::write(&path, b"image").unwrap();
+    node.remote
+        .objects
+        .lock()
+        .insert("sha256:image".to_owned(), path);
+    *node.remote.delay.lock() = Duration::from_millis(200);
+    let image = RemoteFile {
+        digest: "sha256:image".to_owned(),
+        size: 5,
+        name: String::new(),
+    };
+    let pull = node.template_pull(PULLED, ORIGIN, TemplateDisk::Image(image));
+    let starts: Vec<_> = (0..3)
+        .map(|_| {
+            let node = Arc::clone(&node);
+            let pull = pull.clone();
+            std::thread::spawn(move || {
+                node.engine()
+                    .create_pulling(node.template_request(sandbox(), PULLED), pull)
+                    .map(|created| created.sandbox.state())
+            })
+        })
+        .collect();
+    for start in starts {
+        assert_eq!(start.join().unwrap().unwrap(), NodeState::Running);
+    }
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1, "one pull");
+    assert_eq!(node.assembly.pulled.lock().len(), 1);
+}
+
+#[test]
+fn a_pull_that_finds_every_place_of_its_origin_taken_is_busy() {
+    let node = Arc::new(FakeNode::with(Default::default(), |settings| {
+        settings.template_pulls = 1;
+    }));
+    *node.remote.delay.lock() = Duration::from_millis(300);
+    let first = {
+        let node = Arc::clone(&node);
+        std::thread::spawn(move || {
+            let pull = node.template_pull("t0a1b2c3/first:1", ORIGIN, TemplateDisk::Holes);
+            let path = node.dir.path().join("origin-first");
+            std::fs::write(&path, b"x").unwrap();
+            node.remote
+                .objects
+                .lock()
+                .insert("sha256:first".to_owned(), path);
+            let mut pull = pull;
+            pull.disk = TemplateDisk::Image(RemoteFile {
+                digest: "sha256:first".to_owned(),
+                size: 1,
+                name: String::new(),
+            });
+            node.engine()
+                .create_pulling(node.template_request(sandbox(), "t0a1b2c3/first:1"), pull)
+        })
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    let mut second = node.template_pull("t0a1b2c3/second:1", ORIGIN, TemplateDisk::Holes);
+    second.disk = TemplateDisk::Image(RemoteFile {
+        digest: "sha256:second".to_owned(),
+        size: 1,
+        name: String::new(),
+    });
+    let error = node
+        .engine()
+        .create_pulling(
+            node.template_request(sandbox(), "t0a1b2c3/second:1"),
+            second,
+        )
+        .unwrap_err();
+    assert_eq!(
+        refusal(&error),
+        (
+            RefusalCode::NodeBusy,
+            Some(RefusalSubject::Origin(ORIGIN.to_owned()))
+        )
+    );
+    assert_eq!(
+        agentrun_error::ErrorExt::retry_after(&error),
+        Some(Duration::from_secs(1))
+    );
+    first.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_held_template_starts_no_pull() {
+    let node = FakeNode::new();
+    let pull = node.template_pull(crate::testing::TEMPLATE, ORIGIN, TemplateDisk::Holes);
+    let id = sandbox();
+    node.engine()
+        .create_pulling(node.boot_request(id), pull)
+        .unwrap();
+    assert!(node.assembly.pulled.lock().is_empty());
+}

@@ -1,0 +1,7 @@
+# Installed by agentrund --setup-host.
+# The uplink's root end of each node on this host: no device unit, no NetworkManager, no program.
+SUBSYSTEM=="net", KERNEL=="av???0000000000", TAG-="systemd", ENV{NM_UNMANAGED}="1", RUN:="", OPTIONS+="nowatch"
+# Every ublk disk: no device unit, no storage probe or watch, no program.
+SUBSYSTEM=="block", KERNEL=="ublkb[0-9]*", TAG-="systemd", ENV{SYSTEMD_READY}="0", ENV{UDISKS_IGNORE}="1", ENV{DM_UDEV_DISABLE_OTHER_RULES_FLAG}="1", RUN:="", OPTIONS+="nowatch"
+# The VMMs open userfaultfd through their group.
+KERNEL=="userfaultfd", GROUP="agentrun-vmm", MODE="0660"

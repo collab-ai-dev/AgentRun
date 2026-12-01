@@ -1,0 +1,485 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::path::PathBuf;
+
+use agentrun_chains::names::{base_name, image_name, index_name, sealed_name, writer_name};
+use agentrun_chains::writer::is_sealed;
+use agentrun_chains::{DiskChain, HOLD_MOST, Hold};
+use agentrun_identity::{BackendId, BackendKind, ExecutionGeneration, SandboxId};
+use agentrun_vmm_driver::{Capture, CaptureForm, MemoryForm};
+use agentrun_vmm_ir::test_support::linux_spec;
+use agentrun_vmm_ir::{DriveRole, Root, RootBacking, VmDescription, VmSpec};
+
+use super::{HeldChains, LocalAssembly, LocalSettings, TemplateRecord};
+use crate::subsystems::StartAssembly;
+
+const TEMPLATE: &str = "t0a1b2c3/base:1";
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    assembly: LocalAssembly,
+}
+
+fn fixture() -> Fixture {
+    let dir = tempfile::Builder::new().prefix("la").tempdir().unwrap();
+    let assembly = LocalAssembly::open(LocalSettings::new(
+        dir.path().join("data"),
+        dir.path().join("templates"),
+        "memory.img",
+    ))
+    .unwrap();
+    let spec = linux_spec(&dir.path().display().to_string()).unwrap();
+    assembly
+        .install_template(TemplateRecord {
+            reference: TEMPLATE.to_owned(),
+            identity: Some(serde_json::json!({ "root": "sha256:test" })),
+            spec,
+            disk_mib: 1_024,
+            disk_base: None,
+            kernel: None,
+            boot_args: "console=off".to_owned(),
+            before_checkpoint: false,
+            after_restore: true,
+            agent_wire: 1,
+            network_adapter_profile_version: 1,
+        })
+        .unwrap();
+    Fixture { dir, assembly }
+}
+
+fn sandbox() -> SandboxId {
+    crate::testing::sandbox()
+}
+
+fn backend(n: u64) -> BackendId {
+    BackendId::new(BackendKind::Firecracker, 1, n).unwrap()
+}
+
+/// The template disk's drive index in `spec`'s layout.
+fn root_drive(spec: &VmSpec) -> u32 {
+    let description = VmDescription::new(spec.clone()).unwrap();
+    let slot = description
+        .layout()
+        .drives()
+        .iter()
+        .find(|slot| slot.role == DriveRole::TemplateDisk)
+        .unwrap()
+        .index;
+    u32::try_from(slot).unwrap()
+}
+
+fn root_writer(spec: &VmSpec) -> PathBuf {
+    match &spec.root {
+        Root::Block {
+            backing: RootBacking::LocalChain { writer, .. },
+            ..
+        } => writer.as_path().to_path_buf(),
+        other => panic!("not a chain root: {other:?}"),
+    }
+}
+
+impl Fixture {
+    fn boot(&self, sandbox: SandboxId, generation: u64) -> VmSpec {
+        let template = self.assembly.resolve_template(TEMPLATE).unwrap();
+        self.assembly
+            .lay_out_boot(
+                sandbox,
+                ExecutionGeneration(generation),
+                &template,
+                template.spec.clone(),
+            )
+            .unwrap()
+    }
+
+    /// A checkpoint directory a backend wrote, with its memory.
+    fn checkpoint(&self, name: &str) -> PathBuf {
+        let dir = self.dir.path().join("data").join("snapshots").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("memory.img"), b"memory").unwrap();
+        dir
+    }
+
+    fn capture(&self, name: &str, spec: &VmSpec, form: CaptureForm) -> Capture {
+        let description = VmDescription::new(spec.clone()).unwrap();
+        Capture {
+            form,
+            dir: self.checkpoint(name),
+            files: Vec::new(),
+            memory: MemoryForm::Image,
+            memory_bytes: description.memory_bytes(),
+            disks: Vec::new(),
+            description,
+        }
+    }
+}
+
+#[test]
+fn a_template_is_held_by_its_record_and_read_again_after_a_restart() {
+    let fixture = fixture();
+    let resolved = fixture.assembly.resolve_template(TEMPLATE).unwrap();
+    assert_eq!(resolved.reference, TEMPLATE);
+    assert!(resolved.hooks.after_restore);
+    assert_eq!(resolved.disk_mib, 1_024);
+
+    // A new assembly over the same directories reads the record.
+    let again = LocalAssembly::open(LocalSettings::new(
+        fixture.dir.path().join("data"),
+        fixture.dir.path().join("templates"),
+        "memory.img",
+    ))
+    .unwrap();
+    assert_eq!(again.resolve_template(TEMPLATE).unwrap(), resolved);
+    let missing = again.resolve_template("t0a1b2c3/other:1").unwrap_err();
+    assert!(missing.to_string().contains("not held here"), "{missing}");
+}
+
+#[test]
+fn a_boot_lays_out_a_writer_over_the_template_disk() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let drive = root_drive(&spec);
+    let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(1));
+    let writer = root_writer(&spec);
+    assert_eq!(writer, run.join(writer_name(drive)));
+    assert!(!is_sealed(&writer).unwrap(), "a new writer is not sealed");
+    // The base is named by a symlink to a base of holes of the disk's size.
+    let base = fs::read_link(run.join(base_name(drive))).unwrap();
+    assert_eq!(fs::metadata(&base).unwrap().len(), 1 << 30);
+    // The drive's symlink names the writer; the chain walks to the base.
+    assert_eq!(
+        fs::read_link(run.join(format!("d{drive}"))).unwrap(),
+        writer
+    );
+    let chain = DiskChain::from_writer(&run, &writer_name(drive)).unwrap();
+    assert!(chain.sealed().is_empty());
+    VmDescription::new(spec).unwrap();
+}
+
+#[test]
+fn a_pause_seals_into_a_hold_and_a_restore_lays_a_new_writer_over_it() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let drive = root_drive(&spec);
+    fixture
+        .assembly
+        .launched(sandbox, ExecutionGeneration(1), backend(1));
+
+    let capture = fixture.capture("cp-1", &spec, CaptureForm::Ends);
+    let held = fixture.assembly.seal(sandbox, &capture).unwrap().unwrap();
+    let held: HeldChains = serde_json::from_value(held).unwrap();
+    assert_eq!(held.hold, "cp-1");
+    assert_eq!(held.drives.len(), 1);
+    let head = sealed_name("cp-1", drive, None);
+    assert_eq!(held.drives[0].head, head);
+
+    let hold = Hold::open(fixture.assembly.delta_root(), "cp-1").unwrap();
+    assert!(is_sealed(&hold.dir().join(&head)).unwrap());
+    assert!(hold.dir().join(index_name(&head)).exists());
+    assert!(hold.owner_exists());
+    assert!(capture.dir.join(image_name(drive)).exists());
+
+    // The VMM exited: its chain directory goes; the hold keeps the sealed delta.
+    fixture.assembly.release(sandbox, backend(1)).unwrap();
+    assert!(
+        !fixture
+            .assembly
+            .run_dir(sandbox, ExecutionGeneration(1))
+            .exists()
+    );
+    assert!(
+        !fixture
+            .assembly
+            .delta_root()
+            .vms()
+            .join(backend(1).to_string())
+            .exists()
+    );
+    assert!(is_sealed(&hold.dir().join(&head)).unwrap());
+
+    // The resume lays out a new run over the hold.
+    let saved = VmDescription::new(spec.clone()).unwrap();
+    let laid = fixture
+        .assembly
+        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved)
+        .unwrap();
+    let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
+    let writer = root_writer(&laid.spec);
+    assert_eq!(writer, run.join(writer_name(drive)));
+    let chain = DiskChain::from_writer(&run, &writer_name(drive)).unwrap();
+    assert_eq!(chain.sealed().len(), 1);
+    assert_eq!(chain.sealed()[0].name, head);
+    assert_eq!(laid.memory.image, capture.dir.join("memory.img"));
+    assert!(
+        fixture
+            .assembly
+            .memory_layers(sandbox, ExecutionGeneration(2))
+            .is_none()
+    );
+
+    // The checkpoint's removal releases its hold.
+    fixture.assembly.release_checkpoint(&capture.dir).unwrap();
+    assert!(Hold::open(fixture.assembly.delta_root(), "cp-1").is_err());
+}
+
+#[test]
+fn a_snapshot_cuts_the_running_disk_and_a_rollback_restores_the_cut() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let drive = root_drive(&spec);
+    let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(1));
+
+    let capture = fixture.capture("snap-1", &spec, CaptureForm::Resumes);
+    fixture.assembly.seal(sandbox, &capture).unwrap().unwrap();
+    // The guest runs on a new writer over the sealed delta.
+    let link = fs::read_link(run.join(format!("d{drive}"))).unwrap();
+    assert_ne!(link, run.join(writer_name(drive)));
+    let chain = DiskChain::from_writer(&run, &link.file_name().unwrap().to_string_lossy()).unwrap();
+    assert_eq!(chain.sealed()[0].name, sealed_name("snap-1", drive, None));
+
+    // A second snapshot cuts the new writer.
+    let second = fixture.capture("snap-2", &spec, CaptureForm::Resumes);
+    fixture.assembly.seal(sandbox, &second).unwrap().unwrap();
+    let hold = Hold::open(fixture.assembly.delta_root(), "snap-2").unwrap();
+    let held = hold.chain(&sealed_name("snap-2", drive, None)).unwrap();
+    assert_eq!(held.sealed().len(), 2);
+
+    // A rollback restores the first snapshot into the next run.
+    let saved = VmDescription::new(spec).unwrap();
+    let laid = fixture
+        .assembly
+        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved)
+        .unwrap();
+    let rolled = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
+    assert_eq!(root_writer(&laid.spec), rolled.join(writer_name(drive)));
+    let chain = DiskChain::from_writer(&rolled, &writer_name(drive)).unwrap();
+    assert_eq!(chain.sealed().len(), 1);
+}
+
+#[test]
+fn a_hold_stays_within_its_depth_over_many_pauses() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let mut spec = fixture.boot(sandbox, 1);
+    let drive = root_drive(&spec);
+    let mut generation = 1;
+    for cycle in 0..(HOLD_MOST + 8) {
+        let name = format!("cp-{cycle}");
+        let capture = fixture.capture(&name, &spec, CaptureForm::Ends);
+        fixture.assembly.seal(sandbox, &capture).unwrap().unwrap();
+        let hold = Hold::open(fixture.assembly.delta_root(), &name).unwrap();
+        let chain = hold.chain(&sealed_name(&name, drive, None)).unwrap();
+        assert!(chain.sealed().len() <= HOLD_MOST, "cycle {cycle}");
+        fixture
+            .assembly
+            .unwind(sandbox, ExecutionGeneration(generation))
+            .unwrap();
+        generation += 1;
+        let saved = VmDescription::new(spec.clone()).unwrap();
+        spec = fixture
+            .assembly
+            .lay_out_restore(
+                sandbox,
+                ExecutionGeneration(generation),
+                &capture.dir,
+                &saved,
+            )
+            .unwrap()
+            .spec;
+    }
+}
+
+#[test]
+fn a_restore_of_a_checkpoint_with_no_hold_is_refused_and_leaves_nothing() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let dir = fixture.checkpoint("unknown");
+    let saved = VmDescription::new(spec).unwrap();
+    let error = fixture
+        .assembly
+        .lay_out_restore(sandbox, ExecutionGeneration(2), &dir, &saved)
+        .unwrap_err();
+    assert!(error.to_string().contains("not held here"), "{error}");
+    assert!(
+        !fixture
+            .assembly
+            .run_dir(sandbox, ExecutionGeneration(2))
+            .exists()
+    );
+}
+
+#[test]
+fn a_flat_closure_is_linked_into_the_run_and_a_writer_laid_over_it() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let drive = root_drive(&spec);
+    let dir = fixture.checkpoint("remote-flat");
+    fs::File::create(dir.join(image_name(drive)))
+        .unwrap()
+        .set_len(1 << 30)
+        .unwrap();
+    let saved = VmDescription::new(spec).unwrap();
+    let laid = fixture
+        .assembly
+        .lay_out_restore(sandbox, ExecutionGeneration(2), &dir, &saved)
+        .unwrap();
+    let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
+    assert_eq!(root_writer(&laid.spec), run.join(writer_name(drive)));
+    let base = fs::read_link(run.join(base_name(drive))).unwrap();
+    assert_eq!(base, run.join(format!("drive-{drive}.image")));
+    // The image is the run's own link: the closure's removal leaves the disk whole.
+    fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(fs::metadata(&base).unwrap().len(), 1 << 30);
+}
+
+#[test]
+fn an_unwound_start_gives_its_directory_back() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    fixture.boot(sandbox, 1);
+    let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(1));
+    assert!(run.exists());
+    fixture
+        .assembly
+        .unwind(sandbox, ExecutionGeneration(1))
+        .unwrap();
+    assert!(!run.exists());
+    // A release of a VMM never named removes nothing.
+    fixture.assembly.release(sandbox, backend(9)).unwrap();
+}
+
+#[test]
+fn a_seal_interrupted_after_its_hold_is_finished_by_the_next() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let drive = root_drive(&spec);
+    let capture = fixture.capture("cp-r", &spec, CaptureForm::Ends);
+    let first = fixture.assembly.seal(sandbox, &capture).unwrap();
+    // The checkpoint's image went missing; a second seal links it again and keeps the hold.
+    fs::remove_file(capture.dir.join(image_name(drive))).unwrap();
+    let second = fixture.assembly.seal(sandbox, &capture).unwrap();
+    assert_eq!(first, second);
+    assert!(capture.dir.join(image_name(drive)).exists());
+}
+
+// ---------------------------------------------------------------- the engine over local chains
+
+fn pause() -> crate::PauseRequest {
+    crate::PauseRequest {
+        mutation: crate::testing::mutation(),
+        filesystem_only: false,
+        drop_page_cache: false,
+        hook_timeout_ms: None,
+        archived: false,
+    }
+}
+
+/// The chain directories under the delta root's `vms/` that are directories, not names.
+fn run_dirs(node: &crate::testing::FakeNode) -> Vec<String> {
+    let vms = node.local.as_ref().unwrap().delta_root().vms();
+    let mut dirs: Vec<String> = fs::read_dir(vms)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+#[test]
+fn the_engine_lays_out_every_start_over_real_chains_and_releases_them() {
+    use agentrun_node_store::NodeState;
+
+    let mut node = crate::testing::FakeNode::local();
+    let id = crate::testing::sandbox();
+    let created = node.engine().create(node.boot_request(id)).unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    assert_eq!(run_dirs(&node), vec![format!("{id}.g1")]);
+    let backend = created.sandbox.backend_id().unwrap();
+    let named = node
+        .local
+        .as_ref()
+        .unwrap()
+        .delta_root()
+        .vms()
+        .join(backend.to_string());
+    assert!(
+        fs::symlink_metadata(&named)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // A pause seals the disk into the checkpoint's hold; the VMM's directory goes at its exit.
+    let paused = node.engine().pause(id, pause()).unwrap();
+    assert_eq!(paused.state(), NodeState::Paused);
+    let checkpoint = PathBuf::from(&paused.entry().record.snapshot.as_ref().unwrap().directory);
+    let name = checkpoint
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let hold = Hold::open(node.local.as_ref().unwrap().delta_root(), &name).unwrap();
+    assert!(hold.owner_exists());
+    let chain = paused
+        .entry()
+        .record
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .disk_chain
+        .clone()
+        .unwrap();
+    let held: HeldChains = serde_json::from_value(chain.value().clone()).unwrap();
+    assert_eq!(held.hold, name);
+    node.engine().run_chores();
+    assert!(run_dirs(&node).is_empty(), "{:?}", run_dirs(&node));
+
+    // A restart, then a resume over the hold, a snapshot and a rollback.
+    node.restart();
+    let resumed = node
+        .engine()
+        .resume(id, crate::testing::mutation())
+        .unwrap();
+    assert_eq!(resumed.state(), NodeState::Running);
+    let generation = resumed.generation().0;
+    assert_eq!(run_dirs(&node), vec![format!("{id}.g{generation}")]);
+    let snapshot = node
+        .engine()
+        .snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap();
+    let rolled = node
+        .engine()
+        .rollback(
+            id,
+            crate::RollbackRequest {
+                mutation: crate::testing::mutation(),
+                artifact_id: snapshot.artifact_id,
+            },
+        )
+        .unwrap();
+    assert_eq!(rolled.state(), NodeState::Running);
+    node.engine().run_chores();
+    assert_eq!(
+        run_dirs(&node),
+        vec![format!("{id}.g{}", rolled.generation().0)]
+    );
+
+    // A kill: the last run's directory goes at its VMM's exit.
+    node.engine().kill(id, crate::testing::mutation()).unwrap();
+    node.engine().run_chores();
+    assert!(run_dirs(&node).is_empty(), "{:?}", run_dirs(&node));
+}

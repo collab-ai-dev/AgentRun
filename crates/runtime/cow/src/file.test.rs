@@ -1,0 +1,214 @@
+use std::fs;
+use std::os::unix::fs::{FileExt, MetadataExt};
+
+use super::*;
+use crate::delta::{FlushPolicy, Ownership, ParentKind, PayloadCache};
+
+fn header(size: u64) -> DeltaHeader {
+    DeltaHeader {
+        size,
+        sealed: false,
+        parent_kind: ParentKind::RawFile,
+        parent_name: "base".to_owned(),
+        flush_policy: FlushPolicy::Order,
+        payload_cache: PayloadCache::Direct,
+        level: 0,
+        part_kind: PartKind::Payload,
+        allocate_ahead: 0,
+        rebase: false,
+        remote: None,
+    }
+}
+
+/// Writes payload block `block` as a writer does: its data, and its map byte where the map
+/// records data writes.
+fn write_block(file: &File, header: &DeltaHeader, block: u64, byte: u8) {
+    file.write_all_at(&[byte; 4096], header.payload_offset() + block * BLOCK)
+        .unwrap();
+    if RECORDS_DATA {
+        file.write_all_at(&[1], HEADER + block).unwrap();
+    }
+}
+
+fn open(path: &Path) -> (File, PositionalIo) {
+    let file = File::options().read(true).write(true).open(path).unwrap();
+    let io = PositionalIo::new(file.try_clone().unwrap());
+    (file, io)
+}
+
+#[test]
+fn a_new_delta_has_its_header_and_exact_sparse_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.cow");
+    let header = header(1 << 20);
+    let file = create_delta(&path, &header).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), header.file_length());
+    assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o600);
+    let (file, io) = open(&path);
+    assert_eq!(read_header(&io).unwrap(), header);
+    check_length(&file, &header).unwrap();
+    assert!(
+        rebuild_writer_map(&file, &io, &header)
+            .unwrap()
+            .owned()
+            .next()
+            .is_none()
+    );
+    // The name exists: a second create fails and leaves the file.
+    assert!(create_delta(&path, &header).is_err());
+    assert!(path.exists());
+}
+
+#[test]
+fn a_writer_map_rebuilds_from_its_allocation_and_recorded_zeros() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.cow");
+    let header = header(1 << 20);
+    create_delta(&path, &header).unwrap();
+    let (file, io) = open(&path);
+    // Recorded zeros of blocks 1 and 5; block 5 is written after its zero.
+    file.write_all_at(&[2], HEADER + 1).unwrap();
+    file.write_all_at(&[2], HEADER + 5).unwrap();
+    write_block(&file, &header, 4, 7);
+    write_block(&file, &header, 5, 7);
+    let map = rebuild_writer_map(&file, &io, &header).unwrap();
+    assert_eq!(map.get(1), Some(Ownership::Zero));
+    assert_eq!(map.get(4), Some(Ownership::Data));
+    assert_eq!(map.get(5), Some(Ownership::Data));
+    assert_eq!(map.get(6), Some(Ownership::Inherit));
+    if !RECORDS_DATA {
+        // The allocation alone records the writes.
+        assert_eq!(written_blocks(&file, &header).unwrap(), vec![4..6]);
+    }
+}
+
+#[test]
+fn a_seal_of_a_writer_no_engine_holds_loads_back_as_its_rebuilt_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.cow");
+    // Three map pages: the middle one stays a hole.
+    let size = 2 * MAP_PAGE * BLOCK + 64 * BLOCK;
+    let header = header(size);
+    create_delta(&path, &header).unwrap();
+    let (file, io) = open(&path);
+    write_block(&file, &header, 3, 1);
+    let far = 2 * MAP_PAGE + 10;
+    file.write_all_at(&[2], HEADER + far).unwrap();
+    let rebuilt = rebuild_writer_map(&file, &io, &header).unwrap();
+    let sealed = seal_file(&file, &io).unwrap();
+    assert!(sealed.sealed);
+    let (file, io) = open(&path);
+    let loaded = load_sealed_map(&file, &io, &sealed).unwrap();
+    assert_eq!(loaded, rebuilt);
+    assert_eq!(loaded.get(3), Some(Ownership::Data));
+    assert_eq!(loaded.get(far), Some(Ownership::Zero));
+    // The middle map page is still a hole, and its CRC is the CRC of zeros.
+    let mut page = vec![1u8; PAGE];
+    file.read_exact_at(&mut page, HEADER + MAP_PAGE).unwrap();
+    assert!(page.iter().all(|b| *b == 0));
+    // A seal of a sealed file changes nothing.
+    let before = fs::read(&path).unwrap();
+    seal_file(&file, &io).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), before);
+    // The format's reader agrees.
+    let decoded = crate::SealedDelta::decode(&before).unwrap();
+    assert_eq!(decoded.map(), &loaded);
+}
+
+#[test]
+fn a_seal_interrupted_before_its_header_is_sealed_again_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.cow");
+    let header = header(1 << 20);
+    create_delta(&path, &header).unwrap();
+    let (file, io) = open(&path);
+    write_block(&file, &header, 0, 1);
+    // A seal that wrote its map page and died: the page is there, the header is a writer's.
+    let map = rebuild_writer_map(&file, &io, &header).unwrap();
+    write_map_pages(&io, &header.layout(), [0], |p, out| {
+        out.copy_from_slice(map.page(p).unwrap());
+    })
+    .unwrap();
+    assert!(!read_header(&io).unwrap().sealed);
+    // The rebuild takes the written map byte as a recorded zero, then the allocation as data.
+    let again = rebuild_writer_map(&file, &io, &header).unwrap();
+    assert_eq!(again, map);
+    let sealed = seal_file(&file, &io).unwrap();
+    assert_eq!(load_sealed_map(&file, &io, &sealed).unwrap(), map);
+}
+
+#[test]
+fn an_unseal_keeps_the_map_and_zeroes_the_crcs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.cow");
+    let header = header(1 << 20);
+    create_delta(&path, &header).unwrap();
+    let (file, io) = open(&path);
+    write_block(&file, &header, 0, 1);
+    seal_file(&file, &io).unwrap();
+    let writer = unseal_file(&io).unwrap();
+    assert!(!writer.sealed);
+    let layout = header.layout();
+    let mut crcs = vec![1u8; layout.crc_len as usize];
+    file.read_exact_at(&mut crcs, layout.crc_offset()).unwrap();
+    assert!(crcs.iter().all(|b| *b == 0));
+    let map = rebuild_writer_map(&file, &io, &writer).unwrap();
+    assert_eq!(map.get(0), Some(Ownership::Data));
+    // An unseal of a writer changes nothing.
+    assert_eq!(unseal_file(&io).unwrap(), writer);
+}
+
+#[test]
+fn a_sealed_map_whose_hole_page_crc_is_not_the_zero_crc_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.cow");
+    let header = header(1 << 20);
+    create_delta(&path, &header).unwrap();
+    let (file, io) = open(&path);
+    let sealed = seal_file(&file, &io).unwrap();
+    load_sealed_map(&file, &io, &sealed).unwrap();
+    file.write_all_at(&[0, 0, 0, 0], header.layout().crc_offset())
+        .unwrap();
+    let error = load_sealed_map(&file, &io, &sealed).unwrap_err();
+    assert!(
+        matches!(error, crate::EngineError::Format { .. }),
+        "{error:?}"
+    );
+    // A writer is not loaded as a sealed map.
+    assert!(load_sealed_map(&file, &io, &header).is_err());
+}
+
+#[test]
+fn a_remote_part_descriptor_is_not_a_writer() {
+    let mut descriptor = header(1 << 20);
+    descriptor.sealed = true;
+    descriptor.part_kind = PartKind::RemoteDescriptor;
+    descriptor.remote = Some(crate::delta::RemotePart {
+        digest: [1; 32],
+        first: 1,
+        last: 1,
+    });
+    assert!(check_writer(&descriptor).is_err());
+    assert!(check_writer(&header(1 << 20)).is_ok());
+}
+
+#[test]
+fn the_lock_is_exclusive_and_waits_a_bounded_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("w.cow");
+    create_delta(&path, &header(1 << 20)).unwrap();
+    let first = File::open(&path).unwrap();
+    lock_exclusive(&first, &path, Duration::ZERO).unwrap();
+    let second = File::open(&path).unwrap();
+    let started = Instant::now();
+    let error = lock_exclusive(&second, &path, Duration::from_millis(30)).unwrap_err();
+    assert!(
+        matches!(error, crate::EngineError::Locked { .. }),
+        "{error:?}"
+    );
+    assert!(started.elapsed() >= Duration::from_millis(30));
+    unlock(&first).unwrap();
+    lock_exclusive(&second, &path, Duration::ZERO).unwrap();
+    drop(second);
+    lock_exclusive(&first, &path, Duration::ZERO).unwrap();
+}

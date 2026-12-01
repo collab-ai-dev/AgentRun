@@ -1,0 +1,694 @@
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use agentrun_error::ErrorBody;
+use agentrun_node_channel::net::v1 as wire;
+use agentrun_ticket::{
+    FORWARDED_AT_HEADER, FORWARDED_FOR_HEADER, FORWARDED_PROTO_HEADER, FORWARDED_SIGNATURE_HEADER,
+    ForwardedMetadata, ForwardedScheme, ForwardingKey, TicketIssuer, TicketKind,
+};
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+use tokio::sync::mpsc;
+
+use super::*;
+use crate::guest::{AGENT_PORT, read_line};
+use crate::headers::CAPABILITY_HEADER;
+use crate::route::{Lifecycle, ResumeMode, SdkRoute};
+use crate::support::{connect_ticket, in_state, ingress_ticket, issuer, run, running, sandbox};
+
+const FORWARDING_KEY: [u8; 32] = [5; 32];
+
+/// A guest behind a fake VMM socket: the agent port echoes; the forwarder answers its prelude
+/// and serves HTTP/1.1 that describes what it received.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FakeGuest {
+    pub(crate) refuse: Option<&'static str>,
+    pub(crate) unreachable: bool,
+    pub(crate) dials: Arc<AtomicUsize>,
+}
+
+impl GuestDial for FakeGuest {
+    type Stream = DuplexStream;
+
+    async fn dial(&self, _vsock: &Path, port: u32) -> io::Result<DuplexStream> {
+        self.dials.fetch_add(1, Ordering::SeqCst);
+        if self.unreachable {
+            return Err(io::ErrorKind::ConnectionRefused.into());
+        }
+        let (host, guest) = duplex(64 * 1024);
+        tokio::spawn(guest_side(guest, port, self.refuse));
+        Ok(host)
+    }
+}
+
+async fn guest_side(mut stream: DuplexStream, port: u32, refuse: Option<&'static str>) {
+    if port == AGENT_PORT {
+        let mut buffer = [0u8; 1024];
+        while let Ok(read) = stream.read(&mut buffer).await {
+            if read == 0 || stream.write_all(&buffer[..read]).await.is_err() {
+                break;
+            }
+        }
+        return;
+    }
+    let Ok(line) = read_line(&mut stream).await else {
+        return;
+    };
+    assert!(line.starts_with("FORWARD "), "{line}");
+    if let Some(code) = refuse {
+        let _ = stream.write_all(format!("ERR {code}\n").as_bytes()).await;
+        return;
+    }
+    if line == "FORWARD 7000" {
+        // A raw port: echo.
+        let _ = stream.write_all(b"OK\n").await;
+        let mut buffer = [0u8; 1024];
+        while let Ok(read) = stream.read(&mut buffer).await {
+            if read == 0 || stream.write_all(&buffer[..read]).await.is_err() {
+                break;
+            }
+        }
+        return;
+    }
+    let _ = stream.write_all(b"OK\n").await;
+    let service = service_fn(|mut request: Request<hyper::body::Incoming>| async move {
+        if request.uri().path() == "/ws" {
+            let upgrade = hyper::upgrade::on(&mut request);
+            tokio::spawn(async move {
+                if let Ok(upgraded) = upgrade.await {
+                    let mut io = TokioIo::new(upgraded);
+                    let mut buffer = [0u8; 64];
+                    while let Ok(read) = io.read(&mut buffer).await {
+                        if read == 0 || io.write_all(&buffer[..read]).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+            let response = Response::builder()
+                .status(StatusCode::SWITCHING_PROTOCOLS)
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-accept", "x")
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            return Ok::<_, std::convert::Infallible>(response);
+        }
+        let mut seen = String::new();
+        seen.push_str(&format!("{} {}\n", request.method(), request.uri()));
+        let mut names: Vec<_> = request.headers().iter().collect();
+        names.sort_by_key(|(name, _)| name.as_str().to_owned());
+        for (name, value) in names {
+            seen.push_str(&format!("{}: {}\n", name, value.to_str().unwrap_or("?")));
+        }
+        let body = request
+            .into_body()
+            .collect()
+            .await
+            .map(|b| b.to_bytes())
+            .unwrap_or_default();
+        seen.push_str(&format!("body: {}\n", String::from_utf8_lossy(&body)));
+        let response = Response::builder()
+            .header("set-cookie", "session=1")
+            .header("x-agentrun-owner-not-here", "1")
+            .header("x-access-token", "daemon-secret")
+            .header("connection", "x-hidden")
+            .header("x-hidden", "1")
+            .body(Full::new(Bytes::from(seen)))
+            .unwrap();
+        Ok(response)
+    });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades()
+        .await;
+}
+
+pub(crate) struct Harness {
+    pub(crate) ingress: Arc<Ingress<FakeGuest>>,
+    pub(crate) issuer: TicketIssuer,
+    pub(crate) control: mpsc::Receiver<wire::FromNet>,
+}
+
+pub(crate) fn harness_with(config: IngressConfig, guest: FakeGuest) -> Harness {
+    let (issuer, keys) = issuer();
+    let table = Arc::new(RouteTable::new());
+    let link = Arc::new(ControlLink::new());
+    let (sender, control) = mpsc::channel(64);
+    link.attach(1, sender);
+    let ingress = Arc::new(Ingress::new(
+        config,
+        table,
+        link,
+        keys,
+        ForwardingKey::new(&FORWARDING_KEY),
+        guest,
+    ));
+    Harness {
+        ingress,
+        issuer,
+        control,
+    }
+}
+
+pub(crate) fn harness() -> Harness {
+    let config = IngressConfig {
+        handshake_timeout: Duration::from_millis(500),
+        ..IngressConfig::default()
+    };
+    harness_with(config, FakeGuest::default())
+}
+
+fn agent_request(token: &str) -> Request<Full<Bytes>> {
+    Request::builder()
+        .uri(format!("/v1/sandboxes/{}/agent", sandbox(1)))
+        .header("connection", "upgrade")
+        .header("upgrade", "agentrun-vsock")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap()
+}
+
+/// A forwarded request as the public ingress sends it.
+pub(crate) fn forwarded_request(
+    token: &str,
+    port: u16,
+    path: &str,
+    method: Method,
+) -> Request<Full<Bytes>> {
+    let now = crate::clock::unix_secs();
+    let id = sandbox(1).to_string();
+    let metadata = ForwardedMetadata {
+        at: now,
+        client: "203.0.113.7",
+        scheme: ForwardedScheme::Https,
+        sandbox_id: &id,
+        port,
+        method: method.as_str(),
+        path,
+        host: "app.example.com",
+        ticket: token,
+    };
+    let signature = metadata.sign(&ForwardingKey::new(&FORWARDING_KEY));
+    Request::builder()
+        .method(method)
+        .uri(format!("/internal/v1/ingress/{id}/{port}{path}"))
+        .header("host", "app.example.com")
+        .header(CAPABILITY_HEADER, token)
+        .header(FORWARDED_FOR_HEADER, "203.0.113.7")
+        .header(FORWARDED_PROTO_HEADER, "https")
+        .header(FORWARDED_AT_HEADER, now.to_string())
+        .header(FORWARDED_SIGNATURE_HEADER, signature.as_str())
+        .header("cookie", "browser=1")
+        .header("authorization", "Basic dXNlcjo=")
+        .body(Full::new(Bytes::from_static(b"payload")))
+        .unwrap()
+}
+
+async fn code_of(
+    response: Response<crate::body::Body>,
+) -> (StatusCode, Option<String>, http::HeaderMap) {
+    let (parts, body) = response.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    let code = serde_json::from_slice::<ErrorBody>(&bytes)
+        .ok()
+        .map(|body| body.code.as_str().to_owned());
+    (parts.status, code, parts.headers)
+}
+
+async fn text_of(response: Response<crate::body::Body>) -> (StatusCode, http::HeaderMap, String) {
+    let (parts, body) = response.into_parts();
+    let bytes = body.collect().await.unwrap().to_bytes();
+    (
+        parts.status,
+        parts.headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+fn state(h: &Harness, routes: Vec<crate::route::Route>) {
+    h.ingress.table.restate(routes);
+}
+
+#[tokio::test]
+async fn a_process_that_heard_no_state_answers_a_retryable_503() {
+    let h = harness();
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    let (status, code, headers) =
+        code_of(Arc::clone(&h.ingress).handle(agent_request(&token)).await).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(code.as_deref(), Some("owner_unavailable"));
+    assert_eq!(headers["retry-after"], "1");
+}
+
+#[tokio::test]
+async fn the_ticket_is_checked_first() {
+    let h = harness();
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let now = crate::clock::unix_secs();
+    let cases = [
+        (
+            "atk1.bad.ticket".to_owned(),
+            StatusCode::UNAUTHORIZED,
+            "invalid_capability",
+        ),
+        (
+            h.issuer
+                .sign(TicketKind::Connect, sandbox(1), now - 600, now - 300)
+                .into_token(),
+            StatusCode::UNAUTHORIZED,
+            "capability_expired",
+        ),
+        (
+            connect_ticket(&h.issuer, sandbox(2)),
+            StatusCode::FORBIDDEN,
+            "capability_scope_denied",
+        ),
+        (
+            ingress_ticket(&h.issuer, sandbox(1), 80),
+            StatusCode::FORBIDDEN,
+            "capability_scope_denied",
+        ),
+    ];
+    for (token, status, expected) in cases {
+        let (got, code, _) =
+            code_of(Arc::clone(&h.ingress).handle(agent_request(&token)).await).await;
+        assert_eq!((got, code.as_deref()), (status, Some(expected)));
+    }
+    assert_eq!(h.ingress.dial.dials.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_sandbox_not_held_is_not_here_on_the_forwarded_route_and_unavailable_on_the_others() {
+    let h = harness();
+    state(
+        &h,
+        vec![in_state(
+            running(sandbox(1), run(1, 1)),
+            Lifecycle::TerminalLocal,
+        )],
+    );
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let response = Arc::clone(&h.ingress)
+        .handle(forwarded_request(&token, 8080, "/", Method::GET))
+        .await;
+    assert_eq!(response.status(), StatusCode::MISDIRECTED_REQUEST);
+    assert_eq!(response.headers()[crate::NOT_HERE_HEADER], "1");
+
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    let (status, code, _) =
+        code_of(Arc::clone(&h.ingress).handle(agent_request(&token)).await).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("owner_unavailable"))
+    );
+    assert_eq!(h.ingress.limits.open(), 0, "no session was reserved");
+}
+
+#[tokio::test]
+async fn states_that_take_no_session_are_refused_by_their_rows() {
+    let h = harness();
+    let base = running(sandbox(1), run(1, 1));
+    let mut cold = in_state(base.clone(), Lifecycle::PausedLocalReady);
+    cold.resume_mode = Some(ResumeMode::ColdBoot);
+    let mut held = base.clone();
+    held.data_plane = crate::route::DataPlane::Held;
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    for (route, status, expected) in [
+        (cold, StatusCode::CONFLICT, "explicit_resume_required"),
+        (
+            in_state(base.clone(), Lifecycle::Pausing),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "owner_unavailable",
+        ),
+        (held, StatusCode::SERVICE_UNAVAILABLE, "owner_unavailable"),
+        (
+            in_state(base.clone(), Lifecycle::Creating),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "owner_unavailable",
+        ),
+    ] {
+        state(&h, vec![route]);
+        let (got, code, _) =
+            code_of(Arc::clone(&h.ingress).handle(agent_request(&token)).await).await;
+        assert_eq!((got, code.as_deref()), (status, Some(expected)));
+    }
+}
+
+#[tokio::test]
+async fn a_route_on_its_way_is_waited_for() {
+    let h = harness_with(
+        IngressConfig {
+            handshake_timeout: Duration::from_secs(5),
+            ..IngressConfig::default()
+        },
+        FakeGuest::default(),
+    );
+    state(
+        &h,
+        vec![in_state(
+            running(sandbox(1), run(1, 1)),
+            Lifecycle::Creating,
+        )],
+    );
+    let table = Arc::clone(&h.ingress.table);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        table.upsert(running(sandbox(1), run(1, 1)));
+    });
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let response = Arc::clone(&h.ingress)
+        .handle(forwarded_request(&token, 8080, "/ok", Method::GET))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_forwarded_route_rewrites_headers_both_ways() {
+    let h = harness();
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let response = Arc::clone(&h.ingress)
+        .handle(forwarded_request(
+            &token,
+            8080,
+            "/api/items?x=1",
+            Method::POST,
+        ))
+        .await;
+    let (status, headers, seen) = text_of(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(seen.starts_with("POST /api/items?x=1\n"), "{seen}");
+    assert!(seen.contains("x-forwarded-for: 203.0.113.7\n"), "{seen}");
+    assert!(seen.contains("x-forwarded-proto: https\n"), "{seen}");
+    assert!(
+        seen.contains("x-forwarded-host: app.example.com\n"),
+        "{seen}"
+    );
+    assert!(
+        seen.contains("forwarded: for=203.0.113.7;proto=https;host=app.example.com\n"),
+        "{seen}"
+    );
+    assert!(seen.contains("host: app.example.com\n"), "{seen}");
+    assert!(seen.contains("body: payload\n"), "{seen}");
+    for gone in [
+        "authorization",
+        "cookie",
+        "x-agentrun-capability",
+        "x-agentrun-forwarded",
+    ] {
+        assert!(!seen.contains(gone), "{gone} reached the guest: {seen}");
+    }
+    assert!(headers.get("set-cookie").is_none());
+    assert!(headers.get(crate::NOT_HERE_HEADER).is_none());
+    assert!(headers.get("x-hidden").is_none());
+    assert_eq!(headers["referrer-policy"], "no-referrer");
+    assert_eq!(
+        headers["x-access-token"], "daemon-secret",
+        "not the SDK route"
+    );
+    assert_eq!(
+        h.ingress.limits.open(),
+        0,
+        "the session ended with its body"
+    );
+}
+
+#[tokio::test]
+async fn forwarded_metadata_that_does_not_open_is_an_invalid_request() {
+    let h = harness();
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let mut request = forwarded_request(&token, 8080, "/", Method::GET);
+    request
+        .headers_mut()
+        .insert("host", http::HeaderValue::from_static("evil.example.com"));
+    let (status, code, _) = code_of(Arc::clone(&h.ingress).handle(request).await).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::BAD_REQUEST, Some("invalid_ingress_request"))
+    );
+}
+
+#[tokio::test]
+async fn the_sandbox_bound_answers_connection_limit() {
+    let h = harness_with(
+        IngressConfig {
+            max_sandbox_connections: 1,
+            ..IngressConfig::default()
+        },
+        FakeGuest::default(),
+    );
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let held = Arc::clone(&h.ingress)
+        .handle(forwarded_request(&token, 8080, "/", Method::GET))
+        .await;
+    assert_eq!(held.status(), StatusCode::OK);
+    let (status, code, _) = code_of(
+        Arc::clone(&h.ingress)
+            .handle(forwarded_request(&token, 8080, "/", Method::GET))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("connection_limit"))
+    );
+    drop(held);
+    assert_eq!(h.ingress.limits.open(), 0);
+}
+
+#[tokio::test]
+async fn a_paused_sandbox_is_woken_and_then_reached() {
+    let mut h = harness();
+    state(
+        &h,
+        vec![in_state(
+            running(sandbox(1), run(1, 1)),
+            Lifecycle::PausedLocalReady,
+        )],
+    );
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let ingress = Arc::clone(&h.ingress);
+    let request = tokio::spawn(async move {
+        ingress
+            .handle(forwarded_request(&token, 8080, "/", Method::GET))
+            .await
+    });
+    let ask = loop {
+        match h.control.recv().await.unwrap().message {
+            Some(wire::from_net::Message::Resume(resume)) => break resume,
+            _ => continue,
+        }
+    };
+    assert_eq!(ask.sandbox_id, sandbox(1).to_string());
+    // The resume's route commits before its answer.
+    h.ingress.table.upsert(running(sandbox(1), run(2, 2)));
+    h.ingress.wakes.resumed(wire::Resumed {
+        ask: ask.ask,
+        outcome: Some(wire::resumed::Outcome::Resumed(wire::ResumedTo {
+            tenancy: 2,
+            execution_id: vec![2; 16],
+        })),
+    });
+    assert_eq!(request.await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_sdk_route_admits_its_calls_and_holds_the_daemon_credential() {
+    let h = harness();
+    let mut route = running(sandbox(1), run(1, 1));
+    route.sdk = Some(SdkRoute {
+        port: 49_983,
+        epoch: 1,
+        credential: Some("daemon-secret".into()),
+    });
+    state(&h, vec![route.clone()]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 49_983);
+
+    let response = Arc::clone(&h.ingress)
+        .handle(forwarded_request(
+            &token,
+            49_983,
+            "/process.Process/Start",
+            Method::POST,
+        ))
+        .await;
+    let (status, headers, seen) = text_of(response).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(seen.contains("x-access-token: daemon-secret\n"), "{seen}");
+    assert!(seen.contains("authorization: Basic dXNlcjo=\n"), "{seen}");
+    assert!(headers.get("x-access-token").is_none());
+
+    let (status, code, _) = code_of(
+        Arc::clone(&h.ingress)
+            .handle(forwarded_request(&token, 49_983, "/init", Method::POST))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::FORBIDDEN, Some("capability_scope_denied"))
+    );
+
+    route.sdk = Some(SdkRoute {
+        port: 49_983,
+        epoch: 2,
+        credential: None,
+    });
+    state(&h, vec![route]);
+    let dials = h.ingress.dial.dials.load(Ordering::SeqCst);
+    let (status, code, headers) = code_of(
+        Arc::clone(&h.ingress)
+            .handle(forwarded_request(&token, 49_983, "/health", Method::GET))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("route_closed"))
+    );
+    assert_eq!(headers["retry-after"], "1");
+    assert_eq!(
+        h.ingress.dial.dials.load(Ordering::SeqCst),
+        dials,
+        "nothing forwarded"
+    );
+
+    let connect = connect_ticket(&h.issuer, sandbox(1));
+    let request = Request::builder()
+        .uri(format!("/v1/sandboxes/{}/ports/49983", sandbox(1)))
+        .header("connection", "upgrade")
+        .header("upgrade", "agentrun-vsock")
+        .header("authorization", format!("Bearer {connect}"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (status, code, _) = code_of(Arc::clone(&h.ingress).handle(request).await).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::FORBIDDEN, Some("capability_scope_denied"))
+    );
+}
+
+#[tokio::test]
+async fn a_guest_port_that_refuses_answers_503() {
+    let h = harness_with(
+        IngressConfig::default(),
+        FakeGuest {
+            refuse: Some("guest_port_refused"),
+            ..FakeGuest::default()
+        },
+    );
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let (status, code, _) = code_of(
+        Arc::clone(&h.ingress)
+            .handle(forwarded_request(&token, 8080, "/", Method::GET))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("owner_unavailable"))
+    );
+
+    let unreachable = harness_with(
+        IngressConfig::default(),
+        FakeGuest {
+            unreachable: true,
+            ..FakeGuest::default()
+        },
+    );
+    state(&unreachable, vec![running(sandbox(1), run(1, 1))]);
+    let token = connect_ticket(&unreachable.issuer, sandbox(1));
+    let (status, code, _) = code_of(
+        Arc::clone(&unreachable.ingress)
+            .handle(agent_request(&token))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("owner_unavailable"))
+    );
+}
+
+#[tokio::test]
+async fn a_desktop_route_without_a_display_is_unsupported_and_a_paused_one_unavailable() {
+    let h = harness();
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = connect_ticket(&h.issuer, sandbox(1));
+    let screen = || {
+        Request::builder()
+            .uri(format!("/v1/sandboxes/{}/screen", sandbox(1)))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    };
+    let (status, code, _) = code_of(Arc::clone(&h.ingress).handle(screen()).await).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::CONFLICT, Some("unsupported"))
+    );
+    state(
+        &h,
+        vec![in_state(
+            running(sandbox(1), run(1, 1)),
+            Lifecycle::PausedLocalReady,
+        )],
+    );
+    let (status, code, _) = code_of(Arc::clone(&h.ingress).handle(screen()).await).await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("owner_unavailable"))
+    );
+    assert_eq!(
+        h.ingress.wakes.in_flight(),
+        0,
+        "a desktop route wakes nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_run_change_ends_a_flowing_body() {
+    let h = harness();
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let response = Arc::clone(&h.ingress)
+        .handle(forwarded_request(&token, 8080, "/", Method::GET))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    h.ingress.table.upsert(running(sandbox(1), run(2, 2)));
+    let result = response.into_body().collect().await;
+    assert!(result.is_err(), "the old run's body ends");
+    assert_eq!(h.ingress.limits.open(), 0);
+}
+
+#[tokio::test]
+async fn reloading_other_keys_refuses_tickets_of_the_removed_key() {
+    let h = harness();
+    state(&h, vec![running(sandbox(1), run(1, 1))]);
+    let token = ingress_ticket(&h.issuer, sandbox(1), 8080);
+    let other = TicketIssuer::new(agentrun_ticket::KeyId::parse("other").unwrap(), &[8; 32]);
+    h.ingress
+        .reload_keys(agentrun_ticket::KeySet::new([other.issuer_key()]).unwrap());
+    let (status, code, _) = code_of(
+        Arc::clone(&h.ingress)
+            .handle(forwarded_request(&token, 8080, "/", Method::GET))
+            .await,
+    )
+    .await;
+    assert_eq!(
+        (status, code.as_deref()),
+        (StatusCode::UNAUTHORIZED, Some("invalid_capability"))
+    );
+}

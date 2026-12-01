@@ -1,0 +1,640 @@
+//! Every table of the schema round-trips what it holds, and survives a reopen.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use agentrun_error::{ErrorExt, InternalCode, StatusCode};
+use agentrun_identity::{ExecutionId, NodeId, NodeTag, Tenancy, Uuid};
+use agentrun_node_store::{
+    ArchiveRow, ArtifactRow, BodyCodec, CancelEnd, CancelRecord, CondemnationRow,
+    CustodyCheckpointRow, CustodyRow, EncodeOwner, JsonBody, KeptCopyRow, MemoryEncodeRow,
+    MountAttachmentRow, MountPinRow, MountSessionRow, NativeAdmission, NativeMarks,
+    NetworkResource, NetworkState, NodeIdentityRow, NodeState, OperationKind, PreparedRow,
+    PublicationIntentRow, ReplicaRow, RestoreRefusal, RootfsCutRow, RootfsHeadRow, RootfsObjectRow,
+    ServedFrom, StoreError, TemplateRow, WriterUse,
+};
+use serde_json::json;
+
+fn body(value: serde_json::Value) -> JsonBody {
+    BodyCodec::json("test", &value).unwrap()
+}
+
+#[test]
+fn the_sandbox_table_round_trips_every_column_and_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = common::identity("boot");
+    let sandbox = common::sandbox();
+    let placement = common::operation_id();
+    let take = common::operation_id();
+    let mut record = common::record();
+    record.snapshot = Some(common::snapshot(common::checkpoint(sandbox)));
+    record.served_from = Some(ServedFrom::Warm);
+    let mut draft = common::draft(sandbox, NodeState::Running, record);
+    draft.placement_operation_id = Some(placement);
+    draft.take_operation_id = Some(take);
+    let written = {
+        let store = common::open(dir.path(), 4, &identity);
+        let written = common::put(&store, draft.clone());
+        assert_eq!(written.record, draft.record);
+        let shard = store.shard_for(&sandbox);
+        let by_key = shard.read(|view| view.row(&sandbox)).unwrap().unwrap();
+        let by_placement = shard
+            .read(|view| view.row_by_placement(&placement))
+            .unwrap()
+            .unwrap();
+        let by_take = shard.read(|view| view.row_by_take(&take)).unwrap().unwrap();
+        assert_eq!(by_key, *written);
+        assert_eq!(by_placement, *written);
+        assert_eq!(by_take, *written);
+        assert_eq!(shard.read(|view| view.row_count()).unwrap(), 1);
+
+        // A placement operation is unique in the shard.
+        let home = store.shard_for(&sandbox).index();
+        let other = std::iter::repeat_with(common::sandbox)
+            .find(|other| store.shard_for(other).index() == home)
+            .unwrap();
+        let mut clash = common::draft(other, NodeState::Creating, common::record());
+        clash.placement_operation_id = Some(placement);
+        let prepared = PreparedRow::new(clash).unwrap();
+        let shard = store.shard_for(&other);
+        let error = shard
+            .write(WriterUse::Admission, |txn| txn.put_row(prepared))
+            .unwrap_err();
+        assert!(matches!(error, StoreError::Conflict { .. }), "{error:?}");
+        assert_eq!(
+            error.status_code(),
+            StatusCode::Internal(InternalCode::Conflict)
+        );
+        assert!(store.row(&other).is_none(), "a refused row is not held");
+        written
+    };
+    let store = common::open(dir.path(), 4, &identity);
+    assert_eq!(*store.row(&sandbox).unwrap(), *written);
+
+    // A delete removes the row from the table and from the rows held.
+    store
+        .shard_for(&sandbox)
+        .write(WriterUse::Step, |txn| txn.delete_row(&sandbox))
+        .unwrap();
+    assert!(store.row(&sandbox).is_none());
+    assert!(store.row_any(&sandbox).unwrap().is_none());
+}
+
+#[test]
+fn the_operation_table_round_trips_and_indexes_requests_and_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = common::open(dir.path(), 2, &common::identity("boot"));
+    let sandbox = common::sandbox();
+    let request = common::operation_id();
+    let mut attempt = common::operation(
+        common::operation_id(),
+        sandbox,
+        OperationKind::Restore,
+        Some(common::digest("restore")),
+    );
+    attempt.request_operation_id = Some(request);
+    let mut done = common::operation(common::operation_id(), sandbox, OperationKind::Touch, None);
+    done.completed_at_ms = Some(5);
+    let shard = store.shard_for(&sandbox);
+    shard
+        .write(WriterUse::Step, |txn| {
+            txn.put_operation(common::prepared(attempt.clone()))?;
+            txn.put_operation(common::prepared(done.clone()))
+        })
+        .unwrap();
+    let journal = shard.journal();
+    let read = journal.get(&attempt.operation_id).unwrap().unwrap();
+    assert_eq!(read.to_draft(), attempt);
+    assert!(read.in_flight());
+    assert_eq!(read.seq, None, "no row: no stamp to carry");
+    let flight = journal.in_flight().unwrap();
+    assert_eq!(flight.len(), 1);
+    assert_eq!(flight[0].operation_id, attempt.operation_id);
+    let attempts = journal.by_request(&request).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        journal.get(&done.operation_id).unwrap().unwrap().to_draft(),
+        done
+    );
+    shard
+        .write(WriterUse::Step, |txn| {
+            txn.delete_operation(&done.operation_id)
+        })
+        .unwrap();
+    assert!(journal.get(&done.operation_id).unwrap().is_none());
+}
+
+#[test]
+fn the_other_shard_tables_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = common::identity("boot-7");
+    let sandbox = common::sandbox();
+    let placement = common::operation_id();
+    let refusal = RestoreRefusal {
+        sandbox_id: sandbox,
+        tenancy: Tenancy(3),
+        keep_until_ms: 1_900_000_000_000,
+    };
+    let cancel = CancelRecord {
+        sandbox_id: sandbox,
+        placement_operation_id: Some(placement),
+        keep_until_ms: 1_900_000_000_001,
+        ended: Some(CancelEnd::Ambiguous),
+    };
+    let network = NetworkResource {
+        sandbox_id: sandbox,
+        state: NetworkState::Prepared,
+        generation: 4,
+        body: BodyCodec::shard("network_resources", &json!({"slot": 12, "tap": "tap12"})).unwrap(),
+    };
+    let admission = NativeAdmission {
+        sandbox_id: sandbox,
+        generation: 2,
+        mark: 77,
+        phase: "open".to_owned(),
+        body: BodyCodec::shard("native_admissions", &json!({"policy": "p1"})).unwrap(),
+    };
+    {
+        let store = common::open(dir.path(), 4, &identity);
+        let shard = store.shard_for(&sandbox);
+        shard
+            .write(WriterUse::Network, |txn| {
+                txn.put_restore_refusal(&refusal)?;
+                txn.put_cancellation(&cancel)?;
+                txn.put_network(&network)?;
+                txn.put_admission(&admission)
+            })
+            .unwrap();
+        // The mark ledger begins in shard 0 with the boot.
+        let marks = store.shards()[0]
+            .read(|view| view.marks())
+            .unwrap()
+            .unwrap();
+        assert_eq!(marks.boot_id, "boot-7");
+        assert_eq!(marks.high_water, 0);
+        let updated = NativeMarks {
+            epoch: 2,
+            boot_id: "boot-7".to_owned(),
+            high_water: 900,
+            retiring: vec![3, 5, 8],
+        };
+        store.shards()[0]
+            .write(WriterUse::Network, |txn| txn.put_marks(&updated))
+            .unwrap();
+        if store.shard_count() > 1 {
+            let error = store.shards()[1]
+                .write(WriterUse::Network, |txn| txn.put_marks(&updated))
+                .unwrap_err();
+            assert!(matches!(error, StoreError::Conflict { .. }));
+        }
+    }
+    let store = common::open(dir.path(), 4, &identity);
+    let shard = store.shard_for(&sandbox);
+    shard
+        .read(|view| {
+            assert_eq!(view.restore_refusal(&sandbox)?, Some(refusal.clone()));
+            assert_eq!(view.cancellation(&sandbox)?, Some(cancel.clone()));
+            assert_eq!(
+                view.cancellation_by_placement(&placement)?,
+                Some(cancel.clone())
+            );
+            assert_eq!(view.network(&sandbox)?, Some(network.clone()));
+            assert_eq!(view.networks()?, vec![network.clone()]);
+            assert_eq!(view.admission(&sandbox)?, Some(admission.clone()));
+            assert_eq!(view.admissions()?, vec![admission.clone()]);
+            assert_eq!(
+                view.metadata("shard_index")?,
+                Some(shard.index().to_string())
+            );
+            assert_eq!(view.metadata("shard_count")?.as_deref(), Some("4"));
+            Ok(())
+        })
+        .unwrap();
+    let body: serde_json::Value = network.body.decode("network_resources").unwrap();
+    assert_eq!(body["slot"], 12);
+    let marks = store.shards()[0]
+        .read(|view| view.marks())
+        .unwrap()
+        .unwrap();
+    assert_eq!(marks.retiring, vec![3, 5, 8]);
+    assert_eq!(marks.epoch, 2);
+
+    shard
+        .write(WriterUse::Network, |txn| {
+            assert!(txn.delete_restore_refusal(&sandbox)?);
+            assert!(txn.delete_cancellation(&sandbox)?);
+            assert!(txn.delete_network(&sandbox)?);
+            assert!(txn.delete_admission(&sandbox)?);
+            assert!(!txn.delete_admission(&sandbox)?);
+            Ok(())
+        })
+        .unwrap();
+    shard
+        .read(|view| {
+            assert!(view.restore_refusal(&sandbox)?.is_none());
+            assert!(view.cancellation(&sandbox)?.is_none());
+            assert!(view.networks()?.is_empty());
+            assert!(view.admissions()?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn every_node_table_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = common::identity("boot");
+    let sandbox = common::sandbox();
+    let checkpoint = common::checkpoint(sandbox);
+    let other = common::checkpoint(sandbox);
+    let operation = common::operation_id();
+    let execution = ExecutionId::from_uuid(Uuid::now_v7());
+    let node_id = NodeId::parse("node-a").unwrap();
+
+    let artifact = ArtifactRow {
+        artifact_id: checkpoint,
+        kind: "checkpoint".to_owned(),
+        created_at_ms: 10,
+        body: body(json!({"recovery": {"sandbox": sandbox}})),
+    };
+    let template = TemplateRow {
+        name: "base".to_owned(),
+        registered_at_ms: 11,
+        body: body(json!({"backend": "firecracker"})),
+    };
+    let node_identity = NodeIdentityRow {
+        node_id: node_id.clone(),
+        node_tag: NodeTag::from_value(5).unwrap(),
+        accepted: true,
+    };
+    let archive = ArchiveRow {
+        sandbox_id: sandbox,
+        artifact_id: checkpoint,
+        stage: "uploading".to_owned(),
+        attempt: 2,
+        next_at_ms: 100,
+        body: body(json!({"attempt_id": "a"})),
+    };
+    let encode = MemoryEncodeRow {
+        artifact_id: checkpoint,
+        sandbox_id: sandbox,
+        owner: EncodeOwner::Pause,
+        body: body(json!({"selected": {"chain": "c1"}})),
+    };
+    let kept = KeptCopyRow {
+        artifact_id: checkpoint,
+        kept_at_ms: 12,
+        body: body(json!({})),
+    };
+    let intent = PublicationIntentRow {
+        artifact_id: other,
+        phase: "cutting".to_owned(),
+        updated_at_ms: 13,
+        ended_at_ms: None,
+        body: body(json!({"fence": 1})),
+    };
+    let cut = RootfsCutRow {
+        operation_id: operation,
+        sandbox_id: sandbox,
+        phase: "exporting".to_owned(),
+        body: body(json!({"name": "cut-1"})),
+    };
+    let head = RootfsHeadRow {
+        sandbox_id: sandbox,
+        execution_id: execution,
+        revision: 1,
+        body: body(json!({"chain": "c"})),
+    };
+    let object = RootfsObjectRow {
+        digest: "sha256:ab".to_owned(),
+        recorded_at_ms: 14,
+        body: body(json!({"size": 4096})),
+    };
+    let session = MountSessionRow {
+        session_id: "s-1".to_owned(),
+        opened_at_ms: 15,
+        body: body(json!({"provider": "s3"})),
+    };
+    let attachment = MountAttachmentRow {
+        sandbox_id: sandbox,
+        mount_name: "data".to_owned(),
+        session_id: "s-1".to_owned(),
+        body: body(json!({"path": "/mnt/data"})),
+    };
+    let pin = MountPinRow {
+        sandbox_id: sandbox,
+        mount_name: "data".to_owned(),
+        digest: "sha256:cd".to_owned(),
+        pinned_at_ms: 16,
+    };
+    let replica = ReplicaRow {
+        sandbox_id: sandbox,
+        tenancy: 1,
+        round: 9,
+        held_artifact: Some(checkpoint),
+        flight_artifact: Some(other),
+        next_at_ms: 17,
+        committed_at_ms: Some(18),
+        body: body(json!({"stage": "rounds"})),
+    };
+    let condemnation = CondemnationRow {
+        origin_id: "origin-1".to_owned(),
+        condemnation_id: 3,
+        acknowledged: false,
+        body: body(json!({"prefix": "p/"})),
+    };
+    let custody = CustodyRow {
+        attempt_id: "attempt-1".to_owned(),
+        phase: "held".to_owned(),
+        updated_at_ms: 19,
+        released_at_ms: None,
+        body: body(json!({"holder": "peer"})),
+    };
+    let custody_checkpoint = CustodyCheckpointRow {
+        artifact_id: other,
+        attempt_id: "attempt-1".to_owned(),
+        body: body(json!({})),
+    };
+
+    {
+        let store = common::open(dir.path(), 2, &identity);
+        // A paused row stands on the checkpoint, so the reconcile at reopen keeps its records.
+        let mut record = common::record();
+        record.snapshot = Some(common::snapshot(checkpoint));
+        common::put(&store, common::draft(sandbox, NodeState::Paused, record));
+        store
+            .node()
+            .write(WriterUse::StepRecords, |txn| {
+                txn.put_artifact(&artifact)?;
+                txn.put_template(&template)?;
+                txn.put_identity(&node_identity)?;
+                txn.put_archive(&archive)?;
+                txn.put_memory_encode(&encode)?;
+                txn.put_kept_copy(&kept)?;
+                txn.insert_publication_intent(&intent)?;
+                txn.put_rootfs_cut(&cut)?;
+                assert!(txn.insert_rootfs_head(&head)?);
+                assert!(!txn.insert_rootfs_head(&head)?, "a sandbox has one head");
+                txn.put_rootfs_object(&object)?;
+                txn.put_mount_session(&session)?;
+                txn.put_mount_attachment(&attachment)?;
+                txn.put_mount_pin(&pin)?;
+                txn.put_replica(&replica)?;
+                txn.put_condemnation(&condemnation)?;
+                txn.put_custody(&custody)?;
+                txn.put_custody_checkpoint(&custody_checkpoint)?;
+                txn.set_operator_drain(Some("maintenance"))
+            })
+            .unwrap();
+    }
+    let store = common::open(dir.path(), 2, &identity);
+    store
+        .node()
+        .read(|view| {
+            assert_eq!(view.artifact(&checkpoint)?, Some(artifact.clone()));
+            assert_eq!(view.artifacts()?, vec![artifact.clone()]);
+            assert_eq!(view.template("base")?, Some(template.clone()));
+            assert_eq!(view.templates()?, vec![template.clone()]);
+            assert_eq!(view.identity(&node_id)?, Some(node_identity.clone()));
+            assert_eq!(view.identities()?, vec![node_identity.clone()]);
+            assert_eq!(view.archive(&sandbox)?, Some(archive.clone()));
+            assert_eq!(view.archives_due(100, 10)?, vec![archive.clone()]);
+            assert!(view.archives_due(99, 10)?.is_empty());
+            assert_eq!(
+                view.archives_of_artifact(&checkpoint)?,
+                vec![archive.clone()]
+            );
+            assert_eq!(view.memory_encode(&checkpoint)?, Some(encode.clone()));
+            assert_eq!(view.pausing_encode(&sandbox)?, Some(encode.clone()));
+            assert_eq!(view.memory_encodes()?, vec![encode.clone()]);
+            assert_eq!(view.kept_copy(&checkpoint)?, Some(kept.clone()));
+            assert_eq!(view.kept_copies_before(13, 10)?, vec![kept.clone()]);
+            assert_eq!(view.publication_intent(&other)?, Some(intent.clone()));
+            assert_eq!(
+                view.publication_intents_in("cutting")?,
+                vec![intent.clone()]
+            );
+            assert_eq!(view.rootfs_cut(&operation)?, Some(cut.clone()));
+            assert_eq!(view.rootfs_cuts_in("exporting")?, vec![cut.clone()]);
+            assert_eq!(view.rootfs_cuts_of(&sandbox)?, vec![cut.clone()]);
+            assert_eq!(view.rootfs_head(&sandbox)?, Some(head.clone()));
+            assert_eq!(view.rootfs_object("sha256:ab")?, Some(object.clone()));
+            assert_eq!(view.rootfs_objects_before(15, 10)?, vec![object.clone()]);
+            assert_eq!(view.mount_session("s-1")?, Some(session.clone()));
+            assert_eq!(view.mount_sessions()?, vec![session.clone()]);
+            assert_eq!(
+                view.mount_attachment(&sandbox, "data")?,
+                Some(attachment.clone())
+            );
+            assert_eq!(
+                view.mount_attachments_of(&sandbox)?,
+                vec![attachment.clone()]
+            );
+            assert_eq!(
+                view.mount_attachments_of_session("s-1")?,
+                vec![attachment.clone()]
+            );
+            assert_eq!(view.mount_pins_of(&sandbox)?, vec![pin.clone()]);
+            assert!(view.holds_mounts(&sandbox)?);
+            assert_eq!(view.replica(&sandbox)?, Some(replica.clone()));
+            assert_eq!(view.replicas_due(17, 10)?, vec![replica.clone()]);
+            assert!(view.replica_holds(&checkpoint)?);
+            assert!(view.replica_holds(&other)?);
+            assert_eq!(
+                view.condemnation("origin-1", 3)?,
+                Some(condemnation.clone())
+            );
+            assert_eq!(view.condemnations()?, vec![condemnation.clone()]);
+            assert_eq!(view.custody("attempt-1")?, Some(custody.clone()));
+            assert_eq!(view.custody_page("", 10)?, vec![custody.clone()]);
+            assert!(view.custody_page("attempt-1", 10)?.is_empty());
+            assert_eq!(
+                view.custody_checkpoint(&other)?,
+                Some(custody_checkpoint.clone())
+            );
+            assert_eq!(
+                view.custody_checkpoints_of("attempt-1")?,
+                vec![custody_checkpoint.clone()]
+            );
+            assert_eq!(view.operator_drain()?.as_deref(), Some("maintenance"));
+            Ok(())
+        })
+        .unwrap();
+    let decoded: serde_json::Value = encode.body.decode("memory_encodes").unwrap();
+    assert_eq!(decoded["selected"]["chain"], "c1");
+
+    // Compare-and-set: a publication's phase and a disk head.
+    store
+        .node()
+        .write(WriterUse::Publications, |txn| {
+            let mut next = intent.clone();
+            next.phase = "uploading".to_owned();
+            assert!(!txn.swap_publication_intent("done", &next)?);
+            assert!(txn.swap_publication_intent("cutting", &next)?);
+            assert!(!txn.swap_publication_intent("cutting", &next)?);
+            let error = txn.insert_publication_intent(&intent).unwrap_err();
+            assert!(matches!(error, StoreError::Conflict { .. }));
+            let mut moved = head.clone();
+            moved.revision = 2;
+            assert!(!txn.swap_rootfs_head((&execution, 7), &moved)?);
+            assert!(txn.swap_rootfs_head((&execution, 1), &moved)?);
+            assert_eq!(txn.rootfs_head(&sandbox)?.unwrap().revision, 2);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        store
+            .node()
+            .read(|view| view.publication_intent(&other))
+            .unwrap()
+            .unwrap()
+            .phase,
+        "uploading"
+    );
+
+    // A kept copy goes with its artifact; custody checkpoints go with their custody.
+    store
+        .node()
+        .write(WriterUse::Handoffs, |txn| {
+            assert!(txn.delete_artifact(&checkpoint)?);
+            assert!(txn.delete_custody("attempt-1")?);
+            Ok(())
+        })
+        .unwrap();
+    store
+        .node()
+        .read(|view| {
+            assert!(view.kept_copy(&checkpoint)?.is_none());
+            assert!(view.custody_checkpoint(&other)?.is_none());
+            Ok(())
+        })
+        .unwrap();
+    // A kept copy needs its artifact.
+    let error = store
+        .node()
+        .write(WriterUse::StepRecords, |txn| txn.put_kept_copy(&kept))
+        .unwrap_err();
+    assert!(matches!(error, StoreError::Conflict { .. }), "{error:?}");
+
+    // Every other delete.
+    store
+        .node()
+        .write(WriterUse::Mounts, |txn| {
+            assert!(txn.delete_template("base")?);
+            assert!(txn.delete_archive(&sandbox)?);
+            assert!(txn.delete_memory_encode(&checkpoint)?);
+            assert!(txn.delete_publication_intent(&other)?);
+            assert!(txn.delete_rootfs_cut(&operation)?);
+            assert!(txn.delete_rootfs_head(&sandbox)?);
+            assert!(txn.delete_rootfs_object("sha256:ab")?);
+            assert!(txn.delete_mount_pin(&sandbox, "data", "sha256:cd")?);
+            assert!(txn.delete_mount_attachment(&sandbox, "data")?);
+            assert!(txn.delete_mount_session("s-1")?);
+            assert!(txn.delete_replica(&sandbox)?);
+            assert!(txn.delete_condemnation("origin-1", 3)?);
+            txn.set_operator_drain(None)
+        })
+        .unwrap();
+    store
+        .node()
+        .read(|view| {
+            assert!(!view.holds_mounts(&sandbox)?);
+            assert!(!view.replica_holds(&checkpoint)?);
+            assert!(view.operator_drain()?.is_none());
+            assert!(view.templates()?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_host_reboot_forgets_every_sandbox_record_and_keeps_what_the_node_owns() {
+    let dir = tempfile::tempdir().unwrap();
+    let sandbox = common::sandbox();
+    let checkpoint = common::checkpoint(sandbox);
+    {
+        let store = common::open(dir.path(), 2, &common::identity("boot-1"));
+        let mut record = common::record();
+        record.snapshot = Some(common::snapshot(checkpoint));
+        common::put(&store, common::draft(sandbox, NodeState::Paused, record));
+        store
+            .node()
+            .write(WriterUse::StepRecords, |txn| {
+                txn.put_artifact(&ArtifactRow {
+                    artifact_id: checkpoint,
+                    kind: "checkpoint".to_owned(),
+                    created_at_ms: 1,
+                    body: JsonBody::empty(),
+                })?;
+                txn.put_template(&TemplateRow {
+                    name: "base".to_owned(),
+                    registered_at_ms: 1,
+                    body: JsonBody::empty(),
+                })?;
+                txn.put_archive(&ArchiveRow {
+                    sandbox_id: sandbox,
+                    artifact_id: checkpoint,
+                    stage: "waiting".to_owned(),
+                    attempt: 0,
+                    next_at_ms: 0,
+                    body: JsonBody::empty(),
+                })?;
+                txn.put_memory_encode(&MemoryEncodeRow {
+                    artifact_id: checkpoint,
+                    sandbox_id: sandbox,
+                    owner: EncodeOwner::Pause,
+                    body: JsonBody::empty(),
+                })?;
+                txn.put_memory_encode(&MemoryEncodeRow {
+                    artifact_id: common::checkpoint(sandbox),
+                    sandbox_id: sandbox,
+                    owner: EncodeOwner::ForkSource,
+                    body: JsonBody::empty(),
+                })?;
+                txn.put_mount_session(&MountSessionRow {
+                    session_id: "s".to_owned(),
+                    opened_at_ms: 1,
+                    body: JsonBody::empty(),
+                })?;
+                txn.put_replica(&ReplicaRow {
+                    sandbox_id: sandbox,
+                    tenancy: 0,
+                    round: 1,
+                    held_artifact: None,
+                    flight_artifact: None,
+                    next_at_ms: 0,
+                    committed_at_ms: None,
+                    body: JsonBody::empty(),
+                })?;
+                txn.put_rootfs_object(&RootfsObjectRow {
+                    digest: "d".to_owned(),
+                    recorded_at_ms: 1,
+                    body: JsonBody::empty(),
+                })
+            })
+            .unwrap();
+    }
+    // Another boot of the host: the shards are removed unread.
+    let store = common::open(dir.path(), 2, &common::identity("boot-2"));
+    assert!(store.row(&sandbox).is_none());
+    assert!(store.row_any(&sandbox).unwrap().is_none());
+    store
+        .node()
+        .read(|view| {
+            assert!(
+                view.artifact(&checkpoint)?.is_some(),
+                "the node's artifacts stay"
+            );
+            assert!(view.template("base")?.is_some());
+            assert!(view.archives()?.is_empty());
+            let encodes = view.memory_encodes()?;
+            assert_eq!(encodes.len(), 1, "a fork source's encode stays");
+            assert_eq!(encodes[0].owner, EncodeOwner::ForkSource);
+            assert!(view.mount_sessions()?.is_empty());
+            assert!(view.replica(&sandbox)?.is_none());
+            assert!(view.rootfs_object("d")?.is_none());
+            Ok(())
+        })
+        .unwrap();
+}

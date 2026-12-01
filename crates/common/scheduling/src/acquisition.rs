@@ -1,0 +1,303 @@
+//! Acquisition: the pressure a request shape is under, from the signals of a census of nodes,
+//! and the mechanism a grant uses to acquire a node (a direct attempt or wait tickets).
+//!
+//! Every signal is computed in parts per million, so every replica computes the same value:
+//!
+//! - **fit slots**: the sum over immediate nodes of whole copies of the request that fit in the
+//!   node's free room;
+//! - **demand**: the operations of the shape parked on tickets plus one; demand per slot is
+//!   demand over fit slots;
+//! - **coverage**: the nodes the census listed over the engine's membership;
+//! - **capacity refusals**: an exponentially weighted average with weight 1/4, fed 1 at each
+//!   `capacity_unavailable` and 0 at each successful placement;
+//! - **immediate**: immediate candidates over feasible ones.
+//!
+//! A shape goes `high` at once when any danger signal holds; `high` falls to `suspect` after
+//! 5 s without danger, and `suspect` to `low` after 1 s in which every recovery condition held
+//! over at least two observations. An untracked shape is `suspect`. Pressure changes the
+//! mechanism only, never order or charge.
+
+use crate::fairness::PPM;
+use crate::settings::PlacementSettings;
+use crate::value::UnixMs;
+
+/// How long a shape stays `high` after its last danger.
+pub const HIGH_HOLD_MS: u64 = 5_000;
+
+/// How long every recovery condition must hold before `suspect` falls to `low`.
+pub const RECOVERY_HOLD_MS: u64 = 1_000;
+
+/// How many observations recovery needs.
+pub const RECOVERY_OBSERVATIONS: u32 = 2;
+
+/// The most shapes a replica tracks.
+pub const MAX_TRACKED_SHAPES: usize = 4_096;
+
+/// How long an idle shape is kept.
+pub const SHAPE_IDLE_MS: u64 = 600_000;
+
+/// The most nodes a census lists.
+pub const CENSUS_NODES: usize = 256;
+
+/// A census lists every node where fewer than this many could host the shape.
+pub const CENSUS_WHOLE_BELOW_FEASIBLE: usize = 16;
+
+/// A census lists every node where fewer than this many could host the shape now.
+pub const CENSUS_WHOLE_BELOW_IMMEDIATE: usize = 8;
+
+/// The weight of a new capacity-refusal sample, in parts per million (1/4).
+pub const REFUSAL_WEIGHT_PPM: u64 = 250_000;
+
+/// The pressure a request shape is under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Pressure {
+    /// Creates find room.
+    Low,
+    /// Unknown, or recovering.
+    Suspect,
+    /// Room is scarce: creates wait on tickets.
+    High,
+}
+
+impl Pressure {
+    /// The pressure's text.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Pressure::Low => "low",
+            Pressure::Suspect => "suspect",
+            Pressure::High => "high",
+        }
+    }
+}
+
+/// What a census of nodes counted for one shape.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Census {
+    /// Whole copies of the request that fit in the free room of the immediate nodes.
+    pub fit_slots: u64,
+    /// Operations of the shape parked on tickets.
+    pub parked: u64,
+    /// Nodes the census listed, scaled to the whole list when it sampled.
+    pub listed: u64,
+    /// Nodes in the engine's membership.
+    pub membership: u64,
+    /// Immediate candidates.
+    pub immediate: u64,
+    /// Feasible candidates.
+    pub feasible: u64,
+}
+
+/// The signals of one observation, in parts per million.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Signals {
+    /// Whole copies of the request that fit now.
+    pub fit_slots: u64,
+    /// Operations parked on tickets.
+    pub parked: u64,
+    /// Demand per fit slot; `u64::MAX` with no slot.
+    pub demand_per_slot_ppm: u64,
+    /// Coverage of the membership.
+    pub coverage_ppm: u64,
+    /// The average of capacity refusals.
+    pub refusals_ppm: u64,
+    /// Immediate over feasible; 0 with nothing feasible.
+    pub immediate_ppm: u64,
+}
+
+fn ratio_ppm(num: u64, den: u64) -> u64 {
+    if den == 0 {
+        return if num == 0 { 0 } else { u64::MAX };
+    }
+    let value = u128::from(num) * u128::from(PPM) / u128::from(den);
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+impl Signals {
+    /// The signals of `census` with the capacity refusal average `refusals_ppm`.
+    pub fn of(census: &Census, refusals_ppm: u64) -> Self {
+        Signals {
+            fit_slots: census.fit_slots,
+            parked: census.parked,
+            demand_per_slot_ppm: ratio_ppm(census.parked.saturating_add(1), census.fit_slots),
+            coverage_ppm: ratio_ppm(census.listed, census.membership).min(u64::from(PPM)),
+            refusals_ppm,
+            immediate_ppm: if census.feasible == 0 {
+                0
+            } else {
+                ratio_ppm(census.immediate, census.feasible)
+            },
+        }
+    }
+
+    /// Whether any danger signal holds: no slot with waiters, demand per slot at least 2,
+    /// capacity refusals at least 30 %, immediate candidates at most 20 % of feasible, coverage
+    /// at most 50 %.
+    pub fn danger(&self) -> bool {
+        (self.fit_slots == 0 && self.parked > 0)
+            || self.demand_per_slot_ppm >= 2 * u64::from(PPM)
+            || self.refusals_ppm >= 300_000
+            || self.immediate_ppm <= 200_000
+            || self.coverage_ppm <= 500_000
+    }
+
+    /// Whether every recovery condition holds: a fit slot, demand per slot at most 0.5,
+    /// refusals at most 5 %, immediate at least 60 %, coverage at least 90 %.
+    pub fn recovered(&self) -> bool {
+        self.fit_slots >= 1
+            && self.demand_per_slot_ppm <= 500_000
+            && self.refusals_ppm <= 50_000
+            && self.immediate_ppm >= 600_000
+            && self.coverage_ppm >= 900_000
+    }
+}
+
+/// The pressure of one shape over time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ShapePressure {
+    pressure: Pressure,
+    last_danger: Option<UnixMs>,
+    recovering_since: Option<UnixMs>,
+    recovery_observations: u32,
+    refusals_ppm: u64,
+    last_seen: UnixMs,
+}
+
+impl ShapePressure {
+    /// A shape first seen at `now`: `suspect`.
+    pub const fn new(now: UnixMs) -> Self {
+        ShapePressure {
+            pressure: Pressure::Suspect,
+            last_danger: None,
+            recovering_since: None,
+            recovery_observations: 0,
+            refusals_ppm: 0,
+            last_seen: now,
+        }
+    }
+
+    /// The pressure now.
+    pub const fn pressure(&self) -> Pressure {
+        self.pressure
+    }
+
+    /// The capacity refusal average.
+    pub const fn refusals_ppm(&self) -> u64 {
+        self.refusals_ppm
+    }
+
+    /// When the shape was last observed or fed.
+    pub const fn last_seen(&self) -> UnixMs {
+        self.last_seen
+    }
+
+    /// Feeds the refusal average: 1 at a `capacity_unavailable`, 0 at a successful placement.
+    pub fn feed(&mut self, capacity_refused: bool, now: UnixMs) {
+        let sample = if capacity_refused { u64::from(PPM) } else { 0 };
+        let keep = u64::from(PPM) - REFUSAL_WEIGHT_PPM;
+        self.refusals_ppm =
+            (self.refusals_ppm * keep + sample * REFUSAL_WEIGHT_PPM) / u64::from(PPM);
+        self.last_seen = self.last_seen.max(now);
+    }
+
+    /// Observes `census` at `now`; answers the pressure after it.
+    pub fn observe(&mut self, census: &Census, now: UnixMs) -> Pressure {
+        self.last_seen = self.last_seen.max(now);
+        let signals = Signals::of(census, self.refusals_ppm);
+        if signals.danger() {
+            self.pressure = Pressure::High;
+            self.last_danger = Some(now);
+            self.recovering_since = None;
+            self.recovery_observations = 0;
+            return self.pressure;
+        }
+        if self.pressure == Pressure::High
+            && self
+                .last_danger
+                .is_none_or(|last| now.since(last) >= HIGH_HOLD_MS)
+        {
+            self.pressure = Pressure::Suspect;
+        }
+        if signals.recovered() {
+            let since = *self.recovering_since.get_or_insert(now);
+            self.recovery_observations = self.recovery_observations.saturating_add(1);
+            if self.pressure == Pressure::Suspect
+                && self.recovery_observations >= RECOVERY_OBSERVATIONS
+                && now.since(since) >= RECOVERY_HOLD_MS
+            {
+                self.pressure = Pressure::Low;
+            }
+        } else {
+            self.recovering_since = None;
+            self.recovery_observations = 0;
+        }
+        self.pressure
+    }
+}
+
+/// How a grant acquires a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Mechanism {
+    /// A direct attempt at the best immediate candidate.
+    Direct,
+    /// Wait tickets to the best `fanout` feasible candidates; a large create puts the nodes with
+    /// room first.
+    Tickets {
+        /// How many tickets.
+        fanout: u32,
+        /// Whether nodes with room go first.
+        room_first: bool,
+    },
+}
+
+/// What decides a grant's mechanism.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MechanismInput {
+    /// The shape's pressure.
+    pub pressure: Pressure,
+    /// Immediate candidates found.
+    pub immediate: usize,
+    /// The create's vCPUs.
+    pub vcpus: u32,
+    /// The create's memory, in MiB.
+    pub memory_mib: u64,
+    /// The create builds warm stock.
+    pub stock_build: bool,
+}
+
+/// The mechanism of a grant.
+pub fn mechanism(input: &MechanismInput, settings: &PlacementSettings) -> Mechanism {
+    if !settings.offers_enabled {
+        return Mechanism::Direct;
+    }
+    if settings.is_large(input.vcpus, input.memory_mib) {
+        return Mechanism::Tickets {
+            fanout: settings.large_ticket_fanout,
+            room_first: true,
+        };
+    }
+    if input.stock_build {
+        return if input.pressure == Pressure::Low && input.immediate > 0 {
+            Mechanism::Direct
+        } else {
+            Mechanism::Tickets {
+                fanout: 1,
+                room_first: false,
+            }
+        };
+    }
+    match input.pressure {
+        Pressure::High => Mechanism::Tickets {
+            fanout: settings.ticket_fanout,
+            room_first: false,
+        },
+        Pressure::Low | Pressure::Suspect if input.immediate > 0 => Mechanism::Direct,
+        Pressure::Low | Pressure::Suspect => Mechanism::Tickets {
+            fanout: 1,
+            room_first: false,
+        },
+    }
+}
+
+#[cfg(test)]
+#[path = "acquisition.test.rs"]
+mod tests;

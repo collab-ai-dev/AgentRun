@@ -1,0 +1,19 @@
+[package]
+name = "agentrun-sentry-kernel"
+description = "The sentry's core over its two platform interfaces: the state objects, the run loop, waits, wakes and kicks, the system-call dispatch and its registration table, the lock-order record, refusals and accounting, and the test host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Test guests only: the lock-order record writes its lines to the sink the binary sets.
+lock-order = []
+
+[dependencies]
+agentrun-aspace-sys.workspace = true
+ahash.workspace = true
+
+[lints]
+workspace = true

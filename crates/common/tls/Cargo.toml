@@ -1,0 +1,35 @@
+[package]
+name = "agentrun-tls"
+description = "Mutual TLS for internal hops: one identity per process, listeners that serve TLS, cleartext or both, pooled HTTP/2 and gRPC connectors"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-error.workspace = true
+arc-swap.workspace = true
+axum.workspace = true
+http.workspace = true
+hyper = { workspace = true, features = ["client", "http2"] }
+hyper-util = { workspace = true, features = ["client-legacy", "http2", "tokio"] }
+libc.workspace = true
+rustls.workspace = true
+snafu.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tower.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+axum = { workspace = true, features = ["http2"] }
+bytes.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1", "http2"] }
+hyper-util = { workspace = true, features = ["server", "server-auto", "http1", "http2", "tokio"] }
+rcgen.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

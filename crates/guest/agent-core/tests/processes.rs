@@ -1,0 +1,705 @@
+//! Executions and sessions over in-memory connections: output by offset, input taken once,
+//! idempotency and its replay, names, kills, attach after a lost connection.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::time::Duration;
+
+use agentrun_agent_core::{LaunchKind, Signal};
+use agentrun_agent_state::{AgentBounds, ProcessKind, ProcessRef};
+use agentrun_guest_wire::AgentErrorCode;
+use agentrun_guest_wire::operations::{
+    AttachResponse, CloseSessionResponse, CreateSessionResponse, ExecAccepted, ExecutionInputFrame,
+    GuestFrame, HostFrame, KillExecutionFrame, OutputStreamName,
+};
+use serde_json::{Value, json};
+use support::{Answer, Client, Event, agent};
+
+fn exec(argv: &[&str]) -> Option<Value> {
+    Some(json!({ "argv": argv }))
+}
+
+fn accepted(answer: &Answer) -> ExecAccepted {
+    assert_eq!(answer.operation, "exec_accepted");
+    serde_json::from_value(answer.payload.clone().unwrap()).unwrap()
+}
+
+fn exit_code(frame: &GuestFrame) -> i64 {
+    match frame {
+        GuestFrame::Exit(exit) => exit.result.exit_code,
+        GuestFrame::SessionExit(exit) => exit.exit_code,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_execution_answers_then_its_output_then_its_exit() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client
+        .request(
+            "e1",
+            "execute",
+            Some(json!({"argv": ["echo", "ok"], "env": {"A": "1"}, "cwd": "/tmp"})),
+        )
+        .await;
+    let answer = client.answer(id).await;
+    assert_eq!(
+        accepted(&answer),
+        ExecAccepted {
+            started: true,
+            execution_id: 1
+        }
+    );
+    let (out, err, exit) = client.until_exit().await;
+    assert_eq!(out, b"ok\n");
+    assert!(err.is_empty());
+    let GuestFrame::Exit(exit) = exit else {
+        panic!()
+    };
+    assert_eq!(exit.result.execution_id, 1);
+    assert_eq!(exit.result.exit_code, 0);
+    assert_eq!(exit.result.oom_killed, None);
+    let spec = record.spawns.lock()[0].clone();
+    assert_eq!(spec.kind, LaunchKind::Pipes);
+    assert_eq!(spec.env, vec![("A".to_string(), "1".to_string())]);
+    assert_eq!(spec.cwd.as_deref(), Some("/tmp"));
+    // The leader was released after its output drained.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(record.reaped.lock().len(), 1);
+    assert_eq!(
+        agent.exit_code(ProcessRef {
+            kind: ProcessKind::Execution,
+            id: 1
+        }),
+        Some(Some(0))
+    );
+    assert_eq!(agent.running_processes(), 0);
+}
+
+#[tokio::test]
+async fn stderr_and_the_exit_status_travel_apart() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client
+        .request("e", "execute", exec(&["stderr", "bad"]))
+        .await;
+    client.answer(id).await;
+    let (out, err, exit) = client.until_exit().await;
+    assert!(out.is_empty());
+    assert_eq!(err, b"bad\n");
+    assert_eq!(exit_code(&exit), 3);
+}
+
+#[tokio::test]
+async fn a_remembered_start_is_replayed_and_attaches_the_retrying_connection_from_the_first_byte() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let mut first = Client::connect(&agent);
+    first.hello().await;
+    let id = first
+        .request("same", "execute", exec(&["echo", "once"]))
+        .await;
+    let original = first.answer(id).await;
+    first.until_exit().await;
+    // The same key and content on another connection: the remembered answer, the output from
+    // its first byte, and the exit; nothing starts again.
+    let mut second = Client::connect(&agent);
+    second.hello().await;
+    let id = second
+        .request("same", "execute", exec(&["echo", "once"]))
+        .await;
+    assert_eq!(second.answer(id).await, original);
+    let (out, _, exit) = second.until_exit().await;
+    assert_eq!(out, b"once\n");
+    assert_eq!(exit_code(&exit), 0);
+    assert_eq!(record.spawns.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn different_content_under_a_remembered_key_is_a_conflict() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client.request("k", "execute", exec(&["echo", "a"])).await;
+    client.answer(id).await;
+    client.until_exit().await;
+    let id = client.request("k", "execute", exec(&["echo", "b"])).await;
+    assert_eq!(client.refusal(id).await.code, AgentErrorCode::Conflict);
+}
+
+#[tokio::test]
+async fn a_failure_that_changed_nothing_is_not_remembered() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client.request("k", "execute", exec(&["missing"])).await;
+    assert_eq!(
+        client.refusal(id).await.code,
+        AgentErrorCode::InvalidRequest
+    );
+    let id = client.request("k", "execute", exec(&["missing"])).await;
+    assert_eq!(
+        client.refusal(id).await.code,
+        AgentErrorCode::InvalidRequest
+    );
+    assert_eq!(record.spawns.lock().len(), 2);
+    // The key is free for another request too.
+    let id = client.request("k", "execute", exec(&["echo", "x"])).await;
+    assert!(accepted(&client.answer(id).await).started);
+}
+
+#[tokio::test]
+async fn an_outcome_that_cannot_be_known_stays_indeterminate() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client.request("k", "execute", exec(&["lost"])).await;
+    assert_eq!(client.refusal(id).await.code, AgentErrorCode::Indeterminate);
+    let id = client.request("k", "execute", exec(&["lost"])).await;
+    let error = client.refusal(id).await;
+    assert_eq!(error.code, AgentErrorCode::Indeterminate);
+    assert!(!error.retryable);
+    assert_eq!(record.spawns.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn a_duplicate_waits_for_the_running_request_and_hears_its_answer() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let mut first = Client::connect(&agent);
+    first.hello().await;
+    let mut second = Client::connect(&agent);
+    second.hello().await;
+    let a = first
+        .request("k", "execute", exec(&["gated", "echo", "hi"]))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let b = second
+        .request("k", "execute", exec(&["gated", "echo", "hi"]))
+        .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    agent.platform().gate.notify_one();
+    let mut others = Vec::new();
+    let answer_a = first.outcome(a, &mut others).await.unwrap();
+    let answer_b = second.outcome(b, &mut others).await.unwrap();
+    assert_eq!(answer_a, answer_b);
+    assert_eq!(record.spawns.lock().len(), 1);
+}
+
+#[tokio::test]
+async fn input_is_taken_once_by_offset_and_a_gap_is_refused() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client.request("cat", "execute", exec(&["cat"])).await;
+    let execution = accepted(&client.answer(id).await).execution_id;
+    client.execution_input(execution, 0, b"abc", false).await;
+    // A resend from 0 with more bytes: only "def" is new.
+    client.execution_input(execution, 0, b"abcdef", false).await;
+    // A gap is refused with the offset accepted.
+    client.execution_input(execution, 10, b"zz", false).await;
+    let mut out = Vec::new();
+    loop {
+        match client.next().await {
+            Some(Event::Control(GuestFrame::InputRefused(refused))) => {
+                assert_eq!(refused.execution_id, execution);
+                assert_eq!(refused.accepted, 6);
+                break;
+            }
+            Some(Event::ExecutionOutput { data, .. }) => out.extend_from_slice(&data),
+            other => panic!("{other:?}"),
+        }
+    }
+    // The input in JSON form, then its end.
+    client
+        .send(&HostFrame::ExecutionInput(ExecutionInputFrame {
+            execution_id: execution,
+            offset: Some(6),
+            data: Some("Z2g=".to_string()),
+            eof: Some(true),
+        }))
+        .await;
+    let (rest, _, exit) = client.until_exit().await;
+    out.extend_from_slice(&rest);
+    assert_eq!(out, b"abcdefgh");
+    assert_eq!(exit_code(&exit), 0);
+}
+
+#[tokio::test]
+async fn input_past_its_room_is_refused_where_room_ended() {
+    let bounds = AgentBounds {
+        process_input_bytes: 4,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, _) = agent(bounds);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    // `sleep` never reads its input, so the queue fills.
+    let id = client.request("s", "execute", exec(&["sleep"])).await;
+    let execution = accepted(&client.answer(id).await).execution_id;
+    client
+        .execution_input(execution, 0, b"0123456789", false)
+        .await;
+    match client.next().await {
+        Some(Event::Control(GuestFrame::InputRefused(refused))) => {
+            assert!(refused.accepted <= 4, "{refused:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    client
+        .send(&HostFrame::KillExecution(KillExecutionFrame {
+            execution_id: execution,
+            grace_ms: None,
+        }))
+        .await;
+    let (_, _, exit) = client.until_exit().await;
+    assert_eq!(exit_code(&exit), 137);
+}
+
+#[tokio::test]
+async fn a_process_runs_on_after_its_connection_and_is_attached_again_by_offset() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut first = Client::connect(&agent);
+    first.hello().await;
+    let id = first.request("cat", "execute", exec(&["cat"])).await;
+    let execution = accepted(&first.answer(id).await).execution_id;
+    first.execution_input(execution, 0, b"hello", false).await;
+    let mut seen = Vec::new();
+    while seen.len() < 5 {
+        match first.next().await {
+            Some(Event::ExecutionOutput { data, .. }) => seen.extend_from_slice(&data),
+            other => panic!("{other:?}"),
+        }
+    }
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut second = Client::connect(&agent);
+    second.hello().await;
+    let id = second
+        .request(
+            "attach",
+            "attach",
+            Some(json!({"kind": "execution", "id": execution, "output": [{"stream": "stdout", "offset": 2}]})),
+        )
+        .await;
+    let answer = second.answer(id).await;
+    assert_eq!(answer.operation, "attached");
+    let attached: AttachResponse = serde_json::from_value(answer.payload.unwrap()).unwrap();
+    assert_eq!(attached.input_offset, 5);
+    assert_eq!(attached.exit_code, None);
+    let stdout = attached
+        .output
+        .iter()
+        .find(|replay| replay.stream == OutputStreamName::Stdout)
+        .unwrap();
+    assert_eq!((stdout.from, stdout.to), (2, 5));
+    match second.next().await {
+        Some(Event::ExecutionOutput { offset, data, .. }) => {
+            assert_eq!(offset, 2);
+            assert_eq!(&data[..], b"llo");
+        }
+        other => panic!("{other:?}"),
+    }
+    // Input continues from the offset the process accepted.
+    second.execution_input(execution, 5, b"!", true).await;
+    let mut out = Vec::new();
+    let exit = loop {
+        match second.next().await {
+            Some(Event::ExecutionOutput { offset, data, .. }) => {
+                assert_eq!(offset, 5 + out.len() as u64);
+                out.extend_from_slice(&data);
+            }
+            Some(Event::Control(exit @ GuestFrame::Exit(_))) => break exit,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(out, b"!");
+    assert_eq!(exit_code(&exit), 0);
+    // An attach after the exit replays the retained output and the exit.
+    let id = second
+        .request(
+            "again",
+            "attach",
+            Some(json!({"kind": "execution", "id": execution})),
+        )
+        .await;
+    let attached: AttachResponse =
+        serde_json::from_value(second.answer(id).await.payload.unwrap()).unwrap();
+    assert_eq!(attached.exit_code, Some(0));
+    let (out, _, _) = second.until_exit().await;
+    assert_eq!(out, b"hello!");
+}
+
+#[tokio::test]
+async fn an_attach_to_no_process_is_not_found() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client
+        .request("a", "attach", Some(json!({"kind": "session", "id": 3})))
+        .await;
+    assert_eq!(client.refusal(id).await.code, AgentErrorCode::NotFound);
+    let id = client
+        .request("a", "attach", Some(json!({"kind": "session", "id": 0})))
+        .await;
+    assert_eq!(
+        client.refusal(id).await.code,
+        AgentErrorCode::InvalidRequest
+    );
+}
+
+#[tokio::test]
+async fn a_kill_signals_the_group_and_a_grace_sends_sigterm_first() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client.request("s", "execute", exec(&["sleep"])).await;
+    let execution = accepted(&client.answer(id).await).execution_id;
+    client
+        .send(&HostFrame::KillExecution(KillExecutionFrame {
+            execution_id: execution,
+            grace_ms: Some(5_000),
+        }))
+        .await;
+    let (_, _, exit) = client.until_exit().await;
+    assert_eq!(exit_code(&exit), 143);
+    // After the leader ended, the group is killed.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let signals: Vec<Signal> = record.signals.lock().iter().map(|(_, s)| *s).collect();
+    assert_eq!(signals, vec![Signal::Terminate, Signal::Kill]);
+
+    // A process that ignores SIGTERM is killed when the grace passes.
+    let id = client.request("t", "execute", exec(&["ignore-term"])).await;
+    let execution = accepted(&client.answer(id).await).execution_id;
+    client
+        .send(&HostFrame::KillExecution(KillExecutionFrame {
+            execution_id: execution,
+            grace_ms: Some(100),
+        }))
+        .await;
+    let (_, _, exit) = client.until_exit().await;
+    assert_eq!(exit_code(&exit), 137);
+
+    // A kill of no execution is not found.
+    client
+        .send(&HostFrame::KillExecution(KillExecutionFrame {
+            execution_id: 99,
+            grace_ms: None,
+        }))
+        .await;
+    match client.next().await {
+        Some(Event::Control(GuestFrame::Error(error))) => {
+            assert_eq!(error.error.code, AgentErrorCode::NotFound)
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_name_runs_once_and_a_second_start_answers_the_running_one() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let start = json!({"argv": ["sleep"], "name": "daemon"});
+    let id = client.request("a", "execute", Some(start.clone())).await;
+    let first = accepted(&client.answer(id).await);
+    assert!(first.started);
+    let id = client.request("b", "execute", Some(start.clone())).await;
+    let second = accepted(&client.answer(id).await);
+    assert_eq!(
+        second,
+        ExecAccepted {
+            started: false,
+            execution_id: first.execution_id
+        }
+    );
+    assert_eq!(record.spawns.lock().len(), 1);
+    client
+        .send(&HostFrame::KillExecution(KillExecutionFrame {
+            execution_id: first.execution_id,
+            grace_ms: None,
+        }))
+        .await;
+    client.until_exit().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Once it ended, the name is free.
+    let id = client.request("c", "execute", Some(start)).await;
+    assert!(accepted(&client.answer(id).await).started);
+}
+
+#[tokio::test]
+async fn live_processes_are_bounded() {
+    let bounds = AgentBounds {
+        live_processes: 1,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, _) = agent(bounds);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client.request("a", "execute", exec(&["sleep"])).await;
+    client.answer(id).await;
+    let id = client.request("b", "execute", exec(&["sleep"])).await;
+    let error = client.refusal(id).await;
+    assert_eq!(error.code, AgentErrorCode::ResourceExhausted);
+    assert!(error.retryable);
+    let id = client
+        .request(
+            "c",
+            "create_session",
+            Some(json!({"argv": ["cat"], "kind": "shell"})),
+        )
+        .await;
+    assert_eq!(
+        client.refusal(id).await.code,
+        AgentErrorCode::ResourceExhausted
+    );
+}
+
+#[tokio::test]
+async fn a_shell_session_takes_input_requests_and_closes() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client
+        .request(
+            "s",
+            "create_session",
+            Some(json!({"argv": ["cat"], "kind": "shell"})),
+        )
+        .await;
+    let answer = client.answer(id).await;
+    assert_eq!(answer.operation, "session_created");
+    let created: CreateSessionResponse = serde_json::from_value(answer.payload.unwrap()).unwrap();
+    let session = created.session_id;
+    // Input as a request in JSON (base64 "hi"), then as a protobuf frame.
+    let id = client
+        .request(
+            "i1",
+            "session_input",
+            Some(json!({"session_id": session, "offset": 0, "data": "aGk="})),
+        )
+        .await;
+    let mut others = Vec::new();
+    let answer = client.outcome(id, &mut others).await.unwrap();
+    assert_eq!(answer.operation, "session_input_accepted");
+    client.session_input(77, session, 2, b"!", false).await;
+    let answer = client.outcome(77, &mut others).await.unwrap();
+    assert_eq!(answer.operation, "session_input_accepted");
+    // A gap is refused.
+    client.session_input(78, session, 9, b"x", false).await;
+    let error = client.outcome(78, &mut others).await.unwrap_err();
+    assert_eq!(error.code, AgentErrorCode::InvalidRequest);
+    // A resize of a shell session is refused.
+    let id = client
+        .request(
+            "r",
+            "resize_pty",
+            Some(json!({"session_id": session, "request": {"rows": 10, "columns": 20}})),
+        )
+        .await;
+    assert_eq!(
+        client.outcome(id, &mut others).await.unwrap_err().code,
+        AgentErrorCode::InvalidRequest
+    );
+    let id = client
+        .request("c", "close_session", Some(json!({"session_id": session})))
+        .await;
+    let answer = client.outcome(id, &mut others).await.unwrap();
+    let closed: CloseSessionResponse = serde_json::from_value(answer.payload.unwrap()).unwrap();
+    assert!(closed.closed);
+    let mut out: Vec<u8> = others
+        .iter()
+        .filter_map(|event| match event {
+            Event::SessionOutput { data, .. } => Some(data.to_vec()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let (rest, _, exit) = client.until_exit().await;
+    out.extend_from_slice(&rest);
+    assert_eq!(out, b"hi!");
+    assert_eq!(exit_code(&exit), 137);
+    // A second close finds it ended.
+    let id = client
+        .request("c2", "close_session", Some(json!({"session_id": session})))
+        .await;
+    let closed: CloseSessionResponse =
+        serde_json::from_value(client.answer(id).await.payload.unwrap()).unwrap();
+    assert!(!closed.closed);
+}
+
+#[tokio::test]
+async fn a_pty_session_has_one_stream_and_resizes() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client
+        .request(
+            "p",
+            "create_session",
+            Some(json!({"argv": ["cat"], "kind": "pty", "rows": 30, "columns": 100})),
+        )
+        .await;
+    let created: CreateSessionResponse =
+        serde_json::from_value(client.answer(id).await.payload.unwrap()).unwrap();
+    assert_eq!(
+        record.spawns.lock()[0].kind,
+        LaunchKind::Pty {
+            rows: 30,
+            columns: 100
+        }
+    );
+    let id = client
+        .request(
+            "r",
+            "resize_pty",
+            Some(
+                json!({"session_id": created.session_id, "request": {"rows": 50, "columns": 132}}),
+            ),
+        )
+        .await;
+    assert_eq!(client.answer(id).await.operation, "pty_resized");
+    assert_eq!(record.resizes.lock().len(), 1);
+    assert_eq!(record.resizes.lock()[0].1, 50);
+    client
+        .session_input(9, created.session_id, 0, b"tty", true)
+        .await;
+    let mut others = Vec::new();
+    client.outcome(9, &mut others).await.unwrap();
+    let mut out: Vec<u8> = others
+        .iter()
+        .filter_map(|event| match event {
+            Event::SessionOutput { stream, data, .. } => {
+                assert_eq!(*stream, 3);
+                Some(data.to_vec())
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let (rest, _, exit) = client.until_exit().await;
+    out.extend_from_slice(&rest);
+    assert_eq!(out, b"tty");
+    assert_eq!(exit_code(&exit), 0);
+}
+
+#[tokio::test]
+async fn an_oom_kill_marks_its_leader_while_it_is_unreaped() {
+    let (agent, _) = agent(AgentBounds::DEFAULT);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client.request("s", "execute", exec(&["sleep"])).await;
+    let execution = accepted(&client.answer(id).await).execution_id;
+    // The fake's first PID is 100.
+    assert!(agent.mark_oom_killed(100));
+    assert!(!agent.mark_oom_killed(4242));
+    client
+        .send(&HostFrame::KillExecution(KillExecutionFrame {
+            execution_id: execution,
+            grace_ms: None,
+        }))
+        .await;
+    let (_, _, exit) = client.until_exit().await;
+    let GuestFrame::Exit(exit) = exit else {
+        panic!()
+    };
+    assert_eq!(exit.result.oom_killed, Some(true));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!agent.mark_oom_killed(100));
+}
+
+#[tokio::test]
+async fn a_slow_client_slows_its_process_and_loses_no_byte() {
+    let bounds = AgentBounds {
+        ring_floor: 1024,
+        ring_max: 8 * 1024,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, _) = agent(bounds);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let total = 200 * 1024;
+    let id = client
+        .request("spew", "execute", exec(&["spew", &total.to_string()]))
+        .await;
+    client.answer(id).await;
+    // Read slowly: every byte arrives in order although the ring holds 8 KiB.
+    let mut received = 0usize;
+    loop {
+        match client.next().await {
+            Some(Event::ExecutionOutput { offset, data, .. }) => {
+                assert_eq!(offset as usize, received);
+                received += data.len();
+                if received % (64 * 1024) < data.len() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            Some(Event::Control(GuestFrame::Exit(exit))) => {
+                assert_eq!(exit.result.exit_code, 0);
+                break;
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(received, total);
+}
+
+#[tokio::test]
+async fn a_detached_process_never_blocks_and_keeps_its_last_bytes() {
+    let bounds = AgentBounds {
+        ring_floor: 1024,
+        ring_max: 4096,
+        output_past_floor: 0,
+        ..AgentBounds::DEFAULT
+    };
+    let (agent, _) = agent(bounds);
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client
+        .request("spew", "execute", exec(&["spew", "100000"]))
+        .await;
+    let execution = accepted(&client.answer(id).await).execution_id;
+    drop(client);
+    // With no client the process runs to its end.
+    let reference = ProcessRef {
+        kind: ProcessKind::Execution,
+        id: execution,
+    };
+    for _ in 0..200 {
+        if agent.exit_code(reference) == Some(Some(0)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(agent.exit_code(reference), Some(Some(0)));
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let id = client
+        .request(
+            "a",
+            "attach",
+            Some(json!({"kind": "execution", "id": execution})),
+        )
+        .await;
+    let attached: AttachResponse =
+        serde_json::from_value(client.answer(id).await.payload.unwrap()).unwrap();
+    let stdout = attached.output[0];
+    // The budget past the floor is empty: the floor of 1 KiB is kept.
+    assert_eq!(stdout.to, 100_000);
+    assert_eq!(stdout.from, 100_000 - 1024);
+    let mut bytes = 0;
+    loop {
+        match client.next().await {
+            Some(Event::ExecutionOutput { offset, data, .. }) => {
+                assert!(offset >= stdout.from);
+                bytes += data.len();
+            }
+            Some(Event::Control(GuestFrame::Exit(_))) => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(bytes, 1024);
+}

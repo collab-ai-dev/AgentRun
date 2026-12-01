@@ -1,0 +1,39 @@
+[package]
+name = "agentrun-vmm-cloud-hypervisor"
+description = "The Cloud Hypervisor driver: its REST API client, the VM description translated into its requests, restores, captures, rounds, resizes, the process stock, the spawn and adoption"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-artifact-format.workspace = true
+agentrun-block-sys.workspace = true
+agentrun-capability.workspace = true
+agentrun-chains.workspace = true
+agentrun-cow.workspace = true
+agentrun-domain.workspace = true
+agentrun-error.workspace = true
+agentrun-identity.workspace = true
+agentrun-metrics.workspace = true
+agentrun-telemetry.workspace = true
+agentrun-vmm-driver.workspace = true
+agentrun-vmm-ir.workspace = true
+parking_lot.workspace = true
+rustix = { workspace = true, features = ["event", "fs", "net", "process", "thread"] }
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The system calls rustix does not wrap: landlock_restrict_self, close_range, process_vm_readv.
+libc.workspace = true
+
+[dev-dependencies]
+agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

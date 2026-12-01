@@ -1,0 +1,619 @@
+//! An egress worker (`agentrund egress --settings FILE --id UUID --socket PATH`): a confined
+//! child of the worker supervisor, run as a transient systemd service under the network account.
+//! It serves one group's admissions from `agentrun-egress` on a current-thread runtime with at
+//! most six blocking threads, binds its management socket, sends `READY=1`, and feeds its
+//! watchdog while its runtime turns.
+//!
+//! [`WorkerUnit`] is the transient unit the supervisor starts a group as (`systemd-run` with the
+//! worker's properties), and [`WorkerLauncher`] the way it starts and stops one. The engine's
+//! supervisor ([`agentrun_node::egress::EgressSupervisor`]) starts its groups through
+//! [`UnitLauncher`], which renders each group's unit and starts it with [`SystemdRun`];
+//! [`retain`] keeps the installed executable once by its digest and snapshots the worker's
+//! settings as a version.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use agentrun_egress::{
+    AuditLog, Denials, HubBinder, Resolver, Worker, WorkerIdentity, WorkerSettings, version_digest,
+};
+use agentrun_identity::Uuid;
+use agentrun_node_config::NodeConfiguration;
+use snafu::IntoError as _;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::{DaemonError, Result};
+use crate::start::{Progress, RunMode, Step, not_composed, step};
+use crate::systemd::{Manager, without_inherited};
+
+/// An egress worker's start order.
+pub const START_ORDER: &[Step] = &[
+    step("read the version's settings"),
+    step("read the address denials"),
+    step("open the audit file"),
+    not_composed("restrict the process with Landlock"),
+    step("bind the management socket"),
+    step("send READY=1"),
+    step("serve the management connection"),
+    step("stop"),
+];
+
+/// The control process's account, the one peer the management socket accepts.
+pub const CONTROL_UID: u32 = 0;
+
+/// The blocking threads of a worker: two, and four for reads of an export image.
+pub const BLOCKING_THREADS: usize = 6;
+
+/// The version a settings file belongs to: the name of its version directory
+/// (`versions/<version>/settings.json`), else the digest of the settings and denial files.
+pub fn version_of(
+    settings_path: &Path,
+    settings_json: &[u8],
+    deny: &[(String, Vec<u8>)],
+) -> String {
+    let named = settings_path
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .filter(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit()));
+    match named {
+        Some(name) => name.to_owned(),
+        None => {
+            let files: Vec<(&str, &[u8])> = deny
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+                .collect();
+            version_digest(settings_json, &files)
+        }
+    }
+}
+
+fn unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|error| DaemonError::io("read", path, error))
+}
+
+/// Binds the management socket at `path`, mode 0600, replacing a stale one.
+pub fn bind_management(path: &Path) -> Result<tokio::net::UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(DaemonError::io("remove the stale socket", path, error)),
+    }
+    let listener = tokio::net::UnixListener::bind(path)
+        .map_err(|error| DaemonError::io("bind the management socket", path, error))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|error| DaemonError::io("restrict", path, error))?;
+    Ok(listener)
+}
+
+/// Runs the worker of group `id` until `stop`, or a stop signal where `mode` follows them.
+pub fn run(
+    settings_path: &Path,
+    id: Uuid,
+    socket: &Path,
+    manager: Arc<Manager>,
+    stop: CancellationToken,
+    mode: RunMode,
+) -> Result<()> {
+    let mut progress = Progress::new("egress", START_ORDER, &manager);
+    progress.enter("read the version's settings");
+    let json = read_file(settings_path)?;
+    let settings = WorkerSettings::from_json(&json).map_err(|error| {
+        crate::error::ConfigSnafu {
+            path: settings_path,
+        }
+        .into_error(agentrun_error::BoxError::new(error))
+    })?;
+    let mut deny = Vec::new();
+    for path in &settings.deny_files {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        deny.push((name, read_file(path)?));
+    }
+    let version = version_of(settings_path, &json, &deny);
+
+    progress.enter("read the address denials");
+    let denials = Denials::read(&settings)
+        .map_err(|reason| DaemonError::refused(format!("the address denials: {reason}")))?;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(BLOCKING_THREADS)
+        .enable_all()
+        .build()
+        .map_err(|error| DaemonError::refused(format!("the runtime cannot start: {error}")))?;
+    let shared = &manager;
+    runtime.block_on(async move {
+        let manager = shared;
+        progress.enter("open the audit file");
+        let worker_name = id.to_string();
+        let audit = match &settings.audit_file {
+            Some(file) => Some(Arc::new(
+                AuditLog::open(
+                    file,
+                    &worker_name,
+                    settings.audit_rotate_mib << 20,
+                    settings.audit_queue_records as usize,
+                )
+                .map_err(|error| DaemonError::io("open the audit file", file, error))?,
+            )),
+            None => None,
+        };
+        let resolver = Arc::new(Resolver::new(settings.dns_resolver, settings.dns_timeout()));
+        let binder = HubBinder::new(
+            Arc::new(settings.clone()),
+            resolver,
+            audit,
+            tokio::runtime::Handle::current(),
+        );
+        let identity = WorkerIdentity {
+            id: id.as_bytes().to_vec(),
+            version,
+            pid: i32::try_from(std::process::id()).unwrap_or(i32::MAX),
+            start_time: crate::remote::own_start_time(),
+            started_at: unix_millis() / 1_000,
+        };
+        let mut worker = Worker::new(settings, identity, Arc::new(denials), binder);
+
+        progress.enter("bind the management socket");
+        let listener = bind_management(socket)?;
+
+        progress.enter("send READY=1");
+        manager.ready(&format!("group {worker_name} serves"));
+        let watchdog = CancellationToken::new();
+        {
+            let manager = Arc::clone(manager);
+            let stop = watchdog.clone();
+            // The runtime has one thread: a feed that runs is a runtime that turns.
+            tokio::spawn(async move { manager.feed_watchdog(|| true, stop).await });
+        }
+
+        progress.enter("serve the management connection");
+        let control_uid = mode.qualify_host.then_some(CONTROL_UID);
+        let stopping = crate::remote::stopped(stop, mode.signals);
+        tokio::pin!(stopping);
+        loop {
+            let accepted = tokio::select! {
+                () = &mut stopping => break,
+                accepted = listener.accept() => accepted,
+            };
+            let stream = match accepted {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    tracing::warn!(%error, "an accept failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            // One management connection at a time: a newer one replaces a lost one.
+            tokio::select! {
+                () = &mut stopping => break,
+                served = agentrun_egress::channel::serve_management(
+                    stream,
+                    &mut worker,
+                    control_uid,
+                    unix_millis,
+                ) => {
+                    if let Err(error) = served {
+                        tracing::info!(%error, "the management connection ended");
+                    }
+                }
+            }
+        }
+
+        progress.enter("stop");
+        manager.stopping("the group's flows end");
+        watchdog.cancel();
+        Ok(())
+    })
+}
+
+/// One group's transient unit, as the supervisor starts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerUnit {
+    /// The group.
+    pub id: Uuid,
+    /// The unit's name.
+    pub unit: String,
+    /// The retained executable.
+    pub executable: PathBuf,
+    /// The version's settings.
+    pub settings: PathBuf,
+    /// The worker's directory, which holds its sockets.
+    pub worker_dir: PathBuf,
+    /// The management socket.
+    pub socket: PathBuf,
+    /// The account: a numeric ID, or the network account's name.
+    pub user: String,
+    /// `MemoryMax`, in MiB.
+    pub memory_max_mib: u64,
+    /// Directories covered by an empty read-only file system: the system directory and each
+    /// data directory.
+    pub hidden: Vec<PathBuf>,
+    /// The retained executables and versions, bound back read-only.
+    pub cache: Vec<PathBuf>,
+    /// Secret files made inaccessible.
+    pub secrets: Vec<PathBuf>,
+    /// Files and directories the worker reads that a hidden directory would cover.
+    pub read_only: Vec<PathBuf>,
+    /// The audit file's directory, where the worker audits.
+    pub audit_dir: Option<PathBuf>,
+}
+
+/// The worker supervisor's directory under the system directory.
+pub fn workers_dir(system_dir: &Path) -> PathBuf {
+    system_dir.join("egress-workers")
+}
+
+impl WorkerUnit {
+    /// The unit of group `id`, running the executable retained as `binary` (its SHA-256 in
+    /// hex) with the settings of `version`.
+    pub fn of(configuration: &NodeConfiguration, id: Uuid, binary: &str, version: &str) -> Self {
+        let node = &configuration.node;
+        let network = &configuration.network;
+        let workers = workers_dir(&node.system_dir);
+        let simple = id.to_string();
+        let worker_dir = node.run_dir.join("net").join("e").join(&simple);
+        let mut hidden = vec![node.system_dir.clone()];
+        for dir in node.data_dirs() {
+            if !hidden.contains(&dir) {
+                hidden.push(dir);
+            }
+        }
+        let auth = &configuration.auth;
+        let secrets: Vec<PathBuf> = [
+            auth.ticket_seed_file.as_ref(),
+            auth.admin_token_file.as_ref(),
+            auth.control_token_file.as_ref(),
+            node.node_token_file.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+        let read_only = [
+            network.native.policy_directory.as_ref(),
+            network.deny_always_file.as_ref(),
+            network.internal_allow_file.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|path| hidden.iter().any(|dir| path.starts_with(dir)))
+        .cloned()
+        .collect();
+        WorkerUnit {
+            id,
+            unit: format!("agentrun-egress-{simple}.service"),
+            executable: workers.join("objects").join(binary).join("agentrund"),
+            settings: workers.join("versions").join(version).join("settings.json"),
+            socket: worker_dir.join("management.sock"),
+            worker_dir,
+            user: network
+                .native
+                .net_uid
+                .map_or_else(|| crate::net::NET_ACCOUNT.to_owned(), |uid| uid.to_string()),
+            memory_max_mib: network.native.workers.memory_max_mib,
+            hidden,
+            cache: vec![workers.join("objects"), workers.join("versions")],
+            secrets,
+            read_only,
+            audit_dir: network
+                .audit
+                .file
+                .as_ref()
+                .and_then(|file| file.parent())
+                .map(Path::to_path_buf),
+        }
+    }
+
+    /// The unit's properties, as `systemd-run --property` takes them.
+    pub fn properties(&self) -> Vec<String> {
+        let paths = |paths: &[PathBuf], suffix: &str, prefix: &str| -> String {
+            paths
+                .iter()
+                .map(|path| format!("{prefix}{}{suffix}", path.display()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let capabilities = "CAP_NET_RAW CAP_SYS_ADMIN CAP_NET_BIND_SERVICE";
+        let mut properties = vec![
+            format!("User={}", self.user),
+            "Restart=always".to_owned(),
+            "RestartSec=200ms".to_owned(),
+            "WatchdogSec=20s".to_owned(),
+            "TimeoutStartSec=20s".to_owned(),
+            "TimeoutStopSec=10s".to_owned(),
+            "StartLimitIntervalSec=0".to_owned(),
+            "LimitNOFILE=1048576".to_owned(),
+            "TasksMax=16".to_owned(),
+            format!("MemoryMax={}M", self.memory_max_mib),
+            format!("CapabilityBoundingSet={capabilities}"),
+            format!("AmbientCapabilities={capabilities}"),
+            "NoNewPrivileges=yes".to_owned(),
+            "ProtectSystem=strict".to_owned(),
+            "ProtectHome=yes".to_owned(),
+            "PrivateTmp=yes".to_owned(),
+            "PrivateDevices=yes".to_owned(),
+            "ProtectControlGroups=yes".to_owned(),
+            "ProtectKernelTunables=yes".to_owned(),
+            "ProtectKernelModules=yes".to_owned(),
+            "RestrictNamespaces=net".to_owned(),
+            "RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6".to_owned(),
+            "RestrictSUIDSGID=yes".to_owned(),
+            "LockPersonality=yes".to_owned(),
+            format!("TemporaryFileSystem={}", paths(&self.hidden, ":ro", "")),
+            format!("BindReadOnlyPaths={}", paths(&self.cache, "", "")),
+            format!("ReadWritePaths={}", self.worker_dir.display()),
+        ];
+        if !self.secrets.is_empty() {
+            properties.push(format!(
+                "InaccessiblePaths={}",
+                paths(&self.secrets, "", "-")
+            ));
+        }
+        if !self.read_only.is_empty() {
+            properties.push(format!(
+                "BindReadOnlyPaths={}",
+                paths(&self.read_only, "", "")
+            ));
+        }
+        if let Some(dir) = &self.audit_dir {
+            properties.push(format!("ReadWritePaths={}", dir.display()));
+        }
+        properties
+    }
+
+    /// The worker's own command line.
+    pub fn worker_command(&self) -> Vec<OsString> {
+        vec![
+            self.executable.clone().into_os_string(),
+            "egress".into(),
+            "--settings".into(),
+            self.settings.clone().into_os_string(),
+            "--id".into(),
+            self.id.to_string().into(),
+            "--socket".into(),
+            self.socket.clone().into_os_string(),
+        ]
+    }
+
+    /// `systemd-run`'s arguments that start the unit.
+    pub fn systemd_run(&self) -> Vec<OsString> {
+        let mut args: Vec<OsString> = vec![
+            "--quiet".into(),
+            "--collect".into(),
+            format!("--unit={}", self.unit).into(),
+            "--service-type=notify".into(),
+        ];
+        for property in self.properties() {
+            args.push(format!("--property={property}").into());
+        }
+        args.push("--".into());
+        args.extend(self.worker_command());
+        args
+    }
+}
+
+/// How the supervisor starts and stops a group's unit.
+pub trait WorkerLauncher: Send + Sync + std::fmt::Debug {
+    /// Starts `unit`; answers once the service manager took it.
+    fn start(&self, unit: &WorkerUnit) -> Result<()>;
+    /// Stops the unit named `unit`.
+    fn stop(&self, unit: &str) -> Result<()>;
+}
+
+/// Starts each group as a transient unit through `systemd-run`, stops it through `systemctl`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemdRun;
+
+fn spawn(program: &str, args: &[OsString]) -> Result<()> {
+    let mut command = std::process::Command::new(program);
+    command.args(args).stdin(std::process::Stdio::null());
+    let status = without_inherited(&mut command)
+        .status()
+        .map_err(|error| DaemonError::io("start", program, error))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(DaemonError::refused(format!("{program} answered {status}")))
+    }
+}
+
+impl WorkerLauncher for SystemdRun {
+    fn start(&self, unit: &WorkerUnit) -> Result<()> {
+        spawn("systemd-run", &unit.systemd_run())
+    }
+
+    fn stop(&self, unit: &str) -> Result<()> {
+        spawn("systemctl", &["stop".into(), unit.into()])
+    }
+}
+
+/// The supervisor's launcher: each group's transient unit rendered from the node file, started
+/// and stopped through `launcher` ([`SystemdRun`] on a host).
+#[derive(Debug)]
+pub struct UnitLauncher<L: WorkerLauncher = SystemdRun> {
+    configuration: NodeConfiguration,
+    launcher: L,
+}
+
+impl<L: WorkerLauncher> UnitLauncher<L> {
+    /// Units of `configuration`'s node started through `launcher`.
+    pub fn new(configuration: NodeConfiguration, launcher: L) -> Self {
+        UnitLauncher {
+            configuration,
+            launcher,
+        }
+    }
+}
+
+impl<L: WorkerLauncher> agentrun_node::egress::WorkerLauncher for UnitLauncher<L> {
+    fn unit_of(&self, id: &Uuid) -> String {
+        format!("agentrun-egress-{id}.service")
+    }
+
+    fn start(
+        &self,
+        group: &agentrun_node::egress::WorkerGroup,
+    ) -> std::result::Result<(), agentrun_error::BoxError> {
+        let unit = WorkerUnit::of(&self.configuration, group.id, &group.binary, &group.version);
+        self.launcher
+            .start(&unit)
+            .map_err(agentrun_error::BoxError::new)
+    }
+
+    fn stop(&self, unit: &str) -> std::result::Result<(), agentrun_error::BoxError> {
+        self.launcher
+            .stop(unit)
+            .map_err(agentrun_error::BoxError::new)
+    }
+}
+
+/// The bytes a retention reads at once.
+const RETAIN_CHUNK: usize = 1 << 20;
+
+/// A file's fingerprint: what must not change while it is retained.
+fn fingerprint(path: &Path) -> Result<(u64, u64, i64, i64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).map_err(|error| DaemonError::io("read", path, error))?;
+    Ok((meta.ino(), meta.len(), meta.mtime(), meta.mtime_nsec()))
+}
+
+/// Retains the executable `source` once by its SHA-256 at
+/// `<system_dir>/egress-workers/objects/<sha256>/agentrund` (mode 0555, never replaced) and
+/// snapshots the worker's settings and address-denial files at `versions/<version>/`; answers
+/// the version the supervisor offers.
+pub fn retain(
+    configuration: &NodeConfiguration,
+    source: &Path,
+) -> Result<agentrun_node::egress::WorkerVersion> {
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    let workers = workers_dir(&configuration.node.system_dir);
+    let objects = workers.join("objects");
+    let versions = workers.join("versions");
+    for dir in [&workers, &objects, &versions] {
+        std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| DaemonError::io("restrict", dir, error))?;
+    }
+    let before = fingerprint(source)?;
+    let staged = objects.join(format!(".retain-{}", std::process::id()));
+    let mut input =
+        std::fs::File::open(source).map_err(|error| DaemonError::io("read", source, error))?;
+    let mut output =
+        std::fs::File::create(&staged).map_err(|error| DaemonError::io("stage", &staged, error))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; RETAIN_CHUNK];
+    loop {
+        let read = input
+            .read(&mut buffer)
+            .map_err(|error| DaemonError::io("read", source, error))?;
+        let Some(chunk) = buffer.get(..read).filter(|chunk| !chunk.is_empty()) else {
+            break;
+        };
+        hasher.update(chunk);
+        output
+            .write_all(chunk)
+            .map_err(|error| DaemonError::io("stage", &staged, error))?;
+    }
+    drop(output);
+    if fingerprint(source)? != before {
+        let _ = std::fs::remove_file(&staged);
+        return Err(DaemonError::refused(
+            "worker executable changed while being retained",
+        ));
+    }
+    let binary = hex::encode(hasher.finalize());
+    let held = objects.join(&binary);
+    let target = held.join("agentrund");
+    std::fs::create_dir_all(&held).map_err(|error| DaemonError::io("create", &held, error))?;
+    std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o555))
+        .map_err(|error| DaemonError::io("restrict", &staged, error))?;
+    // Never replaced: a link that finds the executable there leaves it.
+    match std::fs::hard_link(&staged, &target) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            let _ = std::fs::remove_file(&staged);
+            return Err(DaemonError::io("retain the executable at", &target, error));
+        }
+    }
+    let _ = std::fs::remove_file(&staged);
+
+    let settings = WorkerSettings::from_network(&configuration.network);
+    let json = settings.to_json().map_err(|error| {
+        DaemonError::refused(format!("the worker's settings do not encode: {error}"))
+    })?;
+    let mut deny = Vec::new();
+    for path in &settings.deny_files {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        deny.push((name, read_file(path)?));
+    }
+    let files: Vec<(&str, &[u8])> = deny
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let version = version_digest(&json, &files);
+    let dir = versions.join(&version);
+    std::fs::create_dir_all(&dir).map_err(|error| DaemonError::io("create", &dir, error))?;
+    std::fs::write(dir.join("settings.json"), &json)
+        .map_err(|error| DaemonError::io("snapshot the settings in", &dir, error))?;
+    for (name, bytes) in &deny {
+        std::fs::write(dir.join(name), bytes)
+            .map_err(|error| DaemonError::io("snapshot a denial file in", &dir, error))?;
+    }
+    Ok(agentrun_node::egress::WorkerVersion { version, binary })
+}
+
+/// The supervisor of a node with native networking: its groups taken back, the installed
+/// executable `source` retained and offered as a version.
+pub fn supervisor(
+    configuration: &NodeConfiguration,
+    source: &Path,
+    launcher: Arc<dyn agentrun_node::egress::WorkerLauncher>,
+) -> agentrun_node::egress::EgressSupervisor {
+    let workers = &configuration.network.native.workers;
+    let supervisor = agentrun_node::egress::EgressSupervisor::new(
+        workers_dir(&configuration.node.system_dir),
+        agentrun_node::egress::SupervisorSettings {
+            max_executions: usize::try_from(workers.max_executions).unwrap_or(usize::MAX),
+            max_processes: usize::try_from(workers.max_processes).unwrap_or(usize::MAX),
+            spare_groups: usize::try_from(
+                workers.spares(configuration.node.max_concurrent_restores),
+            )
+            .unwrap_or(usize::MAX),
+        },
+        launcher,
+    );
+    let taken = supervisor.recover();
+    tracing::info!(taken, "the egress worker groups are taken back");
+    match retain(configuration, source) {
+        Ok(version) => supervisor.offer_version(version),
+        Err(error) => tracing::warn!(%error, "the worker executable is not retained"),
+    }
+    supervisor
+}
+
+#[cfg(test)]
+#[path = "egress.test.rs"]
+mod tests;

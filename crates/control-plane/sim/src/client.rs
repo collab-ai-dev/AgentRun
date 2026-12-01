@@ -1,0 +1,870 @@
+//! The create boundary of a run, as an API server runs it on a replica: a take of idle warm
+//! stock first, then the approximate quota's acquire (with its degradation), then the placement
+//! step; and what the caller is answered: the placed sandbox, a refusal with its public code (and
+//! the sandbox IDs of its attempts), or an ambiguous outcome with the sandbox IDs it may have
+//! left. A charge is given back only when the create leaves no sandbox and no unknown attempt.
+
+use std::collections::BTreeSet;
+
+use agentrun_cp_admin::CallError;
+use agentrun_cp_admin::CallResult;
+use agentrun_cp_derived::Acquire;
+use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Reason, Unplaceable};
+use agentrun_domain::{Budget, ReturnMargin, Size, TtlSecs};
+use agentrun_error::{Condition, PublicAnswer, PublicCode};
+use agentrun_identity::{OperationId, SandboxId, TenantId, Uuid};
+use agentrun_internal_api::models::{InternalErrorCode, WarmCreated};
+use agentrun_scheduling::{
+    FailureClass, MEMORY, NodeKey, PlacementConstraints, QuotaDecision, ResourceVector, SANDBOX,
+    TokenBucket, UnixMs, Unplaced, VCPU, WarmKeyText,
+};
+
+use crate::event::Event;
+use crate::exec::{Slot, poll_once};
+use crate::invariants::ViolationKind;
+use crate::net::{CallKind, TAKE_TIMEOUT_MS};
+use crate::node::Start;
+use crate::sim::{Phase, Simulation};
+
+/// How long an API server waits for a stock build.
+pub const STOCK_BUILD_TIMEOUT_MS: u64 = 30_000;
+
+/// How the caller's create holds its tenant's quota.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Charge {
+    /// No charge: the tenant has no quota.
+    Nothing,
+    /// One charge in the derived state's counter.
+    Held,
+    /// Admitted from the replica's local bucket while the derived state could not answer.
+    Local,
+}
+
+/// What a caller was answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientOutcome {
+    /// A sandbox was placed for it.
+    Placed {
+        /// The node.
+        node: NodeKey,
+        /// The sandbox.
+        sandbox: SandboxId,
+    },
+    /// Idle warm stock was taken for it.
+    Taken {
+        /// The node.
+        node: NodeKey,
+        /// The sandbox.
+        sandbox: SandboxId,
+    },
+    /// Refused, with its public answer and the sandbox IDs of its attempts.
+    Refused {
+        /// The public answer.
+        answer: PublicAnswer,
+        /// Its attempts' sandbox IDs.
+        sandboxes: Vec<SandboxId>,
+    },
+    /// The outcome is unknown: these sandboxes may exist.
+    Ambiguous {
+        /// The sandbox IDs.
+        sandboxes: Vec<SandboxId>,
+    },
+    /// The replica died before it answered: its attempts' sandboxes may exist.
+    Lost {
+        /// The sandbox IDs.
+        sandboxes: Vec<SandboxId>,
+    },
+}
+
+impl ClientOutcome {
+    /// The outcome's name, for the report.
+    pub fn name(&self) -> String {
+        match self {
+            ClientOutcome::Placed { .. } => "placed".to_owned(),
+            ClientOutcome::Taken { .. } => "taken".to_owned(),
+            ClientOutcome::Refused { answer, .. } => format!("refused:{}", answer.code.as_str()),
+            ClientOutcome::Ambiguous { .. } => "ambiguous".to_owned(),
+            ClientOutcome::Lost { .. } => "lost".to_owned(),
+        }
+    }
+
+    /// The sandboxes the caller was told of.
+    pub fn sandboxes(&self) -> Vec<SandboxId> {
+        match self {
+            ClientOutcome::Placed { sandbox, .. } | ClientOutcome::Taken { sandbox, .. } => {
+                vec![*sandbox]
+            }
+            ClientOutcome::Refused { sandboxes, .. }
+            | ClientOutcome::Ambiguous { sandboxes }
+            | ClientOutcome::Lost { sandboxes } => sandboxes.clone(),
+        }
+    }
+}
+
+/// A warm controller's stock build, answered when it settles.
+#[derive(Debug)]
+pub struct StockBuild {
+    /// Where the answer goes.
+    pub slot: Slot<CallResult<WarmCreated>>,
+}
+
+/// One create of a run.
+#[derive(Debug)]
+pub struct CreateRecord {
+    /// The operation.
+    pub operation: OperationId,
+    /// The tenant.
+    pub tenant: TenantId,
+    /// The tenant's index.
+    pub tenant_index: usize,
+    /// The replica that serves it, and its start.
+    pub replica: (usize, u64),
+    /// When it arrived.
+    pub arrival: UnixMs,
+    /// Its lateness bound.
+    pub not_after: UnixMs,
+    /// Its resources.
+    pub request: ResourceVector,
+    /// Its quota charge.
+    pub charge: Charge,
+    /// When its charge was taken.
+    pub acquired_at: Option<UnixMs>,
+    /// The warm key it may take from.
+    pub warm_key: Option<WarmKeyText>,
+    /// The warm controller's build, for a stock build.
+    pub stock: Option<StockBuild>,
+    /// Repeats of a stock build's operation, answered with it.
+    pub waiters: Vec<Slot<CallResult<WarmCreated>>>,
+    /// Whether the placement step holds it.
+    pub submitted: bool,
+    /// Every node an attempt went to, as the simulation saw the dispatches.
+    pub attempts: BTreeSet<NodeKey>,
+    /// What the caller was answered.
+    pub outcome: Option<ClientOutcome>,
+    /// When.
+    pub answered_at: Option<UnixMs>,
+    /// Whether the API server stopped waiting at the timeout: the engine's later settle goes
+    /// to nobody.
+    pub timed_out: bool,
+    /// How long its tenant keeps a placed sandbox.
+    pub dwell_ms: u64,
+}
+
+/// Whether a create that was not placed leaves no sandbox and no unknown attempt, so its quota
+/// charge goes back.
+pub fn leaves_no_sandbox(why: &Unplaceable) -> bool {
+    why.attempts.is_empty()
+        || !matches!(
+            why.reason,
+            Reason::Unplaced(Unplaced::OutcomeAmbiguous)
+                | Reason::Failed {
+                    class: FailureClass::Ambiguous,
+                    ..
+                }
+                | Reason::Cancelled
+        )
+}
+
+/// Whether a create that was not placed is ambiguous.
+pub fn ambiguous(why: &Reason) -> bool {
+    matches!(
+        why,
+        Reason::Unplaced(Unplaced::OutcomeAmbiguous)
+            | Reason::Failed {
+                class: FailureClass::Ambiguous,
+                ..
+            }
+    )
+}
+
+impl Simulation {
+    /// Picks the next replica that runs, in turn.
+    fn pick_replica(&mut self) -> Option<usize> {
+        let n = self.replicas.len();
+        for i in 0..n {
+            let r = (self.next_replica + i) % n;
+            if self.replicas[r].up {
+                self.next_replica = (r + 1) % n;
+                return Some(r);
+            }
+        }
+        None
+    }
+
+    fn resources(vcpus: u32, mem_mib: u64) -> ResourceVector {
+        ResourceVector::of(&[
+            (MEMORY, mem_mib << 20),
+            (SANDBOX, 1),
+            (VCPU, u64::from(vcpus) * 1_000),
+        ])
+        .unwrap_or_default()
+    }
+
+    /// The workload's next create arrives at an API server.
+    pub(crate) fn arrive(&mut self) {
+        if self.phase != Phase::Load {
+            return;
+        }
+        let now = self.clock.now();
+        let gap = self.arrival_gap();
+        self.q.at(now.plus(gap), Event::Arrive);
+        let t = self.draw_tenant();
+        let Some(r) = self.pick_replica() else {
+            self.stats.unserved += 1;
+            return;
+        };
+        let tenant = self.tenants[t].clone();
+        // The shape is a domain value: a create of an invalid size never reaches placement.
+        let Ok(size) = Size::new(tenant.plan.vcpus, tenant.plan.mem_mib) else {
+            self.stats.unserved += 1;
+            return;
+        };
+        let operation = OperationId::from_uuid(Uuid::from_bytes(self.q.rng().bytes16()));
+        let timeout = self.config.create_timeout_ms;
+        let not_after = match Budget::for_create(timeout, 0, ReturnMargin::DEFAULT) {
+            Ok(budget) => UnixMs(budget.not_after(now.0).unix_ms()),
+            Err(_) => now.plus(timeout),
+        };
+        let dwell = self
+            .q
+            .rng()
+            .between(1_000, self.config.dwell_max_ms.max(1_000));
+        self.stats.arrivals += 1;
+        self.creates.insert(
+            operation,
+            CreateRecord {
+                operation,
+                tenant: tenant.id,
+                tenant_index: t,
+                replica: (r, self.replicas[r].generation),
+                arrival: now,
+                not_after,
+                request: Self::resources(size.vcpus(), size.mem_mib()),
+                charge: Charge::Nothing,
+                acquired_at: None,
+                warm_key: tenant.warm_key.clone(),
+                stock: None,
+                waiters: Vec::new(),
+                submitted: false,
+                attempts: BTreeSet::new(),
+                outcome: None,
+                answered_at: None,
+                timed_out: false,
+                dwell_ms: dwell,
+            },
+        );
+        // The API server's wait ends at the timeout; an answer that arrives at that instant is
+        // taken first, as a timeout polls its future before its timer.
+        self.q
+            .at(now.plus(timeout + 1), Event::ClientTimeout(operation));
+        if self.q.rng().chance(self.config.faults.caller_leaves_ppm) {
+            let wait = self.q.rng().between(1, timeout);
+            self.q.at(now.plus(wait), Event::ClientLeave(operation));
+        }
+        if let Some(key) = tenant.warm_key.clone()
+            && self.try_take(r, operation, tenant.id, key)
+        {
+            return;
+        }
+        self.place(operation);
+    }
+
+    /// Asks a node the replica sees holding idle stock of the key for a take; answers whether
+    /// one was asked.
+    fn try_take(
+        &mut self,
+        r: usize,
+        operation: OperationId,
+        tenant: TenantId,
+        key: WarmKeyText,
+    ) -> bool {
+        let view = self.replicas[r].view();
+        let holders: Vec<NodeKey> = view
+            .attached()
+            .filter(|node| view.is_live(node))
+            .filter(|node| {
+                view.state(node).is_some_and(|state| {
+                    state
+                        .warm()
+                        .any(|((t, k), stock)| *t == tenant && *k == key && stock.ready > 0)
+                })
+            })
+            .cloned()
+            .collect();
+        let Some(pick) = self.q.rng().pick(holders.len()) else {
+            return false;
+        };
+        let node = holders[pick].clone();
+        self.stats.takes += 1;
+        self.send_call(
+            node,
+            CallKind::Take {
+                operation,
+                tenant,
+                key,
+                ask: 0,
+            },
+            TAKE_TIMEOUT_MS,
+        );
+        true
+    }
+
+    /// A take's answer (`None` when the call got none): the taken sandbox, or on to placement.
+    /// A take not answered goes on as an ordinary create and is asked again after 250 ms, 1 s
+    /// and 3 s; a sandbox the node took meanwhile is reaped by ID.
+    pub(crate) fn take_answered(
+        &mut self,
+        operation: OperationId,
+        tenant: TenantId,
+        key: WarmKeyText,
+        ask: u8,
+        node: &NodeKey,
+        answer: Option<Option<SandboxId>>,
+    ) {
+        let Some(record) = self.creates.get(&operation) else {
+            return;
+        };
+        if ask > 0 {
+            match answer {
+                Some(Some(sandbox)) => {
+                    // The sandbox the caller was answered with is the caller's.
+                    let ours = record
+                        .outcome
+                        .as_ref()
+                        .is_some_and(|outcome| outcome.sandboxes().contains(&sandbox));
+                    if !ours {
+                        self.stats.takes_reaped += 1;
+                        self.strays.insert(sandbox);
+                        self.kill_sandbox(sandbox);
+                    }
+                }
+                Some(None) => {}
+                None => self.ask_take_again(operation, tenant, key, ask, node),
+            }
+            return;
+        }
+        if record.outcome.is_some() {
+            return;
+        }
+        match answer {
+            Some(Some(sandbox)) => {
+                self.stats.taken += 1;
+                self.answer(
+                    operation,
+                    ClientOutcome::Taken {
+                        node: node.clone(),
+                        sandbox,
+                    },
+                );
+            }
+            Some(None) => self.place(operation),
+            None => {
+                self.ask_take_again(operation, tenant, key, 0, node);
+                self.place(operation);
+            }
+        }
+    }
+
+    fn ask_take_again(
+        &mut self,
+        operation: OperationId,
+        tenant: TenantId,
+        key: WarmKeyText,
+        ask: u8,
+        node: &NodeKey,
+    ) {
+        let wait = match ask {
+            0 => 250,
+            1 => 1_000,
+            2 => 3_000,
+            _ => return,
+        };
+        let now = self.clock.now();
+        self.q.at(
+            now.plus(wait),
+            Event::TakeAgain {
+                operation,
+                tenant,
+                key,
+                ask: ask + 1,
+                node: node.clone(),
+            },
+        );
+    }
+
+    /// A take not answered is asked again under its operation.
+    pub(crate) fn take_again(
+        &mut self,
+        operation: OperationId,
+        tenant: TenantId,
+        key: WarmKeyText,
+        ask: u8,
+        node: NodeKey,
+    ) {
+        self.send_call(
+            node,
+            CallKind::Take {
+                operation,
+                tenant,
+                key,
+                ask,
+            },
+            TAKE_TIMEOUT_MS,
+        );
+    }
+
+    /// The quota's acquire and the placement step of a create.
+    fn place(&mut self, operation: OperationId) {
+        let Some(record) = self.creates.get(&operation) else {
+            return;
+        };
+        let (r, generation) = record.replica;
+        let t = record.tenant_index;
+        if !self.replicas[r].up || self.replicas[r].generation != generation {
+            let sandboxes = Vec::new();
+            self.answer(operation, ClientOutcome::Lost { sandboxes });
+            return;
+        }
+        let tenant = self.tenants[t].clone();
+        let charge = match self.acquire(t, r) {
+            Ok(charge) => charge,
+            Err(answer) => {
+                self.answer(
+                    operation,
+                    ClientOutcome::Refused {
+                        answer,
+                        sandboxes: Vec::new(),
+                    },
+                );
+                return;
+            }
+        };
+        let Some(record) = self.creates.get_mut(&operation) else {
+            return;
+        };
+        record.charge = charge;
+        if charge == Charge::Held {
+            record.acquired_at = Some(self.clock.now());
+        }
+        let warm_key = record.stock.as_ref().and(record.warm_key.clone());
+        let start = Start {
+            tenant: tenant.id.to_string(),
+            ttl_secs: TtlSecs::new(self.config.ttl_secs).map_or(300, TtlSecs::secs),
+            warm_key: warm_key.as_ref().map(|k| k.as_str().to_owned()),
+        };
+        let request = PlaceRequest {
+            operation,
+            tenant: tenant.id,
+            arrival: record.arrival,
+            not_after: record.not_after,
+            request: record.request.clone(),
+            meanings: Vec::new(),
+            constraints: PlacementConstraints::default(),
+            workload: start.encode(),
+            warm_key,
+        };
+        let now = self.clock.now();
+        match self.replicas[r].submit(request, now) {
+            Ok(()) => {
+                if let Some(record) = self.creates.get_mut(&operation) {
+                    record.submitted = true;
+                }
+                self.wake(r);
+            }
+            Err(reason) => {
+                self.release(t, charge);
+                let answer = Unplaceable::before_any_attempt(reason).public_answer();
+                self.answer(
+                    operation,
+                    ClientOutcome::Refused {
+                        answer,
+                        sandboxes: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// The approximate quota's acquire: the charge, or the refusal's answer.
+    fn acquire(&mut self, t: usize, r: usize) -> Result<Charge, PublicAnswer> {
+        let tenant = self.tenants[t].clone();
+        if tenant.quota.mode != agentrun_scheduling::QuotaMode::Approx {
+            return Ok(Charge::Nothing);
+        }
+        let _guard = self.runtime.enter();
+        let acquired = poll_once(self.quota.acquire(
+            tenant.id.as_str(),
+            tenant.quota.limit,
+            tenant.quota.margin,
+        ));
+        drop(_guard);
+        match acquired {
+            Some(Ok(Acquire::Granted { .. })) => {
+                self.stats.quota_granted += 1;
+                Ok(Charge::Held)
+            }
+            Some(Ok(Acquire::Full)) => {
+                self.stats.quota_full += 1;
+                Err(PublicCode::QuotaExceeded.answer())
+            }
+            Some(Err(_)) | None => {
+                self.stats.quota_unanswered += 1;
+                match tenant.quota.unavailable() {
+                    QuotaDecision::Admit => Ok(Charge::Nothing),
+                    QuotaDecision::Unavailable | QuotaDecision::Exceeded => {
+                        Err(PublicCode::Internal.answer_when(Condition::RetryableDependency))
+                    }
+                    QuotaDecision::LocalRateLimit => {
+                        let now = self.clock.now();
+                        let capacity = tenant.policy.local_bucket_capacity;
+                        let rate = tenant.policy.local_refill_per_second.max(0.0).ceil() as u64;
+                        let bucket = self
+                            .local_buckets
+                            .entry((r, tenant.id))
+                            .or_insert_with(|| TokenBucket::new(rate.max(1), capacity, now));
+                        if bucket.try_take(now) {
+                            self.stats.local_admits += 1;
+                            Ok(Charge::Local)
+                        } else {
+                            Err(PublicCode::QuotaExceeded.answer())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gives a charge back.
+    fn release(&mut self, t: usize, charge: Charge) {
+        if charge != Charge::Held {
+            return;
+        }
+        let tenant = self.tenants[t].id;
+        let _guard = self.runtime.enter();
+        let released = poll_once(self.quota.release(tenant.as_str()));
+        if !matches!(released, Some(Ok(_))) {
+            self.stats.quota_release_failed += 1;
+        }
+    }
+
+    /// Records an attempt of `operation` at `node`.
+    pub(crate) fn attempted(&mut self, operation: OperationId, node: &NodeKey) {
+        if let Some(record) = self.creates.get_mut(&operation) {
+            record.attempts.insert(node.clone());
+        }
+    }
+
+    /// The sandbox IDs of `nodes`' attempts of `operation`.
+    fn attempt_ids(
+        &self,
+        tenant: TenantId,
+        operation: OperationId,
+        nodes: &[NodeKey],
+    ) -> Vec<SandboxId> {
+        nodes
+            .iter()
+            .filter_map(|key| self.attempt_sandbox(tenant, operation, key))
+            .collect()
+    }
+
+    /// The placement step answered.
+    pub(crate) fn settled(&mut self, operation: OperationId, outcome: Outcome) {
+        let Some(record) = self.creates.get(&operation) else {
+            self.violate(
+                ViolationKind::Unresolved,
+                format!("operation {operation} settled with no caller"),
+            );
+            return;
+        };
+        let (tenant, t, charge) = (record.tenant, record.tenant_index, record.charge);
+        if record.timed_out {
+            // The caller was answered at its timeout; a stray the engine finds is killed by it.
+            return;
+        }
+        match outcome {
+            Ok(placed) => {
+                let named = self.attempt_sandbox(tenant, operation, &placed.node);
+                if named != Some(placed.sandbox) {
+                    self.violate(
+                        ViolationKind::PlacedTwice,
+                        format!(
+                            "operation {operation} was placed as {} on {}, not the sandbox its attempt names",
+                            placed.sandbox, placed.node
+                        ),
+                    );
+                }
+                self.answer(
+                    operation,
+                    ClientOutcome::Placed {
+                        node: placed.node,
+                        sandbox: placed.sandbox,
+                    },
+                );
+            }
+            Err(why) => {
+                let sandboxes = self.attempt_ids(tenant, operation, &why.attempts);
+                for node in &why.attempts {
+                    let known = self
+                        .creates
+                        .get(&operation)
+                        .is_some_and(|r| r.attempts.contains(node));
+                    if !known {
+                        self.violate(
+                            ViolationKind::Unresolved,
+                            format!(
+                                "operation {operation} lists an attempt at {node} it never dispatched"
+                            ),
+                        );
+                    }
+                }
+                if leaves_no_sandbox(&why) {
+                    self.release(t, charge);
+                }
+                let outcome = if ambiguous(&why.reason) {
+                    ClientOutcome::Ambiguous { sandboxes }
+                } else {
+                    ClientOutcome::Refused {
+                        answer: why.public_answer(),
+                        sandboxes,
+                    }
+                };
+                self.answer(operation, outcome);
+            }
+        }
+    }
+
+    /// Answers the caller once.
+    pub(crate) fn answer(&mut self, operation: OperationId, outcome: ClientOutcome) {
+        let now = self.clock.now();
+        self.checks.dirty = true;
+        self.trace_line(|| format!("answer {operation} {outcome:?}"));
+        let Some(record) = self.creates.get_mut(&operation) else {
+            return;
+        };
+        if let Some(first) = &record.outcome {
+            let detail = format!(
+                "operation {operation} answered {} after {}",
+                outcome.name(),
+                first.name()
+            );
+            self.violate(ViolationKind::PlacedTwice, detail);
+            return;
+        }
+        record.outcome = Some(outcome.clone());
+        record.answered_at = Some(now);
+        let dwell = record.dwell_ms;
+        let latency = now.since(record.arrival);
+        let stock = record.stock.take();
+        let waiters = std::mem::take(&mut record.waiters);
+        self.stats.answered(&outcome, latency);
+        self.q.trace().fold(operation.as_bytes());
+        self.q.trace().fold(outcome.name().as_bytes());
+        match &outcome {
+            // Warm stock built for the warm controller is no caller's until a create takes it.
+            ClientOutcome::Placed { sandbox, .. } | ClientOutcome::Taken { sandbox, .. }
+                if stock.is_none() =>
+            {
+                if let Some(other) = self.given.insert(*sandbox, operation)
+                    && other != operation
+                {
+                    self.violate(
+                        ViolationKind::PlacedTwice,
+                        format!("sandbox {sandbox} was given to {other} and to {operation}"),
+                    );
+                }
+                self.q.at(now.plus(dwell), Event::ClientDelete(operation));
+            }
+            _ => {}
+        }
+        if let Some(stock) = stock {
+            stock.slot.fill(stock_answer(&outcome));
+        }
+        for waiter in waiters {
+            waiter.fill(stock_answer(&outcome));
+        }
+    }
+
+    /// A caller stops waiting: the engine cancels the operation.
+    pub(crate) fn client_leaves(&mut self, operation: OperationId) {
+        let Some(record) = self.creates.get(&operation) else {
+            return;
+        };
+        if record.outcome.is_some() || !record.submitted {
+            return;
+        }
+        let (r, generation) = record.replica;
+        if !self.replicas[r].up || self.replicas[r].generation != generation {
+            return;
+        }
+        self.stats.callers_left += 1;
+        self.replicas[r].cancel(operation);
+        self.wake(r);
+    }
+
+    /// The API server stops waiting at the create's timeout: the caller is answered
+    /// `capacity_unavailable`, the operation is cancelled in the engine, and its charge waits for
+    /// the next reconcile (what it dispatched is not known here).
+    pub(crate) fn client_timeout(&mut self, operation: OperationId) {
+        let Some(record) = self.creates.get_mut(&operation) else {
+            return;
+        };
+        if record.outcome.is_some() {
+            return;
+        }
+        record.timed_out = true;
+        let (r, generation) = record.replica;
+        let submitted = record.submitted;
+        self.stats.timed_out += 1;
+        self.answer(
+            operation,
+            ClientOutcome::Refused {
+                answer: Reason::DeadlineExceeded.public_answer(),
+                sandboxes: Vec::new(),
+            },
+        );
+        if submitted && self.replicas[r].up && self.replicas[r].generation == generation {
+            self.replicas[r].cancel(operation);
+            self.wake(r);
+        }
+    }
+
+    /// A tenant deletes its sandbox.
+    pub(crate) fn client_deletes(&mut self, operation: OperationId) {
+        let Some(record) = self.creates.get(&operation) else {
+            return;
+        };
+        let Some(ClientOutcome::Placed { sandbox, .. } | ClientOutcome::Taken { sandbox, .. }) =
+            record.outcome.clone()
+        else {
+            return;
+        };
+        self.stats.deletes += 1;
+        self.kill_sandbox(sandbox);
+    }
+
+    /// A replica died: its callers' requests end with it.
+    pub(crate) fn lose_creates(&mut self, r: usize, generation: u64, _now: UnixMs) {
+        let lost: Vec<OperationId> = self
+            .creates
+            .values()
+            .filter(|c| c.replica == (r, generation) && c.outcome.is_none())
+            .map(|c| c.operation)
+            .collect();
+        for operation in lost {
+            let Some(record) = self.creates.get(&operation) else {
+                continue;
+            };
+            let nodes: Vec<NodeKey> = record.attempts.iter().cloned().collect();
+            let sandboxes = self.attempt_ids(record.tenant, operation, &nodes);
+            self.answer(operation, ClientOutcome::Lost { sandboxes });
+        }
+    }
+
+    /// The warm controller asked an API server for one stock sandbox.
+    pub(crate) fn warm_create(
+        &mut self,
+        tenant: TenantId,
+        key: WarmKeyText,
+        operation: OperationId,
+        slot: Slot<CallResult<WarmCreated>>,
+        _admin: (usize, u64),
+    ) {
+        let Some(t) = self.tenants.iter().position(|x| x.id == tenant) else {
+            slot.fill(Err(CallError::refused(
+                "create warm stock",
+                404,
+                InternalErrorCode::NotFound,
+                "no such tenant",
+            )));
+            return;
+        };
+        if let Some(record) = self.creates.get_mut(&operation) {
+            // A repeat of one operation is idempotent: it is answered what the first is.
+            match &record.outcome {
+                None => record.waiters.push(slot),
+                Some(outcome) => {
+                    slot.fill(stock_answer(outcome));
+                }
+            }
+            return;
+        }
+        let Some(r) = self.pick_replica() else {
+            slot.fill(Err(CallError::transport(
+                "create warm stock",
+                "no API server",
+            )));
+            return;
+        };
+        let plan = self.tenants[t].plan;
+        let now = self.clock.now();
+        let not_after = now.plus(STOCK_BUILD_TIMEOUT_MS);
+        // The API server stops waiting for a stock build as for any create.
+        self.q.at(
+            now.plus(STOCK_BUILD_TIMEOUT_MS + 1),
+            Event::ClientTimeout(operation),
+        );
+        self.stats.stock_builds += 1;
+        self.creates.insert(
+            operation,
+            CreateRecord {
+                operation,
+                tenant,
+                tenant_index: t,
+                replica: (r, self.replicas[r].generation),
+                arrival: now,
+                not_after,
+                request: Self::resources(plan.vcpus, plan.mem_mib),
+                charge: Charge::Nothing,
+                acquired_at: None,
+                warm_key: Some(key),
+                stock: Some(StockBuild { slot }),
+                waiters: Vec::new(),
+                submitted: false,
+                attempts: BTreeSet::new(),
+                outcome: None,
+                answered_at: None,
+                timed_out: false,
+                dwell_ms: 0,
+            },
+        );
+        self.place(operation);
+    }
+}
+
+/// The warm controller's answer of a stock build's outcome.
+fn stock_answer(outcome: &ClientOutcome) -> CallResult<WarmCreated> {
+    match outcome {
+        ClientOutcome::Placed { sandbox, .. } | ClientOutcome::Taken { sandbox, .. } => {
+            Ok(WarmCreated {
+                sandbox_id: sandbox.to_string(),
+            })
+        }
+        ClientOutcome::Refused { answer, .. } => Err(CallError::refused(
+            "create warm stock",
+            answer.status.0,
+            internal_code(answer.code),
+            "the stock build was refused",
+        )),
+        ClientOutcome::Ambiguous { .. } | ClientOutcome::Lost { .. } => Err(CallError::transport(
+            "create warm stock",
+            "the stock build's outcome is unknown",
+        )),
+    }
+}
+
+/// The internal code of a public code, for a refusal the warm controller reads.
+fn internal_code(code: PublicCode) -> InternalErrorCode {
+    match code {
+        PublicCode::QuotaExceeded => InternalErrorCode::QuotaExceeded,
+        PublicCode::CapacityUnavailable => InternalErrorCode::CapacityUnavailable,
+        PublicCode::SnapshotNotReady => InternalErrorCode::SnapshotNotReady,
+        PublicCode::InvalidRequest => InternalErrorCode::InvalidRequest,
+        PublicCode::UnsupportedCombination => InternalErrorCode::UnsupportedCombination,
+        PublicCode::CreateOutcomeAmbiguous => InternalErrorCode::CreateOutcomeAmbiguous,
+        _ => InternalErrorCode::Internal,
+    }
+}
+
+#[cfg(test)]
+#[path = "client.test.rs"]
+mod tests;

@@ -1,0 +1,53 @@
+//! The public ingress (`agentrun-ingress`): the stateless proxy that lets a client reach a port of a
+//! sandbox without knowing its node.
+//!
+//! It verifies the caller's ticket offline, finds the owner node from the sandbox ID, and forwards
+//! the request to that node's owner ingress with signed forwarded metadata. It holds no tenant,
+//! node or store credential and never changes any state: the owner node stays the authority for
+//! whether it holds the sandbox. Its only calls to the control plane are two read-only routes.
+//!
+//! - [`PublicIngress`] runs the request flow ([`proxy`]): checks ([`checks`]), the two origins
+//!   ([`IngressOrigin`], [`route`]), ticket checks, connection permits, the client's address
+//!   ([`TrustedProxies`]), forwarded metadata, retries over at most three owner candidates, and
+//!   upgrades bridged byte for byte.
+//! - [`OwnerLookup`] finds owners: the route cache, the node table ([`NodeTable`],
+//!   [`NodeTableFile`]), remembered refusals and one API question per sandbox and candidate set
+//!   at a time ([`ControlPlane`], [`ApiClient`]).
+//! - [`Drain`] stops a replica: admission closes, relays finish for the drain time, what is left
+//!   ends.
+
+#![forbid(unsafe_code)]
+
+mod api;
+mod body;
+pub mod checks;
+mod client;
+mod config;
+mod drain;
+mod error;
+mod metrics;
+mod node_table;
+mod owner_client;
+mod owners;
+pub mod proxy;
+pub mod route;
+mod server;
+
+pub use api::{ApiClient, MAX_API_ANSWER_BYTES};
+pub use body::{BodySlot, ClientBody, LentBody, client_body};
+pub use client::{TrustedProxies, X_FORWARDED_FOR};
+pub use config::{ControlPlaneConfig, IngressConfig, TicketKeyConfig, TlsConfig};
+pub use drain::{Drain, DrainGuard, END_WAIT, Phase, Stopped, wait_phase};
+pub use error::{ApiError, IngressError, RequestError};
+pub use metrics::{AnswerCode, ForwardOutcome, IngressMetrics, LookupSource, METRICS};
+pub use node_table::{NodeTable, NodeTableFile, normalize_origin};
+pub use owner_client::{IDLE_PER_OWNER, IDLE_TIMEOUT, OwnerClients, POOLS, Sent};
+pub use owners::{
+    ABSENT_MEMORY, Attempts, Candidate, ControlPlane, GONE_MEMORY, LookupSettings, MAX_CANDIDATES,
+    OwnerLookup, Refusal, SHARDS, Shards,
+};
+pub use proxy::{
+    CAPABILITY_HEADER, IngressSettings, NOT_HERE_HEADER, ProxyBody, PublicIngress, unix_now,
+};
+pub use route::{IngressOrigin, Route, SDK_DAEMON_PORT};
+pub use server::{MAX_HEADERS, READ_BUFFER_BYTES, serve};

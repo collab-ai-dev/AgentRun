@@ -1,0 +1,211 @@
+use agentrun_internal_api::models::{
+    ArtifactManifest, CoordinatorPlan, Disposition, NodeBootRegistered, NodeOperationDisposition,
+    NodeOperationPhase, NodePauseSealed, NodePublicationPhase, NodePublicationStatus, NodeStart,
+    NodeTemplatePrepareRequest, OperationKind, OperationStatus, RegisteredTemplateRef,
+    ResourceRequest, RestoreFormat, SealedArtifactDescriptor,
+};
+
+use super::*;
+use crate::registry::Registry;
+use crate::testkit::{Rig, lease, node_record, operation};
+
+fn sealed() -> SealedArtifactDescriptor {
+    SealedArtifactDescriptor {
+        artifact_id: "ck1".to_owned(),
+        cpu_template: "intel-v1".to_owned(),
+        restore_format: RestoreFormat {
+            family: "fc".to_owned(),
+            revision: 1,
+            virt: None,
+        },
+        ..SealedArtifactDescriptor::default()
+    }
+}
+
+fn disposition(
+    d: Disposition,
+    phase: NodeOperationPhase,
+    with_seal: bool,
+) -> NodeOperationDisposition {
+    NodeOperationDisposition {
+        disposition: d,
+        phase,
+        pause_sealed: with_seal.then(|| NodePauseSealed {
+            artifact: sealed(),
+            ..NodePauseSealed::default()
+        }),
+        ..NodeOperationDisposition::default()
+    }
+}
+
+#[test]
+fn a_disposition_reads_as_a_build() {
+    assert_eq!(
+        judge(&disposition(
+            Disposition::Indeterminate,
+            NodeOperationPhase::Checkpointing,
+            false
+        )),
+        Build::Running
+    );
+    assert!(matches!(
+        judge(&disposition(
+            Disposition::Applied,
+            NodeOperationPhase::Applied,
+            true
+        )),
+        Build::Sealed(_)
+    ));
+    assert!(matches!(
+        judge(&disposition(
+            Disposition::Indeterminate,
+            NodeOperationPhase::Sealed,
+            true
+        )),
+        Build::Sealed(_)
+    ));
+    assert!(matches!(
+        judge(&disposition(Disposition::NotApplied, NodeOperationPhase::Prepared, false)),
+        Build::Failed(e) if e.retryable
+    ));
+    assert!(matches!(
+        judge(&disposition(
+            Disposition::Indeterminate,
+            NodeOperationPhase::Failed,
+            false
+        )),
+        Build::Failed(_)
+    ));
+    assert!(matches!(
+        judge(&disposition(Disposition::Applied, NodeOperationPhase::Applied, false)),
+        Build::Failed(e) if !e.retryable
+    ));
+}
+
+fn request() -> NodeTemplatePrepareRequest {
+    let mut r = NodeTemplatePrepareRequest {
+        artifact_id: "ck1".to_owned(),
+        sandbox_id: "build".to_owned(),
+        resources: ResourceRequest {
+            vcpus: 2,
+            mem_mib: 1024,
+            disk_mib: 0,
+        },
+        ..NodeTemplatePrepareRequest::default()
+    };
+    r.workload.start = NodeStart::NodeBootRegistered(NodeBootRegistered {
+        registered: RegisteredTemplateRef {
+            artifact_id: "tpl-v1".to_owned(),
+            ..RegisteredTemplateRef::default()
+        },
+        ..NodeBootRegistered::default()
+    });
+    r
+}
+
+#[test]
+fn the_startup_record_names_the_version_and_the_shape() {
+    let class = NodeClass {
+        restore_format: sealed().restore_format,
+        cpu_template: "intel-v1".to_owned(),
+    };
+    let record = startup_record("tenant01", &request(), class, 77).unwrap();
+    assert_eq!(record.template, "tpl-v1");
+    assert_eq!(record.owner, "tenant01");
+    assert_eq!(record.startup.vcpus, 2);
+    assert_eq!(record.startup.built_at, 77);
+    let mut configured = request();
+    configured.workload.start = NodeStart::default();
+    assert!(startup_record("t", &configured, NodeClass::default(), 0).is_none());
+}
+
+fn prepare_op(rig: &Rig) -> InternalOperationView {
+    let mut view = operation(OperationKind::TemplatePrepare, 5);
+    view.coordinator_plan = Some(CoordinatorPlan {
+        target_node: Some(node_record("n1", 1, true).instance),
+        template_prepare_request: Some(request()),
+        ..CoordinatorPlan::default()
+    });
+    rig.store.add_operation(view.clone());
+    view
+}
+
+#[tokio::test]
+async fn a_build_runs_through_seal_publication_and_record() {
+    let rig = Rig::new();
+    let view = prepare_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+
+    // No disposition: the node is asked to build, once.
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    assert_eq!(rig.nodes.state.lock().prepares.len(), 1);
+    let view = rig.store.operation_view(view.operation_id);
+    assert_eq!(view.phase, OperationPhase::Checkpointing);
+
+    // Sealed and published: sealed, readied, recorded, completed.
+    rig.nodes.state.lock().dispositions.insert(
+        view.operation_id,
+        disposition(Disposition::Applied, NodeOperationPhase::Applied, true),
+    );
+    rig.nodes.state.lock().publication = Some(NodePublicationStatus {
+        phase: NodePublicationPhase::Published,
+        manifest: Some(ArtifactManifest::default()),
+        manifest_digest: Some("sha256:00".to_owned()),
+        durable_location: Some("origin://o/roots/x".to_owned()),
+        ..NodePublicationStatus::default()
+    });
+    {
+        let mut s = rig.store.state.lock();
+        s.ready_record.restore_format = Some(sealed().restore_format);
+        s.ready_record.cpu_template = Some("intel-v1".to_owned());
+    }
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let s = rig.store.state.lock();
+    assert_eq!(s.seals[0].0, "ck1");
+    assert_eq!(s.readies[0].0, "ck1");
+    assert_eq!(s.startups[0].template, "tpl-v1");
+    assert_eq!(s.startups[0].startup.class.cpu_template, "intel-v1");
+    assert_eq!(
+        s.operations[&view.operation_id].status,
+        OperationStatus::Completed
+    );
+    assert_eq!(
+        rig.nodes.state.lock().prepares.len(),
+        1,
+        "the build is never sent twice"
+    );
+    assert_eq!(rig.nodes.state.lock().publications[0].1.fence, l.fence());
+}
+
+#[tokio::test]
+async fn a_failed_publication_fails_the_build() {
+    let rig = Rig::new();
+    let view = prepare_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    rig.nodes.state.lock().dispositions.insert(
+        view.operation_id,
+        disposition(Disposition::Applied, NodeOperationPhase::Applied, true),
+    );
+    rig.nodes.state.lock().publication = Some(NodePublicationStatus {
+        phase: NodePublicationPhase::Failed,
+        ..NodePublicationStatus::default()
+    });
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let v = rig.store.operation_view(view.operation_id);
+    assert_eq!(v.status, OperationStatus::Failed);
+    assert_eq!(v.error.unwrap().code, InternalErrorCode::PublicationFailed);
+}
+
+#[tokio::test]
+async fn a_build_node_that_left_fails_retryable() {
+    let rig = Rig::new();
+    let view = prepare_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, false)]);
+    let l = lease(&rig, &view).await;
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let v = rig.store.operation_view(view.operation_id);
+    assert_eq!(v.status, OperationStatus::Failed);
+    assert!(v.error.unwrap().retryable);
+}

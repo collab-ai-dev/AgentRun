@@ -1,0 +1,217 @@
+use std::io;
+
+use agentrun_guest_wire::AgentErrorCode;
+use agentrun_guest_wire::agent::v1::{self as pb, guest_envelope};
+
+use super::*;
+use crate::outbox::Frame;
+
+#[derive(Default)]
+struct Memory {
+    bytes: Arc<Mutex<Vec<u8>>>,
+    committed: Arc<Mutex<bool>>,
+}
+
+impl UploadSink for Memory {
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<()> {
+        let mut bytes = self.bytes.lock();
+        let end = offset as usize + data.len();
+        if bytes.len() < end {
+            bytes.resize(end, 0);
+        }
+        bytes[offset as usize..end].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn commit(self: Box<Self>) -> io::Result<()> {
+        *self.committed.lock() = true;
+        Ok(())
+    }
+
+    fn abort(self: Box<Self>) {}
+}
+
+fn decode(frame: Frame) -> guest_envelope::Payload {
+    let bytes = match frame {
+        Frame::Whole(bytes) => bytes,
+        Frame::Split(split) => split.to_vec(),
+    };
+    agentrun_guest_wire::decode_guest(Bytes::from(bytes[4..].to_vec()))
+        .unwrap()
+        .payload
+        .unwrap()
+}
+
+fn control(payload: guest_envelope::Payload) -> GuestFrame {
+    let guest_envelope::Payload::ControlJson(json) = payload else {
+        panic!("not a control frame: {payload:?}");
+    };
+    agentrun_guest_wire::decode_control_json(&json).unwrap()
+}
+
+#[test]
+fn an_upload_writes_by_offset_grants_credit_and_commits() {
+    let sink = Memory::default();
+    let bytes = Arc::clone(&sink.bytes);
+    let committed = Arc::clone(&sink.committed);
+    let upload = Upload::new(4, "key", Box::new(sink), 8, 2, true);
+    let outbox = Outbox::new(4, 16);
+    assert_eq!(upload.attach(1, Arc::clone(&outbox)), (0, 8));
+    assert_eq!(
+        upload.receive(0, Bytes::from_static(b"abcd"), false),
+        UploadStep::StartWriter
+    );
+    assert_eq!(
+        upload.receive(2, Bytes::from_static(b"cdef"), false),
+        UploadStep::Queued
+    );
+    assert_eq!(upload.write(), UploadEnd::Idle);
+    assert_eq!(&*bytes.lock(), b"abcdef");
+    // The credit moved past a step: the window ahead of what was written.
+    let frames = outbox.drain();
+    let credits: Vec<_> = frames
+        .into_iter()
+        .map(decode)
+        .filter_map(|payload| match payload {
+            guest_envelope::Payload::FileCredit(credit) => Some(credit.up_to),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(credits.last(), Some(&14));
+    assert_eq!(
+        upload.receive(6, Bytes::from_static(b"gh"), true),
+        UploadStep::StartWriter
+    );
+    let UploadEnd::Done(result) = upload.write() else {
+        panic!("no commit");
+    };
+    assert_eq!(result.bytes, 8);
+    assert_eq!(
+        result.sha256.as_deref(),
+        Some("9c56cc51b374c3ba189210d5b6d4bf57790d351c96c47c02190ecf1e430635ab")
+    );
+    assert!(*committed.lock());
+    let ended = outbox
+        .drain()
+        .into_iter()
+        .map(decode)
+        .filter(|payload| matches!(payload, guest_envelope::Payload::ControlJson(_)))
+        .map(control)
+        .last();
+    assert!(matches!(ended, Some(GuestFrame::TransferEnded(_))));
+    assert!(matches!(
+        upload.receive(8, Bytes::from_static(b"i"), false),
+        UploadStep::Broken(_)
+    ));
+}
+
+#[test]
+fn a_gap_or_bytes_past_the_credit_break_the_upload() {
+    let upload = Upload::new(1, "key", Box::new(Memory::default()), 4, 1, false);
+    let UploadStep::Broken(gap) = upload.receive(1, Bytes::from_static(b"x"), false) else {
+        panic!("a gap was taken");
+    };
+    assert_eq!(gap.code, AgentErrorCode::InvalidRequest);
+    assert!(matches!(
+        upload.receive(0, Bytes::from_static(b"abcde"), false),
+        UploadStep::Broken(_)
+    ));
+    assert!(upload.end());
+    assert!(!upload.end());
+}
+
+#[test]
+fn a_takeover_answers_from_the_offset_held() {
+    let upload = Upload::new(1, "key", Box::new(Memory::default()), 16, 4, false);
+    let first = Outbox::new(4, 4);
+    upload.attach(1, first);
+    upload.receive(0, Bytes::from_static(b"abc"), false);
+    upload.detach(1);
+    assert!(upload.detached_at().is_some());
+    let (offset, credit) = upload.attach(2, Outbox::new(4, 4));
+    assert_eq!((offset, credit), (3, 16));
+    assert!(upload.attached_to(2));
+    assert!(!upload.attached_to(1));
+}
+
+#[test]
+fn the_ledger_forgets_the_oldest_ended_upload_past_its_records() {
+    let mut ledger = UploadLedger::new(2);
+    let upload = |key: &str| {
+        Arc::new(Upload::new(
+            1,
+            key,
+            Box::new(Memory::default()),
+            4,
+            1,
+            false,
+        ))
+    };
+    let result = |bytes| TransferResult {
+        bytes,
+        sha256: None,
+    };
+    ledger.insert(upload("a"));
+    ledger.insert(upload("b"));
+    assert!(ledger.complete("a", result(1)));
+    assert!(ledger.complete("b", result(2)));
+    assert!(matches!(ledger.lookup("a"), UploadLookup::Ended(r) if r.bytes == 1));
+    ledger.insert(upload("c"));
+    assert!(matches!(ledger.lookup("a"), UploadLookup::Absent));
+    assert!(matches!(ledger.lookup("b"), UploadLookup::Ended(_)));
+    assert!(matches!(ledger.lookup("c"), UploadLookup::Open(_)));
+    assert_eq!(ledger.clear().len(), 1);
+    assert!(matches!(ledger.lookup("b"), UploadLookup::Absent));
+}
+
+struct Source(Vec<u8>);
+
+impl DownloadSource for Source {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+        let from = (offset as usize).min(self.0.len());
+        let read = buf.len().min(self.0.len() - from);
+        buf[..read].copy_from_slice(&self.0[from..from + read]);
+        Ok(read)
+    }
+}
+
+#[test]
+fn a_download_sends_within_credit_then_ends() {
+    let download = Arc::new(Download::new(9, 3));
+    let outbox = Outbox::new(4, 64);
+    let sender = {
+        let download = Arc::clone(&download);
+        let outbox = Arc::clone(&outbox);
+        std::thread::spawn(move || {
+            let mut source = Source(b"0123456789".to_vec());
+            download.send(&mut source, 1, 10, false, &outbox, 4);
+        })
+    };
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let first: Vec<_> = outbox.drain().into_iter().map(decode).collect();
+    assert_eq!(
+        first,
+        vec![guest_envelope::Payload::FileOutput(pb::FileOutput {
+            transfer_id: 9,
+            data: Bytes::from_static(b"12"),
+            offset: 1,
+        })]
+    );
+    download.grant(100);
+    sender.join().unwrap();
+    let rest: Vec<_> = outbox.drain().into_iter().map(decode).collect();
+    assert_eq!(rest.len(), 3);
+    let GuestFrame::TransferEnded(ended) = control(rest[2].clone()) else {
+        panic!("no end");
+    };
+    assert_eq!(ended.result.bytes, 9);
+}
+
+#[test]
+fn a_closed_download_stops() {
+    let download = Download::new(1, 0);
+    download.close();
+    let outbox = Outbox::new(4, 4);
+    download.send(&mut Source(vec![1, 2, 3]), 0, 3, false, &outbox, 4);
+    assert_eq!(outbox.queued(), 0);
+}

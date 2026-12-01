@@ -1,0 +1,284 @@
+//! The restore path: a VM started from a checkpoint the node holds, with a new execution, its
+//! I/O reconnected, its vCPUs run, the guest's answer with the restore's seed, and its
+//! `after_restore` hook. A create by restore, a local resume and a rollback all run it; it calls
+//! only the engine's primitives and the subsystems.
+//!
+//! A failure says whether a VM of the restore may still run: the caller unwinds where the node
+//! proved none runs (the driver answered `not_applied` or `gone`, or a kill proved the VM ended),
+//! and quarantines otherwise.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use agentrun_guest_wire::RestoreSeed;
+use agentrun_identity::{
+    ExecutionGeneration, ExecutionId, OperationId, SandboxId, Tenancy, TenantId,
+};
+use agentrun_vmm_driver::{
+    Driver, MemorySource, NetworkAttachment, RestoreRequest, StartRequest, Vm,
+};
+use agentrun_vmm_ir::VmDescription;
+
+use crate::engine::{Core, LiveVm, StartGuard, random_bytes};
+use crate::error::{EngineError, GuestNotReadySnafu};
+use crate::subsystems::{CancelFlag, GuestError, GuestTarget, HookOutcome, HookPoint};
+
+/// What a restore starts.
+#[derive(Debug)]
+pub(crate) struct RestoreInput<'a> {
+    pub sandbox: SandboxId,
+    pub tenant: TenantId,
+    pub tenancy: Tenancy,
+    pub operation: OperationId,
+    pub checkpoint: &'a Path,
+    pub template: &'a str,
+    pub generation: ExecutionGeneration,
+    pub execution: ExecutionId,
+    pub deadline: Instant,
+    pub cancel: &'a CancelFlag,
+    /// Run the guest's `after_restore` hook once it answered.
+    pub after_restore: bool,
+}
+
+/// A restore that failed.
+#[derive(Debug)]
+pub(crate) enum RestoreFailure<V> {
+    /// No VM of the restore runs: the node proved it.
+    NotStarted(EngineError),
+    /// A VM of the restore may run; its handle where the node holds one.
+    InDoubt {
+        vm: Option<LiveVm<V>>,
+        error: EngineError,
+    },
+}
+
+/// The VM a checkpoint holds, as its backend describes it; none where the checkpoint's files
+/// are gone or do not decode.
+pub(crate) fn describe<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &Path,
+) -> Option<VmDescription> {
+    match core.driver.describe_snapshot(checkpoint) {
+        Ok(Some(described)) => Some(described.description),
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(
+                checkpoint = %checkpoint.display(),
+                %error,
+                "a checkpoint does not describe itself"
+            );
+            None
+        }
+    }
+}
+
+/// A fresh restore seed: a new machine ID, which also names the restore, and the wall clock.
+fn seed<D: Driver + 'static>(core: &Core<D>) -> Result<RestoreSeed, EngineError> {
+    let bytes: [u8; 16] = random_bytes().map_err(|error| {
+        EngineError::invalid(format!("no randomness for a restore's seed: {error}"))
+    })?;
+    let machine_id = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let nanos = u64::try_from(core.now_ms())
+        .unwrap_or(0)
+        .saturating_mul(1_000_000);
+    Ok(RestoreSeed {
+        machine_id,
+        wall_clock_unix_nanos: nanos,
+    })
+}
+
+/// Restores the checkpoint into a VM and waits for its guest. A failure carries the handle of a
+/// VM that may run, so the rare path pays the size.
+#[allow(clippy::result_large_err)]
+pub(crate) fn restore_vm<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    input: &RestoreInput<'_>,
+    guard: StartGuard<'_, D>,
+) -> Result<LiveVm<D::Vm>, RestoreFailure<D::Vm>> {
+    let not_started = RestoreFailure::NotStarted;
+    let saved = describe(core, input.checkpoint).ok_or_else(|| {
+        not_started(EngineError::ArtifactUnavailable {
+            what: format!("the checkpoint in {}", input.checkpoint.display()),
+            location: snafu::location!(),
+        })
+    })?;
+    if let Err(error) = core.driver.validate_snapshot(input.checkpoint) {
+        return Err(not_started(EngineError::Driver {
+            operation: "validate a checkpoint",
+            source: error,
+            location: snafu::location!(),
+        }));
+    }
+    let laid = core
+        .assembly
+        .lay_out_restore(input.sandbox, input.generation, input.checkpoint, &saved)
+        .map_err(|error| {
+            not_started(Core::<D>::subsystem(
+                "start assembly",
+                "lay out a restore",
+                error,
+            ))
+        })?;
+    let mut spec = laid.spec;
+    spec.cpu_template = core.cpu_templates.pinned;
+    let description = VmDescription::new(spec)
+        .map_err(|error| not_started(EngineError::invalid(error.to_string())))?;
+    let claim = core
+        .identity
+        .sign_claim(input.sandbox, Some(input.tenant), input.generation.0)
+        .map_err(not_started)?;
+    let unwind = |error: EngineError| {
+        if let Err(unwound) = core.assembly.unwind(input.sandbox, input.generation) {
+            tracing::warn!(sandbox = %input.sandbox, %unwound, "an unwound restore's layout was not given back");
+        }
+        RestoreFailure::NotStarted(error)
+    };
+    let seed = seed(core).map_err(unwind)?;
+    let layered = core.assembly.memory_layers(input.sandbox, input.generation);
+    let memory = match &layered {
+        Some(layered) => MemorySource::Layers {
+            base: &layered.base,
+            layers: &layered.layers,
+            runs: layered.runs.as_deref(),
+        },
+        None => MemorySource::LocalImage {
+            path: &laid.memory.image,
+            lineage: &laid.memory.lineage,
+        },
+    };
+    let started = core.driver.restore(
+        input.operation,
+        RestoreRequest {
+            start: StartRequest {
+                description: &description,
+                owner: &claim,
+                template: input.template,
+                network_adapter_profile_version: 1,
+                network: NetworkAttachment::None,
+                devices: Vec::new(),
+                deadline: input.deadline,
+            },
+            checkpoint: input.checkpoint,
+            memory,
+            mode: laid.mode,
+        },
+    );
+    let vm = match started {
+        Ok(vm) => vm,
+        Err(error) => {
+            let disposition = error.disposition();
+            let error = EngineError::Driver {
+                operation: "restore",
+                source: error,
+                location: snafu::location!(),
+            };
+            return Err(if disposition.may_release() {
+                unwind(error)
+            } else {
+                RestoreFailure::InDoubt { vm: None, error }
+            });
+        }
+    };
+    // A VM may exist from here: the VMM's launch keeps what the start held until it exits.
+    let (lease, reservation) = guard.hand_over();
+    core.launched(input.sandbox, input.generation, &vm, lease, reservation);
+    let live = LiveVm {
+        backend_id: vm.backend_id(),
+        generation: input.generation,
+        vm,
+    };
+    let woken = core
+        .driver
+        .reconnect_io(input.operation, &live.vm)
+        .and_then(|()| core.driver.resume_restored(input.operation, &live.vm));
+    if let Err(error) = woken {
+        let error = EngineError::Driver {
+            operation: "resume a restored VM",
+            source: error,
+            location: snafu::location!(),
+        };
+        return Err(end_after_failure(core, input.operation, live, error));
+    }
+    let target = GuestTarget {
+        sandbox_id: input.sandbox,
+        tenancy: input.tenancy,
+        execution_id: input.execution,
+        generation: input.generation,
+        backend_id: live.backend_id,
+        vsock: agentrun_vmm_driver::jail::run_dir::RunDir::new(
+            &core.settings.system_dir,
+            live.backend_id,
+        )
+        .vsock_socket(),
+    };
+    if let Err(error) = core
+        .guest
+        .wait_ready(&target, Some(&seed), input.deadline, input.cancel)
+    {
+        let error = guest_failure(input.sandbox, error);
+        return Err(end_after_failure(core, input.operation, live, error));
+    }
+    core.driver.guest_answered(&live.vm);
+    if input.after_restore {
+        let key = format!("{}:{}", input.operation, HookPoint::AfterRestore.as_str());
+        let bound = core
+            .settings
+            .after_restore_bound
+            .min(input.deadline.saturating_duration_since(Instant::now()));
+        match core
+            .guest
+            .run_hook(&target, HookPoint::AfterRestore, &key, bound)
+        {
+            Ok(HookOutcome::Aborted { reason }) => {
+                let error = GuestNotReadySnafu {
+                    sandbox: input.sandbox,
+                    reason: format!("its after_restore hook aborted: {reason}"),
+                }
+                .build();
+                return Err(end_after_failure(core, input.operation, live, error));
+            }
+            Ok(outcome) => {
+                if outcome != HookOutcome::Ran {
+                    tracing::warn!(sandbox = %input.sandbox, ?outcome, "after_restore did not pass");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(sandbox = %input.sandbox, %error, "after_restore had no answer");
+            }
+        }
+    }
+    Ok(live)
+}
+
+/// The error of a guest that did not answer as asked.
+pub(crate) fn guest_failure(sandbox: SandboxId, error: GuestError) -> EngineError {
+    match error {
+        GuestError::Cancelled => EngineError::Cancelled {
+            sandbox,
+            location: snafu::location!(),
+        },
+        other => GuestNotReadySnafu {
+            sandbox,
+            reason: other.to_string(),
+        }
+        .build(),
+    }
+}
+
+/// Ends a VM a failed start holds: the failure is `not started` where the kill proved the VM
+/// ended, and in doubt with the handle otherwise.
+pub(crate) fn end_after_failure<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: OperationId,
+    live: LiveVm<D::Vm>,
+    error: EngineError,
+) -> RestoreFailure<D::Vm> {
+    match core.end_vm(operation, live) {
+        Ok(_) => RestoreFailure::NotStarted(error),
+        Err((vm, kill)) => {
+            tracing::error!(%kill, "a failed start's VM did not end");
+            RestoreFailure::InDoubt { vm, error }
+        }
+    }
+}

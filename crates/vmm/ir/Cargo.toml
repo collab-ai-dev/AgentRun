@@ -1,0 +1,28 @@
+[package]
+name = "agentrun-vmm-ir"
+description = "The backend-neutral VM description, its device layout, the capability matrix, the jail shape, the restore format key and the owner manifest and claim; no I/O"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Valid VM descriptions for the tests of the crates above this one.
+test-support = []
+
+[dependencies]
+agentrun-artifact-format.workspace = true
+agentrun-domain.workspace = true
+agentrun-error.workspace = true
+agentrun-identity.workspace = true
+hex.workspace = true
+hmac.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+subtle.workspace = true
+
+[lints]
+workspace = true

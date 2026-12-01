@@ -1,0 +1,143 @@
+//! The agent link: the dial and the handshake of one guest, with the readiness wait that
+//! retries a guest that has not answered yet.
+//!
+//! **An answer the guest gave disqualifies it; a guest that never answered is inconclusive,
+//! never lost.** A connection the agent accepted and did not answer in time is retried on a
+//! fresh connection with the same hello, so a restore's seed is the same on every attempt; the
+//! gap between attempts is one eighth of the time already waited, between 1 ms and 2 ms.
+
+use std::time::Duration;
+
+use agentrun_guest_wire::handshake::{ATTEMPT_TIMEOUT, retry_gap};
+use agentrun_guest_wire::operations::RestoreSeed;
+use agentrun_guest_wire::transport::AGENT_PORT;
+use agentrun_guest_wire::{ForwardPrelude, Hello};
+use tokio::net::UnixStream;
+use tokio::time::Instant;
+
+use crate::dial::VsockTarget;
+use crate::error::{Error, InconclusiveSnafu};
+use crate::forward::PortForward;
+use crate::session::{GuestSession, SessionConfig};
+
+/// The bounds of a link.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkConfig {
+    /// One connect, and one exchange of the handshake, each.
+    pub attempt_timeout: Duration,
+    /// The session's own bounds.
+    pub session: SessionConfig,
+}
+
+impl Default for LinkConfig {
+    fn default() -> Self {
+        LinkConfig {
+            attempt_timeout: ATTEMPT_TIMEOUT,
+            session: SessionConfig::default(),
+        }
+    }
+}
+
+/// A handshaken session and what it took.
+#[derive(Debug)]
+pub struct Connected {
+    pub session: GuestSession,
+    /// The dial of the attempt that answered.
+    pub connect: Duration,
+    /// Its handshake.
+    pub exchange: Duration,
+    /// How many attempts it took.
+    pub attempts: u32,
+}
+
+/// The node's link to one guest's agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentLink {
+    target: VsockTarget,
+    config: LinkConfig,
+}
+
+impl AgentLink {
+    /// A link to the guest `target` reaches.
+    pub fn new(target: VsockTarget, config: LinkConfig) -> AgentLink {
+        AgentLink { target, config }
+    }
+
+    /// Where the guest is reached.
+    pub fn target(&self) -> &VsockTarget {
+        &self.target
+    }
+
+    /// One attempt: dials the agent's port and runs the handshake, each within the attempt's
+    /// bound and `deadline`.
+    pub async fn connect(&self, hello: &Hello, deadline: Instant) -> Result<Connected, Error> {
+        let bound = |now: Instant| {
+            self.config
+                .attempt_timeout
+                .min(deadline.saturating_duration_since(now))
+        };
+        let start = Instant::now();
+        let stream = self.target.dial(AGENT_PORT, bound(start)).await?;
+        let dialed = Instant::now();
+        let session =
+            GuestSession::handshake(stream, hello, self.config.session, bound(dialed)).await?;
+        Ok(Connected {
+            session,
+            connect: dialed - start,
+            exchange: dialed.elapsed(),
+            attempts: 1,
+        })
+    }
+
+    /// Waits until the agent answers the handshake, retrying on fresh connections with the same
+    /// hello until `deadline`. An answer that disqualifies the guest (another wire major, a
+    /// refusal, a seed not taken, a frame the wire refuses) ends the wait at once; a guest that
+    /// never answered is [`Error::Inconclusive`].
+    pub async fn wait_ready(&self, hello: &Hello, deadline: Instant) -> Result<Connected, Error> {
+        let start = Instant::now();
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            match self.connect(hello, deadline).await {
+                Ok(mut connected) => {
+                    connected.attempts = attempts;
+                    return Ok(connected);
+                }
+                Err(error) if error.disqualifies() => return Err(error),
+                Err(error) => {
+                    tracing::trace!(attempts, %error, "the agent has not answered yet");
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return InconclusiveSnafu.fail();
+            }
+            let gap = retry_gap(now - start);
+            tokio::time::sleep_until((now + gap).min(deadline)).await;
+        }
+    }
+
+    /// Reconnects after a restore: every connection of the snapshot is gone, so the node
+    /// handshakes again with the restore's seed, which the agent takes before it answers and
+    /// `Ready` must name.
+    pub async fn reconnect_after_restore(
+        &self,
+        seed: RestoreSeed,
+        reclaim_min_age_ms: Option<u64>,
+        deadline: Instant,
+    ) -> Result<Connected, Error> {
+        self.wait_ready(&Hello::restore(seed, reclaim_min_age_ms), deadline)
+            .await
+    }
+
+    /// Opens a forward to the guest's TCP port; answers the stream once the agent said `OK`.
+    pub async fn forward(&self, prelude: ForwardPrelude) -> Result<UnixStream, Error> {
+        let forward = PortForward::new(prelude);
+        let timeout = forward.default_timeout(self.config.attempt_timeout);
+        forward.open(&self.target, timeout).await
+    }
+}
+
+#[cfg(test)]
+#[path = "link.test.rs"]
+mod tests;

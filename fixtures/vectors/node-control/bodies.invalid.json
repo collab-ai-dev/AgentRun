@@ -1,0 +1,41 @@
+[
+  {
+    "name": "a sandbox ID of another format",
+    "type": "NodeWarmKillRequest",
+    "body": {
+      "tenant_id": "t0a1b2c3",
+      "sandbox_id": "sb1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6"
+    }
+  },
+  {
+    "name": "an unknown field",
+    "type": "NodeWarmKillRequest",
+    "body": {
+      "tenant_id": "t0a1b2c3",
+      "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+      "force": true
+    }
+  },
+  {
+    "name": "an unknown outcome",
+    "type": "ArchiveCommitAnswer",
+    "body": {
+      "outcome": "maybe"
+    }
+  },
+  {
+    "name": "a tenant of 9 characters",
+    "type": "NodeWarmListRequest",
+    "body": {
+      "tenant_id": "t0a1b2c3x",
+      "key": "python-3.12"
+    }
+  },
+  {
+    "name": "no names",
+    "type": "OriginCopiesRequest",
+    "body": {
+      "names": []
+    }
+  }
+]

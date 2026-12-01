@@ -1,0 +1,689 @@
+//! Local pause on the node, and the run of a pause that a node's own pause and recovery share.
+//!
+//! A pause journals itself with the row still `running` (the shard's first hold, "accepted"),
+//! runs the guest's `before_checkpoint` hook, commits `pausing` (the second hold, "stop"), closes
+//! egress and detaches mounts, has the VMM write the checkpoint and end, and seals in two steps:
+//! the node database records the checkpoint, then the shard commits `paused` with the operation
+//! (the third hold, "seal"), which decides the step.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agentrun_error::{Disposition, ErrorExt, InternalCode};
+use agentrun_identity::{ArtifactId, OperationId, SandboxId};
+use agentrun_node_store::{
+    NodeState, OperationDraft, OperationPhase, SandboxEntry, SnapshotRecord, WriterUse,
+};
+use agentrun_vmm_driver::{CaptureRequest, Driver, MemoryForm};
+use snafu::ResultExt;
+
+use crate::engine::{
+    Access, CHECKPOINT_KIND, Core, Engine, ErrorRecord, Intent, LiveVm, OperationRequest, advance,
+    applied, begin, failed, replay,
+};
+use crate::entry::capture::{
+    CaptureFate, Captured, capture_dirs, checkpoint_record, fate, in_doubt_error, place,
+    prepare_staging,
+};
+use crate::entry::{
+    Command, NO_DEADLINE, PauseRequest, SandboxView, check_accepts, check_run, ended_draft,
+    live_row,
+};
+use crate::error::{EngineError, NotCapturableSnafu, Result};
+use crate::kp;
+use crate::subsystems::{GuestTarget, HookOutcome, HookPoint};
+
+/// A pause to run: what its journal entry keeps.
+#[derive(Clone, Debug)]
+pub(crate) struct PauseRun {
+    pub operation: OperationDraft,
+    pub artifact_id: ArtifactId,
+    pub directory: PathBuf,
+    pub staging: PathBuf,
+    pub drop_page_cache: bool,
+    pub hook_timeout_ms: Option<u64>,
+    pub own: bool,
+    pub archive: Option<crate::entry::archive::ArchivePlan>,
+}
+
+impl PauseRun {
+    /// The pause a journal entry keeps.
+    pub(crate) fn of(operation: &agentrun_node_store::OperationEntry) -> Result<PauseRun> {
+        match OperationRequest::of(operation)? {
+            OperationRequest::Pause {
+                drop_page_cache,
+                hook_timeout_ms,
+                own,
+                artifact_id,
+                directory,
+                archive,
+                ..
+            } => {
+                let directory = PathBuf::from(directory);
+                let staging = staging_of(&directory);
+                Ok(PauseRun {
+                    operation: operation.to_draft(),
+                    artifact_id,
+                    directory,
+                    staging,
+                    drop_page_cache,
+                    hook_timeout_ms,
+                    own,
+                    archive,
+                })
+            }
+            _ => Err(EngineError::ambiguous(format!(
+                "operation {} is not a pause",
+                operation.operation_id
+            ))),
+        }
+    }
+
+    fn id(&self) -> OperationId {
+        self.operation.operation_id
+    }
+}
+
+/// The staging directory of a final checkpoint directory.
+pub(crate) fn staging_of(directory: &std::path::Path) -> PathBuf {
+    let name = directory
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    directory.with_file_name(format!(".{name}.tmp"))
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// Pauses a running sandbox: a checkpoint sealed on this node. An archived pause seals the
+    /// same way and owes its operation the archive, which starts at once.
+    pub fn pause(&self, sandbox: SandboxId, request: PauseRequest) -> Result<SandboxView> {
+        let plan = request
+            .archived
+            .then_some(crate::entry::archive::ArchivePlan {
+                owner: crate::entry::archive::ArchiveOwner::Operation,
+                delay_secs: 0,
+            });
+        self.pause_archived(sandbox, request, plan)
+    }
+
+    /// Pauses a running sandbox that owes the archive `plan` (an archived pause, or the node's
+    /// own archive after the tenant's delay): its record is written with the checkpoint's. A
+    /// node with no control store refuses an archive.
+    pub fn pause_archived(
+        &self,
+        sandbox: SandboxId,
+        request: PauseRequest,
+        plan: Option<crate::entry::archive::ArchivePlan>,
+    ) -> Result<SandboxView> {
+        let core = &self.core;
+        core.check_alive()?;
+        let _lock = core.lock(sandbox, Access::Mutate)?;
+        let mutation = request.mutation;
+        if let Some(entry) = core.operation(&sandbox, &mutation.operation_id)? {
+            if entry.record.digest != Some(mutation.digest) {
+                return Err(EngineError::IdempotencyConflict {
+                    operation: mutation.operation_id,
+                    location: snafu::location!(),
+                });
+            }
+            replay(&entry)?;
+            let row = core.row_any(&sandbox)?;
+            return row
+                .map(|row| self.view(row))
+                .ok_or_else(|| EngineError::NotFound {
+                    sandbox,
+                    location: snafu::location!(),
+                });
+        }
+        if plan.is_some() && !core.archives.available() {
+            return Err(EngineError::Unsupported {
+                what: "an archived pause or an archive delay needs a control plane to commit to"
+                    .into(),
+                location: snafu::location!(),
+            });
+        }
+        if request.filesystem_only {
+            return Err(EngineError::Unsupported {
+                what: "a filesystem-only pause".into(),
+                location: snafu::location!(),
+            });
+        }
+        let entry = live_row(core, sandbox)?;
+        if entry.state == NodeState::Paused {
+            // An archived pause of a paused sandbox starts its archive.
+            if let (Some(plan), Some(snapshot)) = (plan, &entry.record.snapshot)
+                && core
+                    .store
+                    .node()
+                    .read(|view| view.archive(&sandbox))
+                    .context(crate::error::StoreSnafu)?
+                    .is_none()
+            {
+                let row = crate::entry::archive::archive_row(
+                    sandbox,
+                    snapshot.artifact_id,
+                    mutation.operation_id,
+                    entry.record.tenancy.0,
+                    plan,
+                    core.now_ms(),
+                )?;
+                core.store
+                    .node()
+                    .write(WriterUse::StepRecords, |txn| txn.put_archive(&row))
+                    .context(crate::error::StoreSnafu)?;
+            }
+            return Ok(self.view(entry));
+        }
+        check_accepts(&entry, Command::Pause)?;
+        check_run(&entry, mutation.run)?;
+        let run = prepare_pause(
+            core,
+            &entry,
+            mutation.operation_id,
+            Some(mutation.digest),
+            request.drop_page_cache,
+            request.hook_timeout_ms,
+            false,
+            plan,
+        )?;
+        let journaled = core.journal(WriterUse::Step, &run.operation, None)?;
+        if journaled.is_replay() {
+            replay(journaled.entry())?;
+        }
+        kp::kp_p1(&run.id());
+        let paused = run_pause(core, &entry, &run)?;
+        Ok(self.view(paused))
+    }
+}
+
+/// Checks a running row can be captured and names its pause: the checkpoint's artifact and
+/// directory, and the archive it owes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_pause<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+    operation: OperationId,
+    digest: Option<agentrun_identity::SemanticDigest>,
+    drop_page_cache: bool,
+    hook_timeout_ms: Option<u64>,
+    own: bool,
+    archive: Option<crate::entry::archive::ArchivePlan>,
+) -> Result<PauseRun> {
+    let sandbox = entry.sandbox_id;
+    if entry.state != NodeState::Running {
+        return Err(EngineError::conflict(sandbox, entry.state, "pause"));
+    }
+    if let Err(reason) = core.mounts.capturable(sandbox) {
+        return NotCapturableSnafu { sandbox, reason }.fail();
+    }
+    let Some((backend, _)) = core.live.filed(&sandbox) else {
+        return Err(EngineError::recovering(format!(
+            "sandbox {sandbox}: the node does not hold its VM"
+        )));
+    };
+    let artifact_id = ArtifactId::archive(sandbox, entry.record.tenancy.0, operation);
+    let (directory, staging) = capture_dirs(core, backend, operation);
+    let request = OperationRequest::Pause {
+        filesystem_only: false,
+        drop_page_cache,
+        hook_timeout_ms,
+        own,
+        artifact_id,
+        directory: directory.display().to_string(),
+        generation: entry.record.execution_generation.0,
+        archive,
+    };
+    Ok(PauseRun {
+        operation: begin(operation, sandbox, &request, digest)?,
+        artifact_id,
+        directory,
+        staging,
+        drop_page_cache,
+        hook_timeout_ms,
+        own,
+        archive,
+    })
+}
+
+/// The bound of a capture's `before_checkpoint` hook.
+pub(crate) fn hook_bound<D: Driver + 'static>(
+    core: &Core<D>,
+    hook_timeout_ms: Option<u64>,
+    own: bool,
+) -> Duration {
+    let asked = hook_timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(core.settings.hook_bound)
+        .min(core.settings.hook_bound);
+    if own {
+        asked.min(core.settings.own_pause_hook_wait)
+    } else {
+        asked
+    }
+}
+
+/// Runs the guest's `before_checkpoint` hook where the row says the guest holds one: `Err` with
+/// the abort's reason where it aborted.
+pub(crate) fn before_checkpoint<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+    target: &GuestTarget,
+    operation: OperationId,
+    bound: Duration,
+) -> std::result::Result<(), String> {
+    if !entry.record.before_checkpoint {
+        return Ok(());
+    }
+    let key = format!("{operation}:{}", HookPoint::BeforeCheckpoint.as_str());
+    match core
+        .guest
+        .run_hook(target, HookPoint::BeforeCheckpoint, &key, bound)
+    {
+        Ok(HookOutcome::Aborted { reason }) => Err(reason),
+        Ok(_) => Ok(()),
+        Err(error) => {
+            tracing::warn!(sandbox = %entry.sandbox_id, %error, "before_checkpoint had no answer");
+            Ok(())
+        }
+    }
+}
+
+/// Runs the guest's `after_restore` hook with the reason `source_resumed`, where the guest holds
+/// a `before_checkpoint` hook: a guest that prepared for a checkpoint takes its state back.
+pub(crate) fn source_resumed<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+    target: &GuestTarget,
+    operation: OperationId,
+) {
+    if !entry.record.before_checkpoint {
+        return;
+    }
+    let key = format!("{operation}:{}", HookPoint::SourceResumed.as_str());
+    if let Err(error) = core.guest.run_hook(
+        target,
+        HookPoint::SourceResumed,
+        &key,
+        core.settings.after_restore_bound,
+    ) {
+        tracing::warn!(sandbox = %entry.sandbox_id, %error, "source_resumed had no answer");
+    }
+}
+
+/// Steps 8 to 14 of a pause of a row that is `running` (or `pausing`, where recovery runs the
+/// pause again), under the caller's lock. Answers the paused row.
+pub(crate) fn run_pause<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    entry: &Arc<SandboxEntry>,
+    run: &PauseRun,
+) -> Result<Arc<SandboxEntry>> {
+    let sandbox = entry.sandbox_id;
+    let operation = run.id();
+    let Some(live) = core.live.take(&sandbox) else {
+        return Err(EngineError::recovering(format!(
+            "sandbox {sandbox}: the node does not hold its VM"
+        )));
+    };
+    let Some(target) = core.target(entry, live.backend_id, live.generation) else {
+        core.live.file(sandbox, live);
+        return Err(EngineError::invalid("a running row names no execution"));
+    };
+    let bound = hook_bound(core, run.hook_timeout_ms, run.own);
+    if let Err(reason) = before_checkpoint(core, entry, &target, operation, bound) {
+        core.live.file(sandbox, live);
+        let error = ErrorRecord::new(
+            InternalCode::Conflict,
+            format!("the guest's before_checkpoint hook aborted: {reason}"),
+            false,
+        );
+        let mut running = entry.to_draft();
+        running.state = NodeState::Running;
+        let record = failed(
+            &run.operation,
+            Disposition::NotApplied,
+            &error,
+            core.now_ms(),
+        )?;
+        core.commit(
+            &operation,
+            WriterUse::Step,
+            sandbox,
+            Some(running),
+            &[record],
+            None,
+        )?;
+        source_resumed(core, entry, &target, operation);
+        return Err(EngineError::HookAborted {
+            sandbox,
+            reason,
+            location: snafu::location!(),
+        });
+    }
+
+    // Step 9: `pausing`, the operation checkpointing.
+    let mut pausing = entry.to_draft();
+    pausing.state = NodeState::Pausing;
+    pausing.updated_at_ms = core.now_ms();
+    let checkpointing = advance(&run.operation, OperationPhase::Checkpointing);
+    let pausing = match core.commit(
+        &operation,
+        WriterUse::Step,
+        sandbox,
+        Some(pausing),
+        std::slice::from_ref(&checkpointing),
+        None,
+    ) {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            core.live.file(sandbox, live);
+            return Err(EngineError::invalid("a pausing commit wrote no row"));
+        }
+        Err(error) => {
+            core.live.file(sandbox, live);
+            return Err(error);
+        }
+    };
+
+    // Step 10: the admission closed and egress held, mounts detached, memory shed.
+    let prepared = crate::entry::admit::close_admission(core, &operation, sandbox)
+        .and_then(|()| {
+            core.network
+                .close_egress(sandbox)
+                .map_err(|error| Core::<D>::subsystem("network", "close egress", error))
+        })
+        .and_then(|()| {
+            core.mounts
+                .detach(sandbox)
+                .map_err(|error| Core::<D>::subsystem("mount plane", "detach mounts", error))
+        });
+    // A guest that does not shed its memory is captured as it is: the shed only makes the
+    // capture smaller.
+    if prepared.is_ok()
+        && let Err(error) = core
+            .guest
+            .prepare_capture(&target, run.drop_page_cache, bound)
+    {
+        tracing::info!(%sandbox, %error, "the guest did not shed memory before its capture");
+    }
+    if let Err(error) = prepared {
+        return Err(runs_on(core, &pausing, &checkpointing, live, error)?);
+    }
+
+    // Step 11: the VMM writes the checkpoint and ends.
+    prepare_staging(&run.staging)?;
+    kp::kp_p2(&operation);
+    let backend = live.backend_id;
+    let generation = live.generation;
+    let checkpointed = core.driver.checkpoint(
+        operation,
+        live.vm,
+        CaptureRequest {
+            dir: &run.staging,
+            memory: MemoryForm::Image,
+            deadline: Instant::now() + core.settings.hook_bound,
+        },
+    );
+    let captured = match checkpointed {
+        Ok(checkpointed) => {
+            kp::kp_p3(&operation);
+            let mut capture = checkpointed.capture;
+            capture.dir = run.directory.clone();
+            Captured {
+                capture,
+                directory: run.directory.clone(),
+            }
+        }
+        Err(back) => {
+            let disposition = back.disposition();
+            let error = EngineError::Driver {
+                operation: "checkpoint",
+                source: back.error,
+                location: snafu::location!(),
+            };
+            let handle = back.vm.map(|vm| LiveVm {
+                vm,
+                backend_id: backend,
+                generation,
+            });
+            return Err(capture_failed(
+                core,
+                &pausing,
+                &checkpointing,
+                handle,
+                disposition,
+                error,
+            )?);
+        }
+    };
+    if let Err(error) = place(&run.staging, &run.directory) {
+        return Err(seal_failed(core, &pausing, &checkpointing, error)?);
+    }
+    seal_pause(core, &pausing, run, &captured, Some(backend))
+}
+
+/// Steps 12 and 14: the seal. The node database records the checkpoint, then the shard commits
+/// `paused` with no deadline and the operation; what the row gives up stays charged to its VMM
+/// until the VMM exited. A preparation that keeps failing after its attempts settles the seal:
+/// the operation fails and the run ends, its VMM gone.
+pub(crate) fn seal_pause<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    pausing: &Arc<SandboxEntry>,
+    run: &PauseRun,
+    captured: &Captured,
+    exiting: Option<agentrun_identity::BackendId>,
+) -> Result<Arc<SandboxEntry>> {
+    let sandbox = pausing.sandbox_id;
+    let operation = run.id();
+    let checkpointing = advance(&run.operation, OperationPhase::Checkpointing);
+    let disk_chain = match core.assembly.seal(sandbox, &captured.capture) {
+        Ok(chain) => chain,
+        Err(error) => {
+            let error = Core::<D>::subsystem("start assembly", "retain a capture's disks", error);
+            return Err(seal_failed(core, pausing, &checkpointing, error)?);
+        }
+    };
+    let record = checkpoint_record(pausing, operation, captured, disk_chain.clone());
+    let archive = run
+        .archive
+        .map(|plan| {
+            crate::entry::archive::archive_row(
+                sandbox,
+                run.artifact_id,
+                operation,
+                pausing.record.tenancy.0,
+                plan,
+                core.now_ms(),
+            )
+        })
+        .transpose()?;
+    let attempts = core.settings.seal_attempts.max(1);
+    let mut sealing = None;
+    for attempt in 1..=attempts {
+        match crate::entry::capture::record_checkpoint_with(
+            core,
+            run.artifact_id,
+            CHECKPOINT_KIND,
+            &record,
+            &operation,
+            archive.as_ref(),
+        ) {
+            Ok(guard) => {
+                sealing = Some(guard);
+                break;
+            }
+            Err(error) if attempt < attempts && error.is_retryable() => {
+                std::thread::sleep(core.settings.seal_retry_gap);
+            }
+            Err(error) => return Err(seal_failed(core, pausing, &checkpointing, error)?),
+        }
+    }
+    kp::kp_p4(&operation);
+    let now = core.now_ms();
+    let mut paused = pausing.to_draft();
+    paused.state = NodeState::Paused;
+    paused.updated_at_ms = now;
+    paused.record.backend_id = None;
+    paused.record.deadline_ms = NO_DEADLINE;
+    paused.record.snapshot = Some(SnapshotRecord {
+        artifact_id: run.artifact_id,
+        directory: captured.directory.display().to_string(),
+        memory_form: "image".to_owned(),
+        disk_chain: disk_chain.and_then(agentrun_node_store::Section::new),
+        memory_chain: None,
+    });
+    let done = applied(
+        &run.operation,
+        Some(serde_json::json!({ "artifact_id": run.artifact_id.to_string() })),
+        now,
+    );
+    let permit = core.store.background_permit();
+    let committed = core.commit(
+        &operation,
+        WriterUse::Seal,
+        sandbox,
+        Some(paused),
+        &[done],
+        Some(Intent {
+            admission: None,
+            exiting,
+        }),
+    );
+    drop(permit);
+    drop(sealing);
+    let paused = committed?.ok_or_else(|| EngineError::invalid("a seal wrote no row"))?;
+    kp::kp_p5(&operation);
+    core.probes.lock().remove(&sandbox);
+    core.own_pauses.lock().remove(&sandbox);
+    Ok(paused)
+}
+
+/// A step before the VMM call failed with the guest running: egress and mounts go back, and the
+/// row returns to `running` with the operation `not_applied`.
+fn runs_on<D: Driver + 'static>(
+    core: &Core<D>,
+    pausing: &Arc<SandboxEntry>,
+    operation: &OperationDraft,
+    live: LiveVm<D::Vm>,
+    error: EngineError,
+) -> Result<EngineError> {
+    let sandbox = pausing.sandbox_id;
+    let generation = live.generation.0;
+    core.live.file(sandbox, live);
+    let _ = core.network.open_egress(sandbox);
+    let _ = core.mounts.reattach(sandbox);
+    // The run goes on after its network closed: another admission, another mark.
+    if let Err(error) =
+        crate::entry::admit::reopen_admission(core, &operation.operation_id, pausing, generation)
+    {
+        tracing::warn!(%sandbox, %error, "a run that goes on was not admitted again");
+    }
+    let mut running = pausing.to_draft();
+    running.state = NodeState::Running;
+    running.updated_at_ms = core.now_ms();
+    let record = failed(
+        operation,
+        Disposition::NotApplied,
+        &ErrorRecord::of(&error),
+        core.now_ms(),
+    )?;
+    core.commit(
+        &operation.operation_id,
+        WriterUse::Step,
+        sandbox,
+        Some(running),
+        &[record],
+        None,
+    )?;
+    Ok(error)
+}
+
+/// The capture failure table at the VMM call.
+pub(crate) fn capture_failed<D: Driver + 'static>(
+    core: &Core<D>,
+    capturing: &Arc<SandboxEntry>,
+    operation: &OperationDraft,
+    handle: Option<LiveVm<D::Vm>>,
+    disposition: Disposition,
+    error: EngineError,
+) -> Result<EngineError> {
+    let sandbox = capturing.sandbox_id;
+    let now = core.now_ms();
+    match fate(disposition) {
+        CaptureFate::RunsOn => match handle {
+            Some(live) => runs_on(core, capturing, operation, live, error),
+            None => quarantine(core, capturing, operation, None, disposition),
+        },
+        CaptureFate::Gone => {
+            if let Some(live) = handle {
+                core.live.file(sandbox, live);
+            }
+            quarantine(core, capturing, operation, None, Disposition::Gone)
+        }
+        CaptureFate::InDoubt => {
+            let backend = handle
+                .as_ref()
+                .map(|live| live.backend_id)
+                .or(capturing.record.backend_id);
+            if let Some(live) = handle {
+                core.live.file(sandbox, live);
+            }
+            let _ = now;
+            quarantine(core, capturing, operation, backend, disposition)
+        }
+    }
+}
+
+fn quarantine<D: Driver + 'static>(
+    core: &Core<D>,
+    capturing: &Arc<SandboxEntry>,
+    operation: &OperationDraft,
+    backend: Option<agentrun_identity::BackendId>,
+    disposition: Disposition,
+) -> Result<EngineError> {
+    let sandbox = capturing.sandbox_id;
+    tracing::error!(%sandbox, %disposition, "a capture's VM is gone or in doubt: quarantined");
+    let mut draft = capturing.to_draft();
+    draft.state = NodeState::Quarantined;
+    draft.updated_at_ms = core.now_ms();
+    draft.record.backend_id = backend;
+    let record = failed(
+        operation,
+        Disposition::Indeterminate,
+        &in_doubt_error(sandbox),
+        core.now_ms(),
+    )?;
+    core.commit(
+        &operation.operation_id,
+        WriterUse::Step,
+        sandbox,
+        Some(draft),
+        &[record],
+        None,
+    )?;
+    Ok(in_doubt_error(sandbox).to_error(operation.operation_id))
+}
+
+/// A seal whose preparation failed after the capture: the pause's VMM is gone and no checkpoint
+/// can be named, so the run ends and the operation fails.
+fn seal_failed<D: Driver + 'static>(
+    core: &Core<D>,
+    pausing: &Arc<SandboxEntry>,
+    operation: &OperationDraft,
+    error: EngineError,
+) -> Result<EngineError> {
+    let sandbox = pausing.sandbox_id;
+    tracing::error!(%sandbox, %error, "a pause's seal failed; the run ends");
+    let now = core.now_ms();
+    let draft = ended_draft(pausing, Some("seal_failed"), true, now)?;
+    let record = failed(operation, Disposition::Gone, &ErrorRecord::of(&error), now)?;
+    core.commit(
+        &operation.operation_id,
+        WriterUse::Step,
+        sandbox,
+        Some(draft),
+        &[record],
+        None,
+    )?;
+    Ok(error)
+}

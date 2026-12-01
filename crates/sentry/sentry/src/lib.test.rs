@@ -1,0 +1,28 @@
+use std::ffi::OsString;
+
+use super::*;
+
+fn words(list: &[&str]) -> Vec<OsString> {
+    list.iter().map(OsString::from).collect()
+}
+
+#[test]
+fn help_ends_with_0_and_a_refused_argument_with_1() {
+    assert_eq!(main_with(&words(&["--help"])), 0);
+    assert_eq!(main_with(&words(&["--no-such-option"])), 1);
+    assert_eq!(main_with(&words(&["--uid", "x"])), 1);
+}
+
+#[test]
+fn the_dump_tool_is_refused_in_this_build() {
+    assert_eq!(main_with(&words(&["--dump", "1"])), 1);
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn a_host_other_than_linux_refuses_to_run() {
+    assert_eq!(
+        main_with(&words(&["--confine", "/r", "--bind-fd", "3", "/"])),
+        1
+    );
+}

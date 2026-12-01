@@ -1,0 +1,19 @@
+# Toolkit routes
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | The public routes on toolkits: publish, read, list, delete and distribution |
+| Owner area | contracts |
+| Depends on | [contracts/api/README.md](README.md), [node/toolkits-and-exports.md](../../node/toolkits-and-exports.md) |
+
+| Route | Body | Answer |
+|---|---|---|
+| `POST /v1/toolkits` | `source{url, endpoint?, region?, access_key_id?, secret_access_key?, session_token?}`, `format` (`directory`, `file`, `tar`, `tar.gz`, `zip`), `extract?`, `owner?{uid, gid}`, `pushed?`, `description?`; idempotency key | `202` with the toolkit (`building`) and its build operation |
+| `GET /v1/toolkits` | `cursor`, `limit` | The caller's toolkits, from the replica's catalog |
+| `GET /v1/toolkits/{toolkit_id}` | — | One toolkit: `state` (`building`, `ready`, `failed`), its image digest and size, `pushed`, `description` |
+| `DELETE /v1/toolkits/{toolkit_id}` | idempotency key | `200` with the final record; a building toolkit is a retryable `409`; running sandboxes keep the image they hold |
+| `PUT /v1/toolkits/{toolkit_id}/distribution` | `pushed`; idempotency key | `200`: whether nodes hold the image ahead of starts |
+
+**The source key is taken out of the request before anything else reads it**, reaches the building node alone, and no record keeps it or the
+URL's query. The source's host must be on the operator's allow list. A tenant holds at most 5 toolkits; an image is at most 20 MiB.

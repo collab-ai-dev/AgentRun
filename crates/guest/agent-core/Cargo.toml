@@ -1,0 +1,35 @@
+[package]
+name = "agentrun-agent-core"
+description = "The guest agent's protocol engine: connections, the handshake and restore seed, dispatch by request class, idempotency, keepalive, processes and their streams, transfers under credit, port forwards, and the platform interface"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Every dependency here runs in every tenant VM:
+# - agent-state, guest-wire, error: the agent's state, the wire and the error stack;
+# - tokio: the one runtime family (no `fs`, no `process`);
+# - bytes, prost: frames decoded and written without copying a stream's bytes;
+# - serde_json: a control frame's JSON, read before it is decoded;
+# - sha2: a request's content digest under its key, and a transfer's digest;
+# - base64: the bytes of a JSON session input;
+# - parking_lot: the lock rule.
+[dependencies]
+agentrun-agent-state.workspace = true
+agentrun-error.workspace = true
+agentrun-guest-wire.workspace = true
+base64.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

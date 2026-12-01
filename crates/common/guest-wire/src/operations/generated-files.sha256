@@ -1,0 +1,10 @@
+a61eb692c17929a1d3810ef90f4a985d636aec28f4891cca701e16968104cce4  ../../../../../package-lock.json
+0dbe409c14b73c88bd41e9b676d174662893f4b4d8a352a4480a4bf662273e58  ../../../../../specs/json/agent-operations.schema.json
+be17d29c0ebc8c180412c93d047911d1762dd8af156b9aabdf474640951529a1  ../../../../../tools/codegen/agent-operations.config.json
+8d80175250941b00f141c81752e6e7ad00b5c039d36d427f31d302ba5c177078  ../../../../../tools/codegen/agent-operations.mjs
+5e32db1fb48fc6580435c7a412026852a71e8f57cadbb29a78bfc955761b164b  ../../../../../tools/codegen/lib/document.mjs
+38c70c42dd968b11929f82b62e1b064f5f61d0392eb882c4262f11b4fe0eb813  ../../../../../tools/codegen/lib/manifest.mjs
+9934551496dbb0c23277b08352b8de27554a9064240c77afb92df827be262b25  ../../../../../tools/codegen/lib/postpass.mjs
+9558e60766b27762ce7177dd7db389ba7b17ff7e78734150ae75916fea5b769c  ../../../../../tools/codegen/lib/validator.mjs
+a86b3fe62ec7fb8cb0eb2ea6d077cb991883c38f0cb30761b858c9af04749657  models.rs
+f360ec4e4c080910ec4eafaaa558997b8ebf780ba33dfdd0f53bf2172c861d4d  validate.rs

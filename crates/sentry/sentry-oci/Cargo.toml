@@ -1,0 +1,27 @@
+[package]
+name = "agentrun-sentry-oci"
+description = "An OCI runtime with runc's command line that runs each container in a sentry of its own"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-allocator.workspace = true
+agentrun-error.workspace = true
+agentrun-metrics.workspace = true
+agentrun-sentry-control.workspace = true
+agentrun-sentry-memory.workspace = true
+libc.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "process", "pty", "termios", "pipe", "thread", "mount", "system", "stdio"] }
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+
+[dev-dependencies]
+parking_lot.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

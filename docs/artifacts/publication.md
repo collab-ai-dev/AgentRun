@@ -1,0 +1,221 @@
+# Publication
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | How a checkpoint becomes durable: the publication job and its steps, input holds, object keys and physical copies, multipart uploads, root-last order, registry readiness separate from bytes, lost commit replies, peer exports, and the release of inputs |
+| Owner area | artifacts |
+| Depends on | [artifacts/README.md](README.md), [artifacts/formats.md](formats.md#publication-root), [artifacts/encode.md](encode.md), [artifacts/collection.md](collection.md), [node/remote-process.md](../node/remote-process.md#publication-steps) |
+
+## The job
+
+The control process owns each publication job: its row (`publication_intents` in the node database),
+the routes that ensure and cancel it, every transition and every retry. At most
+`publication.concurrent_jobs` (4) jobs run at once; a running handoff's job takes one of
+`handoff_publications` (16) turns of its own, ahead of the queue. An ensure is never refused for want
+of room: the job is a row, and the schedule turns the oldest owed jobs when a turn is free. A job that
+waits out a retry holds no turn.
+
+| Step | Run by | Work |
+|---|---|---|
+| `encode` | The remote process | Lay the checkpoint's closure out under `published/` in the artifact root; encode its disk as chains in the publication store; encode its memory only where the order's memory plan is `encode` (a full memory image with no chain: a seed, [artifacts/encode.md](encode.md)); name the chain a `sealed` plan carries and check it against the artifact's row; read the blobs the publication stores once to name them by content; answer the manifest and its digest. It compares the laid-out closure with the seal's layout before it encodes anything, and ends the job if a file is gone, added or of another length. It reads no chained file and syncs no file. |
+| `send` | The remote process | Store every object the origin lacks as a new physical copy, then the root; refuse a laid-out manifest that is not the one `encode` answered |
+| `ready` | The control process, or the admin worker | Move the artifact to `ready` with its content and its copies ([Readiness](#readiness)): a node-driven commit (an archive, a handoff, a replica) does it in its own commit call; a coordinator-driven publication (a snapshot or fork with `publish`, a template) is readied by the admin worker on the store from the node's publication status |
+
+The control process settles the memory before it orders the step: it names a startup build's chain, waits for a Diff's
+pending encode, and encodes a layered checkpoint's layers into one generation over its lineage's chain on its own encode
+threads. That order then carries a `sealed` plan; the remote process never reads a layer. The chain encoder (seed,
+extension, layered generation) is one library both processes link.
+
+An `encode` order carries one plan for the memory and one for the disk, each naming the closure file
+the chain stands for, so an order cannot name a chain and no file. The step checks the plan against
+the artifact's row and refuses a plan that disagrees.
+
+Each step runs under the job's **fence**: a request for the step already running attaches to it; a
+request below the fence is refused; a request above it stops the running step first. The remote
+process records each outcome under its state directory before it answers, and answers that outcome to
+the next request for the same step, so an outcome reached while the control process was down is not
+lost. A failure the remote process calls permanent blocks the job for an operator, who is asked
+again every `publication.reprobe_after_secs` (300) and at once on a daemon restart; every other
+failure retries after `publication.retry_after_secs` (15), jittered so the nodes of a cell that lost
+one origin do not come back to it at once (design goals, not measured).
+
+A closure that changed since its seal (a file gone, added or of another length), or a sealed artifact the node no longer
+holds, fails the `encode` step with the class `terminal`, which no wait and no operator can change. A `terminal` failure ends
+the job `failed` and releases what it uploaded. Its owner answers `publication_failed`, not retryable: an archive attempt does
+not commit (an operation's archive leaves the sandbox paused; a node's own archive arms a fresh attempt), and a snapshot, fork
+or template publication ends its operation `failed`.
+
+## Input holds
+
+| Input | Held by | Until |
+|---|---|---|
+| The checkpoint directory and its files | The publication intent names it; the sweep's release of unclaimed checkpoints counts it as named | The job ends |
+| The sealed deltas of its disks and memory | The checkpoint's hold ([node/disks/chains.md](../node/disks/chains.md#holds)) | The checkpoint goes |
+| A cut's chain | The cut's pin | The cut is dropped after its publication |
+| The parent memory chain's objects | The pending encode's hydration hold ([artifacts/encode.md](encode.md#what-a-pending-encode-holds)) | The encode ends |
+| The laid-out closure under `published/` | The job | The job's acknowledgement; then the publication store keeps the objects any record, chain or head on the node names |
+
+The `Encode` step lays the closure out under `published/` by copying it, so a committed layout stands whatever happens to
+its source:
+
+1. It copies the checkpoint directory into `published/.<artifact>.<operation>.staging/`, each file's data extents only (holes
+stay holes; a filesystem that names no extents gets a full copy and a warning). A symlink or special file in the closure
+refuses the step. A stale staging directory of the same step is removed first.
+
+2. One rename makes it `published/<artifact>/`. A retried step that finds that directory answers from it and never asks for
+the source again, so a step retried after the checkpoint was reclaimed still has every file.
+
+3. The encode reads the laid-out files in place. Each object it names goes into `published/objects/<digest>` by a hard link;
+a link that fails for any reason other than an existing name (another filesystem, a missing feature, a permission) falls
+back to a copy that is checked at its size. A name found at another size **before** the link is moved aside to
+`.staging/<name>.<uuidv7>.torn` (with a warning) and the object published again; only a name that appears at another size
+while this node links refuses the step. The store holds an object where a regular file of its size stands under its name.
+
+The layout costs the closure's data extents once. Memory is encoded as layers where the capture made layers, so the copy is
+the cost of the captured layers, not of the whole image.
+
+## Object keys and copies
+
+| Key | Holds |
+|---|---|
+| `<prefix>objects/<name>.<copy>` | One physical copy of an object; `<name>` is `sha256:<hex>` or `uuid7:<tenant>-<uuid>`, `<copy>` a UUIDv7 the uploader minted |
+| `<prefix>roots/sha256:<hex>.<copy>` | One physical copy of a publication root |
+
+An artifact's durable location is `origin://<origin-id>/<root key>`. It names no endpoint and no
+credential: every node configures the origin under the same ID with its own endpoint and credentials.
+
+Before `send`, the node asks which of its object names have a `present` copy on its origin: the node-to-cell call
+`POST /internal/v1/origins/{origin_id}/copies:present` (at most 4,096 names a call; the API server reads the store's copy rows and answers each
+name's present copy or none) ([contracts/node-control.md](../contracts/node-control.md#node-to-cell-calls)). It uploads each name that has none as a new copy, and reuses the present copies of the rest.
+Copies from two concurrent publications of one name are both valid; the ready transition binds one,
+and the other, unreferenced, is collected ([artifacts/collection.md](collection.md#physical-copies)).
+
+**A reader resolves an object's key from the root alone.** The root's `copies` names, for every object it references, the copy the publication
+stored or reused ([artifacts/formats.md](formats.md#publication-root)), and the ready transition binds exactly those copies. A restore that
+reads an object from the origin builds `objects/<name>.<copy>` from the root it already holds: no store call on the read path. A peer serves by
+name from its own complete copy and needs no copy key ([contracts/peer-transport.md](../contracts/peer-transport.md)). The collector never
+condemns a copy that a ready artifact's root names ([artifacts/collection.md](collection.md#physical-copies)).
+
+## The durable origin's configuration
+
+The node's durable origin (`artifact_storage.origin`, [operations/configuration.md](../operations/configuration.md)) is one of
+two kinds. Unknown fields refuse the configuration.
+
+| Kind | Fields |
+|---|---|
+| `s3`: any store that speaks the S3 API | `id`; `endpoint` (scheme, host, optional base path); `region`; `bucket`; `prefix` (empty, or ending in `/`); `addressing` (`path`, the default, or `virtual_host`); `credentials`; `conditional_create` (optional); `part_bytes`, `max_concurrent_parts`, `request_timeout_secs` (0 takes the defaults below) |
+| `filesystem`: one host's directory, for tests and single-host drills, never a cell's durability | `id`, `root` |
+
+**Conditional create.** `conditional_create` is `{header, value, on_multipart}`: the header the store honors to refuse an
+overwrite (`if-none-match: *` on S3; `x-oss-forbid-overwrite` or `x-tos-forbid-overwrite` on stores that spell it so), and
+whether the store honors it when it completes a multipart upload. When it is unset no header is sent: names are content
+names or assigned UUIDv7 names, so an overwrite writes the same bytes, and the header is only an optimization. A store whose
+header overwrites anyway (an S3 gateway that ignores all three) leaves it unset.
+
+**Credentials.** `credentials` is one of four kinds. A provider refreshes on a thread of its own; no request waits for it.
+
+| Kind | Source |
+|---|---|
+| `static` | Access key and secret in the configuration (tests) |
+| `environment` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and an optional session token, read once |
+| `file {path}` | A file in the `credential_process` JSON form, checked by a stat at most once a second and read again when it changes |
+| `process {command}` | A command whose output is the `credential_process` JSON form |
+
+A refresh is due at `fetched + max(lifetime / 4, min(lifetime / 2, lifetime − 15 min))`, where `lifetime` is the expiry minus
+the fetch time. A failing source is tried again after 1 s, doubling to 60 s, with jitter, and never more than once a second.
+A request that finds no usable credential is refused at once as retryable (`credentials pending`); a `401` or `403` asks for a
+refresh, as [Uploads](#uploads) states.
+
+**Stores that differ from S3.** An S3 gateway that reports every listed part with size 0 makes a resumed upload send every
+part again; one that answers `501` to the listing of open uploads needs a bucket rule that ends incomplete uploads. Neither
+changes the protocol.
+
+## Uploads
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `origin.s3.part_bytes` | 16 MiB (at least 5 MiB) | Multipart part size |
+| `origin.s3.max_concurrent_parts` | 4 | Parts in flight per object |
+| `origin.s3.request_timeout_secs` | 60 | One request |
+| Attempts of a transient failure | 4 | Per request |
+| Objects in flight | 4 | Per publication |
+
+- A put of an object above one part uses a multipart upload. A resumable put returns its upload ID
+when it stops; the job's row keeps it, and the next attempt sends only the missing parts.
+`AbortUploads` aborts the uploads a cancelled job left.
+
+- **Integrity and resume.** A content name's SHA-256 is computed while the object is read for upload, and a mismatch is
+refused; an assigned name is held to its size. A stat first: an equal size answers already present. With a
+conditional-create header configured, a `412` answers already present. A resume lists the open upload's parts and reuses a part only if both
+its number and its length match (every part is still read to hash it); a vanished upload ID opens a new upload. The part
+size is raised to ceil(size / 10,000). A completion whose `200` carries `<Error>` is retried; an object already present at
+completion aborts the upload. Every part takes a Publish-class place in the remote scheduler.
+
+- **Retries and timeouts.** Transport errors and `408`, `425`, `429`, `5xx` are retried up to 4 attempts at 100, 200 and
+400 ms (no jitter); a `401` or `403` refreshes the credential and retries once without spending an attempt. The 60 s
+timeout bounds the response head and **each body frame**, not the request end to end.
+
+- Every request is signed (SigV4); a body is signed over plain HTTP and sent unsigned over TLS (`UNSIGNED-PAYLOAD`).
+Credentials refresh before expiry on a thread of their own; no request waits for them.
+
+- **Blobs and chain objects before the root; the root last.** The root is the commit: a reader that
+finds the root finds every object it names.
+
+- A filesystem origin (tests and single-host drills) syncs what it stores, because another node
+depends on the bytes: durability is paid exactly where data is published. Nothing else in the
+publication syncs.
+
+## Readiness
+
+Bytes in the origin and the registry's readiness are separate facts. The `ready` request carries the
+content manifest, its digest, and the list of copies the publication stores or reuses. The control
+store applies **one transaction**: it checks the manifest against the identity it staged the artifact
+under, checks that the list is complete (it names every blob of the manifest and the document of every
+chain the record names; an empty or short list is refused), binds each object to its copy (it inserts a `present` row for a copy the request names as new, and refuses a reused
+copy whose row is not `present`), records the content digest, and moves the artifact `sealed` → `ready`.
+
+- A copy that was condemned between the lookup and the ready transition refuses the transaction for
+that object: the node uploads a new copy and asks again.
+
+- One call carries at most 4,096 objects; a longer list is indexed first, in batches, under the
+artifact, and the ready call names the index.
+
+- An archive commit is a ready transition plus the anchor's `Archived` write and the operation's end,
+in the same transaction ([lifecycle/archive.md](../lifecycle/archive.md#archived-pause)).
+
+The store checks the object list for completeness, not for truth: a node that lists an object it does
+not hold is not detected there. A restore that then finds an object missing fails as
+`artifact_unavailable` and reports it.
+
+## Lost commit replies
+
+| Lost | Recovery |
+|---|---|
+| The answer to `send` | The next request for the step answers the recorded outcome |
+| The answer to `ready` | The node asks again; the store answers by the artifact (idempotent) |
+| The answer to an archive commit | The node sends it again; the store answers `committed` by the artifact |
+| A remote process restart during `send` | The job issues `send` again and resumes the uploads its row kept |
+| A control process restart | The job's row survives; the schedule turns it again |
+
+## Peer exports
+
+A handoff publishes to no origin. Its job lays out the closure that a send would store in the node's
+publication store, and keeps the canonical root where the node's range provider looks for roots
+([lifecycle/migration.md](../lifecycle/migration.md#5-the-stop-and-hold-before-commit)). Of the disk
+chain it carries the layers the node holds whole and references the template's registered layers; of
+the memory chain it carries the generations above a template pushed to the node, and the VM state. A
+layer it can neither carry nor reference refuses the move before the stop. Objects the node holds only
+in its hydration store are linked into the publication store first. One record per artifact names
+what an export links, on the source and on the target; a release of the artifact, a rollback of the
+handoff and the sweep of artifacts with no row reclaim it, taking only objects no other record, chain
+or head names.
+
+## Release of inputs
+
+| Event | Released |
+|---|---|
+| `ready` acknowledged | The job's row ends (kept `lifecycle.terminal_retention_secs`); the laid-out closure stays as the publication store's objects while referenced |
+| A kept copy goes | Its checkpoint directory and hold |
+| An origin holds the publication and disk pressure is high | Refetchable local copies ([node/disks/roots.md](../node/disks/roots.md#accounting-by-filesystem)) |
+| The artifact is released | Its record goes `deleting`; its origin node is asked to drop its row ([collection.md](collection.md#node-side-collection)); its copies go when the collector condemns and deletes them |

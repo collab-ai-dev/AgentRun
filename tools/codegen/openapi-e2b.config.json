@@ -1,0 +1,14 @@
+{
+  "base": "tools/codegen/openapi.config.json",
+  "inputs": [
+    "tools/codegen/openapi-e2b.config.json",
+    "tools/codegen/openapi-e2b.mjs"
+  ],
+  "document": {
+    "name": "e2b",
+    "role": "facade",
+    "spec": "specs/openapi/e2b.yaml",
+    "crate": "crates/control-plane/e2b",
+    "routeVersion": "v2"
+  }
+}

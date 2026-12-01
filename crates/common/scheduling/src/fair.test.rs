@@ -1,0 +1,612 @@
+use agentrun_identity::Uuid;
+use proptest::prelude::*;
+
+use super::*;
+use crate::fairness::{Share, Weight};
+
+fn vector(entries: &[(&str, u64)]) -> ResourceVector {
+    ResourceVector::of(entries).unwrap()
+}
+
+fn tenant(index: usize) -> TenantId {
+    TenantId::parse(["aaaaaaaa", "bbbbbbbb", "cccccccc", "dddddddd", "eeeeeeee"][index]).unwrap()
+}
+
+fn operation(n: u64) -> OperationId {
+    let mut bytes = [0u8; 16];
+    bytes[8..].copy_from_slice(&n.to_be_bytes());
+    OperationId::from_uuid(Uuid::from_bytes(bytes))
+}
+
+fn create(n: u64, who: usize, arrival: u64, cpu: u64, mem: u64) -> QueuedCreate {
+    QueuedCreate {
+        operation: operation(n),
+        tenant: tenant(who),
+        arrival: UnixMs(arrival),
+        not_after: UnixMs(arrival + 60_000),
+        domain: DomainId::default_domain(),
+        request: vector(&[("vcpu", cpu), ("memory", mem)]),
+    }
+}
+
+fn big_room() -> ResourceVector {
+    vector(&[("vcpu", u64::MAX), ("memory", u64::MAX)])
+}
+
+fn scheduler() -> FairScheduler {
+    let mut fair = FairScheduler::new();
+    fair.set_capacity(vector(&[("vcpu", 100), ("memory", 100)]))
+        .unwrap();
+    fair
+}
+
+fn decide(fair: &FairScheduler, room: &ResourceVector) -> Option<Decision> {
+    let filed = fair.decide(room).unwrap();
+    assert_eq!(filed, fair.decide_by_scan(room).unwrap());
+    filed
+}
+
+#[test]
+fn the_lowest_weighted_dominant_share_goes_first() {
+    let mut fair = scheduler();
+    fair.observe(tenant(0), vector(&[("vcpu", 30)]), 3).unwrap();
+    fair.observe(tenant(1), vector(&[("memory", 20)]), 2)
+        .unwrap();
+    fair.enqueue(create(1, 0, 1, 1, 1)).unwrap();
+    fair.enqueue(create(2, 1, 2, 1, 1)).unwrap();
+    assert_eq!(decide(&fair, &big_room()).unwrap().tenant, tenant(1));
+
+    // A weight of 2 halves the share: 30 / 2 = 15 < 20.
+    fair.set_terms(
+        tenant(0),
+        TenantTerms {
+            weight: Weight::new(2).unwrap(),
+            ..TenantTerms::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(decide(&fair, &big_room()).unwrap().tenant, tenant(0));
+}
+
+#[test]
+fn ties_go_by_arrival_then_tenant() {
+    let mut fair = scheduler();
+    fair.enqueue(create(1, 1, 5, 1, 1)).unwrap();
+    fair.enqueue(create(2, 0, 7, 1, 1)).unwrap();
+    assert_eq!(decide(&fair, &big_room()).unwrap().operation, operation(1));
+    fair.cancel(operation(1)).unwrap();
+    fair.enqueue(create(3, 1, 7, 1, 1)).unwrap();
+    // Equal shares and arrivals: the lower tenant ID.
+    assert_eq!(decide(&fair, &big_room()).unwrap().tenant, tenant(0));
+}
+
+#[test]
+fn a_tenant_below_its_guarantee_goes_first_largest_deficit_first() {
+    let mut fair = scheduler();
+    for (who, guarantee) in [(0, 200_000), (1, 500_000)] {
+        fair.set_terms(
+            tenant(who),
+            TenantTerms {
+                guaranteed_share: Some(Share::from_ppm(guarantee).unwrap()),
+                ..TenantTerms::default()
+            },
+        )
+        .unwrap();
+    }
+    // Tenant 0 is at 10 % (deficit 10 %), tenant 1 at 30 % (deficit 20 %), tenant 2 at 0 %.
+    fair.observe(tenant(0), vector(&[("vcpu", 10)]), 1).unwrap();
+    fair.observe(tenant(1), vector(&[("vcpu", 30)]), 3).unwrap();
+    for (n, who) in [(1, 0), (2, 1), (3, 2)] {
+        fair.enqueue(create(n, who, n, 1, 1)).unwrap();
+    }
+    let order: Vec<TenantId> = fair.filed().map(|key| key.tenant).collect();
+    assert_eq!(order, vec![tenant(1), tenant(0), tenant(2)]);
+    assert_eq!(decide(&fair, &big_room()).unwrap().tenant, tenant(1));
+}
+
+#[test]
+fn a_head_that_does_not_fit_stops_no_request_behind_it() {
+    let mut fair = scheduler();
+    fair.enqueue(create(1, 0, 1, 50, 50)).unwrap();
+    for n in 2..=17 {
+        fair.enqueue(create(n, 0, n, 40, 40)).unwrap();
+    }
+    fair.enqueue(create(18, 0, 18, 1, 1)).unwrap();
+    let room = vector(&[("vcpu", 10), ("memory", 10)]);
+    // The 17th entry after the head is past the scan.
+    assert_eq!(decide(&fair, &room), None);
+    let room = vector(&[("vcpu", 45), ("memory", 45)]);
+    assert_eq!(decide(&fair, &room).unwrap().operation, operation(2));
+
+    // Another tenant behind is reached when this one has nothing that fits.
+    fair.enqueue(create(19, 1, 19, 5, 5)).unwrap();
+    let room = vector(&[("vcpu", 10), ("memory", 10)]);
+    assert_eq!(decide(&fair, &room).unwrap().operation, operation(19));
+}
+
+#[test]
+fn a_candidate_stays_within_the_maximum_share() {
+    let mut fair = scheduler();
+    fair.set_terms(
+        tenant(0),
+        TenantTerms {
+            max_share: Share::from_ppm(300_000).unwrap(),
+            ..TenantTerms::default()
+        },
+    )
+    .unwrap();
+    fair.observe(tenant(0), vector(&[("vcpu", 25)]), 1).unwrap();
+    fair.enqueue(create(1, 0, 1, 10, 1)).unwrap();
+    fair.enqueue(create(2, 0, 2, 5, 1)).unwrap();
+    // 25 + 10 > 30, 25 + 5 <= 30: the second is admitted.
+    assert_eq!(decide(&fair, &big_room()).unwrap().operation, operation(2));
+}
+
+#[test]
+fn limits_unfile_a_tenant_and_the_running_limit_ends_its_queue() {
+    let mut fair = scheduler();
+    fair.set_terms(
+        tenant(0),
+        TenantTerms {
+            max_admitted_operations: 1,
+            max_running_sandboxes: 2,
+            ..TenantTerms::default()
+        },
+    )
+    .unwrap();
+    fair.enqueue(create(1, 0, 1, 1, 1)).unwrap();
+    fair.enqueue(create(2, 0, 2, 1, 1)).unwrap();
+    fair.admit(operation(1)).unwrap();
+    assert_eq!(fair.standing(tenant(0)), TenantStanding::AtAdmittedLimit);
+    assert_eq!(decide(&fair, &big_room()), None);
+
+    // Accepted by a node: the admitted slot frees and the create counts as running.
+    fair.charge(operation(1), ChargeEvent::Accepted).unwrap();
+    assert_eq!(fair.standing(tenant(0)), TenantStanding::Open);
+    assert_eq!(decide(&fair, &big_room()).unwrap().operation, operation(2));
+
+    fair.observe(tenant(0), vector(&[("vcpu", 1)]), 1).unwrap();
+    assert_eq!(fair.standing(tenant(0)), TenantStanding::AtRunningLimit);
+    assert_eq!(
+        fair.enqueue(create(3, 0, 3, 1, 1)).unwrap(),
+        Some(EnqueueRefusal::RunningLimit)
+    );
+    let mut round = Round::new(1, UnixMs(0), &big_room(), &ResourceVector::new());
+    let out = fair.round(&mut round).unwrap();
+    assert_eq!(out.quota_exceeded, vec![operation(2)]);
+    assert!(out.grants.is_empty());
+    assert_eq!(fair.queued(), 0);
+}
+
+#[test]
+fn the_queue_limit_refuses_a_create() {
+    let mut fair = scheduler();
+    fair.set_terms(
+        tenant(0),
+        TenantTerms {
+            max_queued_operations: 2,
+            ..TenantTerms::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fair.enqueue(create(1, 0, 1, 1, 1)).unwrap(), None);
+    assert_eq!(fair.enqueue(create(2, 0, 2, 1, 1)).unwrap(), None);
+    assert_eq!(
+        fair.enqueue(create(3, 0, 3, 1, 1)).unwrap(),
+        Some(EnqueueRefusal::QueueFull)
+    );
+    assert!(fair.enqueue(create(1, 0, 1, 1, 1)).is_err());
+}
+
+#[test]
+fn the_node_bound_refuses_and_withdraws_what_no_node_holds() {
+    let mut fair = scheduler();
+    assert!(
+        fair.set_bound(Some(vector(&[("vcpu", 64), ("memory", 64)])))
+            .is_empty()
+    );
+    assert_eq!(
+        fair.enqueue(create(1, 0, 1, 65, 1)).unwrap(),
+        Some(EnqueueRefusal::LargerThanEveryNode)
+    );
+    fair.enqueue(create(2, 0, 2, 40, 40)).unwrap();
+    fair.enqueue(create(3, 1, 3, 10, 10)).unwrap();
+    // A bound that grows withdraws nothing; one that shrinks withdraws what it no longer holds.
+    assert!(
+        fair.set_bound(Some(vector(&[("vcpu", 128), ("memory", 128)])))
+            .is_empty()
+    );
+    assert_eq!(
+        fair.set_bound(Some(vector(&[("vcpu", 32), ("memory", 128)]))),
+        vec![operation(2)]
+    );
+    assert_eq!(fair.queued(), 1);
+    // No live node: nothing is withdrawn.
+    assert!(fair.set_bound(None).is_empty());
+    assert_eq!(fair.queued(), 1);
+}
+
+#[test]
+fn a_round_admits_until_its_room_is_spent() {
+    let mut fair = scheduler();
+    for n in 1..=5 {
+        fair.enqueue(create(n, (n % 2) as usize, n, 10, 10))
+            .unwrap();
+    }
+    let headroom = vector(&[("vcpu", 35), ("memory", 100)]);
+    let mut round = Round::new(1, UnixMs(0), &headroom, &ResourceVector::new());
+    let out = fair.round(&mut round).unwrap();
+    assert_eq!(out.grants.len(), 3);
+    assert_eq!(round.admitted(), 3);
+    assert_eq!(round.room().get("vcpu"), 5);
+    assert_eq!(fair.queued(), 2);
+    // The tenants alternate as their shares grow.
+    let tenants: Vec<TenantId> = out.grants.iter().map(AdmissionGrant::tenant).collect();
+    assert_eq!(tenants, vec![tenant(1), tenant(0), tenant(1)]);
+    assert_eq!(
+        fair.unreported_charges().unwrap(),
+        vector(&[("vcpu", 30), ("memory", 30)])
+    );
+}
+
+#[test]
+fn a_requeued_create_returns_to_its_place_with_the_next_generation() {
+    let mut fair = scheduler();
+    fair.enqueue(create(1, 0, 1, 1, 1)).unwrap();
+    fair.enqueue(create(2, 0, 2, 1, 1)).unwrap();
+    let first = fair.admit(operation(1)).unwrap();
+    assert_eq!(first.generation().get(), 1);
+    fair.charge(operation(1), ChargeEvent::OutcomeUnknown)
+        .unwrap();
+    fair.requeue(operation(1)).unwrap();
+    assert_eq!(decide(&fair, &big_room()).unwrap().operation, operation(1));
+    let second = fair.admit(operation(1)).unwrap();
+    assert_eq!(second.generation().get(), 2);
+    assert_eq!(second.not_after(), first.not_after());
+    // A create a node accepted and then failed returns too.
+    fair.charge(operation(1), ChargeEvent::Accepted).unwrap();
+    fair.requeue(operation(1)).unwrap();
+    assert_eq!(fair.admit(operation(1)).unwrap().generation().get(), 3);
+    assert!(fair.requeue(operation(9)).is_err());
+}
+
+#[test]
+fn a_cancel_leaves_the_queue_or_releases_an_unsent_charge() {
+    let mut fair = scheduler();
+    fair.enqueue(create(1, 0, 1, 1, 1)).unwrap();
+    fair.enqueue(create(2, 0, 2, 1, 1)).unwrap();
+    fair.enqueue(create(3, 0, 3, 1, 1)).unwrap();
+    assert_eq!(fair.cancel(operation(1)).unwrap(), CancelOutcome::LeftQueue);
+    fair.admit(operation(2)).unwrap();
+    assert_eq!(
+        fair.cancel(operation(2)).unwrap(),
+        CancelOutcome::ChargeReleased
+    );
+    fair.admit(operation(3)).unwrap();
+    fair.charge(operation(3), ChargeEvent::OutcomeUnknown)
+        .unwrap();
+    assert_eq!(
+        fair.cancel(operation(3)).unwrap(),
+        CancelOutcome::ChargeHeld(ChargePhase::Indeterminate)
+    );
+    assert_eq!(fair.cancel(operation(9)).unwrap(), CancelOutcome::Unknown);
+    fair.charge(operation(3), ChargeEvent::NodeLost).unwrap();
+    assert!(!fair.holds(operation(3)));
+    assert!(fair.usage(tenant(0)).unwrap().is_zero());
+}
+
+#[test]
+fn charges_count_in_the_share_until_a_report_shows_them() {
+    let mut fair = scheduler();
+    fair.enqueue(create(1, 0, 1, 20, 5)).unwrap();
+    fair.admit(operation(1)).unwrap();
+    assert_eq!(
+        fair.share(tenant(0)).unwrap().dominant(),
+        crate::Ratio::new(1, 5).unwrap()
+    );
+    fair.charge(operation(1), ChargeEvent::Accepted).unwrap();
+    assert_eq!(fair.load(tenant(0)).running, 1);
+    fair.charge(operation(1), ChargeEvent::ReportReached)
+        .unwrap();
+    assert!(fair.usage(tenant(0)).unwrap().is_zero());
+    assert!(fair.charge(operation(1), ChargeEvent::Accepted).is_err());
+}
+
+#[test]
+fn observing_every_tenant_clears_the_ones_not_named() {
+    let mut fair = scheduler();
+    fair.observe(tenant(0), vector(&[("vcpu", 5)]), 1).unwrap();
+    let mut observed = BTreeMap::new();
+    observed.insert(tenant(1), (vector(&[("memory", 7)]), 2));
+    fair.observe_all(&observed).unwrap();
+    assert!(fair.usage(tenant(0)).unwrap().is_zero());
+    assert_eq!(fair.usage(tenant(1)).unwrap().get("memory"), 7);
+    assert_eq!(fair.load(tenant(1)).running, 2);
+}
+
+// ---- Property tests: the filed order against the reference decision, and determinism.
+
+#[derive(Clone, Debug)]
+enum Step {
+    Terms {
+        who: usize,
+        weight: u32,
+        guarantee: Option<u32>,
+        max_share: u32,
+        max_admitted: u32,
+        max_running: u32,
+    },
+    Enqueue {
+        who: usize,
+        arrival: u64,
+        cpu: u64,
+        mem: u64,
+    },
+    Observe {
+        who: usize,
+        cpu: u64,
+        mem: u64,
+        running: u32,
+    },
+    Capacity {
+        cpu: u64,
+        mem: u64,
+    },
+    Admit {
+        cpu: u64,
+        mem: u64,
+    },
+    Round {
+        cpu: u64,
+        mem: u64,
+    },
+    Charge {
+        pick: usize,
+        event: u8,
+    },
+    Requeue {
+        pick: usize,
+    },
+    Cancel {
+        pick: usize,
+    },
+    Bound {
+        cpu: u64,
+        mem: u64,
+    },
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        (
+            0..5usize,
+            1..4u32,
+            proptest::option::of(0..400_000u32),
+            400_000..=1_000_000u32,
+            1..6u32,
+            1..12u32
+        )
+            .prop_map(
+                |(who, weight, guarantee, max_share, max_admitted, max_running)| Step::Terms {
+                    who,
+                    weight,
+                    guarantee,
+                    max_share,
+                    max_admitted,
+                    max_running,
+                }
+            ),
+        (0..5usize, 0..50u64, 1..30u64, 0..30u64).prop_map(|(who, arrival, cpu, mem)| {
+            Step::Enqueue {
+                who,
+                arrival,
+                cpu,
+                mem,
+            }
+        }),
+        (0..5usize, 0..60u64, 0..60u64, 0..8u32).prop_map(|(who, cpu, mem, running)| {
+            Step::Observe {
+                who,
+                cpu,
+                mem,
+                running,
+            }
+        }),
+        (0..200u64, 0..200u64).prop_map(|(cpu, mem)| Step::Capacity { cpu, mem }),
+        (0..60u64, 0..60u64).prop_map(|(cpu, mem)| Step::Admit { cpu, mem }),
+        (0..120u64, 0..120u64).prop_map(|(cpu, mem)| Step::Round { cpu, mem }),
+        (0..64usize, 0..6u8).prop_map(|(pick, event)| Step::Charge { pick, event }),
+        (0..64usize).prop_map(|pick| Step::Requeue { pick }),
+        (0..64usize).prop_map(|pick| Step::Cancel { pick }),
+        (20..200u64, 20..200u64).prop_map(|(cpu, mem)| Step::Bound { cpu, mem }),
+    ]
+}
+
+/// Applies one step; answers what it decided, so two runs can be compared.
+fn apply(
+    fair: &mut FairScheduler,
+    step: &Step,
+    next: &mut u64,
+    charged: &mut Vec<OperationId>,
+) -> String {
+    match step {
+        Step::Terms {
+            who,
+            weight,
+            guarantee,
+            max_share,
+            max_admitted,
+            max_running,
+        } => {
+            let terms = TenantTerms {
+                weight: Weight::new(*weight).unwrap(),
+                max_queued_operations: 1_000,
+                max_admitted_operations: *max_admitted,
+                max_running_sandboxes: *max_running,
+                guaranteed_share: guarantee.map(|ppm| Share::from_ppm(ppm).unwrap()),
+                max_share: Share::from_ppm(*max_share).unwrap(),
+            };
+            fair.set_terms(tenant(*who), terms).unwrap();
+            String::new()
+        }
+        Step::Enqueue {
+            who,
+            arrival,
+            cpu,
+            mem,
+        } => {
+            *next += 1;
+            format!(
+                "{:?}",
+                fair.enqueue(create(*next, *who, *arrival, *cpu, *mem))
+                    .unwrap()
+            )
+        }
+        Step::Observe {
+            who,
+            cpu,
+            mem,
+            running,
+        } => {
+            fair.observe(
+                tenant(*who),
+                vector(&[("vcpu", *cpu), ("memory", *mem)]),
+                *running,
+            )
+            .unwrap();
+            String::new()
+        }
+        Step::Capacity { cpu, mem } => {
+            fair.set_capacity(vector(&[("vcpu", *cpu), ("memory", *mem)]))
+                .unwrap();
+            String::new()
+        }
+        Step::Admit { cpu, mem } => {
+            let room = vector(&[("vcpu", *cpu), ("memory", *mem)]);
+            match decide(fair, &room) {
+                Some(decision) => {
+                    let grant = fair.admit(decision.operation).unwrap();
+                    charged.push(decision.operation);
+                    format!("{grant:?}")
+                }
+                None => "none".to_owned(),
+            }
+        }
+        Step::Round { cpu, mem } => {
+            let headroom = vector(&[("vcpu", *cpu), ("memory", *mem)]);
+            let unreported = fair.unreported_charges().unwrap();
+            let mut round = Round::new(0, UnixMs(0), &headroom, &unreported);
+            let out = fair.round(&mut round).unwrap();
+            charged.extend(out.grants.iter().map(AdmissionGrant::operation));
+            format!("{out:?}")
+        }
+        Step::Charge { pick, event } => {
+            if charged.is_empty() {
+                return String::new();
+            }
+            let operation = charged[pick % charged.len()];
+            let event = [
+                ChargeEvent::Refused,
+                ChargeEvent::CancelledBeforeDispatch,
+                ChargeEvent::OutcomeUnknown,
+                ChargeEvent::Accepted,
+                ChargeEvent::NodeLost,
+                ChargeEvent::ReportReached,
+            ][usize::from(*event)];
+            let answer = fair.charge(operation, event);
+            if matches!(answer, Ok(None)) {
+                charged.retain(|op| *op != operation);
+            }
+            format!("{:?}", answer.ok())
+        }
+        Step::Requeue { pick } => {
+            if charged.is_empty() {
+                return String::new();
+            }
+            let operation = charged[pick % charged.len()];
+            let answer = fair.requeue(operation);
+            if answer.is_ok() {
+                charged.retain(|op| *op != operation);
+            }
+            format!("{}", answer.is_ok())
+        }
+        Step::Cancel { pick } => {
+            let operation = operation(1 + (*pick as u64) % (*next).max(1));
+            let answer = fair.cancel(operation).unwrap();
+            if matches!(answer, CancelOutcome::ChargeReleased) {
+                charged.retain(|op| *op != operation);
+            }
+            format!("{answer:?}")
+        }
+        Step::Bound { cpu, mem } => {
+            let bound = vector(&[("vcpu", *cpu), ("memory", *mem)]);
+            format!("{:?}", fair.set_bound(Some(bound)))
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    #[test]
+    fn the_filed_order_decides_as_a_comparison_of_every_tenant(
+        steps in proptest::collection::vec(step(), 1..120),
+        rooms in proptest::collection::vec((0..80u64, 0..80u64), 4),
+    ) {
+        let mut fair = scheduler();
+        let mut next = 0;
+        let mut charged = Vec::new();
+        for step in &steps {
+            apply(&mut fair, step, &mut next, &mut charged);
+            for (cpu, mem) in &rooms {
+                let room = vector(&[("vcpu", *cpu), ("memory", *mem)]);
+                prop_assert_eq!(fair.decide(&room).unwrap(), fair.decide_by_scan(&room).unwrap());
+            }
+            prop_assert_eq!(
+                fair.decide(&big_room()).unwrap(),
+                fair.decide_by_scan(&big_room()).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_inputs_give_the_same_decisions(
+        steps in proptest::collection::vec(step(), 1..120),
+    ) {
+        let run = |steps: &[Step]| {
+            let mut fair = scheduler();
+            let mut next = 0;
+            let mut charged = Vec::new();
+            steps
+                .iter()
+                .map(|step| apply(&mut fair, step, &mut next, &mut charged))
+                .collect::<Vec<_>>()
+        };
+        prop_assert_eq!(run(&steps), run(&steps));
+    }
+
+    #[test]
+    fn the_order_terms_are_installed_in_changes_no_decision(
+        weights in proptest::collection::vec(1..5u32, 5),
+        steps in proptest::collection::vec(step(), 1..80),
+    ) {
+        let run = |order: &[usize]| {
+            let mut fair = scheduler();
+            for who in order {
+                fair.set_terms(
+                    tenant(*who),
+                    TenantTerms { weight: Weight::new(weights[*who]).unwrap(), ..TenantTerms::default() },
+                )
+                .unwrap();
+            }
+            let mut next = 0;
+            let mut charged = Vec::new();
+            steps
+                .iter()
+                .filter(|step| !matches!(step, Step::Terms { .. }))
+                .map(|step| apply(&mut fair, step, &mut next, &mut charged))
+                .collect::<Vec<_>>()
+        };
+        prop_assert_eq!(run(&[0, 1, 2, 3, 4]), run(&[4, 3, 2, 1, 0]));
+    }
+}

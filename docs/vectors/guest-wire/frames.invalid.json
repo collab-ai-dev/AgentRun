@@ -1,0 +1,54 @@
+[
+  {
+    "name": "an unknown op",
+    "direction": "host",
+    "bytes_hex": "000000110a0f7b226f70223a227265626f6f74227d",
+    "expect": {
+      "refused": "schema",
+      "at": "$"
+    }
+  },
+  {
+    "name": "an idempotency key of 129 bytes",
+    "direction": "host",
+    "bytes_hex": "000000d80ad5017b226964656d706f74656e63795f6b6579223a226b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b222c226f70223a2272657175657374222c2272657175657374223a7b226f7065726174696f6e223a2270726f6265227d2c22726571756573745f6964223a317d",
+    "expect": {
+      "refused": "schema",
+      "at": "$"
+    }
+  },
+  {
+    "name": "hello with no wire",
+    "direction": "host",
+    "bytes_hex": "000000100a0e7b226f70223a2268656c6c6f227d",
+    "expect": {
+      "refused": "schema",
+      "at": "$"
+    }
+  },
+  {
+    "name": "an unknown field",
+    "direction": "guest",
+    "bytes_hex": "0000004d0a4b7b226578747261223a312c226f70223a22726573706f6e7365222c22726571756573745f6964223a312c22726573706f6e7365223a7b226f7065726174696f6e223a22616c697665227d7d",
+    "expect": {
+      "refused": "schema",
+      "at": "$"
+    }
+  },
+  {
+    "name": "a zero length",
+    "direction": "host",
+    "bytes_hex": "00000000",
+    "expect": {
+      "refused": "frame_length"
+    }
+  },
+  {
+    "name": "a length over 1 MiB",
+    "direction": "host",
+    "bytes_hex": "001000010a",
+    "expect": {
+      "refused": "frame_length"
+    }
+  }
+]

@@ -1,0 +1,115 @@
+//! The names of a chain directory.
+//!
+//! | Name | What it is |
+//! |---|---|
+//! | `drive-<i>.cow`, `drive-<i>.<g>.cow` | A writer of drive `i` |
+//! | `drive-<i>.base` | The immutable base |
+//! | `<hold>.d<i>.cow`, `<hold>.d<i>.<attempt>.cow` | A sealed delta, under the name its child names it by |
+//! | `<name>.index` | The chain index of the sealed delta `<name>` |
+//! | `drive-<i>.fold.<name>` | A fold of `<name>` and the deltas below it |
+
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use snafu::ensure;
+
+use crate::error::{NameSnafu, Result};
+
+/// The longest name a chain directory holds.
+const MAX_NAME: usize = 255;
+
+/// The first writer of drive `drive`.
+pub fn writer_name(drive: u32) -> String {
+    format!("drive-{drive}.cow")
+}
+
+/// Writer generation `generation` of drive `drive`.
+pub fn writer_generation_name(drive: u32, generation: u32) -> String {
+    format!("drive-{drive}.{generation}.cow")
+}
+
+/// The next writer generation of drive `drive` in `dir`: the smallest integer from 1 whose name
+/// does not exist.
+pub fn next_writer_name(dir: &Path, drive: u32) -> String {
+    let mut generation = 1u32;
+    loop {
+        let name = writer_generation_name(drive, generation);
+        if std::fs::symlink_metadata(dir.join(&name)).is_err() {
+            return name;
+        }
+        generation = generation.saturating_add(1);
+    }
+}
+
+/// The base of drive `drive` in a VM's directory.
+pub fn base_name(drive: u32) -> String {
+    format!("drive-{drive}.base")
+}
+
+/// The base of drive `drive` linked into a checkpoint directory.
+pub fn image_name(drive: u32) -> String {
+    format!("drive-{drive}.img")
+}
+
+/// The sealed delta of drive `drive` a capture into hold `hold` makes; a second sealing
+/// attempt of one capture names its attempt.
+pub fn sealed_name(hold: &str, drive: u32, attempt: Option<u32>) -> String {
+    match attempt {
+        None => format!("{hold}.d{drive}.cow"),
+        Some(attempt) => format!("{hold}.d{drive}.{attempt}.cow"),
+    }
+}
+
+/// The chain index of the sealed delta `name`.
+pub fn index_name(name: &str) -> String {
+    format!("{name}.index")
+}
+
+/// A fold that a hold made of `name` and the deltas below it, kept in the VM's directory until
+/// its next capture links it in place.
+pub fn fold_name(drive: u32, name: &str) -> String {
+    format!("drive-{drive}.fold.{name}")
+}
+
+/// Distinguishes the temporary names of one process.
+static TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+/// A temporary name for `name` while it is written: `.<name>.<purpose>.<pid>.<n>.tmp`. A sweep
+/// removes the names that end in `.tmp` and start with `.`.
+pub fn temporary_name(name: &str, purpose: &str) -> String {
+    let n = TEMPORARY.fetch_add(1, Ordering::Relaxed);
+    format!(".{name}.{purpose}.{}.{n}.tmp", std::process::id())
+}
+
+/// Whether `name` is a temporary name.
+pub fn is_temporary(name: &str) -> bool {
+    name.starts_with('.') && name.ends_with(".tmp")
+}
+
+/// Refuses a name that is not one plain file name a node makes: empty, too long, holding `/`
+/// or NUL, `.`, `..`, or starting with `.` (the temporary and owner names).
+pub fn check_name(name: &str) -> Result<()> {
+    let reason = if name.is_empty() {
+        Some("it is empty")
+    } else if name.len() > MAX_NAME {
+        Some("it is too long")
+    } else if name.contains('/') || name.contains('\0') {
+        Some("it holds `/` or NUL")
+    } else if name.starts_with('.') {
+        Some("it starts with `.`")
+    } else {
+        None
+    };
+    ensure!(
+        reason.is_none(),
+        NameSnafu {
+            name,
+            reason: reason.unwrap_or_default(),
+        }
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "names.test.rs"]
+mod tests;

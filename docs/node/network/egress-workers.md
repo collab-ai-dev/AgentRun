@@ -1,0 +1,310 @@
+# Egress workers
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | The processes that carry a guest's intercepted TCP and UDP: groups, assignment and versions, interception by flow kind, HTTP and TLS checks, UDP sessions, DNS judged by answers, a network's DNS servers, the resolver cache, egress audit, mount and export forwards, recovery, resource limits and settings |
+| Owner area | node |
+| Depends on | [node/network/enforcement.md](enforcement.md), [contracts/node-channels.md](../../contracts/node-channels.md#the-network-channel), [node/mounts.md](../mounts.md) |
+
+## Groups and versions
+
+An **egress worker** is a process, run as a transient systemd service under the network account, that
+owns the TCP and UDP flows of a bounded **group** of VM executions (`network.native.workers.max_executions`,
+50). ICMP stays on the kernel path. An ingress restart does not stop the workers.
+
+- An execution key is (network epoch, sandbox ID, generation); an admission key or a policy transfer does
+not move an execution to another group.
+
+- A new execution goes to a prepared group of the active version: assignment updates memory and queues
+an existing feed; **it starts no process and writes no file**. Exhausted prepared capacity returns a
+retryable error before the admission opens its gates.
+
+- The supervisor keeps `workers.spare_groups` empty groups of the active version prepared, starting them
+one at a time off the create path; 0 (the default) keeps as many as `node.max_concurrent_restores`
+executions fill (21 for 1,024), so a burst of restores up to the node's bound finds its groups ready.
+Each prepared group is an idle process.
+
+- An execution's place is released when its worker answers the retirement, by the link that reads the
+answer; no periodic pass holds places.
+
+- The supervisor checks the installed executable in the background, retains each executable once by
+digest, and snapshots the worker's settings and address-denial files; a **version** is the executable,
+settings and denial contents together. The active version changes only after a candidate prepared
+capacity; old groups keep their executions, accept no new ones, and stop after their last ends. A failed
+candidate is stopped and retried only after the installed executable changes.
+
+## Interception
+
+On an `Admit`, the owning worker checks the hub descriptor's device and inode, resolves the policy digest,
+and binds a TCP listener and a UDP socket in the hub at each listener address of the generation's port
+(four sockets for dual stack), each marked with `SO_MARK` before `bind`. One slot serves one admission.
+The worker reads no link: the `Admit` carries the TAP's counters as the control process read them, and the
+worker keeps them as the admission's usage baseline ([Usage](#usage)).
+The listener reads the pre-NAT destination with `SO_ORIGINAL_DST` and refuses a flow to the listener
+address itself. **Every upstream socket carries the admission's mark and connects from the host
+namespace**, so it leaves the host only while the host gate is open. A flow past
+`network.native.max_connections_per_sandbox` (1,024) is refused before a task is spent on it.
+
+Node-wide address denials are judged before any protocol byte is read. Inspected TCP uses bounded content
+recognition, independent of ports 80 and 443. An address-authorized flow may connect upstream before
+recognition but sends no client payload before authorization; unrecognized prefixes use address
+authorization at EOF, at the recognition size bound, or at `network.native.inspect_timeout_ms` (5,000);
+recognized HTTP and TLS never downgrade after a parser failure. **The recognizer** reads at most 64 bytes of the client's
+prefix: a first byte 22 with version major 3 and minor at most 4 is TLS (the ClientHello is then read up to 18,437 bytes); a
+prefix starting `SSH-` is opaque; HTTP is a token of method characters, a space, and then `/`, `*`, `http://` or `https://`,
+or the method `CONNECT`; anything else is opaque. An address-authorized flow whose upstream becomes readable before the
+client sends anything is opaque (a server-first protocol). A flow that is not address-authorized must be recognized within
+`inspect_timeout_ms`, or it is refused. A DNS answer is followed through at most 16 aliases and 256 answers.
+
+| Kind | Identity the flow can prove | Check |
+|---|---|---|
+| DNS (UDP and TCP 53) | The query name | The name satisfies every policy layer; every answer address is judged as a (name, address) pair |
+| Recognized HTTP, any port | One normalized `Host`, agreeing with any absolute URI | Its port equals the original port; trusted resolution includes the original address |
+| Recognized TLS, any port | The ClientHello's SNI (the outer one where it offers ECH) | It resolves through the node's resolver to the original address |
+| Opaque TCP, general UDP (QUIC included) | The original destination | CIDR and port selectors only |
+| A flow to a live mount's or the export server's gateway port | — | Goes to that server with no policy decision ([Forwards](#forwards)) |
+
+**HTTP/1.** Each request is validated before DNS or connect: duplicate `Host` fields, conflicting URI
+authorities, userinfo, invalid ports, `CONNECT`, `Upgrade` and unsupported versions are refused; one
+normalized `Host` is regenerated and an origin-form target forwarded; `Connection` cannot nominate `Host`,
+framing fields or `Upgrade`; hop-by-hop headers go in both directions; request trailers are discarded;
+conflicting `Content-Length` values are refused.
+
+**TLS and ECH.** An inspecting binding gives its guest no ECH configuration: the DNS proxy answers with the
+header and question alone where an answer holds an `SVCB` or `HTTPS` record with an `ech` parameter. A guest
+that gets a configuration another way is judged by the cover name.
+
+**Relaying.** Opaque TCP and TLS after its inspected prefix are carried through nonblocking pipes allocated on
+first readiness, preserving half-close; HTTP keeps its codecs and checks.
+
+**UDP.** Each datagram is received with its kernel-supplied original destination (missing or truncated
+metadata is refused). Sessions use a two-packet mailbox, connected upstream sockets, payload buffers allocated
+after readiness, and an idle timeout; a DNS session permits two concurrent queries (paired A and AAAA). Each UDP
+source port is reserved without reuse and shared only across different remote tuples; closed tuples cool for
+`udp_reuse_delay_secs` (120) before reuse. ICMP errors read from an upstream socket's error queue go back to the
+translated guest tuple; a PMTU error keeps the mapping. QUIC domain inspection and HTTP/3 termination are not
+built: QUIC is judged by address.
+
+## DNS judged by answers
+
+1. The hub translates port 53 to the listeners of the slot's generation, whatever address the guest asked.
+
+2. The listener authorizes the query name before it asks upstream.
+
+3. It forwards the query over a marked socket, over the transport the guest used, to the network's DNS
+servers, or to `network.native.dns_resolver` where the network names none.
+
+4. A UDP answer may be as large as the query's EDNS record offers, or 512 bytes without one; larger is
+refused.
+
+5. The response must keep the transaction ID, opcode, question name, type and class.
+
+6. Every address in the answer passes the deny set and every policy layer for that name.
+
+7. On an inspecting binding, an answer holding an ECH configuration reaches the guest without that record.
+
+8. A refusal at any step answers the guest `REFUSED`.
+
+**A network's DNS servers.** A create names one to three servers, each an IP literal and a port (53 by
+default). The guest is not changed: its resolver configuration keeps the node's address and the proxy chooses
+the upstream. The API refuses a host name, a duplicate, a fourth server, and an unspecified, loopback,
+link-local, multicast or broadcast address; placement requires egress of each server's family. A node refuses
+a server inside the deny set (by its address or by the IPv4 address a NAT64 prefix embeds) and a node address,
+as `unsupported_combination`. **Every query asks the permitted servers in order**: an I/O error, the end of an
+attempt, `SERVFAIL`, `NOTIMP` or `REFUSED` moves it to the next; each attempt has the shorter of 700 ms and its
+share of `network.native.dns_timeout_ms` (5,000), and the last server has the rest (its answer, of any code, is the
+query's); a network with no servers forwards once with no attempt bound. **700 ms keeps the next server's answer inside
+the guest's own resolver timeout**: the agent writes `options attempts:2 timeout:1` into the guest's `resolv.conf`. A first server that does not
+answer delays each query by one attempt. The servers are bounded by the deny set only, not by the tenant's
+ceiling, and nothing probes them.
+
+**The resolver cache.** Guest DNS forwarding does not fill it. HTTP requests and new TLS connections validate
+their claimed names through a cache shared within the owning worker, keyed by normalized name, query type and
+the network's server list. Only associated Answer records establish destination membership; the parser follows
+bounded CNAME chains and refuses cycles; a truncated UDP answer is retried over TCP. Positive entries expire at
+the minimum TTL of the chain, capped at one hour; zero-TTL answers and failures are not cached; expired entries
+never serve. At most 4,096 entries and 4 MiB across 16 shards; same-key lookups share a bounded flight (16 per
+shard, past which a lookup fetches alone and is never refused). No synchronous lock crosses DNS I/O. DNS expiry
+governs new requests, not an established connection's life.
+
+## Egress audit
+
+A policy's `audit` is `none` (default), `metadata` or `full`.
+
+| Event | Protocol | Fields beside the sandbox, tenant, run, admission, policy and time |
+|---|---|---|
+| `decision` | `tcp`, `tls` | `decision`, `reason` of a refusal, `ip`, `port`, `name`, the SNI, `ech` where offered |
+| `decision` | `http` | The same, `method`, `path` without the query; at `full` the request's header names |
+| `decision` | `dns` | `name`, `ip` of each answer address; a refused DNS server's `ip` and `port` |
+| `decision` | Any | `limited` with `reason` `capacity` at the connection bound |
+| `end` | `tcp`, `tls` | `bytes_up`, `bytes_down`, `duration` (ms), `reason` of a failure or `cut` |
+| `end` | `http` | `method`, `path`, `status` or `reason`, `duration` to the response head |
+
+A `flow` number joins one flow's records; **no record holds a payload**. A flow queues its record in a bounded
+queue (`network.audit.queue_records`, 8,192) by reference and goes on; one thread per worker appends JSON lines
+to `<network.audit.file>.<worker id>` (mode 0600), up to 1,024 records a write, renaming the file to `.1` past
+`network.audit.rotate_mib` (64). A record that finds the queue full is dropped and counted
+(`agentrun_egress_audit_records_total{outcome}`). A node with no audit file refuses a sandbox whose policy
+audits (`unsupported_combination`). Audit requires an inspected binding. A flow that is not audited reads one
+field and builds no record. ICMP, and exec, file and port operations through owner ingress, are not recorded,
+and nothing makes the file tamper-evident.
+
+## Forwards
+
+An admission may carry **forwards**: for each live mount of the sandbox, the gateway port the guest reaches its
+server at (from 2049, one per mount in name order, at most 16) and the server's loopback address; and the
+export server's address for its toolkits ([node/toolkits-and-exports.md](../toolkits-and-exports.md#export-server)).
+A TCP flow to a forward's port is relayed to the server on a socket that carries the admission's mark, as every socket of an admission does, so the
+host's output gate ends the forward when the admission closes; it skips the egress policy and the deny
+set (the node chose the server) and counts against the flow budgets. A reopened admission keeps its forwards; a
+resume admits the forwards of its new servers.
+
+## Usage
+
+**The control process reads a guest TAP's counters, and the owning worker counts with them.**
+
+1. At its first read the control process takes a read-only view of sysfs on a thread inside the hub
+(`fsopen("sysfs")`, `fsconfig_create`, `fsmount` with read-only, `nosuid`, `nodev` and `noexec`): a mount
+held by one descriptor and attached in no mount namespace. It replaces the view when the hub's identity
+changes, and refuses a descriptor that is not the admission's namespace.
+
+2. From then on any of its threads reads the TAP's four statistics files (`rx_bytes`, `rx_packets`,
+`tx_bytes`, `tx_packets` under `class/net/<tap>/statistics/`) through that descriptor. The TAP name must
+be one path component. A read enters no namespace and takes no lock another process holds; the four
+reads are not atomic together.
+
+3. It reads the TAP as it writes each `Admit`, off the create's path. A worker that does not serve that
+admission yet keeps those counters as its baseline, with the time it took them. A worker that serves it
+keeps the baseline it has, because a slot's TAP outlives the sandboxes the stock hands it to. A policy
+transfer keeps the baseline too.
+
+4. With each usage ask the control process reads the TAP again and sends those counters. The worker
+answers at once, ahead of queued admissions, with the difference from the baseline; a counter below its
+baseline counts zero. The TAP's received bytes are what the guest sent.
+
+5. An admission or an ask whose counters could not be read has no traffic. At most 64 asks wait at a
+time; an ask whose connection ends is answered with nothing.
+
+A worker reads no link: the hub's table of every link costs the kernel every TAP of the node for one line,
+and a request for one link over rtnetlink takes the host's `rtnl` lock, which every slot build and destroy
+holds. Usage counts from the moment the control process writes the `Admit`, after the gates opened, so
+frames a guest sent before that moment are in the baseline and are not counted. Evidence (sandbox-lab):
+historical measurement M-279: in a burst of 1,000 creates the workers' CPU fell from 27.25 to 3.15 CPU
+seconds when the reads moved; a read of the hub's whole link table cost 15 to 24 ms of CPU each.
+
+## Recovery
+
+Group records live under `<system_dir>/egress-workers/groups`, with retained executables and settings beside them;
+a group record is written when its process is prepared, before it can receive an execution; **no assignment
+makes a durable write**. At control start, a read-only channel inventory identifies each worker and its
+executions; the control process checks the peer account, process identity, group and version, and adopts
+ownership before it publishes the full state that retires unlisted admissions. A lost management connection
+leaves authorized traffic running. An unhealthy group receives no new executions. systemd restarts a crashed
+worker under the same group and retained executable; the management feed replays its admissions, each with
+the TAP's counters read again, which the restarted worker takes as a new baseline with a later start time, so
+usage counted before the crash is not reported again; connections lost in a crash are not restored. A
+restart of the control process keeps each worker's baselines: an admission sent again counts on. A local progress probe feeds the worker's watchdog independently of the
+control connection.
+
+## Resource limits
+
+| Limit | Default |
+|---|---|
+| Executions per group (`workers.max_executions`) | 50 |
+| Worker processes (`workers.max_processes`) | 256 |
+| Flows per worker (`workers.max_connections`) | 8,192 |
+| Worker memory (`workers.memory_max_mib`, systemd `MemoryMax`) | 256 MiB (measured: with kernel-autotuned buffers 50 guests of bulk transfer exceeded it; with the 256 KiB budget below, every load case fit with a peak of 76 MiB, M-63; a 1 GiB default was rejected by the owner) |
+| Flows per sandbox (`max_connections_per_sandbox`) | 1,024 |
+| UDP payload buffers per process, per sandbox | 64, 8 |
+| UDP source ports per family, active and cooling tuples | 8,192, 32,768 |
+| UDP session idle timeout | 60 s |
+| Connect timeout (`connect_timeout_ms`) | 10,000 ms |
+| Socket buffer budget per proxied TCP connection | 256 KiB: four socket queues of 32 KiB (a 16 KiB option the kernel doubles) and two pipes of at most 64 KiB, made lazily; an established flow holds 6 descriptors (2 sockets, 2 pipes) |
+
+A worker uses a current-thread runtime and at most six blocking threads (two, plus four for reads of an export
+image); logging and audit have bounded queues of their own; it reserves no core. Its unit restarts always after 200 ms,
+with a 20 s watchdog, 20 s to start, 10 s to stop, `LimitNOFILE` 1,048,576 and `TasksMax` 16. **The buffer budget's
+measured cost** (M-63): bulk throughput with 50 guests about four times below kernel autotuning, and one flow at a
+100 ms round trip about 0.15 MiB/s, because explicit socket buffer options disable TCP autotuning; it is the price of
+fitting 256 MiB, and a reversal candidate where long paths matter. Flow-count limits reserve no memory: many
+simultaneously buffered flows can exhaust the worker's memory bound and affect its group (8,192 flows of 256 KiB are
+2 GiB of configured queues). `workers.max_executions` (50) is a candidate size: loads of 1, 10 and 50 guests ran, and
+the 51st went to another worker. **Spare groups are measured**: with 2 spare groups, 900 of 1,000 restores of a burst
+failed (M-64), so the default prepares one group for every 50 restores the node admits at once (21 at the defaults);
+an idle spare is a process of about 10 to 20 MiB, 3 threads and 16 descriptors. The other figures are design goals,
+not measured. Each worker serves metrics on a private Unix socket beside its management socket.
+
+## The worker executable and its unit
+
+1. **Source executable.**
+
+   - `network.native.workers.binary` if set.
+
+   - Otherwise the control process's **`argv[0]` as given, which must be absolute**, or the node refuses to start: "network.native.workers.binary is required when agentrund is not launched by absolute path".
+
+   - It is deliberately neither `/proc/self/exe` nor a canonicalized symlink, so that replacing the installed file is seen as a new candidate.
+
+   - `network.native.net_uid` must resolve to a host account: systemd starts a unit only under an account it can resolve.
+
+2. **Retention.**
+
+   - Copy the source in 1 MiB reads into a temporary file while hashing SHA-256.
+
+   - The fingerprint `(ino, len, mtime, mtime_nsec)` must be equal before and after, or the copy fails with "worker executable changed while being retained".
+
+   - Store it at `<system_dir>/egress-workers/objects/<sha256>/agentrund`, mode 0555, with `persist_noclobber`.
+
+   - Modes: `objects/` and `versions/` 0755; `groups/` 0700.
+
+3. **Version.**
+
+   - Version = SHA-256 over the worker settings JSON, then each deny file as (name bytes, length as big-endian u64, bytes).
+
+   - Stored at `versions/<version>/settings.json` plus copies of the deny files.
+
+   - Group record `groups/<uuid>.json` = `{schema: 1, id, version (64 hex), binary (64 hex), unit}`, validated at recovery.
+
+4. **Command.** `systemd-run --quiet --collect --unit=<per-group unit> --service-type=notify --property=… -- <system_dir>/egress-workers/objects/<binary>/agentrund egress --settings <…/versions/<v>/settings.json> --id <group uuid> --socket <socket>`.
+
+   - The worker directory is `<run_dir>/net/e/<uuid-simple>`, owned by `net_uid`, mode 0700.
+
+   - The worker serves its metrics on a private Unix socket, mode 0600.
+
+   - Its own progress watchdog stalls after 15 s.
+
+   - The supervisor waits up to 15 s (polling every 100 ms) for the worker's channel inventory.
+
+5. **Properties:**
+
+   - `User=<net_uid>`, `Restart=always`, `WatchdogSec=20s`, `RestartSec=200ms`, `TimeoutStartSec=20s`, `TimeoutStopSec=10s`, `StartLimitIntervalSec=0`, `LimitNOFILE=1048576`, `TasksMax=16`, `MemoryMax=<memory_max_mib>M`;
+
+   - `CapabilityBoundingSet` and `AmbientCapabilities`: `CAP_NET_RAW CAP_SYS_ADMIN CAP_NET_BIND_SERVICE`;
+
+   - `NoNewPrivileges`, `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`, `ProtectControlGroups`, `ProtectKernelTunables`, `ProtectKernelModules`, `RestrictNamespaces=net`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `RestrictSUIDSGID`, `LockPersonality`;
+
+   - `TemporaryFileSystem=<system_dir>:ro <each data_dir>:ro`, `BindReadOnlyPaths=<egress-workers cache>`, `ReadWritePaths=<worker dir>`;
+
+   - `InaccessiblePaths=-<ticket seed> -<admin token> -<control token> -<node token>`;
+
+   - `BindReadOnlyPaths` for the policy directory, deny file and internal-allow file where they lie outside the visible tree;
+
+   - `ReadWritePaths` for the audit file's directory.
+
+## Further bounds
+
+| Bound or behaviour | Value |
+|---|---|
+| When the inspect deadline starts | An address-authorized flow may stay idle with no deadline; its deadline starts at the first client byte. Any other flow's starts at accept |
+| ClientHello read | 2,048-byte reads until 18,437 bytes, all within `inspect_timeout` |
+| Pre-recognition connect | Started at once for an address-authorized flow and always finished, even after recognition ("dropping it could send a second SYN") |
+| Accept failure | Logged; the loop sleeps 50 ms and goes on |
+| Denial log | Per admission, a token bucket of 20 with 10 a second refill; a held-back denial is counted, and the next written line carries the count. Every denial is still counted in the metrics |
+| HTTP/1 server and client | Default hyper http1 settings. There is no header-read, keep-alive-idle or response-header timeout of the worker's own; a request is bounded only by `connect_timeout`, the admission's cut and the peers. `work.check()` fences are taken after connect, before the request is sent and after the response head |
+| Opaque and TLS relay | No idle timeout |
+| Splice relay | Each direction splices socket → its own pipe → socket, `SPLICE_F_NONBLOCK`, at most 64 KiB a call. The pipe is made at the first readiness, with `O_NONBLOCK` and close-on-exec, and shrunk to 64 KiB (never grown). EOF shuts down the other side's write half; an error ends both directions; a splice that writes 0 is an error. **The task yields after every 256 KiB moved** |
+| UDP with no payload buffer | The datagram is consumed by a 1-byte receive (dropped), counted as a capacity rejection, and the task yields |
+| UDP sessions | A sweep every 1 s drops closed sessions. New sessions past `max_connections_per_sandbox` are refused after one retain pass. Each payload buffer is 65,535 bytes; 8 freed buffers are kept for reuse |
+| UDP reply path | An unconnected transparent socket in the hub, bound to the guest's original destination with `SO_REUSEADDR` and the admission mark. An ICMP error is re-sent from a raw `IP_TRANSPARENT` ICMP or ICMPv6 socket bound to the destination address |
+| A policy preparation that timed out | Retryable after 1 s |
+| Export RPC auth | Credential and verifier at most 400 bytes; machine name at most 255; at most 16 groups. A name at most 255; a call name at most 1,024; a MOUNT path at most 1,024; a symlink at most 4,096; a handle at most 64 bytes on the wire |

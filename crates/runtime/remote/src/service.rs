@@ -1,0 +1,668 @@
+//! What the remote channel's requests do: the process's shared state and the handler of each
+//! request kind. The server ([`crate::channel::server`]) owns the connections; this module owns
+//! what each request means.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, SandboxId};
+use agentrun_node_channel::remote::v1::{self as wire, answer, request};
+use agentrun_publication::PublicationStep;
+use agentrun_remote_reads::{Engine, PeerEndpoint, Seed};
+use bytes::Bytes;
+use parking_lot::Mutex;
+use serde::Serialize;
+use tokio::sync::watch;
+
+use crate::backing::{BackingKey, BackingKind, Backings};
+use crate::clock::{deadline, unix_millis, unix_secs};
+use crate::durable::{DurableOrigin, FetchInto, StoreSource};
+use crate::error::{RemoteError, Result};
+use crate::fill::{FillTarget, Fills};
+use crate::flatten::{self, Flattens};
+use crate::held::HeldIndex;
+use crate::metrics::METRICS;
+use crate::peer::PeerImports;
+use crate::publication::PublicationSteps;
+use crate::records::jobs::{FlattenJob, ForgetRanges, HydrationJob};
+use crate::records::peer::{
+    CancelPeerImport, PeerDocumentFetch, PeerImport, PeerObjectsFetch, PeerSeed,
+};
+
+/// How long a publication's cancel waits for the running step.
+pub const CANCEL_WAIT: Duration = Duration::from_secs(20);
+
+/// Whether the process serves yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Reopening what an earlier process served.
+    Recovering,
+    /// Every backing it holds is served or recorded as ended.
+    Serving,
+}
+
+/// Releases the device stock: deletes every stocked device with its record, stocks none until
+/// the process restarts, stops every lower no execution is a member of.
+pub trait StockRelease: Send + Sync + std::fmt::Debug {
+    /// Releases the stock; answers the stocked devices deleted. Blocking.
+    fn release(&self) -> Result<u64>;
+}
+
+/// What a request's handler answers.
+pub enum Reply {
+    /// One answer.
+    Answer(answer::Answer),
+    /// `Accepted` at once, then the outcome on the same connection.
+    Background(agentrun_remote_reads::BoxFuture<'static, answer::Answer>),
+}
+
+impl std::fmt::Debug for Reply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Reply::Answer(answer) => f.debug_tuple("Answer").field(answer).finish(),
+            Reply::Background(_) => f.write_str("Background"),
+        }
+    }
+}
+
+/// The remote process's shared state, as the channel serves it.
+pub struct RemoteService {
+    pid: i32,
+    start_time: u64,
+    phase: watch::Sender<Phase>,
+    backings: Arc<Backings>,
+    engine: Option<Arc<Engine>>,
+    fills: Option<Arc<Fills>>,
+    flattens: Arc<Flattens>,
+    publications: Option<Arc<dyn PublicationSteps>>,
+    origin: Option<Arc<DurableOrigin>>,
+    imports: Option<Arc<PeerImports>>,
+    stock: Option<Arc<dyn StockRelease>>,
+    held: Mutex<HeldIndex>,
+    answered_at: AtomicU64,
+}
+
+impl std::fmt::Debug for RemoteService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteService")
+            .field("pid", &self.pid)
+            .field("phase", &*self.phase.borrow())
+            .field("backings", &self.backings)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a service is built from; every part but the backings is optional, and a request for a
+/// part this process lacks is refused.
+#[derive(Debug)]
+pub struct ServiceParts {
+    pub pid: i32,
+    pub start_time: u64,
+    pub backings: Arc<Backings>,
+    pub engine: Option<Arc<Engine>>,
+    pub fills: Option<Arc<Fills>>,
+    pub publications: Option<Arc<dyn PublicationSteps>>,
+    pub origin: Option<Arc<DurableOrigin>>,
+    pub imports: Option<Arc<PeerImports>>,
+    pub stock: Option<Arc<dyn StockRelease>>,
+}
+
+fn record<T: Serialize>(value: &T) -> wire::Record {
+    wire::Record {
+        json: serde_json::to_vec(value).unwrap_or_default(),
+    }
+}
+
+fn refused(error: &RemoteError) -> answer::Answer {
+    let (reason, retryable) = error.refusal();
+    answer::Answer::Refused(wire::Refused { reason, retryable })
+}
+
+fn refuse(reason: impl Into<String>, retryable: bool) -> answer::Answer {
+    answer::Answer::Refused(wire::Refused {
+        reason: reason.into(),
+        retryable,
+    })
+}
+
+fn closed() -> answer::Answer {
+    answer::Answer::Closed(wire::Closed {})
+}
+
+fn decode<T: serde::de::DeserializeOwned>(what: &str, json: &[u8]) -> Result<T> {
+    serde_json::from_slice(json)
+        .map_err(|e| RemoteError::refused(format!("an undecodable {what}: {e}"), false))
+}
+
+impl RemoteService {
+    /// A service over `parts`, recovering until [`RemoteService::set_serving`].
+    pub fn new(parts: ServiceParts) -> Arc<Self> {
+        let (phase, _) = watch::channel(Phase::Recovering);
+        METRICS
+            .start_time_seconds
+            .set(i64::try_from(parts.start_time).unwrap_or(i64::MAX));
+        Arc::new(RemoteService {
+            pid: parts.pid,
+            start_time: parts.start_time,
+            phase,
+            backings: parts.backings,
+            engine: parts.engine,
+            fills: parts.fills,
+            flattens: Flattens::new(),
+            publications: parts.publications,
+            origin: parts.origin,
+            imports: parts.imports,
+            stock: parts.stock,
+            held: Mutex::new(HeldIndex::new()),
+            answered_at: AtomicU64::new(0),
+        })
+    }
+
+    /// The backings.
+    pub fn backings(&self) -> &Arc<Backings> {
+        &self.backings
+    }
+
+    /// The phase now.
+    pub fn phase(&self) -> Phase {
+        *self.phase.borrow()
+    }
+
+    /// The process serves: every backing it holds is served or recorded as ended.
+    pub fn set_serving(&self) {
+        self.phase.send_replace(Phase::Serving);
+    }
+
+    /// A watch of the phase.
+    pub fn watch_phase(&self) -> watch::Receiver<Phase> {
+        self.phase.subscribe()
+    }
+
+    /// The shared state answered its probe at `unix_millis`.
+    pub fn probe_answered(&self, at_unix_millis: u64) {
+        self.answered_at.store(at_unix_millis, Ordering::Release);
+    }
+
+    fn recovering(&self) -> bool {
+        self.phase() == Phase::Recovering
+    }
+
+    /// The process's status, as `Hello` and each beat answer it.
+    pub fn status(&self) -> wire::Status {
+        let answered = self.answered_at.load(Ordering::Acquire);
+        let unanswered_ms = if answered == 0 {
+            0
+        } else {
+            unix_millis().saturating_sub(answered)
+        };
+        METRICS
+            .unanswered_seconds
+            .set(i64::try_from(unanswered_ms / 1000).unwrap_or(i64::MAX));
+        let serving = self.backings.serving();
+        METRICS
+            .backings
+            .set(i64::try_from(serving).unwrap_or(i64::MAX));
+        wire::Status {
+            pid: self.pid,
+            start_time: self.start_time,
+            phase: match self.phase() {
+                Phase::Recovering => wire::Phase::Recovering,
+                Phase::Serving => wire::Phase::Serving,
+            } as i32,
+            backings: serving as u64,
+            devices: self.backings.driver().device_recovery().map(|d| d as i32),
+            unanswered_ms,
+            device_room_low: self.backings.driver().device_room_low(),
+        }
+    }
+
+    /// Handles every request but `Watch` and the opens, which own their connection.
+    pub async fn handle(self: &Arc<Self>, request: request::Request) -> Reply {
+        use request::Request as R;
+        match request {
+            R::Hello(_) => Reply::Answer(answer::Answer::Hello(self.status())),
+            R::List(_) => Reply::Answer(answer::Answer::Listed(wire::Listed {
+                backings: self.backings.list(),
+            })),
+            R::Close(close) => Reply::Answer(self.close(close).await),
+            R::FlushMemory(flush) => Reply::Answer(self.flush(flush).await),
+            R::Fill(fill) => self.fill(fill),
+            R::CancelFill(cancel) => Reply::Answer(self.cancel_fill(&cancel)),
+            R::Forget(forget) => Reply::Answer(self.forget(&forget).await),
+            R::Flatten(flatten) => self.flatten(&flatten),
+            R::CancelFlatten(cancel) => Reply::Answer(
+                match self
+                    .flattens
+                    .cancel(cancel.key.as_deref(), flatten::CANCEL_WAIT)
+                    .await
+                {
+                    Ok(()) => closed(),
+                    Err(error) => refused(&error),
+                },
+            ),
+            R::Publish(publish) => self.publish(&publish),
+            R::CancelPublication(job) => Reply::Answer(self.cancel_publication(&job).await),
+            R::AcknowledgePublication(job) => Reply::Answer(self.acknowledge(&job)),
+            R::AbortUploads(abort) => Reply::Answer(self.abort_uploads(abort).await),
+            R::Store(store) => self.store(store),
+            R::FetchFiles(fetch) => self.fetch_files(fetch),
+            R::FetchDocument(fetch) => Reply::Answer(self.fetch_document(&fetch).await),
+            R::ReadRoot(read) => Reply::Answer(self.read_root(&read).await),
+            R::HeldManifests(update) => {
+                let applied = self.held.lock().apply(&update);
+                Reply::Answer(answer::Answer::HeldAt(wire::HeldPosition {
+                    epoch: applied.position.0,
+                    seq: applied.position.1,
+                }))
+            }
+            R::ImportPeer(record) => self.import_peer(&record),
+            R::CancelPeerImport(record) => Reply::Answer(self.cancel_import(&record).await),
+            R::SeedPeers(record) => Reply::Answer(self.seed(&record)),
+            R::FetchPeerDocument(record) => Reply::Answer(self.fetch_peer_document(&record).await),
+            R::FetchPeerObjects(record) => self.fetch_peer_objects(&record),
+            R::ReleaseStock(_) => Reply::Answer(self.release_stock().await),
+            R::Watch(_) | R::OpenMemory(_) | R::OpenRootfs(_) => {
+                Reply::Answer(refuse("a request that owns its connection", false))
+            }
+        }
+    }
+
+    async fn close(&self, close: wire::Close) -> answer::Answer {
+        if self.recovering() {
+            return refuse("the remote process is recovering", true);
+        }
+        let kind = match wire::BackingKind::try_from(close.kind) {
+            Ok(wire::BackingKind::Memory) => BackingKind::Memory,
+            Ok(wire::BackingKind::Rootfs) => BackingKind::Rootfs,
+            _ => return refuse("a close of no backing kind", false),
+        };
+        let Ok(sandbox) = SandboxId::parse(&close.sandbox) else {
+            return refuse(format!("{:?} is not a sandbox", close.sandbox), false);
+        };
+        let key = BackingKey {
+            kind,
+            sandbox,
+            execution: close.execution,
+        };
+        match self.backings.close(&key, close.backing).await {
+            Ok(()) => closed(),
+            Err(error) => refused(&error),
+        }
+    }
+
+    async fn flush(&self, flush: wire::FlushMemory) -> answer::Answer {
+        let Ok(sandbox) = SandboxId::parse(&flush.sandbox) else {
+            return refuse(format!("{:?} is not a sandbox", flush.sandbox), false);
+        };
+        match self.backings.flush_memory(sandbox, flush.execution).await {
+            Ok(true) => answer::Answer::Flushed(wire::Flushed {}),
+            Ok(false) => refuse(
+                "no memory backing of that execution serves",
+                self.recovering(),
+            ),
+            Err(error) => refused(&error),
+        }
+    }
+
+    fn fill_target(store: i32) -> Option<FillTarget> {
+        match wire::FillStore::try_from(store) {
+            Ok(wire::FillStore::Hydration) | Ok(wire::FillStore::Unspecified) => {
+                Some(FillTarget::Hydration)
+            }
+            Ok(wire::FillStore::Publication) => Some(FillTarget::Publication),
+            Err(_) => None,
+        }
+    }
+
+    fn fill(self: &Arc<Self>, fill: wire::Fill) -> Reply {
+        let Some(fills) = self.fills.clone() else {
+            return Reply::Answer(refuse("this remote process fills nothing", false));
+        };
+        let Some(target) = RemoteService::fill_target(fill.store) else {
+            return Reply::Answer(refuse("a fill of an unknown store", false));
+        };
+        let job: HydrationJob = match decode("fill job", &fill.job) {
+            Ok(job) => job,
+            Err(error) => return Reply::Answer(refused(&error)),
+        };
+        Reply::Background(Box::pin(async move {
+            match fills.fill(job, target).await {
+                Ok(outcome) => answer::Answer::Filled(record(&outcome)),
+                Err(error) => refused(&error),
+            }
+        }))
+    }
+
+    fn cancel_fill(&self, cancel: &wire::CancelFill) -> answer::Answer {
+        let Some(fills) = &self.fills else {
+            return refuse("this remote process fills nothing", false);
+        };
+        let Some(target) = RemoteService::fill_target(cancel.store) else {
+            return refuse("a cancel of an unknown store", false);
+        };
+        fills.cancel(target, &cancel.key);
+        closed()
+    }
+
+    async fn forget(&self, forget: &wire::Forget) -> answer::Answer {
+        let Some(fills) = &self.fills else {
+            return refuse("this remote process fills nothing", false);
+        };
+        let ranges: ForgetRanges = match decode("set of ranges", &forget.ranges) {
+            Ok(ranges) => ranges,
+            Err(error) => return refused(&error),
+        };
+        match fills.forget(&ranges.ranges).await {
+            Ok((chunks, bytes)) => answer::Answer::Forgotten(wire::Forgotten {
+                withdrawn_chunks: chunks,
+                reclaimed_bytes: bytes,
+            }),
+            Err(error) => refused(&error),
+        }
+    }
+
+    fn flatten(self: &Arc<Self>, flatten: &wire::Flatten) -> Reply {
+        let job: FlattenJob = match decode("flatten job", &flatten.job) {
+            Ok(job) => job,
+            Err(error) => return Reply::Answer(refused(&error)),
+        };
+        let flattens = Arc::clone(&self.flattens);
+        Reply::Background(Box::pin(async move {
+            match flattens.flatten(job).await {
+                Ok(outcome) => answer::Answer::Flattened(record(&outcome)),
+                Err(error) => refused(&error),
+            }
+        }))
+    }
+
+    fn publish(self: &Arc<Self>, publish: &wire::Publish) -> Reply {
+        let Some(publications) = self.publications.clone() else {
+            return Reply::Answer(refuse("this remote process publishes nothing", false));
+        };
+        let (fence, step) = match PublicationStep::from_request(publish) {
+            Ok(order) => order,
+            Err(error) => return Reply::Answer(refuse(error.to_string(), false)),
+        };
+        Reply::Background(Box::pin(async move {
+            match publications.publish(fence, step).await {
+                Ok(outcome) => answer::Answer::Published(record(&outcome)),
+                Err(error) => refused(&error),
+            }
+        }))
+    }
+
+    async fn cancel_publication(&self, job: &wire::PublicationJob) -> answer::Answer {
+        let Some(publications) = &self.publications else {
+            return refuse("this remote process publishes nothing", false);
+        };
+        let Ok(artifact) = ArtifactId::parse(&job.artifact_id) else {
+            return refuse(format!("{:?} is not an artifact", job.artifact_id), false);
+        };
+        match tokio::time::timeout(CANCEL_WAIT, publications.cancel(artifact, job.fence)).await {
+            Ok(Ok(())) => closed(),
+            Ok(Err(error)) => refused(&error),
+            Err(_) => refuse("the step is still stopping", true),
+        }
+    }
+
+    fn acknowledge(&self, job: &wire::PublicationJob) -> answer::Answer {
+        let Some(publications) = &self.publications else {
+            return refuse("this remote process publishes nothing", false);
+        };
+        let Ok(artifact) = ArtifactId::parse(&job.artifact_id) else {
+            return refuse(format!("{:?} is not an artifact", job.artifact_id), false);
+        };
+        match publications.acknowledge(artifact, job.fence) {
+            Ok(()) => closed(),
+            Err(error) => refused(&error),
+        }
+    }
+
+    async fn abort_uploads(&self, abort: wire::AbortUploads) -> answer::Answer {
+        let Some(publications) = &self.publications else {
+            return refuse("this remote process publishes nothing", false);
+        };
+        let uploads: BTreeMap<String, String> = abort.uploads.into_iter().collect();
+        let left = publications.abort_uploads(uploads).await;
+        if left.is_empty() {
+            closed()
+        } else {
+            let keys: Vec<&str> = left.keys().map(String::as_str).collect();
+            refuse(format!("uploads left open: {}", keys.join(", ")), true)
+        }
+    }
+
+    fn store(self: &Arc<Self>, store: wire::Store) -> Reply {
+        let Some(origin) = self.origin.clone() else {
+            return Reply::Answer(refuse("this node has no durable origin", false));
+        };
+        let mut objects = Vec::with_capacity(store.objects.len());
+        for object in store.objects {
+            let source = match object.source {
+                Some(wire::store_object::Source::File(file)) => StoreSource::File {
+                    path: path_of(file.path),
+                    size: file.size,
+                    digest: file.digest,
+                },
+                Some(wire::store_object::Source::Bytes(bytes)) => StoreSource::Bytes {
+                    data: Bytes::from(bytes.data),
+                    digest: bytes.digest,
+                },
+                None => {
+                    return Reply::Answer(refuse(format!("{} names no source", object.key), false));
+                }
+            };
+            objects.push((object.key, source));
+        }
+        Reply::Background(Box::pin(async move {
+            match origin.store(objects).await {
+                Ok(report) => answer::Answer::Stored(wire::Stored {
+                    objects: report.objects,
+                    sent_bytes: report.sent_bytes,
+                    present_bytes: report.present_bytes,
+                }),
+                Err(error) => refused(&error),
+            }
+        }))
+    }
+
+    fn fetch_files(self: &Arc<Self>, fetch: wire::FetchFiles) -> Reply {
+        let Some(origin) = self.origin.clone() else {
+            return Reply::Answer(refuse("this node has no durable origin", true));
+        };
+        let Some(until) = deadline(fetch.deadline_unix_millis) else {
+            return Reply::Answer(refuse("the fetch's deadline passed", true));
+        };
+        let files = fetch
+            .files
+            .into_iter()
+            .map(|file| FetchInto {
+                object: file.digest,
+                size: file.size,
+                path: path_of(file.path),
+            })
+            .collect();
+        Reply::Background(Box::pin(async move {
+            match origin.fetch_files(files, until).await {
+                Ok(bytes) => answer::Answer::Fetched(wire::Fetched { bytes }),
+                Err(error) => refused(&error),
+            }
+        }))
+    }
+
+    async fn fetch_document(&self, fetch: &wire::FetchDocument) -> answer::Answer {
+        let Some(origin) = &self.origin else {
+            return refuse("this node has no durable origin", true);
+        };
+        let Some(until) = deadline(fetch.deadline_unix_millis) else {
+            return refuse("the fetch's deadline passed", true);
+        };
+        match origin.fetch_document(&fetch.key, until).await {
+            Ok(document) => answer::Answer::Document(wire::Document {
+                data: document.bytes().to_vec(),
+            }),
+            Err(error) => refused(&error),
+        }
+    }
+
+    async fn read_root(&self, read: &wire::ReadRoot) -> answer::Answer {
+        let Some(origin) = &self.origin else {
+            return refuse("this node has no durable origin", true);
+        };
+        let Some(until) = deadline(read.deadline_unix_millis) else {
+            return refuse("the read's deadline passed", true);
+        };
+        let Ok(artifact) = ArtifactId::parse(&read.artifact) else {
+            return refuse(format!("{:?} is not an artifact", read.artifact), false);
+        };
+        let Ok(manifest) = ContentDigest::parse(&read.manifest) else {
+            return refuse(
+                format!("{:?} is not a manifest digest", read.manifest),
+                false,
+            );
+        };
+        match origin
+            .read_root(&read.root, &artifact, &manifest, until)
+            .await
+        {
+            Ok(document) => answer::Answer::Document(wire::Document {
+                data: document.bytes().to_vec(),
+            }),
+            Err(error) => refused(&error),
+        }
+    }
+
+    fn import_peer(self: &Arc<Self>, json: &wire::Record) -> Reply {
+        let Some(imports) = self.imports.clone() else {
+            return Reply::Answer(refuse("this remote process dials no peer", false));
+        };
+        let request: PeerImport = match decode("peer import", &json.json) {
+            Ok(request) => request,
+            Err(error) => return Reply::Answer(refused(&error)),
+        };
+        if let Some(reason) = request.refusal(unix_millis()) {
+            return Reply::Answer(refuse(reason, false));
+        }
+        Reply::Background(Box::pin(async move {
+            match imports.import(request).await {
+                Ok(imported) => answer::Answer::PeerImported(record(&imported)),
+                Err(error) => refused(&error),
+            }
+        }))
+    }
+
+    async fn cancel_import(&self, json: &wire::Record) -> answer::Answer {
+        let Some(imports) = &self.imports else {
+            return refuse("this remote process dials no peer", false);
+        };
+        let request: CancelPeerImport = match decode("cancel of a peer import", &json.json) {
+            Ok(request) => request,
+            Err(error) => return refused(&error),
+        };
+        match imports.cancel(request).await {
+            Ok(()) => closed(),
+            Err(error) => refused(&error),
+        }
+    }
+
+    fn seed(&self, json: &wire::Record) -> answer::Answer {
+        let Some(engine) = &self.engine else {
+            return refuse("this remote process dials no peer", false);
+        };
+        if self.imports.is_none() {
+            return refuse("this remote process dials no peer", false);
+        }
+        let seed: PeerSeed = match decode("seed", &json.json) {
+            Ok(seed) => seed,
+            Err(error) => return refused(&error),
+        };
+        if let Some(reason) = seed.refusal(unix_secs()) {
+            return refuse(reason, false);
+        }
+        let mut holders = Vec::with_capacity(seed.peers.len());
+        for peer in &seed.peers {
+            match PeerEndpoint::parse(
+                &peer.endpoint,
+                &peer.node_instance,
+                peer.direct_addresses.clone(),
+            ) {
+                Ok(endpoint) => holders.push(endpoint),
+                Err(error) => return refuse(format!("a seed's peer is refused: {error}"), false),
+            }
+        }
+        let digests: Vec<ObjectDigest> = seed.digests.clone();
+        let taken = engine
+            .discovery()
+            .lock()
+            .seed(Seed { digests, holders }, tokio::time::Instant::now());
+        match taken {
+            Ok(()) => {
+                METRICS.peer_seeds_total.inc();
+                closed()
+            }
+            Err(error) => refuse(format!("the seed fails its check: {error}"), false),
+        }
+    }
+
+    async fn fetch_peer_document(&self, json: &wire::Record) -> answer::Answer {
+        let Some(imports) = &self.imports else {
+            return refuse("this remote process dials no peer", false);
+        };
+        let request: PeerDocumentFetch = match decode("peer document fetch", &json.json) {
+            Ok(request) => request,
+            Err(error) => return refused(&error),
+        };
+        match imports.fetch_document(request).await {
+            Ok(document) => answer::Answer::Document(wire::Document {
+                data: document.to_vec(),
+            }),
+            Err(error) => refused(&error),
+        }
+    }
+
+    fn fetch_peer_objects(self: &Arc<Self>, json: &wire::Record) -> Reply {
+        let (Some(imports), Some(fills)) = (self.imports.clone(), self.fills.clone()) else {
+            return Reply::Answer(refuse("this remote process dials no peer", false));
+        };
+        let request: PeerObjectsFetch = match decode("peer objects fetch", &json.json) {
+            Ok(request) => request,
+            Err(error) => return Reply::Answer(refused(&error)),
+        };
+        if let Some(reason) = request.refusal() {
+            return Reply::Answer(refuse(reason, false));
+        }
+        Reply::Background(Box::pin(async move {
+            match imports.fetch_objects(request, fills.hydration()).await {
+                Ok(fetched) => answer::Answer::PeerFetched(record(&fetched)),
+                Err(error) => refused(&error),
+            }
+        }))
+    }
+
+    async fn release_stock(&self) -> answer::Answer {
+        let Some(stock) = self.stock.clone() else {
+            return answer::Answer::StockReleased(wire::StockReleased { devices: 0 });
+        };
+        match tokio::task::spawn_blocking(move || stock.release()).await {
+            Ok(Ok(devices)) => answer::Answer::StockReleased(wire::StockReleased { devices }),
+            Ok(Err(error)) => refused(&error),
+            Err(error) => refuse(error.to_string(), true),
+        }
+    }
+
+    /// The held manifests' index, for the range provider's inventory.
+    pub fn held_manifests(&self) -> Vec<ObjectDigest> {
+        self.held.lock().manifests().copied().collect()
+    }
+}
+
+fn path_of(bytes: Vec<u8>) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes))
+}
+
+#[cfg(test)]
+#[path = "service.test.rs"]
+mod tests;

@@ -1,0 +1,7 @@
+# Installed by agentrund --setup-host: the uplink's root end of each node on this host belongs
+# to the node.
+[Match]
+Name=av???0000000000
+
+[Link]
+Unmanaged=yes

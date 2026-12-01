@@ -1,0 +1,150 @@
+// Generated from specs/openapi/public.yaml by `npm run codegen`. Never edit by hand.
+
+use crate::models;
+use serde::{Deserialize, Serialize};
+
+/// Sandbox : A sandbox. `env` is never answered back.
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Sandbox {
+    #[serde(rename = "sandbox_id")]
+    pub sandbox_id: String,
+    #[serde(rename = "tenant_id")]
+    pub tenant_id: String,
+    /// A template version (`owner/name@N`), a template name (`owner/name`: the latest version, or for a startup restore the highest version with a ready startup checkpoint), or a bare name.
+    #[serde(rename = "template")]
+    pub template: String,
+    #[serde(rename = "tools_image", skip_serializing_if = "Option::is_none")]
+    pub tools_image: Option<String>,
+    #[serde(rename = "state")]
+    pub state: models::SandboxState,
+    /// True when the paused sandbox's checkpoint is archived; it then has no owner node.
+    #[serde(rename = "archived")]
+    pub archived: bool,
+    /// The current run, for correlation only; null while paused.
+    #[serde(rename = "execution_id", deserialize_with = "Option::deserialize")]
+    pub execution_id: Option<String>,
+    #[serde(rename = "backend")]
+    pub backend: models::Backend,
+    #[serde(rename = "cpu_template", deserialize_with = "Option::deserialize")]
+    pub cpu_template: Option<String>,
+    #[serde(rename = "vcpus")]
+    pub vcpus: u32,
+    #[serde(rename = "mem_mib")]
+    pub mem_mib: u64,
+    #[serde(rename = "disk_mib")]
+    pub disk_mib: u64,
+    #[serde(rename = "vcpus_resize", deserialize_with = "Option::deserialize")]
+    pub vcpus_resize: Option<models::VcpusResize>,
+    #[serde(rename = "mem_resize", deserialize_with = "Option::deserialize")]
+    pub mem_resize: Option<models::MemResize>,
+    #[serde(rename = "class")]
+    pub class: models::SandboxClass,
+    #[serde(rename = "limits")]
+    pub limits: models::SandboxLimits,
+    /// At most 128 string labels.
+    #[serde(rename = "labels")]
+    pub labels: std::collections::HashMap<String, String>,
+    #[serde(rename = "effective_lifecycle")]
+    pub effective_lifecycle: models::LifecyclePolicy,
+    #[serde(rename = "effective_network")]
+    pub effective_network: models::EffectiveNetwork,
+    /// How it paused; null while running.
+    #[serde(rename = "pause_kind", deserialize_with = "Option::deserialize")]
+    pub pause_kind: Option<models::PauseKind>,
+    /// How it resumes; null while running.
+    #[serde(rename = "resume_mode", deserialize_with = "Option::deserialize")]
+    pub resume_mode: Option<models::ResumeMode>,
+    /// The checkpoint it resumes from, while paused.
+    #[serde(
+        rename = "checkpoint_artifact_id",
+        deserialize_with = "Option::deserialize"
+    )]
+    pub checkpoint_artifact_id: Option<String>,
+    /// Whether a replica or an archive protects it.
+    #[serde(rename = "survives_node_failure")]
+    pub survives_node_failure: bool,
+    #[serde(rename = "served_from", skip_serializing_if = "Option::is_none")]
+    pub served_from: Option<models::ServedFrom>,
+    /// On a create's and a take's answer: the first connect ticket.
+    #[serde(rename = "connect_ticket", skip_serializing_if = "Option::is_none")]
+    pub connect_ticket: Option<String>,
+    /// On a create's and a take's answer: the end of the first connect ticket, in Unix milliseconds.
+    #[serde(rename = "ticket_expires_at", skip_serializing_if = "Option::is_none")]
+    pub ticket_expires_at: Option<u64>,
+    #[serde(rename = "application_start", skip_serializing_if = "Option::is_none")]
+    pub application_start: Option<models::ApplicationStart>,
+    #[serde(rename = "data_plane", skip_serializing_if = "Option::is_none")]
+    pub data_plane: Option<models::DataPlane>,
+    #[serde(rename = "created_at_ms")]
+    pub created_at_ms: u64,
+    #[serde(rename = "updated_at_ms")]
+    pub updated_at_ms: u64,
+    /// Null while paused: the TTL bounds running time only.
+    #[serde(rename = "expires_at_ms", deserialize_with = "Option::deserialize")]
+    pub expires_at_ms: Option<u64>,
+}
+
+impl Sandbox {
+    /// A sandbox. `env` is never answered back.
+    pub fn new(
+        sandbox_id: String,
+        tenant_id: String,
+        template: String,
+        state: models::SandboxState,
+        archived: bool,
+        execution_id: Option<String>,
+        backend: models::Backend,
+        cpu_template: Option<String>,
+        vcpus: u32,
+        mem_mib: u64,
+        disk_mib: u64,
+        vcpus_resize: Option<models::VcpusResize>,
+        mem_resize: Option<models::MemResize>,
+        class: models::SandboxClass,
+        limits: models::SandboxLimits,
+        labels: std::collections::HashMap<String, String>,
+        effective_lifecycle: models::LifecyclePolicy,
+        effective_network: models::EffectiveNetwork,
+        pause_kind: Option<models::PauseKind>,
+        resume_mode: Option<models::ResumeMode>,
+        checkpoint_artifact_id: Option<String>,
+        survives_node_failure: bool,
+        created_at_ms: u64,
+        updated_at_ms: u64,
+        expires_at_ms: Option<u64>,
+    ) -> Sandbox {
+        Sandbox {
+            sandbox_id,
+            tenant_id,
+            template,
+            tools_image: None,
+            state,
+            archived,
+            execution_id,
+            backend,
+            cpu_template,
+            vcpus,
+            mem_mib,
+            disk_mib,
+            vcpus_resize,
+            mem_resize,
+            class,
+            limits,
+            labels,
+            effective_lifecycle,
+            effective_network,
+            pause_kind,
+            resume_mode,
+            checkpoint_artifact_id,
+            survives_node_failure,
+            served_from: None,
+            connect_ticket: None,
+            ticket_expires_at: None,
+            application_start: None,
+            data_plane: None,
+            created_at_ms,
+            updated_at_ms,
+            expires_at_ms,
+        }
+    }
+}

@@ -1,0 +1,962 @@
+//! The simulated driver.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use agentrun_error::Disposition;
+use agentrun_identity::{BackendId, BackendKind, ObjectDigest, OperationId, ProcessEpoch};
+use agentrun_vmm_driver::cpu_template::{CpuTemplateCatalog, CpuTemplateSet, derived_set};
+use agentrun_vmm_driver::discovery::{
+    AdoptionExpectation, DiscoveredVm, Discovery, check_adoption, classify, remove_run_dir,
+    scan_run_dirs, write_owner_manifest,
+};
+use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMS_DIR};
+use agentrun_vmm_driver::timeouts::KILL_EXIT_BOUND;
+use agentrun_vmm_driver::validate::{check_description, check_restore};
+use agentrun_vmm_driver::vmm_log::warn_tail;
+use agentrun_vmm_driver::{
+    Capture, CaptureForm, CaptureRequest, CapturedDisk, Checkpointed, CreateRequest, Driver,
+    DriverError, Ended, ExitStatus, ExitWatch, FileIdentity, HandleBack, MemorySource, ProbeLine,
+    ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, SnapshotDescription, StartRequest,
+    Vm, VmShape, VmUsage,
+};
+use agentrun_vmm_ir::{
+    Adoption, CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerKey, OwnerManifest,
+    RestoreFormatKey, VmDescription,
+};
+
+use crate::checkpoint::{self, SimCheckpoint};
+use crate::fault::{Call, Fault};
+use crate::guest::{AgentBehavior, Server, SimulatedGuest};
+use crate::host::{SimHost, SimProcess, VmState};
+
+/// The owner manifest schema the simulated backend writes.
+pub const SIM_OWNER_MANIFEST_VERSION: u32 = 1;
+
+/// The simulated backend's settings.
+#[derive(Clone)]
+pub struct SimConfig {
+    /// The node's system directory: `vms/` and the empty namespace's file go under it.
+    pub system_dir: PathBuf,
+    /// The node's owner key, which verifies the claims discovery reads.
+    pub owner_key: OwnerKey,
+    /// The prefix of the backend IDs the backend mints.
+    pub backend_kind: BackendKind,
+    /// The host CPU identity the derived CPU template is named by.
+    pub host_cpu_identity: Vec<u8>,
+    /// How long a kill waits for the VMM's exit.
+    pub kill_exit_bound: Duration,
+}
+
+impl SimConfig {
+    /// The settings of a node at `system_dir` with its owner key.
+    pub fn new(system_dir: impl Into<PathBuf>, owner_key: OwnerKey) -> Self {
+        SimConfig {
+            system_dir: system_dir.into(),
+            owner_key,
+            backend_kind: BackendKind::Firecracker,
+            host_cpu_identity: b"simulated".to_vec(),
+            kill_exit_bound: KILL_EXIT_BOUND,
+        }
+    }
+}
+
+impl fmt::Debug for SimConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SimConfig")
+            .field("system_dir", &self.system_dir)
+            .field("backend_kind", &self.backend_kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A simulated VM's handle. It cannot be copied.
+pub struct SimVm {
+    backend_id: BackendId,
+    process: Arc<SimProcess>,
+}
+
+impl SimVm {
+    /// The VM's guest.
+    pub fn guest(&self) -> Arc<SimulatedGuest> {
+        Arc::clone(&self.process.guest)
+    }
+
+    /// The VMM's hybrid vsock socket.
+    pub fn vsock_socket(&self) -> PathBuf {
+        self.process.run_dir.vsock_socket()
+    }
+
+    /// The VM's run directory.
+    pub fn run_dir(&self) -> &Path {
+        self.process.run_dir.path()
+    }
+
+    /// Where the VM stands.
+    pub fn state(&self) -> VmState {
+        self.process.vm_state()
+    }
+}
+
+impl Vm for SimVm {
+    fn backend_id(&self) -> BackendId {
+        self.backend_id
+    }
+
+    fn pid(&self) -> u32 {
+        self.process.pid
+    }
+}
+
+impl fmt::Debug for SimVm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SimVm")
+            .field("backend_id", &self.backend_id)
+            .field("pid", &self.process.pid)
+            .field("state", &self.process.vm_state())
+            .finish()
+    }
+}
+
+/// The simulated backend: the driver interface with no KVM, no isolation and no guest workload.
+/// Each VM owns a real Unix socket compatible with hybrid vsock and speaks the guest wire's
+/// handshake; a capture writes small placeholder files; a restore rebuilds state.
+///
+/// Its VMs live in a [`SimHost`] that outlives the backend, so a new backend over the same host
+/// and system directory adopts them as a restarted node would: its matrix states adoption by
+/// owner claim.
+#[derive(Debug)]
+pub struct SimBackend {
+    config: SimConfig,
+    host: SimHost,
+    matrix: CapabilityMatrix,
+    format_key: RestoreFormatKey,
+    templates: CpuTemplateSet,
+    start: u64,
+    sequence: AtomicU64,
+    netns_path: HostPath,
+    netns: FileIdentity,
+}
+
+const NETNS_FILE: &str = "netns/ariso-sim";
+
+impl SimBackend {
+    /// A backend over a host. It makes `vms/` and the file that stands for the node's empty
+    /// namespace under the system directory.
+    pub fn new(config: SimConfig, host: SimHost) -> Result<Self> {
+        let netns_file = config.system_dir.join(NETNS_FILE);
+        let prepare = || -> io::Result<FileIdentity> {
+            fs::create_dir_all(config.system_dir.join(VMS_DIR))?;
+            if let Some(parent) = netns_file.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            if !netns_file.exists() {
+                fs::write(&netns_file, b"")?;
+            }
+            FileIdentity::of_path(&netns_file)
+        };
+        let netns = prepare().map_err(|error| {
+            DriverError::io("the simulated backend", Disposition::NotApplied, error)
+        })?;
+        let netns_path = HostPath::from_path(&netns_file).map_err(|error| {
+            DriverError::unsupported("the simulated backend", error.to_string())
+        })?;
+        let format_key = RestoreFormatKey::simulated().map_err(|error| {
+            DriverError::unsupported("the simulated backend", error.to_string())
+        })?;
+        let mut matrix = CapabilityMatrix::simulated();
+        matrix.adoption = Adoption::OwnerClaim;
+        let epoch = ProcessEpoch::new_v7();
+        let mut start = [0u8; 8];
+        start.copy_from_slice(&epoch.as_bytes()[8..]);
+        Ok(SimBackend {
+            templates: derived_set(&config.host_cpu_identity),
+            config,
+            host,
+            matrix,
+            format_key,
+            start: u64::from_be_bytes(start),
+            sequence: AtomicU64::new(1),
+            netns_path,
+            netns,
+        })
+    }
+
+    /// The host the backend's VMs live in.
+    pub fn host(&self) -> &SimHost {
+        &self.host
+    }
+
+    /// The CPU template every VM of this backend names.
+    pub fn cpu_template(&self) -> ObjectDigest {
+        self.templates.pinned
+    }
+
+    /// The path of the node's empty namespace that the owner manifests name.
+    pub fn netns_path(&self) -> &HostPath {
+        &self.netns_path
+    }
+
+    fn mint(&self) -> Result<BackendId> {
+        let sequence = self.sequence.fetch_add(1, Ordering::SeqCst);
+        BackendId::new(self.config.backend_kind, self.start, sequence)
+            .map_err(|error| DriverError::unsupported("a backend ID", error.to_string()))
+    }
+
+    fn record(
+        &self,
+        call: &'static str,
+        op: Option<OperationId>,
+        vm: Option<BackendId>,
+        result: Option<Disposition>,
+    ) {
+        self.host.record(call, op, vm, result);
+    }
+
+    fn outcome<T>(
+        &self,
+        call: &'static str,
+        op: OperationId,
+        vm: Option<BackendId>,
+        result: Result<T>,
+    ) -> Result<T> {
+        let failed = result.as_ref().err().map(DriverError::disposition);
+        self.record(call, Some(op), vm, failed);
+        result
+    }
+
+    /// What every start checks before anything exists.
+    fn preflight(&self, start: &StartRequest<'_>) -> Result<()> {
+        check_description(start.description, &self.matrix, &HostProofs::ALL)?;
+        start.network.check(start.description)?;
+        self.templates.check(&start.description.spec().cpu_template)
+    }
+
+    /// Starts a process for a VM and leaves it in `initial`.
+    fn start(
+        &self,
+        start: &StartRequest<'_>,
+        description: VmDescription,
+        initial: VmState,
+        machine_id: Option<String>,
+        memory: MemoryState,
+    ) -> Result<SimVm> {
+        let fault = self.host.take_fault(Call::Start, None);
+        if fault == Some(Fault::SpawnFails) {
+            return Err(DriverError::retry_after(
+                "the VMM's spawn",
+                Duration::from_millis(1),
+                "no process slot could be taken",
+            ));
+        }
+        let backend_id = self.mint()?;
+        let run_dir = RunDir::new(&self.config.system_dir, backend_id);
+        let not_applied =
+            |error| DriverError::io("the VMM's spawn", Disposition::NotApplied, error);
+        run_dir.create(None).map_err(not_applied)?;
+        let behavior = if fault == Some(Fault::AgentNeverHello) {
+            AgentBehavior::NeverHello
+        } else {
+            AgentBehavior::Answers
+        };
+        let guest = SimulatedGuest::new(behavior, machine_id);
+        let servers = match bind(&run_dir, &guest) {
+            Ok(servers) => servers,
+            Err(error) => {
+                let _ = run_dir.remove();
+                return Err(not_applied(error));
+            }
+        };
+        let manifest = |pid, start_ticks| OwnerManifest {
+            version: SIM_OWNER_MANIFEST_VERSION,
+            backend_id,
+            pid,
+            process_start_ticks: start_ticks,
+            owner_lease: start.owner.clone(),
+            template: start.template.to_string(),
+            network_adapter_profile_version: start.network_adapter_profile_version,
+            io_engine: None,
+            track_dirty_pages: None,
+            written_pages: None,
+            spec: description,
+            netns_path: self.netns_path.clone(),
+            tap_queue_fds: Vec::new(),
+            memory,
+            attached_fs: Vec::new(),
+        };
+        let process = self.host.spawn(
+            backend_id,
+            run_dir.clone(),
+            self.netns,
+            guest,
+            servers,
+            manifest,
+        );
+        let written = write_owner_manifest(run_dir.path(), &process.state.lock().manifest);
+        if let Err(error) = written {
+            self.discard(&process, true);
+            return Err(error);
+        }
+        match fault {
+            Some(Fault::VmmKilledDuringStart { run_dir_stays }) => {
+                self.discard(&process, !run_dir_stays);
+                let disposition = if run_dir_stays {
+                    Disposition::Gone
+                } else {
+                    Disposition::NotApplied
+                };
+                return Err(DriverError::failed(
+                    "the VMM's start",
+                    disposition,
+                    "the VMM was killed during the request",
+                ));
+            }
+            Some(Fault::StartSurvivesKill) => {
+                return Err(DriverError::failed(
+                    "the VMM's start",
+                    Disposition::Indeterminate,
+                    "the request failed and the VMM survived its kill",
+                ));
+            }
+            _ => {}
+        }
+        process.set_state(initial);
+        Ok(SimVm {
+            backend_id,
+            process,
+        })
+    }
+
+    /// Ends a process a start abandons, reading its log, and removes its run directory where
+    /// `remove` says.
+    fn discard(&self, process: &SimProcess, remove: bool) {
+        process.exit(ExitStatus::KILLED);
+        warn_tail(
+            &process.backend_id.to_string(),
+            "a start the node abandoned",
+            &process.run_dir.vmm_log(),
+        );
+        self.host.reap(process.pid);
+        if remove {
+            let _ = process.run_dir.remove();
+        }
+    }
+
+    /// Releases an exited VM: the host forgets it and its run directory goes.
+    fn release(&self, process: &SimProcess) {
+        self.host.reap(process.pid);
+        let _ = process.run_dir.remove();
+    }
+
+    fn expect_state(
+        &self,
+        vm: &SimVm,
+        operation: &'static str,
+        allowed: &[VmState],
+    ) -> Result<VmState> {
+        let state = vm.process.vm_state();
+        if state == VmState::Exited {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::Gone,
+                "the VMM exited",
+            ));
+        }
+        if !allowed.contains(&state) {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                format!("the VM is {state:?}"),
+            ));
+        }
+        Ok(state)
+    }
+
+    fn capture(
+        &self,
+        vm: &SimVm,
+        request: &CaptureRequest<'_>,
+        form: CaptureForm,
+    ) -> Result<Capture> {
+        let operation = form.operation();
+        let before = self.expect_state(vm, operation, &[VmState::Running, VmState::Suspended])?;
+        let after = match form {
+            CaptureForm::Resumes => before,
+            CaptureForm::Ends | CaptureForm::Held => VmState::Held,
+        };
+        let description = vm.process.description();
+        let io_failed = |error| DriverError::io(operation, Disposition::StillRunning, error);
+        match self.host.take_fault(Call::Capture, Some(vm.backend_id)) {
+            Some(Fault::CaptureFails(Disposition::NotApplied)) => {
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::NotApplied,
+                    "the pause was refused",
+                ));
+            }
+            Some(Fault::CaptureFails(Disposition::StillRunning)) => {
+                checkpoint::write_partial(request.dir).map_err(io_failed)?;
+                vm.process.set_state(before);
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::StillRunning,
+                    "the snapshot failed after the pause; the VM was resumed",
+                ));
+            }
+            Some(Fault::CaptureFails(Disposition::Gone)) => {
+                vm.process.exit(ExitStatus::Signaled(9));
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::Gone,
+                    "the VMM died during the capture",
+                ));
+            }
+            Some(Fault::CaptureFails(Disposition::Indeterminate)) => {
+                checkpoint::write_partial(request.dir).map_err(io_failed)?;
+                vm.process.set_state(VmState::Held);
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::Indeterminate,
+                    "the snapshot failed and the resume failed",
+                ));
+            }
+            Some(Fault::CaptureFails(Disposition::Applied)) => {
+                self.write_checkpoint(vm, request, &description)
+                    .map_err(io_failed)?;
+                vm.process.set_state(after);
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::Applied,
+                    "the capture was written and its answer lost",
+                ));
+            }
+            _ => {}
+        }
+        vm.process.set_state(VmState::Held);
+        let files = match self.write_checkpoint(vm, request, &description) {
+            Ok(files) => files,
+            Err(error) => {
+                vm.process.set_state(before);
+                return Err(io_failed(error));
+            }
+        };
+        vm.process.set_state(after);
+        let layout = description.layout();
+        Ok(Capture {
+            form,
+            dir: request.dir.to_path_buf(),
+            files,
+            memory: request.memory,
+            memory_bytes: description.memory_bytes(),
+            disks: layout
+                .drives()
+                .iter()
+                .filter(|drive| !drive.read_only)
+                .map(|drive| CapturedDisk {
+                    drive: drive.index,
+                    fate: form.disks(),
+                })
+                .collect(),
+            description,
+        })
+    }
+
+    fn write_checkpoint(
+        &self,
+        vm: &SimVm,
+        request: &CaptureRequest<'_>,
+        description: &VmDescription,
+    ) -> io::Result<Vec<agentrun_vmm_driver::CapturedFile>> {
+        let template = vm.process.state.lock().manifest.template.clone();
+        checkpoint::write(
+            request.dir,
+            &SimCheckpoint {
+                schema_version: checkpoint::CHECKPOINT_SCHEMA,
+                format_key: self.format_key.clone(),
+                template,
+                description: description.clone(),
+                machine_id: vm.process.guest.machine_id(),
+                memory_bytes: description.memory_bytes(),
+            },
+        )
+    }
+
+    fn read_checkpoint(&self, dir: &Path) -> Result<SimCheckpoint> {
+        match checkpoint::read(dir) {
+            Ok(Some(checkpoint)) => Ok(checkpoint),
+            Ok(None) => Err(DriverError::unsupported(
+                "a simulated checkpoint",
+                format!("{} holds no simulated checkpoint", dir.display()),
+            )),
+            Err(error) => Err(DriverError::io(
+                "a simulated checkpoint",
+                Disposition::NotApplied,
+                error,
+            )),
+        }
+    }
+
+    fn check_format(&self, checkpoint: &SimCheckpoint) -> Result<()> {
+        if self.format_key.reads(&checkpoint.format_key) {
+            Ok(())
+        } else {
+            Err(DriverError::unsupported(
+                "a simulated checkpoint",
+                "this node does not read the checkpoint's restore format",
+            ))
+        }
+    }
+
+    fn update_manifest(&self, vm: &SimVm, change: impl FnOnce(&mut OwnerManifest)) -> Result<()> {
+        let manifest = {
+            let mut state = vm.process.state.lock();
+            change(&mut state.manifest);
+            state.manifest.clone()
+        };
+        write_owner_manifest(vm.process.run_dir.path(), &manifest)
+    }
+}
+
+fn bind(run_dir: &RunDir, guest: &Arc<SimulatedGuest>) -> io::Result<Vec<Server>> {
+    let vsock = Server::vsock(&run_dir.vsock_socket(), Arc::clone(guest))?;
+    match Server::api(&run_dir.api_socket()) {
+        Ok(api) => Ok(vec![vsock, api]),
+        Err(error) => {
+            vsock.stop();
+            Err(error)
+        }
+    }
+}
+
+impl Driver for SimBackend {
+    type Vm = SimVm;
+
+    fn capabilities(&self) -> &CapabilityMatrix {
+        &self.matrix
+    }
+
+    fn restore_format_key(&self) -> RestoreFormatKey {
+        self.format_key.clone()
+    }
+
+    fn cpu_templates(&self, catalog: Option<&CpuTemplateCatalog>) -> Result<CpuTemplateSet> {
+        match catalog {
+            Some(_) => Err(DriverError::CpuTemplate {
+                reason: "a configured CPU template catalog refuses the simulated backend".into(),
+                location: snafu::location!(),
+            }),
+            None => Ok(self.templates.clone()),
+        }
+    }
+
+    fn probe(&self) -> ProbeReport {
+        ProbeReport {
+            lines: vec![ProbeLine {
+                feature: "in_process",
+                available: true,
+                detail: "VMs run in the control process with no KVM and no isolation".into(),
+            }],
+        }
+    }
+
+    fn vm_shape(&self, vm: &SimVm) -> VmShape {
+        let description = vm.process.description();
+        VmShape {
+            boot: description.spec().boot,
+            size: description.spec().size,
+        }
+    }
+
+    fn vm_usage(&self, vm: &SimVm) -> Option<VmUsage> {
+        (!vm.process.exited()).then(|| VmUsage {
+            cpu_usec: 0,
+            memory_bytes: vm.process.description().memory_bytes(),
+        })
+    }
+
+    fn create(&self, op: OperationId, request: CreateRequest<'_>) -> Result<SimVm> {
+        let start = &request.start;
+        let result = self.preflight(start).and_then(|()| {
+            self.start(
+                start,
+                start.description.clone(),
+                VmState::Running,
+                None,
+                MemoryState::BOOTED,
+            )
+        });
+        let id = result.as_ref().ok().map(|vm| vm.backend_id);
+        self.outcome("create", op, id, result)
+    }
+
+    fn restore(&self, op: OperationId, request: RestoreRequest<'_>) -> Result<SimVm> {
+        let start = &request.start;
+        let result = (|| {
+            self.preflight(start)?;
+            check_restore(
+                &request.memory,
+                request.mode,
+                &self.matrix,
+                &HostProofs::ALL,
+            )?;
+            let checkpoint = self.read_checkpoint(request.checkpoint)?;
+            self.check_format(&checkpoint)?;
+            let saved = checkpoint.description.spec();
+            let asked = start.description.spec();
+            if saved.runtime != asked.runtime || saved.boot != asked.boot {
+                return Err(DriverError::unsupported(
+                    "restore",
+                    "the checkpoint's runtime or boot shape is not the VM's",
+                ));
+            }
+            let description = start
+                .description
+                .with_size(saved.size)
+                .map_err(|error| DriverError::unsupported("restore", error.to_string()))?;
+            let memory = match request.memory {
+                MemorySource::LocalImage { path, .. } => {
+                    fs::metadata(path).map_err(|error| {
+                        DriverError::io("restore", Disposition::NotApplied, error)
+                    })?;
+                    MemoryState::Booted {
+                        base: HostPath::from_path(path).ok(),
+                        top: None,
+                    }
+                }
+                _ => MemoryState::BOOTED,
+            };
+            self.start(
+                start,
+                description,
+                VmState::Restored,
+                checkpoint.machine_id,
+                memory,
+            )
+        })();
+        let id = result.as_ref().ok().map(|vm| vm.backend_id);
+        self.outcome("restore", op, id, result)
+    }
+
+    fn reconnect_io(&self, op: OperationId, vm: &SimVm) -> Result<()> {
+        let result = self
+            .expect_state(vm, "reconnect_io", &[VmState::Restored])
+            .map(drop);
+        self.outcome("reconnect_io", op, Some(vm.backend_id), result)
+    }
+
+    fn resume_restored(&self, op: OperationId, vm: &SimVm) -> Result<()> {
+        let result = self
+            .expect_state(vm, "resume_restored", &[VmState::Restored])
+            .map(|_| vm.process.set_state(VmState::Running));
+        self.outcome("resume_restored", op, Some(vm.backend_id), result)
+    }
+
+    fn guest_answered(&self, vm: &SimVm) {
+        self.record("guest_answered", None, Some(vm.backend_id), None);
+    }
+
+    fn suspend(&self, op: OperationId, vm: &SimVm) -> Result<()> {
+        let result = self
+            .expect_state(vm, "suspend", &[VmState::Running])
+            .and_then(
+                |_| match self.host.take_fault(Call::Suspend, Some(vm.backend_id)) {
+                    Some(Fault::PauseFails {
+                        reports_running: true,
+                    }) => Err(DriverError::failed(
+                        "suspend",
+                        Disposition::StillRunning,
+                        "the pause failed and the VM reports running",
+                    )),
+                    Some(Fault::PauseFails {
+                        reports_running: false,
+                    }) => {
+                        vm.process.set_state(VmState::Suspended);
+                        Err(DriverError::failed(
+                            "suspend",
+                            Disposition::Indeterminate,
+                            "the pause failed and the VM does not report running",
+                        ))
+                    }
+                    _ => {
+                        vm.process.set_state(VmState::Suspended);
+                        Ok(())
+                    }
+                },
+            );
+        self.outcome("suspend", op, Some(vm.backend_id), result)
+    }
+
+    fn unsuspend(&self, op: OperationId, vm: &SimVm) -> Result<()> {
+        let result = self
+            .expect_state(vm, "unsuspend", &[VmState::Suspended])
+            .map(|_| vm.process.set_state(VmState::Running));
+        self.outcome("unsuspend", op, Some(vm.backend_id), result)
+    }
+
+    fn end(&self, op: OperationId, vm: &SimVm) -> Result<()> {
+        if !vm.process.exited()
+            && self.host.take_fault(Call::Kill, Some(vm.backend_id)) != Some(Fault::KillSurvives)
+        {
+            vm.process.exit(ExitStatus::KILLED);
+        }
+        self.outcome("end", op, Some(vm.backend_id), Ok(()))
+    }
+
+    fn wait_ended(&self, vm: &SimVm, timeout: Duration) -> Option<ExitStatus> {
+        vm.process.watch().wait(timeout)
+    }
+
+    fn when_ended(&self, vm: &SimVm) -> ExitWatch {
+        vm.process.watch()
+    }
+
+    fn kill(&self, op: OperationId, vm: SimVm) -> std::result::Result<Ended, HandleBack<SimVm>> {
+        let id = vm.backend_id;
+        if let Some(status) = vm.process.watch().status() {
+            warn_tail(
+                &id.to_string(),
+                "a kill found the VMM exited",
+                &vm.process.run_dir.vmm_log(),
+            );
+            self.release(&vm.process);
+            self.record("kill", Some(op), Some(id), None);
+            return Ok(Ended {
+                status,
+                already_exited: true,
+            });
+        }
+        if self.host.take_fault(Call::Kill, Some(id)) != Some(Fault::KillSurvives) {
+            vm.process.exit(ExitStatus::KILLED);
+        }
+        match vm.process.watch().wait(self.config.kill_exit_bound) {
+            Some(status) => {
+                self.release(&vm.process);
+                self.record("kill", Some(op), Some(id), None);
+                Ok(Ended {
+                    status,
+                    already_exited: false,
+                })
+            }
+            None => {
+                self.record("kill", Some(op), Some(id), Some(Disposition::StillRunning));
+                Err(HandleBack::keep(
+                    vm,
+                    DriverError::failed(
+                        "kill",
+                        Disposition::StillRunning,
+                        "the VMM survived SIGKILL past the exit bound",
+                    ),
+                ))
+            }
+        }
+    }
+
+    fn snapshot(
+        &self,
+        op: OperationId,
+        vm: &SimVm,
+        request: CaptureRequest<'_>,
+    ) -> Result<Capture> {
+        let result = self.capture(vm, &request, CaptureForm::Resumes);
+        self.outcome("snapshot", op, Some(vm.backend_id), result)
+    }
+
+    fn checkpoint(
+        &self,
+        op: OperationId,
+        vm: SimVm,
+        request: CaptureRequest<'_>,
+    ) -> std::result::Result<Checkpointed, HandleBack<SimVm>> {
+        let id = vm.backend_id;
+        let capture = match self.capture(&vm, &request, CaptureForm::Ends) {
+            Ok(capture) => capture,
+            Err(error) => {
+                self.record("checkpoint", Some(op), Some(id), Some(error.disposition()));
+                if error.disposition() == Disposition::Gone {
+                    self.release(&vm.process);
+                    return Err(HandleBack::lost(error));
+                }
+                return Err(HandleBack::keep(vm, error));
+            }
+        };
+        if self.host.take_fault(Call::Checkpoint, Some(id)) == Some(Fault::CheckpointSigkillFails) {
+            self.record(
+                "checkpoint",
+                Some(op),
+                Some(id),
+                Some(Disposition::Indeterminate),
+            );
+            return Err(HandleBack::keep(
+                vm,
+                DriverError::failed(
+                    "checkpoint",
+                    Disposition::Indeterminate,
+                    "SIGKILL could not be sent; nothing runs the guest again",
+                ),
+            ));
+        }
+        if self.host.take_fault(Call::Kill, Some(id)) == Some(Fault::KillSurvives) {
+            // The checkpoint stands; the VM's launch stays reserved until the exit fires.
+            tracing::error!(backend_id = %id, "the VMM is alive after its checkpoint's SIGKILL");
+        } else {
+            vm.process.exit(ExitStatus::KILLED);
+            self.release(&vm.process);
+        }
+        self.record("checkpoint", Some(op), Some(id), None);
+        Ok(Checkpointed {
+            capture,
+            exit: vm.process.watch(),
+        })
+    }
+
+    fn checkpoint_held(
+        &self,
+        op: OperationId,
+        vm: &SimVm,
+        request: CaptureRequest<'_>,
+    ) -> Result<Capture> {
+        let result = self.capture(vm, &request, CaptureForm::Held);
+        self.outcome("checkpoint_held", op, Some(vm.backend_id), result)
+    }
+
+    fn resume_held(&self, op: OperationId, vm: &SimVm, capture: &Capture) -> Result<()> {
+        let result = self
+            .expect_state(vm, "resume_held", &[VmState::Held])
+            .and_then(|_| {
+                if self.host.take_fault(Call::ResumeHeld, Some(vm.backend_id))
+                    == Some(Fault::ResumeHeldFails)
+                {
+                    return Err(DriverError::failed(
+                        "resume_held",
+                        Disposition::NotApplied,
+                        "the VM cannot take its pages back",
+                    ));
+                }
+                checkpoint::delete(&capture.dir).map_err(|error| {
+                    DriverError::io("resume_held", Disposition::NotApplied, error)
+                })?;
+                vm.process.set_state(VmState::Running);
+                Ok(())
+            });
+        self.outcome("resume_held", op, Some(vm.backend_id), result)
+    }
+
+    fn describe_snapshot(&self, dir: &Path) -> Result<Option<SnapshotDescription>> {
+        match checkpoint::read(dir) {
+            Ok(Some(checkpoint)) => Ok(Some(SnapshotDescription {
+                format_key: checkpoint.format_key,
+                description: checkpoint.description,
+                template: checkpoint.template,
+                memory_bytes: checkpoint.memory_bytes,
+            })),
+            Ok(None) => Ok(None),
+            Err(error) => Err(DriverError::io(
+                "describe_snapshot",
+                Disposition::NotApplied,
+                error,
+            )),
+        }
+    }
+
+    fn validate_snapshot(&self, dir: &Path) -> Result<()> {
+        let checkpoint = self.read_checkpoint(dir)?;
+        self.check_format(&checkpoint)
+    }
+
+    fn delete_snapshot(&self, op: OperationId, dir: &Path) -> Result<()> {
+        let result = checkpoint::delete(dir)
+            .map_err(|error| DriverError::io("delete_snapshot", Disposition::Indeterminate, error));
+        self.outcome("delete_snapshot", op, None, result)
+    }
+
+    fn resize(&self, op: OperationId, vm: &SimVm, request: ResizeRequest) -> Result<Resized> {
+        let result = (|| {
+            self.expect_state(vm, "resize", &[VmState::Running])?;
+            let resized = vm
+                .process
+                .description()
+                .with_size(request.target)
+                .map_err(|error| DriverError::unsupported("resize", error.to_string()))?;
+            match self.host.take_fault(Call::Resize, Some(vm.backend_id)) {
+                Some(Fault::ResizeFails {
+                    after_cap_moved: false,
+                }) => {
+                    return Err(DriverError::failed(
+                        "resize",
+                        Disposition::NotApplied,
+                        "a cgroup raise was refused before the cap moved",
+                    ));
+                }
+                Some(Fault::ResizeFails {
+                    after_cap_moved: true,
+                }) => {
+                    return Err(DriverError::failed(
+                        "resize",
+                        Disposition::Indeterminate,
+                        "the VMM failed after the cap moved",
+                    ));
+                }
+                _ => {}
+            }
+            self.update_manifest(vm, |manifest| manifest.spec = resized)?;
+            Ok(Resized {
+                reached: request.target,
+            })
+        })();
+        self.outcome("resize", op, Some(vm.backend_id), result)
+    }
+
+    fn discover(&self) -> Result<Discovery> {
+        let entries = scan_run_dirs(&self.config.system_dir.join(VMS_DIR), API_SOCKET)
+            .map_err(|error| DriverError::io("discover", Disposition::NotApplied, error))?;
+        let found = classify(entries, &self.config.owner_key, &self.host.view());
+        self.record(
+            "discover",
+            None,
+            None,
+            found.as_ref().err().map(DriverError::disposition),
+        );
+        found
+    }
+
+    fn adopt(&self, found: &DiscoveredVm, expect: &AdoptionExpectation) -> Result<SimVm> {
+        let result = check_adoption(found, &self.config.owner_key, expect, &self.host.view())
+            .and_then(|()| {
+                let process = self
+                    .host
+                    .process(found.manifest.pid)
+                    .filter(|process| process.backend_id == found.backend_id && !process.exited())
+                    .ok_or_else(|| DriverError::AdoptionRefused {
+                        backend_id: found.backend_id.to_string(),
+                        reason: "the process is gone".into(),
+                        location: snafu::location!(),
+                    })?;
+                Ok(SimVm {
+                    backend_id: found.backend_id,
+                    process,
+                })
+            });
+        self.record(
+            "adopt",
+            None,
+            Some(found.backend_id),
+            result.as_ref().err().map(DriverError::disposition),
+        );
+        result
+    }
+
+    fn reclaim_pool_leftovers(&self) -> Result<usize> {
+        let found = self.discover()?;
+        for leftover in &found.pool_leftovers {
+            remove_run_dir(&leftover.run_dir).map_err(|error| {
+                DriverError::io("reclaim_pool_leftovers", Disposition::Indeterminate, error)
+            })?;
+        }
+        Ok(found.pool_leftovers.len())
+    }
+}

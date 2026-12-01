@@ -1,0 +1,70 @@
+//! The memory pager: a `userfaultfd` pager that serves a whole memory chain to a VMM, built and
+//! off by default; and the planning every restore of layered memory shares with it.
+//!
+//! - [`GenerationChain`]: which generation owns each page, zero or data, and where a data page
+//!   lies in its generation's packed data; a window of it is a part.
+//! - [`PageFetch`]: a generation's data pages read from its raw object or its ZFile frames,
+//!   through a [`DataReader`] (the range broker), piece by piece.
+//! - [`plan_span`]: a fault's span; [`InFlight`]: coalescing of spans in flight; [`PageSet`]:
+//!   the removed and served pages.
+//! - [`Regions`]: the VMM's handshake regions and address translation.
+//! - [`plan_mapping`] and [`join_data_runs`]: restore mapping in pieces over a run table and
+//!   the base's data runs; [`file_advice`] and [`device_advice`].
+//! - The memory device as a source: [`memory_device_key`], [`PackedRanges`] and
+//!   [`DeviceSource`], the bytes a memory device serves.
+//! - [`playback_plan`] and its [`windows`]; [`PrefaultLimit`], [`prefault_reads`] and
+//!   [`prefault_read`] under [`FairPermits`].
+//! - Succession records: [`RemovalJournal`], [`ReadingMark`], [`VmRecord`],
+//!   [`capture_journal_length`].
+//! - Linux only: [`Pager`], the fault loop ([`Pager::serve`]), its arming over a
+//!   [`HandshakeSocket`], and a replacement's [`take_over`].
+
+#![forbid(unsafe_code)]
+
+mod chain;
+mod error;
+#[cfg(target_os = "linux")]
+mod fault;
+mod fetch;
+mod geometry;
+mod inflight;
+mod mapping;
+mod metrics;
+mod peer;
+mod playback;
+mod prefault;
+mod sets;
+mod source;
+mod span;
+mod succession;
+
+pub use chain::{GenerationChain, GenerationPages, PageSource};
+pub use error::{PagerError, Result};
+#[cfg(target_os = "linux")]
+pub use fault::{
+    Armed, DEFER_WAIT, EVENTS_PER_READ, FaultEnd, HANDSHAKE_WAIT, HandshakeSocket,
+    INLINE_ZERO_FAULTS, Pager, PagerParts, PagerSettings, take_over,
+};
+pub use fetch::{DataReader, PageFetch};
+pub use geometry::{GuestRegion, MAX_HANDSHAKE_BYTES, MAX_REGIONS, Regions};
+pub use inflight::{Claim, InFlight, Released, SpanGuard};
+pub use mapping::{
+    ANONYMOUS_HOLE_MIN, BURST_RESTORES_AT, DATA_RUN_JOIN_GAP, DEVICE_BURST_AT, DeviceAdvice,
+    FileAdvice, MAX_ANONYMOUS_HOLES, MAX_DATA_RUNS, Piece, device_advice, file_advice,
+    join_data_runs, plan_mapping,
+};
+pub use metrics::{METRICS, PagerMetrics};
+pub use peer::{PeerIdentity, read_start_time, staging_name, start_time_of};
+pub use playback::{DEFAULT_PLAYBACK_MIB, Playback, WINDOW_PAGES, playback_plan, windows};
+pub use prefault::{
+    FairPermits, NODE_PREFAULT_READS, PREFAULT_READ, Permit, PrefaultLimit, prefault_read,
+    prefault_reads,
+};
+pub use sets::PageSet;
+pub use source::{DeviceKind, DeviceSource, KeyShape, PackedRanges, memory_device_key};
+pub use span::{DEFAULT_SPAN_PAGES, SLOT_PAGES, Span, SpanSource, plan_span, span_pages};
+pub use succession::{
+    CAPTURE_RETRY, CAPTURE_WAIT, JOURNAL_RECORD, MarkRead, ReadingMark, RecordedRegion,
+    RemovalJournal, VmRecord, capture_journal_length, journal_records, load_removals, read_mark,
+    write_replacing,
+};

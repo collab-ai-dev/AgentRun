@@ -1,0 +1,756 @@
+//! The request scheduler: every broker of a process draws its source requests from one.
+//!
+//! | Class | Requests | Floor |
+//! |---|---|---|
+//! | Demand | A guest is blocked on the read | No budget; the demand ceiling |
+//! | Startup | A restore's bootstrap and playback | 8 at start; follows the origin |
+//! | Fill | Hydration fills and flattens | 1 |
+//! | Publish | Uploads of publication objects | 1 |
+//!
+//! 1. Demand never queues behind another class and counts against no budget. Every guest-blocking
+//!    request takes a place under the demand ceiling; past it, demand waits for demand in order. A
+//!    request a second guest joined (a promotion) starts outside it.
+//! 2. The background classes share the budget of requests in flight.
+//! 3. A class below its floor may always start one more, budget permitting.
+//! 4. While any demand request is in flight or any guest is blocked on a read, no class starts
+//!    past its floor.
+//! 5. A freed slot goes to the highest waiting class, except the slots a waiting lower class's
+//!    floor keeps.
+//! 6. Inside a class a freed slot goes to the next requester, round robin; a request a start waits
+//!    on goes first, in arrival order.
+//!
+//! A waiter wakes on the release that makes room, not on a timer. No request is cancelled to make
+//! room.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentrun_origin::FirstByteTimes;
+use ahash::AHashMap;
+use parking_lot::Mutex;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
+
+/// The default ceiling of guest-blocking requests in flight.
+pub const DEMAND_CEILING: usize = 1024;
+/// The default budget of background requests in flight.
+pub const BACKGROUND_BUDGET: usize = 128;
+/// The startup floor at start.
+pub const STARTUP_FLOOR: usize = 8;
+/// The least startup floor.
+pub const STARTUP_FLOOR_MIN: usize = 4;
+/// The greatest startup floor.
+pub const STARTUP_FLOOR_MAX: usize = 64;
+/// How often the startup floor follows the origin.
+pub const FLOOR_INTERVAL: Duration = Duration::from_millis(200);
+
+/// A request's class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RequestClass {
+    /// A guest is blocked on the read.
+    Demand,
+    /// A restore's bootstrap and playback, and origin fetches for a restore.
+    Startup,
+    /// Hydration fills and flattens.
+    Fill,
+    /// Uploads of publication objects.
+    Publish,
+}
+
+impl RequestClass {
+    fn background_index(self) -> Option<usize> {
+        match self {
+            RequestClass::Demand => None,
+            RequestClass::Startup => Some(0),
+            RequestClass::Fill => Some(1),
+            RequestClass::Publish => Some(2),
+        }
+    }
+
+    fn of_background(index: usize) -> RequestClass {
+        match index {
+            0 => RequestClass::Startup,
+            1 => RequestClass::Fill,
+            _ => RequestClass::Publish,
+        }
+    }
+}
+
+/// The scheduler's settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchedulerSettings {
+    /// Guest-blocking requests in flight under the ceiling.
+    pub demand_ceiling: usize,
+    /// Background requests in flight.
+    pub background_budget: usize,
+    /// The startup floor at start.
+    pub startup_floor: usize,
+    /// The startup floor's bounds.
+    pub startup_floor_min: usize,
+    pub startup_floor_max: usize,
+    /// The fill and publish floors.
+    pub fill_floor: usize,
+    pub publish_floor: usize,
+}
+
+impl Default for SchedulerSettings {
+    fn default() -> Self {
+        SchedulerSettings {
+            demand_ceiling: DEMAND_CEILING,
+            background_budget: BACKGROUND_BUDGET,
+            startup_floor: STARTUP_FLOOR,
+            startup_floor_min: STARTUP_FLOOR_MIN,
+            startup_floor_max: STARTUP_FLOOR_MAX,
+            fill_floor: 1,
+            publish_floor: 1,
+        }
+    }
+}
+
+/// The ceiling of guest-blocking requests, as a type the process names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DemandCeiling(pub usize);
+
+struct Waiter {
+    id: u64,
+    tx: oneshot::Sender<Permit>,
+}
+
+#[derive(Default)]
+struct ClassQueue {
+    urgent: VecDeque<Waiter>,
+    by_key: AHashMap<u64, VecDeque<Waiter>>,
+    ring: VecDeque<u64>,
+    len: usize,
+}
+
+impl ClassQueue {
+    fn push(&mut self, key: u64, urgent: bool, waiter: Waiter) {
+        self.len += 1;
+        if urgent {
+            self.urgent.push_back(waiter);
+            return;
+        }
+        let queue = self.by_key.entry(key).or_default();
+        if queue.is_empty() {
+            self.ring.push_back(key);
+        }
+        queue.push_back(waiter);
+    }
+
+    fn pop(&mut self) -> Option<Waiter> {
+        if let Some(waiter) = self.urgent.pop_front() {
+            self.len -= 1;
+            return Some(waiter);
+        }
+        while let Some(key) = self.ring.pop_front() {
+            let Some(queue) = self.by_key.get_mut(&key) else {
+                continue;
+            };
+            let Some(waiter) = queue.pop_front() else {
+                self.by_key.remove(&key);
+                continue;
+            };
+            if queue.is_empty() {
+                self.by_key.remove(&key);
+            } else {
+                self.ring.push_back(key);
+            }
+            self.len -= 1;
+            return Some(waiter);
+        }
+        None
+    }
+
+    fn remove(&mut self, id: u64) -> bool {
+        if let Some(at) = self.urgent.iter().position(|w| w.id == id) {
+            self.urgent.remove(at);
+            self.len -= 1;
+            return true;
+        }
+        for queue in self.by_key.values_mut() {
+            if let Some(at) = queue.iter().position(|w| w.id == id) {
+                queue.remove(at);
+                self.len -= 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Demand { outside: bool },
+    Background(usize),
+}
+
+struct State {
+    demand_in_flight: usize,
+    demand_outside: usize,
+    demand_queue: VecDeque<Waiter>,
+    in_flight: [usize; 3],
+    queues: [ClassQueue; 3],
+    floors: [usize; 3],
+    blocked_guests: usize,
+    next_id: u64,
+    startup_held_back: bool,
+    started: [u64; 4],
+    promoted: u64,
+    queued: u64,
+}
+
+struct Inner {
+    settings: SchedulerSettings,
+    state: Mutex<State>,
+}
+
+/// What the scheduler holds now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedulerSnapshot {
+    /// Demand requests in flight under the ceiling.
+    pub demand_in_flight: usize,
+    /// Demand requests in flight outside the ceiling (promotions).
+    pub demand_outside: usize,
+    /// Startup, fill and publish requests in flight.
+    pub in_flight: [usize; 3],
+    /// Demand, startup, fill and publish requests waiting.
+    pub waiting: [usize; 4],
+    /// The startup, fill and publish floors.
+    pub floors: [usize; 3],
+    /// Guests blocked on a read.
+    pub blocked_guests: usize,
+    /// Requests started, by class (demand, startup, fill, publish).
+    pub started: [u64; 4],
+    /// Promotions.
+    pub promoted: u64,
+    /// Requests that waited for a place.
+    pub queued: u64,
+}
+
+/// The process's one scheduler of source requests. Cheap to clone.
+#[derive(Clone)]
+pub struct RequestScheduler {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for RequestScheduler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RequestScheduler")
+            .field("settings", &self.inner.settings)
+            .field("now", &self.snapshot())
+            .finish()
+    }
+}
+
+impl State {
+    fn demand_active(&self) -> bool {
+        self.demand_in_flight + self.demand_outside > 0 || self.blocked_guests > 0
+    }
+
+    fn can_start(&self, class: usize, budget: usize) -> bool {
+        let total: usize = self.in_flight.iter().sum();
+        if total >= budget {
+            return false;
+        }
+        if self.in_flight[class] < self.floors[class] {
+            return true;
+        }
+        if self.demand_active() {
+            return false;
+        }
+        let reserved: usize = (class + 1..3)
+            .filter(|&lower| !self.queues[lower].is_empty())
+            .map(|lower| self.floors[lower].saturating_sub(self.in_flight[lower]))
+            .sum();
+        total + reserved < budget
+    }
+
+    /// The grants every free place allows now, highest class first.
+    fn pump(&mut self, settings: &SchedulerSettings) -> Vec<(Waiter, Slot)> {
+        let mut grants = Vec::new();
+        while self.demand_in_flight < settings.demand_ceiling {
+            let Some(waiter) = self.demand_queue.pop_front() else {
+                break;
+            };
+            self.demand_in_flight += 1;
+            self.started[0] += 1;
+            grants.push((waiter, Slot::Demand { outside: false }));
+        }
+        loop {
+            let mut granted = false;
+            for class in 0..3 {
+                if self.queues[class].is_empty() {
+                    continue;
+                }
+                if self.can_start(class, settings.background_budget) {
+                    if let Some(waiter) = self.queues[class].pop() {
+                        self.in_flight[class] += 1;
+                        self.started[class + 1] += 1;
+                        grants.push((waiter, Slot::Background(class)));
+                        granted = true;
+                        break;
+                    }
+                } else if class == 0 && self.demand_active() {
+                    self.startup_held_back = true;
+                }
+            }
+            if !granted {
+                return grants;
+            }
+        }
+    }
+
+    fn release(&mut self, slot: Slot) {
+        match slot {
+            Slot::Demand { outside: false } => {
+                self.demand_in_flight = self.demand_in_flight.saturating_sub(1);
+            }
+            Slot::Demand { outside: true } => {
+                self.demand_outside = self.demand_outside.saturating_sub(1);
+            }
+            Slot::Background(class) => {
+                self.in_flight[class] = self.in_flight[class].saturating_sub(1);
+            }
+        }
+    }
+}
+
+impl RequestScheduler {
+    /// A scheduler with `settings`.
+    pub fn new(settings: SchedulerSettings) -> Self {
+        let floors = [
+            settings
+                .startup_floor
+                .clamp(settings.startup_floor_min, settings.startup_floor_max),
+            settings.fill_floor,
+            settings.publish_floor,
+        ];
+        RequestScheduler {
+            inner: Arc::new(Inner {
+                settings,
+                state: Mutex::new(State {
+                    demand_in_flight: 0,
+                    demand_outside: 0,
+                    demand_queue: VecDeque::new(),
+                    in_flight: [0; 3],
+                    queues: Default::default(),
+                    floors,
+                    blocked_guests: 0,
+                    next_id: 0,
+                    startup_held_back: false,
+                    started: [0; 4],
+                    promoted: 0,
+                    queued: 0,
+                }),
+            }),
+        }
+    }
+
+    /// The scheduler's settings.
+    pub fn settings(&self) -> &SchedulerSettings {
+        &self.inner.settings
+    }
+
+    /// What the scheduler holds now.
+    pub fn snapshot(&self) -> SchedulerSnapshot {
+        let state = self.inner.state.lock();
+        SchedulerSnapshot {
+            demand_in_flight: state.demand_in_flight,
+            demand_outside: state.demand_outside,
+            in_flight: state.in_flight,
+            waiting: [
+                state.demand_queue.len(),
+                state.queues[0].len,
+                state.queues[1].len,
+                state.queues[2].len,
+            ],
+            floors: state.floors,
+            blocked_guests: state.blocked_guests,
+            started: state.started,
+            promoted: state.promoted,
+            queued: state.queued,
+        }
+    }
+
+    /// Waits for a place of `class` for a request of requester `key`. An `urgent` background
+    /// request (a start waits on it) goes before the others of its class. A demand request
+    /// `outside` the ceiling (one a second guest joined) starts at once.
+    pub async fn acquire(
+        &self,
+        class: RequestClass,
+        key: u64,
+        urgent: bool,
+        outside: bool,
+    ) -> Permit {
+        let (id, rx) = {
+            let mut state = self.inner.state.lock();
+            match class.background_index() {
+                None if outside => {
+                    state.demand_outside += 1;
+                    state.started[0] += 1;
+                    return self.permit(Slot::Demand { outside: true });
+                }
+                None => {
+                    if state.demand_queue.is_empty()
+                        && state.demand_in_flight < self.inner.settings.demand_ceiling
+                    {
+                        state.demand_in_flight += 1;
+                        state.started[0] += 1;
+                        return self.permit(Slot::Demand { outside: false });
+                    }
+                }
+                Some(index) => {
+                    if state.queues[index].is_empty()
+                        && state.can_start(index, self.inner.settings.background_budget)
+                    {
+                        state.in_flight[index] += 1;
+                        state.started[index + 1] += 1;
+                        return self.permit(Slot::Background(index));
+                    }
+                    if index == 0 && state.demand_active() {
+                        state.startup_held_back = true;
+                    }
+                }
+            }
+            let (tx, rx) = oneshot::channel();
+            state.next_id += 1;
+            state.queued += 1;
+            let id = state.next_id;
+            let waiter = Waiter { id, tx };
+            match class.background_index() {
+                None => state.demand_queue.push_back(waiter),
+                Some(index) => state.queues[index].push(key, urgent, waiter),
+            }
+            (id, rx)
+        };
+        let mut guard = WaitGuard {
+            scheduler: self,
+            id,
+            class,
+            done: false,
+        };
+        let permit = rx.await;
+        guard.done = true;
+        match permit {
+            Ok(permit) => permit,
+            // The waiter's sender is dropped only with the scheduler's state, which this future
+            // keeps alive: an impossible state answered by a place outside the ceiling, so the
+            // request still runs.
+            Err(_) => {
+                let mut state = self.inner.state.lock();
+                state.demand_outside += 1;
+                drop(state);
+                self.permit(Slot::Demand { outside: true })
+            }
+        }
+    }
+
+    fn permit(&self, slot: Slot) -> Permit {
+        Permit {
+            scheduler: self.clone(),
+            slot: Mutex::new(Some(slot)),
+        }
+    }
+
+    /// A guest is blocked on a read until the guard drops.
+    pub fn guest_blocked(&self) -> GuestWait {
+        self.inner.state.lock().blocked_guests += 1;
+        GuestWait {
+            scheduler: self.clone(),
+        }
+    }
+
+    /// Sets the startup floor, within its bounds and the budget; answers the floor set.
+    pub fn set_startup_floor(&self, floor: usize) -> usize {
+        let settings = self.inner.settings;
+        let floor = floor
+            .clamp(settings.startup_floor_min, settings.startup_floor_max)
+            .min(settings.background_budget);
+        let grants = {
+            let mut state = self.inner.state.lock();
+            state.floors[0] = floor;
+            state.pump(&settings)
+        };
+        self.send(grants);
+        floor
+    }
+
+    /// Moves the startup floor after `times` (the busiest origin's first-byte times) every
+    /// 200 ms, calling `on_change` with each move so the process logs it. Runs until dropped.
+    pub async fn follow_origin(
+        &self,
+        times: &FirstByteTimes,
+        mut on_change: impl FnMut(FloorChange),
+    ) {
+        let settings = self.inner.settings;
+        let mut floor = StartupFloor::new(
+            self.snapshot().floors[0],
+            settings.startup_floor_min,
+            settings.startup_floor_max.min(settings.background_budget),
+        );
+        let mut tick = tokio::time::interval(FLOOR_INTERVAL);
+        loop {
+            tick.tick().await;
+            let held = self.take_startup_held_back();
+            let change = floor.tick(
+                Instant::now(),
+                times.quantile(0.1),
+                times.quantile(0.5),
+                held,
+            );
+            if let Some(change) = change {
+                let to = match change {
+                    FloorChange::Raise { to, .. } | FloorChange::Cut { to, .. } => to,
+                };
+                self.set_startup_floor(to);
+                on_change(change);
+            }
+        }
+    }
+
+    /// Whether a waiting startup request was held back while a guest read since the last call.
+    pub fn take_startup_held_back(&self) -> bool {
+        std::mem::take(&mut self.inner.state.lock().startup_held_back)
+    }
+
+    fn release(&self, slot: Slot) {
+        let grants = {
+            let mut state = self.inner.state.lock();
+            state.release(slot);
+            state.pump(&self.inner.settings)
+        };
+        self.send(grants);
+    }
+
+    /// Hands each grant to its waiter; a waiter that left gives its place back.
+    fn send(&self, mut grants: Vec<(Waiter, Slot)>) {
+        while !grants.is_empty() {
+            let mut returned = Vec::new();
+            for (waiter, slot) in grants {
+                let permit = Permit {
+                    scheduler: self.clone(),
+                    slot: Mutex::new(Some(slot)),
+                };
+                if let Err(permit) = waiter.tx.send(permit)
+                    && let Some(slot) = permit.slot.lock().take()
+                {
+                    returned.push(slot);
+                }
+            }
+            if returned.is_empty() {
+                return;
+            }
+            let mut state = self.inner.state.lock();
+            for slot in returned {
+                state.release(slot);
+            }
+            grants = state.pump(&self.inner.settings);
+        }
+    }
+}
+
+/// Removes a waiter whose acquire was dropped before its grant.
+struct WaitGuard<'a> {
+    scheduler: &'a RequestScheduler,
+    id: u64,
+    class: RequestClass,
+    done: bool,
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        let grants = {
+            let mut state = self.scheduler.inner.state.lock();
+            match self.class.background_index() {
+                None => {
+                    if let Some(at) = state.demand_queue.iter().position(|w| w.id == self.id) {
+                        state.demand_queue.remove(at);
+                    }
+                }
+                Some(index) => {
+                    state.queues[index].remove(self.id);
+                }
+            }
+            // A waiter that leaves may unblock a class whose floor it reserved.
+            state.pump(&self.scheduler.inner.settings)
+        };
+        self.scheduler.send(grants);
+    }
+}
+
+/// A place in flight; it is given back when dropped.
+pub struct Permit {
+    scheduler: RequestScheduler,
+    slot: Mutex<Option<Slot>>,
+}
+
+impl fmt::Debug for Permit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Permit")
+            .field("class", &self.class())
+            .finish()
+    }
+}
+
+impl Permit {
+    /// The class the place is held in.
+    pub fn class(&self) -> Option<RequestClass> {
+        match *self.slot.lock() {
+            Some(Slot::Demand { .. }) => Some(RequestClass::Demand),
+            Some(Slot::Background(index)) => Some(RequestClass::of_background(index)),
+            None => None,
+        }
+    }
+
+    /// A guest came to wait on this background request: it is promoted to demand, outside the
+    /// ceiling, and its background place goes to the next waiter.
+    pub fn promote(&self) {
+        let mut slot = self.slot.lock();
+        let Some(Slot::Background(index)) = *slot else {
+            return;
+        };
+        *slot = Some(Slot::Demand { outside: true });
+        drop(slot);
+        let grants = {
+            let mut state = self.scheduler.inner.state.lock();
+            state.in_flight[index] = state.in_flight[index].saturating_sub(1);
+            state.demand_outside += 1;
+            state.promoted += 1;
+            state.pump(&self.scheduler.inner.settings)
+        };
+        self.scheduler.send(grants);
+    }
+
+    /// Gives the place back now.
+    pub fn release(self) {
+        drop(self);
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.get_mut().take() {
+            self.scheduler.release(slot);
+        }
+    }
+}
+
+/// A guest blocked on a read: while one is, no class starts past its floor.
+pub struct GuestWait {
+    scheduler: RequestScheduler,
+}
+
+impl fmt::Debug for GuestWait {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("GuestWait")
+    }
+}
+
+impl Drop for GuestWait {
+    fn drop(&mut self) {
+        let grants = {
+            let mut state = self.scheduler.inner.state.lock();
+            state.blocked_guests = state.blocked_guests.saturating_sub(1);
+            state.pump(&self.scheduler.inner.settings)
+        };
+        self.scheduler.send(grants);
+    }
+}
+
+/// How the startup floor moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FloorChange {
+    /// Raised by a quarter.
+    Raise { from: usize, to: usize },
+    /// Cut to half: the origin's p50 passed three times its lowest recent p10.
+    Cut { from: usize, to: usize },
+}
+
+/// The startup floor following the origin: every interval it reads the p10 and p50 of the
+/// busiest origin's times to a first byte, and moves the floor only where it held a waiting
+/// startup request back while a guest read: a cut to 50 % where the p50 is past 300 % of the
+/// lowest p10 within 5 s, held for 2 s; otherwise a raise by 25 %.
+#[derive(Debug)]
+pub struct StartupFloor {
+    floor: usize,
+    min: usize,
+    max: usize,
+    held_until: Option<Instant>,
+    p10s: VecDeque<(Instant, Duration)>,
+}
+
+impl StartupFloor {
+    /// A floor at `floor`, kept within `[min, max]`.
+    pub fn new(floor: usize, min: usize, max: usize) -> Self {
+        StartupFloor {
+            floor: floor.clamp(min, max),
+            min,
+            max,
+            held_until: None,
+            p10s: VecDeque::new(),
+        }
+    }
+
+    /// The floor now.
+    pub fn floor(&self) -> usize {
+        self.floor
+    }
+
+    /// One tick at `now`.
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        p10: Option<Duration>,
+        p50: Option<Duration>,
+        held_back: bool,
+    ) -> Option<FloorChange> {
+        if let Some(p10) = p10 {
+            self.p10s.push_back((now, p10));
+        }
+        while self
+            .p10s
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > Duration::from_secs(5))
+        {
+            self.p10s.pop_front();
+        }
+        if !held_back {
+            return None;
+        }
+        let lowest = self.p10s.iter().map(|(_, p)| *p).min();
+        let from = self.floor;
+        if let (Some(p50), Some(lowest)) = (p50, lowest)
+            && p50 > lowest * 3
+        {
+            self.floor = (from / 2).max(self.min);
+            self.held_until = Some(now + Duration::from_secs(2));
+            return (self.floor != from).then_some(FloorChange::Cut {
+                from,
+                to: self.floor,
+            });
+        }
+        if self.held_until.is_some_and(|until| now < until) {
+            return None;
+        }
+        self.held_until = None;
+        self.floor = (from + from.div_ceil(4)).clamp(self.min, self.max);
+        (self.floor != from).then_some(FloorChange::Raise {
+            from,
+            to: self.floor,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "scheduler.test.rs"]
+mod tests;

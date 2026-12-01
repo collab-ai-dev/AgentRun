@@ -1,0 +1,31 @@
+[package]
+name = "agentrun-node-store"
+description = "The node store: the node database and the sandbox shards, the write path with the ledger beside the writer, rows held decoded, the schema, body encoding and history"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-domain.workspace = true
+agentrun-error.workspace = true
+agentrun-identity.workspace = true
+agentrun-metrics.workspace = true
+ahash.workspace = true
+parking_lot.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+tracing.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+zstd = { workspace = true, features = ["zdict_builder"] }
+
+[lints]
+workspace = true

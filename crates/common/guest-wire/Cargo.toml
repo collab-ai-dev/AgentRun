@@ -1,0 +1,31 @@
+[package]
+name = "agentrun-guest-wire"
+description = "The guest wire: boot arguments, transport, framing, handshake, restore seed, control frames, operation models, idempotency, versions, tools attestation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+# Checks both directories of generated files: the protobuf envelopes' (whose generator also
+# writes `build.rs`, which checks that directory alone) and the operation models'.
+build = "build/main.rs"
+
+[dependencies]
+agentrun-error.workspace = true
+bytes.workspace = true
+memchr.workspace = true
+prost.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+snafu.workspace = true
+
+[build-dependencies]
+sha2.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

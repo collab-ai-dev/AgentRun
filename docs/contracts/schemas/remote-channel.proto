@@ -1,0 +1,429 @@
+// A node channel (contracts/node-channels.md): both ends ship in one node release. Framed as a 4-byte big-endian length
+// and one message, at most 64 MiB. Field numbers are the contract; unknown fields are ignored.
+// The channel between a node's control process and its remote process.
+//
+// Field 1 of every top-level message is its version: an end reads it before
+// anything else, and reads nothing more of a message of another major. Within
+// a major a minor only adds -- a field, an enum value, a member of a oneof --
+// and nothing is renumbered, retyped or given a new meaning. A oneof member an
+// end does not know decodes as none, and is answered unsupported.
+//
+// What the remote process keeps verbatim as a record -- a backing's spec and
+// owner, a fill's job and outcome, a publication step and its outcome, a
+// seal's receipt, an installed view -- crosses as that record's JSON bytes,
+// so one thing has one encoding, and the record's own rule governs it.
+//
+// Paths are bytes: a path on this node is whatever bytes the kernel takes.
+syntax = "proto3";
+
+package agentrun.remote.v1;
+
+message Version {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+// What the control process asks, one request per connection.
+message Request {
+  Version version = 1;
+  oneof request {
+    // Who is answering, and whether it serves yet.
+    Hello hello = 2;
+    // A beat on this connection every interval, until it closes.
+    Watch watch = 3;
+    // Serve one execution's memory; the connection stays open as the
+    // backing's.
+    OpenMemory open_memory = 4;
+    // Serve one execution's rootfs; the connection stays open as the
+    // backing's.
+    OpenRootfs open_rootfs = 5;
+    // Stop one execution's backing and remove its records.
+    Close close = 7;
+    // Every backing whose records this process holds.
+    List list = 8;
+    // Fill one job's objects into the node's hydration store.
+    Fill fill = 9;
+    // Stop the fill of one job, if one is running.
+    CancelFill cancel_fill = 10;
+    // Carry out one step of a publication.
+    Publish publish = 11;
+    // Stop whatever step of one publication job runs under the fence or below.
+    PublicationJob cancel_publication = 12;
+    // The outcome of a job's last step is recorded: forget it.
+    PublicationJob acknowledge_publication = 13;
+    // Store objects in the node's durable origin.
+    Store store = 14;
+    // Fetch objects from the node's durable origin into files.
+    FetchFiles fetch_files = 15;
+    // Fetch one document whole.
+    FetchDocument fetch_document = 16;
+    // Give up uploads a publication job left open. Added in 7.1.
+    AbortUploads abort_uploads = 17;
+    // State the manifests this node holds, or one step of change to them.
+    // Added in 7.2.
+    HeldManifests held_manifests = 18;
+    // Publish one execution's memory read record now, and answer once it is
+    // on disk. Added in 2.2.
+    FlushMemory flush_memory = 19;
+    // Decode a memory chain this node holds whole into a file. Added in 2.7.
+    Flatten flatten = 20;
+    // Stop one flatten, or every one, and answer once none of them runs.
+    // Added in 2.7.
+    CancelFlatten cancel_flatten = 21;
+    // Fetch and validate a canonical root through admitted origins and peers.
+    ReadRoot read_root = 22;
+    // Withdraw ranges a hot fill brought into the sparse cache. Added in 4.1.
+    Forget forget = 24;
+    // Import a closure from an admitted peer, and fence that import. Added in 5.2.
+    Record import_peer = 25;
+    Record cancel_peer_import = 26;
+    // Name peers that hold what a restore is about to read.
+    Record seed_peers = 27;
+    // Delete every device kept ahead of demand, with its record, and keep
+    // none until the process restarts: a teardown, after which no process
+    // starts on this node's data. Added in 9.1.
+    ReleaseStock release_stock = 28;
+    // Fetch one document whole from one named peer. Added in 11.2.
+    Record fetch_peer_document = 29;
+    // Fetch whole objects one named peer holds into the hydration store.
+    // Added in 11.2.
+    Record fetch_peer_objects = 30;
+  }
+}
+
+message Hello {}
+
+message ReleaseStock {}
+
+message Watch {}
+
+message List {}
+
+message OpenMemory {
+  // The backing's spec, as the record the remote process keeps.
+  bytes spec = 1;
+}
+
+message OpenRootfs {
+  // The backing's spec, as the record the remote process keeps.
+  bytes spec = 1;
+}
+
+enum BackingKind {
+  BACKING_KIND_UNSPECIFIED = 0;
+  BACKING_KIND_MEMORY = 1;
+  BACKING_KIND_ROOTFS = 2;
+}
+
+message Close {
+  BackingKind kind = 1;
+  string sandbox = 2;
+  uint64 execution = 3;
+  // The backing the caller means; a backing that has since replaced it under
+  // the same execution is left alone.
+  optional uint64 backing = 4;
+  reserved 5;
+}
+
+message FlushMemory {
+  string sandbox = 1;
+  uint64 execution = 2;
+}
+
+message Fill {
+  // The job, as the record a fill keeps.
+  bytes job = 1;
+  FillStore store = 2;
+}
+
+message CancelFill {
+  string key = 1;
+  FillStore store = 2;
+}
+
+enum FillStore {
+  FILL_STORE_UNSPECIFIED = 0;
+  FILL_STORE_HYDRATION = 1;
+  FILL_STORE_PUBLICATION = 2;
+}
+
+message Forget {
+  // The ranges, as the record the remote process is given.
+  bytes ranges = 1;
+}
+
+message Flatten {
+  // The job, as the record a flatten is given.
+  bytes job = 1;
+}
+
+message CancelFlatten {
+  // The job to stop; absent for every job.
+  optional string key = 1;
+}
+
+message Publish {
+  // The fence the job is held under.
+  uint64 fence = 1;
+  // The step, as the record a publication keeps.
+  bytes step = 2;
+}
+
+message PublicationJob {
+  string artifact_id = 1;
+  uint64 fence = 2;
+}
+
+message Store {
+  repeated StoreObject objects = 1;
+}
+
+message StoreObject {
+  // The key as the origin spells it.
+  string key = 1;
+  oneof source {
+    // A file on this node, which both processes read.
+    StoreFile file = 2;
+    // Bytes the control process holds.
+    StoreBytes bytes = 3;
+  }
+}
+
+message StoreFile {
+  bytes path = 1;
+  uint64 size = 2;
+  string digest = 3;
+}
+
+message StoreBytes {
+  bytes data = 1;
+  string digest = 2;
+}
+
+message FetchFiles {
+  repeated FetchInto files = 1;
+  // When the fetch is given up, in milliseconds since the epoch.
+  uint64 deadline_unix_millis = 2;
+  // The tenant the restore reads for, which a peer's read names; none reads
+  // the durable origin alone.
+  optional string reader = 3;
+}
+
+message FetchInto {
+  string digest = 1;
+  uint64 size = 2;
+  bytes path = 3;
+  // The 32-byte digest a holder of the object is found by.
+  optional bytes source = 4;
+}
+
+message ReadRoot {
+  string artifact = 1;
+  string manifest = 2;
+  string root = 3;
+  string tenant = 4;
+  optional string rootfs_chain = 5;
+  uint64 deadline_unix_millis = 6;
+}
+
+message FetchDocument {
+  string key = 1;
+  uint64 deadline_unix_millis = 2;
+}
+
+// Uploads in the node's durable origin, by the key each is to, and its upload
+// id.
+message AbortUploads {
+  map<string, string> uploads = 1;
+}
+
+// One manifest this node holds, and the objects it names: 32-byte digests.
+message HeldManifest {
+  bytes manifest = 1;
+  // The objects of the entry. With a canonical manifest, the entry is the
+  // union of these and the manifest's blobs.
+  repeated bytes objects = 2;
+  // Exact canonical bytes bind artifact identity, blob names and object digests.
+  optional bytes canonical_manifest = 3;
+}
+
+// Where an index of held manifests stands: the epoch it was stated under and
+// the last step applied.
+message HeldPosition {
+  uint64 epoch = 1;
+  uint64 seq = 2;
+}
+
+message HeldManifests {
+  // The position this update brings the index to.
+  HeldPosition at = 1;
+  // Everything held, replacing the index; otherwise the step below, applied
+  // only one past the position the index holds.
+  bool replace = 2;
+  repeated HeldManifest learned = 3;
+  // Entries dropped whole.
+  repeated bytes forgotten = 4;
+  // Objects this node deleted: each leaves every entry that names it, and an
+  // entry left with none goes.
+  repeated bytes deleted = 5;
+}
+
+// What a running disk is asked.
+// What the remote process answers.
+message Answer {
+  Version version = 1;
+  oneof answer {
+    Status hello = 2;
+    Status beat = 3;
+    // A memory backing is open: its owner, as the record it keeps.
+    Record opened = 4;
+    // A rootfs backing is open: its name, and the process serving it.
+    OpenedRootfs opened_rootfs = 5;
+    Closed closed = 6;
+    // Background work is under way; its outcome follows on this connection.
+    Accepted accepted = 8;
+    // What became of a fill's objects, as the record it keeps.
+    Record filled = 9;
+    // What a publication step found, as the record it keeps.
+    Record published = 10;
+    Listed listed = 11;
+    Stored stored = 12;
+    Fetched fetched = 13;
+    Document document = 14;
+    // Not done, and why.
+    Refused refused = 15;
+    // A request this process does not know: the asker does without it.
+    Unsupported unsupported = 16;
+    // Where the index of held manifests stands. Added in 7.2.
+    HeldPosition held_at = 17;
+    // One execution's memory read record is on disk. Added in 2.2.
+    Flushed flushed = 18;
+    // How a flatten ended, as the record it answers. Added in 2.7.
+    Record flattened = 19;
+    // What forgetting ranges of the sparse cache came to. Added in 4.1.
+    Forgotten forgotten = 20;
+    // How a peer import ended, as the record it answers. Added in 5.2.
+    Record peer_imported = 21;
+    // The stock is released. Added in 9.1.
+    StockReleased stock_released = 22;
+    // What fetching objects from a peer came to, as the record it answers.
+    // Added in 11.2.
+    Record peer_fetched = 23;
+  }
+}
+
+message Record {
+  bytes json = 1;
+}
+
+enum Phase {
+  PHASE_UNSPECIFIED = 0;
+  // Reopening what an earlier process served.
+  PHASE_RECOVERING = 1;
+  // Every backing it holds is served or recorded as ended.
+  PHASE_SERVING = 2;
+}
+
+enum DeviceRecovery {
+  DEVICE_RECOVERY_UNSPECIFIED = 0;
+  // Outstanding and later I/O fails when the device's server dies.
+  DEVICE_RECOVERY_FAIL_IO = 1;
+  // The kernel holds the device's requests for a replacement server.
+  DEVICE_RECOVERY_REATTACH_WORKER = 2;
+}
+
+message Status {
+  int32 pid = 1;
+  uint64 start_time = 2;
+  Phase phase = 3;
+  uint64 backings = 4;
+  // The scheduler, the process's memory, its background lag and its decoded
+  // cache are metrics of the process's own endpoint since 6.0.
+  reserved 5, 6, 7, 10;
+  reserved "scheduler", "proportional_bytes", "background_lag_ms", "decoded";
+  // What a device it creates does when its server dies; absent where the
+  // host's ublk driver does not qualify and it creates none.
+  optional DeviceRecovery devices = 8;
+  // How long ago its shared state last answered the probe it runs while it
+  // serves; zero before the first answer. Added in 7.1.
+  uint64 unanswered_ms = 9;
+  // Whether a start that adds a ublk device would take one of the host's
+  // last. Added in 9.2.
+  bool device_room_low = 11;
+}
+
+message OpenedRootfs {
+  uint64 backing = 1;
+  int32 pid = 2;
+  uint64 start_time = 3;
+}
+
+message Closed {}
+
+message Flushed {}
+
+message Forgotten {
+  // Chunks whose records were withdrawn.
+  uint64 withdrawn_chunks = 1;
+  // Bytes handed back to the filesystem.
+  uint64 reclaimed_bytes = 2;
+}
+
+message StockReleased {
+  // Stocked devices deleted.
+  uint64 devices = 1;
+}
+
+message Accepted {}
+
+message Listed {
+  repeated BackingSummary backings = 1;
+}
+
+message BackingSummary {
+  BackingKind kind = 1;
+  string sandbox = 2;
+  uint64 execution = 3;
+  string incarnation = 4;
+  uint64 backing = 5;
+  bool ended = 6;
+}
+
+message Stored {
+  uint64 objects = 1;
+  uint64 sent_bytes = 2;
+  uint64 present_bytes = 3;
+}
+
+message Fetched {
+  uint64 bytes = 1;
+}
+
+message Document {
+  bytes data = 1;
+}
+
+message Refused {
+  string reason = 1;
+  // Whether another node, or this one later, could answer differently.
+  bool retryable = 2;
+}
+
+message Unsupported {
+  string reason = 1;
+}
+
+// What the control process sends on a backing's connection after it opens.
+message BackingMessage {
+  Version version = 1;
+  oneof message {
+    // The VMM that will attach to a fault loop.
+    ExpectedVmm expected_vmm = 2;
+  }
+}
+
+message ExpectedVmm {
+  int32 pid = 1;
+  uint64 start_time = 2;
+  uint32 uid = 3;
+}

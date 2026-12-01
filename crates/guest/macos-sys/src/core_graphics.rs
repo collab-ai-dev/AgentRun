@@ -1,0 +1,75 @@
+//! Core Graphics: keyboard events posted at the HID event tap, the geometry an `AXValue` wraps,
+//! and the process's PostEvent grant.
+
+use core::ffi::c_ulong;
+
+use crate::core_foundation::__CFType;
+
+/// A coordinate.
+pub type CGFloat = f64;
+/// A virtual key code.
+pub type CGKeyCode = u16;
+/// The modifier flags of an event.
+pub type CGEventFlags = u64;
+/// Where an event is posted.
+pub type CGEventTapLocation = u32;
+/// The state an event source keeps.
+pub type CGEventSourceStateID = i32;
+/// A UTF-16 unit.
+pub type UniChar = u16;
+/// A count of UTF-16 units.
+pub type UniCharCount = c_ulong;
+
+/// An event.
+pub type CGEventRef = *const __CFType;
+/// An event source.
+pub type CGEventSourceRef = *const __CFType;
+
+/// A point, in screen points.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CGPoint {
+    pub x: CGFloat,
+    pub y: CGFloat,
+}
+
+/// A size, in screen points.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CGSize {
+    pub width: CGFloat,
+    pub height: CGFloat,
+}
+
+/// Events enter where the HID system posts them.
+pub const kCGHIDEventTap: CGEventTapLocation = 0;
+/// A source whose state is the HID system's.
+pub const kCGEventSourceStateHIDSystemState: CGEventSourceStateID = 1;
+
+pub const kCGEventFlagMaskShift: CGEventFlags = 0x0002_0000;
+pub const kCGEventFlagMaskControl: CGEventFlags = 0x0004_0000;
+pub const kCGEventFlagMaskAlternate: CGEventFlags = 0x0008_0000;
+pub const kCGEventFlagMaskCommand: CGEventFlags = 0x0010_0000;
+
+#[allow(unsafe_code)]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    /// Whether this process holds the PostEvent grant; asks no one.
+    pub safe fn CGPreflightPostEventAccess() -> bool;
+
+    /// An event source (Create rule); null where none can be made.
+    pub safe fn CGEventSourceCreate(stateID: CGEventSourceStateID) -> CGEventSourceRef;
+    /// A key event (Create rule); `source` may be null.
+    pub fn CGEventCreateKeyboardEvent(
+        source: CGEventSourceRef,
+        virtualKey: CGKeyCode,
+        keyDown: bool,
+    ) -> CGEventRef;
+    pub fn CGEventKeyboardSetUnicodeString(
+        event: CGEventRef,
+        stringLength: UniCharCount,
+        unicodeString: *const UniChar,
+    );
+    pub fn CGEventSetFlags(event: CGEventRef, flags: CGEventFlags);
+    pub fn CGEventPost(tap: CGEventTapLocation, event: CGEventRef);
+}

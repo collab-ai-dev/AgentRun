@@ -1,0 +1,8 @@
+# Build-time settings every binary is built with. `force = true` so that a value in the
+# caller's environment never changes a build.
+[env]
+# A bounded arena count for processes with hundreds of threads. `MALLOC_CONF` still overrides it
+# at run time.
+JEMALLOC_SYS_WITH_MALLOC_CONF = { value = "narenas:16,tcache_max:4096", force = true }
+# No global memory statistics mutex in the bundled SQLite.
+LIBSQLITE3_FLAGS = { value = "-USQLITE_ENABLE_MEMORY_MANAGEMENT -DSQLITE_DEFAULT_MEMSTATUS=0", force = true }

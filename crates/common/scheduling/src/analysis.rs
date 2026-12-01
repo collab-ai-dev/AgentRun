@@ -1,0 +1,798 @@
+//! Candidate analysis: whether a node can take a create, whether it can take it now, and how
+//! it ranks; the selector that keeps the best of each set; the sample walk; and what a create
+//! does when it finds no candidate.
+//!
+//! A node is **statically feasible** when it is placeable and in the domain; it satisfies the
+//! constraints; it has not refused this workload, a subject the create carries, or the shape as
+//! infeasible; its catalog agrees with the create's meanings; and its allocatable holds the
+//! request. A tried node, and a tripped node whose trial is out, count as feasible and are no
+//! candidate. A feasible node is **immediate** when its free room less this replica's claims in
+//! flight holds the request, it has no live capacity refusal of the shape, and each mount
+//! provider has room for the start's mounts.
+
+use std::collections::BTreeMap;
+
+use agentrun_identity::{ArtifactId, ContentDigest, OperationId};
+
+use crate::candidate::{
+    AttemptSummary, Candidate, MemoryDistance, RANK_WHOLE_LIST_AT_MOST, RankKey, SELECTOR_KEEP,
+    Standing, TemplateDistance, Unplaced, stable_tie,
+};
+use crate::catalog::catalog_agrees;
+use crate::fairness::PPM;
+use crate::fault::{FaultBand, Gate};
+use crate::node::{NodeKind, PressureLevel, VirtRequirement};
+use crate::refusal::{NodeRevisions, RefusalMemory, RefusalQuery, ShapeDigest, WorkloadDigest};
+use crate::resource::{ResourceMeaning, ResourceVector};
+use crate::settings::PlacementSettings;
+use crate::ticket::PlacementConstraints;
+use crate::value::{DomainId, NodeKey, UnixMs, WarmKeyText};
+
+/// Past this utilization bucket of 64, template and memory distances count as the furthest, so
+/// the nodes nearest a template do not take every create until full.
+pub const LOCALITY_BUCKET_LIMIT: u64 = 48;
+
+/// The flags of a template a node holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HoldingFlags {
+    /// Its head is ready.
+    pub head: bool,
+    /// The remote plane holds every object of it.
+    pub encoded: bool,
+    /// Every image has an entry in the realization index.
+    pub realized: bool,
+    /// Its hot entries are held.
+    pub hot: bool,
+    /// Its startup disk is laid out flat.
+    pub flat_disk: bool,
+    /// Its startup memory is decoded flat.
+    pub flat_memory: bool,
+}
+
+impl HoldingFlags {
+    /// How near the holding puts a create of the template.
+    pub const fn distance(self) -> TemplateDistance {
+        if self.realized {
+            TemplateDistance::Realized
+        } else if self.hot || (self.flat_disk && self.flat_memory) {
+            TemplateDistance::Complete
+        } else {
+            TemplateDistance::Registered
+        }
+    }
+}
+
+/// A live-mount provider of a node and its room.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MountRoom {
+    /// The provider.
+    pub provider: String,
+    /// The most mounts it holds.
+    pub max_mounts: u32,
+    /// Mounts it holds now.
+    pub held: u32,
+    /// Withdrawn while its process is down.
+    pub withdrawn: bool,
+}
+
+/// A restore format a node reads.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RestoreFormat {
+    /// The VMM family.
+    pub family: String,
+    /// The format revision.
+    pub revision: u64,
+}
+
+/// A node's measured host memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct HostMemory {
+    /// Total, in MiB.
+    pub total_mib: u64,
+    /// Used, in MiB.
+    pub used_mib: u64,
+}
+
+/// A node as one round's analysis reads it: the traits of its inventory and the condition of
+/// its last report. Lists are sorted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeSnapshot {
+    /// The node.
+    pub key: NodeKey,
+    /// Its placement domain.
+    pub domain: DomainId,
+    /// Its kind, where its capabilities name exactly one.
+    pub kind: Option<NodeKind>,
+    /// Live, opened, fresh, not draining: a target for new creates.
+    pub placeable: bool,
+    /// Its capabilities.
+    pub capabilities: Vec<String>,
+    /// The CPU templates it runs: its current one and those it qualified.
+    pub cpu_templates: Vec<String>,
+    /// The restore formats it reads.
+    pub restore_formats: Vec<RestoreFormat>,
+    /// The origins it reads.
+    pub origins: Vec<String>,
+    /// The remote memory backends it serves now.
+    pub memory_backends: Vec<String>,
+    /// Those withdrawn while its remote process is down.
+    pub withdrawn_memory_backends: Vec<String>,
+    /// The root realizations it serves now.
+    pub root_realizations: Vec<String>,
+    /// Those withdrawn while its remote process is down.
+    pub withdrawn_root_realizations: Vec<String>,
+    /// The agent wire majors it restores.
+    pub agent_wire_majors: Vec<u32>,
+    /// Its live-mount providers, by name.
+    pub mounts: Vec<MountRoom>,
+    /// The meanings of its catalog, by name.
+    pub catalog: Vec<ResourceMeaning>,
+    /// What it sells.
+    pub allocatable: ResourceVector,
+    /// Allocatable less committed and offered.
+    pub free: ResourceVector,
+    /// Its host pressure.
+    pub pressure: PressureLevel,
+    /// Its network is degraded.
+    pub traffic_degraded: bool,
+    /// The templates it holds, by reference; `None` until it publishes its holdings.
+    pub holdings: Option<BTreeMap<String, HoldingFlags>>,
+    /// Its holdings revision.
+    pub holdings_revision: u64,
+    /// The memory images it holds decoded, and whether each is mapped.
+    pub images: BTreeMap<ArtifactId, bool>,
+    /// Its capacity revision.
+    pub capacity_revision: u64,
+    /// Its measured host memory.
+    pub host_memory: Option<HostMemory>,
+    /// Warm stock of each key, idle and creating.
+    pub warm_stock: BTreeMap<WarmKeyText, u64>,
+}
+
+impl NodeSnapshot {
+    /// The node's revisions, as refusal memory reads them.
+    pub fn revisions(&self) -> NodeRevisions {
+        NodeRevisions {
+            incarnation: self.key.incarnation,
+            capacity_revision: self.capacity_revision,
+            holdings_revision: self.holdings_revision,
+        }
+    }
+
+    /// Whether the node holds `image` decoded.
+    pub fn holds_image(&self, image: Option<&ArtifactId>) -> bool {
+        image.is_some_and(|image| self.images.contains_key(image))
+    }
+
+    /// The use of the node after placing `request` beside `claims`, in parts per million: the
+    /// larger of the dominant sold-resource use and the measured host memory use.
+    pub fn use_after_ppm(&self, claims: &ResourceVector, request: &ResourceVector) -> u64 {
+        let sold = self
+            .allocatable
+            .iter()
+            .filter(|(_, total)| *total > 0)
+            .map(|(name, total)| {
+                let name = name.as_str();
+                let used = u128::from(total.saturating_sub(self.free.get(name)))
+                    + u128::from(claims.get(name))
+                    + u128::from(request.get(name));
+                let ppm = used * u128::from(PPM) / u128::from(total);
+                u64::try_from(ppm).unwrap_or(u64::MAX)
+            })
+            .max()
+            .unwrap_or(0);
+        let host = self
+            .host_memory
+            .filter(|memory| memory.total_mib > 0)
+            .map_or(0, |memory| {
+                let ppm =
+                    u128::from(memory.used_mib) * u128::from(PPM) / u128::from(memory.total_mib);
+                u64::try_from(ppm).unwrap_or(u64::MAX)
+            });
+        sold.max(host)
+    }
+}
+
+/// One create as the analysis reads it.
+#[derive(Clone, Copy, Debug)]
+pub struct CreateDemand<'a> {
+    /// The operation.
+    pub operation: OperationId,
+    /// The placement domain.
+    pub domain: &'a DomainId,
+    /// The resources it needs.
+    pub request: &'a ResourceVector,
+    /// What each requested resource means.
+    pub meanings: &'a [ResourceMeaning],
+    /// What the node must present.
+    pub constraints: &'a PlacementConstraints,
+    /// The holdings reference of its template or registered template.
+    pub template_key: Option<&'a str>,
+    /// What refusals may name of it.
+    pub refusal: RefusalQuery<'a>,
+    /// The warm key of a stock build.
+    pub stock_key: Option<&'a WarmKeyText>,
+}
+
+/// What this replica knows of a node beyond its snapshot, for one create.
+#[derive(Clone, Copy, Debug)]
+pub struct NodeContext<'a> {
+    /// The instant of the analysis.
+    pub now: UnixMs,
+    /// This replica's claims in flight at the node.
+    pub claims: &'a ResourceVector,
+    /// The node's refusal memory.
+    pub refusals: &'a RefusalMemory,
+    /// The create's fault band at the node.
+    pub band: FaultBand,
+    /// The node's gate.
+    pub gate: Gate,
+    /// The operation already tried the node.
+    pub tried: bool,
+    /// A stock build: the node is marked at its warm ceiling.
+    pub at_warm_ceiling: bool,
+    /// A stock build: stock of the key this replica sent and no report shows yet.
+    pub stock_sent: u64,
+}
+
+/// Why a node cannot take a create.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Infeasibility {
+    /// Not live, opened, fresh and open.
+    NotPlaceable,
+    /// Another domain.
+    OtherDomain,
+    /// The create is pinned elsewhere.
+    Pinned,
+    /// Another kind of node.
+    Kind,
+    /// A constraint the node does not meet.
+    Constraint,
+    /// The node withdrew a backend the create needs while its remote process is down.
+    WithdrawnBackend,
+    /// A live refusal takes the node out.
+    Refused,
+    /// Its catalog disagrees with the create's meanings.
+    Catalog,
+    /// Its allocatable cannot hold the request.
+    TooSmall,
+}
+
+/// A node's standing for one create.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Assessment {
+    /// The node cannot take it.
+    Infeasible(Infeasibility),
+    /// The node counts as feasible, with its standing and rank.
+    Feasible(Candidate),
+}
+
+fn contains(list: &[String], item: &str) -> bool {
+    list.binary_search_by(|entry| entry.as_str().cmp(item))
+        .is_ok()
+}
+
+fn any_offered(wanted: &[String], offered: &[String]) -> bool {
+    wanted.iter().any(|item| contains(offered, item))
+}
+
+/// The static checks of the constraints.
+fn constraints_hold(node: &NodeSnapshot, demand: &CreateDemand<'_>) -> Result<(), Infeasibility> {
+    let constraints = demand.constraints;
+    if constraints
+        .pinned_node
+        .as_ref()
+        .is_some_and(|pinned| *pinned != node.key.node_id)
+    {
+        return Err(Infeasibility::Pinned);
+    }
+    if constraints.virt != VirtRequirement::Any
+        && !node.kind.is_some_and(|kind| constraints.virt.admits(kind))
+    {
+        return Err(Infeasibility::Kind);
+    }
+    if !constraints
+        .required_capabilities
+        .iter()
+        .all(|capability| contains(&node.capabilities, capability))
+    {
+        return Err(Infeasibility::Constraint);
+    }
+    if constraints
+        .cpu_template
+        .as_ref()
+        .is_some_and(|template| !contains(&node.cpu_templates, template))
+    {
+        return Err(Infeasibility::Constraint);
+    }
+    if constraints.restore_format.as_ref().is_some_and(|family| {
+        !node
+            .restore_formats
+            .iter()
+            .any(|format| format.family == *family)
+    }) {
+        return Err(Infeasibility::Constraint);
+    }
+    if constraints.template.is_some()
+        && let (Some(holdings), Some(key)) = (&node.holdings, demand.template_key)
+        && !holdings.contains_key(key)
+    {
+        return Err(Infeasibility::Constraint);
+    }
+    if constraints
+        .origin
+        .as_ref()
+        .is_some_and(|origin| !contains(&node.origins, origin))
+    {
+        return Err(Infeasibility::Constraint);
+    }
+    let holds_image = node.holds_image(constraints.memory_image.as_ref());
+    if !constraints.memory_backends.is_empty()
+        && !holds_image
+        && !any_offered(&constraints.memory_backends, &node.memory_backends)
+    {
+        return Err(
+            if any_offered(
+                &constraints.memory_backends,
+                &node.withdrawn_memory_backends,
+            ) {
+                Infeasibility::WithdrawnBackend
+            } else {
+                Infeasibility::Constraint
+            },
+        );
+    }
+    if !constraints.root_realizations.is_empty()
+        && !any_offered(&constraints.root_realizations, &node.root_realizations)
+    {
+        return Err(
+            if any_offered(
+                &constraints.root_realizations,
+                &node.withdrawn_root_realizations,
+            ) {
+                Infeasibility::WithdrawnBackend
+            } else {
+                Infeasibility::Constraint
+            },
+        );
+    }
+    if constraints
+        .agent_wire_major
+        .is_some_and(|major| !node.agent_wire_majors.contains(&major))
+    {
+        return Err(Infeasibility::Constraint);
+    }
+    for mount in &constraints.mounts {
+        let room = node
+            .mounts
+            .binary_search_by(|room| room.provider.as_str().cmp(&mount.provider))
+            .ok()
+            .and_then(|index| node.mounts.get(index));
+        match room {
+            Some(room) if !room.withdrawn && room.max_mounts >= mount.count => {}
+            _ => return Err(Infeasibility::Constraint),
+        }
+    }
+    Ok(())
+}
+
+/// Whether each mount provider the create needs has room now.
+fn mounts_have_room(node: &NodeSnapshot, constraints: &PlacementConstraints) -> bool {
+    constraints.mounts.iter().all(|mount| {
+        node.mounts
+            .binary_search_by(|room| room.provider.as_str().cmp(&mount.provider))
+            .ok()
+            .and_then(|index| node.mounts.get(index))
+            .is_some_and(|room| room.held.saturating_add(mount.count) <= room.max_mounts)
+    })
+}
+
+/// The fill rank of a node whose use after placement is `use_ppm`; less ranks better. Between
+/// the fill levels the fullest node ranks best, so other nodes keep the room a large create
+/// needs; below the low level the emptiest ranks next; above the high level the emptiest after
+/// that; a node without room now ranks last.
+pub fn fill_rank(use_ppm: u64, room_now: bool, settings: &PlacementSettings) -> u32 {
+    let use_ppm = u32::try_from(use_ppm.min(u64::from(PPM))).unwrap_or(PPM);
+    let low = u32::from(settings.fill_low_percent) * (PPM / 100);
+    let high = u32::from(settings.fill_high_percent) * (PPM / 100);
+    const TIER: u32 = 1 << 21;
+    if !room_now {
+        3 * TIER + use_ppm
+    } else if use_ppm < low {
+        TIER + use_ppm
+    } else if use_ppm <= high {
+        PPM - use_ppm
+    } else {
+        2 * TIER + use_ppm
+    }
+}
+
+fn memory_distance(node: &NodeSnapshot, constraints: &PlacementConstraints) -> MemoryDistance {
+    [&constraints.memory_image, &constraints.memory_base]
+        .into_iter()
+        .flatten()
+        .map(|image| match node.images.get(image) {
+            Some(true) => MemoryDistance::Mapped,
+            Some(false) => MemoryDistance::Decoded,
+            None => MemoryDistance::None,
+        })
+        .min()
+        .unwrap_or(MemoryDistance::None)
+}
+
+/// Assesses one node for one create.
+pub fn assess(
+    node: &NodeSnapshot,
+    context: &NodeContext<'_>,
+    demand: &CreateDemand<'_>,
+    settings: &PlacementSettings,
+) -> Assessment {
+    if !node.placeable {
+        return Assessment::Infeasible(Infeasibility::NotPlaceable);
+    }
+    if node.domain != *demand.domain {
+        return Assessment::Infeasible(Infeasibility::OtherDomain);
+    }
+    if let Err(why) = constraints_hold(node, demand) {
+        return Assessment::Infeasible(why);
+    }
+    let revisions = node.revisions();
+    let mut query = demand.refusal;
+    query.holds_image = node.holds_image(demand.constraints.memory_image.as_ref());
+    if context.refusals.excludes(&query, &revisions, context.now) {
+        return Assessment::Infeasible(Infeasibility::Refused);
+    }
+    if !catalog_agrees(&node.catalog, demand.meanings) {
+        return Assessment::Infeasible(Infeasibility::Catalog);
+    }
+    if !demand.request.fits_in(&node.allocatable) {
+        return Assessment::Infeasible(Infeasibility::TooSmall);
+    }
+    let room = node.free.saturating_sub(context.claims);
+    let room_now = demand.request.fits_in(&room);
+    let standing = if context.tried {
+        Standing::Tried
+    } else if context.gate == Gate::Shut {
+        Standing::Shut
+    } else if room_now
+        && !context
+            .refusals
+            .capacity_refused(demand.refusal.shape, &revisions, context.now)
+        && mounts_have_room(node, demand.constraints)
+    {
+        Standing::Immediate
+    } else {
+        Standing::Feasible
+    };
+    let use_ppm = node.use_after_ppm(context.claims, demand.request);
+    let far = use_ppm.saturating_mul(64) / u64::from(PPM) > LOCALITY_BUCKET_LIMIT;
+    let template = match (demand.template_key, &node.holdings) {
+        _ if far => TemplateDistance::NotHeld,
+        (Some(key), Some(holdings)) => holdings
+            .get(key)
+            .map_or(TemplateDistance::NotHeld, |flags| flags.distance()),
+        _ => TemplateDistance::NotHeld,
+    };
+    let memory = if far {
+        MemoryDistance::None
+    } else {
+        memory_distance(node, demand.constraints)
+    };
+    let (at_warm_ceiling, stock_of_key) = match demand.stock_key {
+        Some(key) => {
+            let held = node.warm_stock.get(key).copied().unwrap_or(0);
+            let stock = held.saturating_add(context.stock_sent);
+            (
+                context.at_warm_ceiling,
+                u32::try_from(stock).unwrap_or(u32::MAX),
+            )
+        }
+        None => (false, 0),
+    };
+    Assessment::Feasible(Candidate {
+        standing,
+        rank: RankKey {
+            traffic_degraded: node.traffic_degraded,
+            fault_band: context.band,
+            pressure: node.pressure,
+            at_warm_ceiling,
+            stock_of_key,
+            template,
+            memory,
+            fill: fill_rank(use_ppm, room_now, settings),
+            tie: stable_tie(&demand.operation, &node.key.node_id),
+            node: node.key.clone(),
+        },
+    })
+}
+
+/// The best `SELECTOR_KEEP` candidates of a set, best first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BestOf {
+    kept: Vec<Candidate>,
+}
+
+impl BestOf {
+    /// Offers a candidate; it is kept while it is among the best.
+    pub fn offer(&mut self, candidate: Candidate) {
+        let index = self
+            .kept
+            .partition_point(|kept| kept.rank <= candidate.rank);
+        if index >= SELECTOR_KEEP {
+            return;
+        }
+        self.kept.insert(index, candidate);
+        self.kept.truncate(SELECTOR_KEEP);
+    }
+
+    /// The kept candidates, best first.
+    pub fn into_vec(self) -> Vec<Candidate> {
+        self.kept
+    }
+
+    /// The kept candidates, best first.
+    pub fn as_slice(&self) -> &[Candidate] {
+        &self.kept
+    }
+}
+
+/// Keeps the best of the immediate and the feasible candidates a walk finds, and what the
+/// others showed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selector {
+    immediate: BestOf,
+    feasible: BestOf,
+    immediate_seen: usize,
+    feasible_seen: usize,
+    shut_seen: usize,
+    placeable_seen: usize,
+    withdrawn_seen: usize,
+}
+
+/// What a create does after its walk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Selection {
+    /// Candidates, best first: the immediate ones (for a direct attempt) and the feasible ones
+    /// (for wait tickets; the immediate ones among them).
+    Candidates {
+        /// Immediate candidates.
+        immediate: Vec<Candidate>,
+        /// Feasible candidates.
+        feasible: Vec<Candidate>,
+    },
+    /// No node can ever take it: it ends `unsupported`.
+    Unsupported,
+    /// No active node is in view, or a node withdrew a backend it needs: it returns to the
+    /// queue.
+    Requeue,
+    /// Every feasible node is tripped with its trial out: it waits for a trial to end.
+    AwaitingTrial,
+    /// Every feasible node was tried: it ends unplaced.
+    Unplaced(Unplaced),
+}
+
+impl Selector {
+    /// An empty selector.
+    pub fn new() -> Self {
+        Selector::default()
+    }
+
+    /// Takes one node's assessment.
+    pub fn offer(&mut self, assessment: Assessment) {
+        match assessment {
+            Assessment::Infeasible(why) => {
+                if why != Infeasibility::NotPlaceable {
+                    self.placeable_seen += 1;
+                }
+                if why == Infeasibility::WithdrawnBackend {
+                    self.withdrawn_seen += 1;
+                }
+            }
+            Assessment::Feasible(candidate) => {
+                self.placeable_seen += 1;
+                self.feasible_seen += 1;
+                match candidate.standing {
+                    Standing::Immediate => {
+                        self.immediate_seen += 1;
+                        self.immediate.offer(candidate.clone());
+                        self.feasible.offer(candidate);
+                    }
+                    Standing::Feasible => self.feasible.offer(candidate),
+                    Standing::Shut => self.shut_seen += 1,
+                    Standing::Tried | Standing::Infeasible => {}
+                }
+            }
+        }
+    }
+
+    /// How many immediate candidates the walk found.
+    pub fn immediate_found(&self) -> usize {
+        self.immediate_seen
+    }
+
+    /// How many feasible nodes the walk found.
+    pub fn feasible_found(&self) -> usize {
+        self.feasible_seen
+    }
+
+    /// What the create does, given what its attempts showed.
+    pub fn finish(self, attempts: AttemptSummary) -> Selection {
+        if !self.feasible.as_slice().is_empty() {
+            return Selection::Candidates {
+                immediate: self.immediate.into_vec(),
+                feasible: self.feasible.into_vec(),
+            };
+        }
+        if self.feasible_seen == 0 {
+            return if self.placeable_seen == 0 || self.withdrawn_seen > 0 {
+                Selection::Requeue
+            } else {
+                Selection::Unsupported
+            };
+        }
+        if self.shut_seen > 0 {
+            Selection::AwaitingTrial
+        } else {
+            Selection::Unplaced(Unplaced::of(attempts))
+        }
+    }
+}
+
+/// A pseudo-random walk of a node list picked by the operation: every index once, in an order
+/// the operation fixes, with no allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SampleWalk {
+    start: u64,
+    stride: u64,
+    len: u64,
+    step: u64,
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+impl SampleWalk {
+    /// The walk of a list of `len` nodes for `operation`; `salt` tells two walks of one
+    /// operation apart.
+    pub fn new(operation: &OperationId, salt: u64, len: usize) -> Self {
+        let len = len as u64;
+        let mut seed = [0u8; 24];
+        seed[..16].copy_from_slice(operation.as_bytes());
+        seed[16..].copy_from_slice(&salt.to_le_bytes());
+        let digest = ContentDigest::of_bytes(&seed);
+        let bytes = digest.as_bytes();
+        let word = |offset: usize| {
+            let mut out = [0u8; 8];
+            out.copy_from_slice(&bytes[offset..offset + 8]);
+            u64::from_le_bytes(out)
+        };
+        if len == 0 {
+            return SampleWalk {
+                start: 0,
+                stride: 1,
+                len,
+                step: 0,
+            };
+        }
+        let start = word(0) % len;
+        let mut stride = if len > 1 { 1 + word(8) % (len - 1) } else { 1 };
+        while gcd(stride, len) != 1 {
+            stride = stride % len + 1;
+        }
+        SampleWalk {
+            start,
+            stride,
+            len,
+            step: 0,
+        }
+    }
+}
+
+impl Iterator for SampleWalk {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.step >= self.len {
+            return None;
+        }
+        let index = (u128::from(self.start) + u128::from(self.step) * u128::from(self.stride))
+            % u128::from(self.len);
+        self.step += 1;
+        usize::try_from(index).ok()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = usize::try_from(self.len - self.step).unwrap_or(usize::MAX);
+        (left, Some(left))
+    }
+}
+
+/// Whether a create ranks the whole node list rather than a sample: a list of at most 16
+/// nodes, a create that names a memory image, or a stock build.
+pub fn ranks_whole_list(len: usize, names_memory_image: bool, stock_build: bool) -> bool {
+    len <= RANK_WHOLE_LIST_AT_MOST || names_memory_image || stock_build
+}
+
+fn put_text(out: &mut Vec<u8>, text: &str) {
+    out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+    out.extend_from_slice(text.as_bytes());
+}
+
+fn put_list(out: &mut Vec<u8>, list: &[String]) {
+    out.extend_from_slice(&(list.len() as u64).to_le_bytes());
+    for item in list {
+        put_text(out, item);
+    }
+}
+
+fn put_option(out: &mut Vec<u8>, text: Option<String>) {
+    match text {
+        Some(text) => {
+            out.push(1);
+            put_text(out, &text);
+        }
+        None => out.push(0),
+    }
+}
+
+fn truncate(digest: ContentDigest) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest.as_bytes()[..16]);
+    out
+}
+
+/// The shape digest of a create: its request, meanings and constraints, each field framed by
+/// its length.
+pub fn shape_digest(
+    request: &ResourceVector,
+    meanings: &[ResourceMeaning],
+    constraints: &PlacementConstraints,
+) -> ShapeDigest {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(&(request.len() as u64).to_le_bytes());
+    for (name, quantity) in request.iter() {
+        put_text(&mut out, name.as_str());
+        out.extend_from_slice(&quantity.to_le_bytes());
+    }
+    out.extend_from_slice(&(meanings.len() as u64).to_le_bytes());
+    for meaning in meanings {
+        put_text(&mut out, meaning.name.as_str());
+        out.extend_from_slice(&meaning.descriptor_digest);
+    }
+    let c = constraints;
+    put_list(&mut out, &c.required_capabilities);
+    put_option(&mut out, c.pinned_node.as_ref().map(ToString::to_string));
+    put_option(&mut out, c.cpu_template.clone());
+    put_option(&mut out, c.restore_format.clone());
+    put_option(&mut out, c.template.as_ref().map(ToString::to_string));
+    put_option(&mut out, c.origin.clone());
+    put_list(&mut out, &c.memory_backends);
+    put_list(&mut out, &c.root_realizations);
+    put_option(&mut out, c.memory_image.as_ref().map(ToString::to_string));
+    put_option(&mut out, c.agent_wire_major.map(|major| major.to_string()));
+    put_text(&mut out, c.virt.as_str());
+    out.extend_from_slice(&(c.mounts.len() as u64).to_le_bytes());
+    for mount in &c.mounts {
+        put_text(&mut out, &mount.provider);
+        out.extend_from_slice(&mount.count.to_le_bytes());
+    }
+    put_option(
+        &mut out,
+        c.registered_template.as_ref().map(ToString::to_string),
+    );
+    put_option(&mut out, c.memory_base.as_ref().map(ToString::to_string));
+    ShapeDigest(truncate(ContentDigest::of_bytes(&out)))
+}
+
+/// The digest of a create's encoded workload.
+pub fn workload_digest(workload: &[u8]) -> WorkloadDigest {
+    WorkloadDigest(truncate(ContentDigest::of_bytes(workload)))
+}
+
+#[cfg(test)]
+#[path = "analysis.test.rs"]
+mod tests;

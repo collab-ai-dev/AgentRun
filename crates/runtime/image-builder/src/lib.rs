@@ -1,0 +1,55 @@
+//! Builds of template images.
+//!
+//! - [`apply_layer`] applies OCI image layers, in order and with their whiteouts, to a
+//!   [`StagingTree`]: an image's filesystem in memory, every path resolved inside its root,
+//!   with file data in a [`ContentStore`].
+//! - [`erofs`] writes a tree as an EROFS image (file data never inlined and block-aligned, so a
+//!   guest can map it directly), reads one back, merges layers into an image of metadata and
+//!   checks one against its layers.
+//! - [`OverlayRoot`] builds a template's overlay root: one layer, or over an [`ExplicitBase`]
+//!   the base's layer, the image's own layer and the image of metadata; and the writable disk's
+//!   tree and `mkfs.ext4` recipe.
+//! - [`RemoteImage`] encodes an image as a layer object (LSMT, stored as a ZFile, wrapped in
+//!   tar), its disk chain document and its manifest, into a directory of complete objects.
+
+#![forbid(unsafe_code)]
+
+mod apply;
+mod base;
+mod content;
+pub mod erofs;
+mod error;
+mod ext4;
+mod hosts;
+mod overlay;
+mod recipe;
+mod remote;
+#[cfg(test)]
+#[path = "testkit.test.rs"]
+mod testkit;
+mod tree;
+mod upper;
+
+pub use apply::{
+    DigestReader, LayerCompression, LayerStats, OPAQUE_MARKER, OVERLAY_XATTR_PREFIX,
+    WHITEOUT_PREFIX, apply_layer, representable_xattr,
+};
+pub use base::{ExplicitBase, diff_from_base};
+pub use content::{Content, ContentStore};
+pub use error::{BuildError, Result};
+pub use ext4::{EXT4_ACCEPTED_INCOMPAT, Ext4Superblock};
+pub use hosts::{HostsSource, LOOPBACK_NAMES, ensure_loopback_names, names_localhost};
+pub use overlay::{
+    DirectSubtree, LayerImage, OverlayBuild, OverlayOutput, OverlayRoot, prepare_direct,
+};
+pub use recipe::{ImageRole, LABEL_NOINLINE, PRODUCER, Recipe};
+pub use remote::{
+    DISK_CHAIN_MEDIA_TYPE, EncodeOptions, EncodedImage, LAYER_MEDIA_TYPE, ObjectCompression,
+    RemoteImage, StoredObject,
+};
+pub use tree::{
+    FileData, MAX_NAME_BYTES, MAX_NODES, MAX_PATH_BYTES, MAX_SYMLINK_FOLLOWS, Metadata, Node,
+    NodeId, NodeKind, Place, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG,
+    S_IFSOCK, StagingTree, join_path, split_path,
+};
+pub use upper::{UPPER_TREE_DIRS, UpperDisk, mkfs_ext4_command, read_ext4_superblock};

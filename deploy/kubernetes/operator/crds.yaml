@@ -1,0 +1,291 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: sandboxes.agentrun.io
+spec:
+  group: agentrun.io
+  names:
+    kind: Sandbox
+    plural: sandboxes
+    shortNames:
+    - sbx
+    singular: sandbox
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.sandboxId
+      name: Sandbox
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for SandboxSpec via `CustomResource`
+        properties:
+          spec:
+            description: A sandbox's desired state.
+            properties:
+              fromSnapshot:
+                description: A snapshot (an artifact ID) to restore instead of booting the template.
+                nullable: true
+                type: string
+              labels:
+                additionalProperties:
+                  type: string
+                description: Labels of the sandbox.
+                type: object
+              memMib:
+                description: Memory in MiB.
+                format: uint64
+                minimum: 0.0
+                nullable: true
+                type: integer
+              pause:
+                description: Whether the sandbox should be paused.
+                nullable: true
+                type: boolean
+              template:
+                description: The template, `owner/name` or `owner/name@N`.
+                type: string
+              vcpus:
+                description: Virtual CPUs.
+                format: uint32
+                minimum: 0.0
+                nullable: true
+                type: integer
+            required:
+            - template
+            type: object
+          status:
+            description: A sandbox's observed state.
+            nullable: true
+            properties:
+              appliedPause:
+                description: The pause last applied.
+                nullable: true
+                type: boolean
+              appliedSpec:
+                description: The spec fields the create used.
+                nullable: true
+                properties:
+                  fromSnapshot:
+                    nullable: true
+                    type: string
+                  labels:
+                    additionalProperties:
+                      type: string
+                    type: object
+                  memMib:
+                    format: uint64
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  template:
+                    type: string
+                  vcpus:
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                required:
+                - template
+                type: object
+              conditions:
+                default: []
+                description: Conditions.
+                items:
+                  description: A condition of a resource.
+                  properties:
+                    lastTransitionTime:
+                      description: When the status last changed, RFC 3339.
+                      type: string
+                    message:
+                      description: A human message.
+                      type: string
+                    observedGeneration:
+                      description: The generation the condition was set from.
+                      format: int64
+                      type: integer
+                    reason:
+                      description: A reason in CamelCase.
+                      type: string
+                    status:
+                      description: "`True`, `False` or `Unknown`."
+                      type: string
+                    type:
+                      description: "The condition's type: `Ready`."
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - observedGeneration
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              endpoint:
+                description: Its data-plane endpoint.
+                nullable: true
+                type: string
+              observedGeneration:
+                default: 0
+                description: The generation this status was set from.
+                format: int64
+                type: integer
+              operationId:
+                description: The operation of its last pause or resume.
+                nullable: true
+                type: string
+              phase:
+                default: ""
+                description: The sandbox's state as the API answers it.
+                type: string
+              sandboxId:
+                description: The sandbox's ID.
+                nullable: true
+                type: string
+            type: object
+        required:
+        - spec
+        title: Sandbox
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: sandboxbatches.agentrun.io
+spec:
+  group: agentrun.io
+  names:
+    kind: SandboxBatch
+    plural: sandboxbatches
+    shortNames:
+    - sbatch
+    singular: sandboxbatch
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.ready
+      name: Ready
+      type: integer
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for SandboxBatchSpec via `CustomResource`
+        properties:
+          spec:
+            description: A batch of identical sandboxes.
+            properties:
+              labels:
+                additionalProperties:
+                  type: string
+                description: Labels of each sandbox.
+                type: object
+              memMib:
+                description: Memory in MiB of each.
+                format: uint64
+                minimum: 0.0
+                nullable: true
+                type: integer
+              replicas:
+                default: 0
+                description: How many sandboxes.
+                format: uint32
+                minimum: 0.0
+                type: integer
+              shardSize:
+                default: 128
+                description: Replicas created per shard, at most 128.
+                format: uint32
+                minimum: 0.0
+                type: integer
+              template:
+                description: The template, `owner/name` or `owner/name@N`.
+                type: string
+              vcpus:
+                description: Virtual CPUs of each.
+                format: uint32
+                minimum: 0.0
+                nullable: true
+                type: integer
+            required:
+            - template
+            type: object
+          status:
+            description: A batch's observed state.
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                description: Conditions.
+                items:
+                  description: A condition of a resource.
+                  properties:
+                    lastTransitionTime:
+                      description: When the status last changed, RFC 3339.
+                      type: string
+                    message:
+                      description: A human message.
+                      type: string
+                    observedGeneration:
+                      description: The generation the condition was set from.
+                      format: int64
+                      type: integer
+                    reason:
+                      description: A reason in CamelCase.
+                      type: string
+                    status:
+                      description: "`True`, `False` or `Unknown`."
+                      type: string
+                    type:
+                      description: "The condition's type: `Ready`."
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - observedGeneration
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              failed:
+                default: 0
+                description: Replicas whose create was refused for good.
+                format: uint32
+                minimum: 0.0
+                type: integer
+              observedGeneration:
+                default: 0
+                description: The generation this status was set from.
+                format: int64
+                type: integer
+              ready:
+                default: 0
+                description: Replicas running.
+                format: uint32
+                minimum: 0.0
+                type: integer
+              sandboxIds:
+                default: []
+                description: The replicas' sandbox IDs, by index.
+                items:
+                  type: string
+                type: array
+            type: object
+        required:
+        - spec
+        title: SandboxBatch
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

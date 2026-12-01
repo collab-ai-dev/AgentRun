@@ -1,0 +1,384 @@
+//! A create that restores a checkpoint the node does not hold, and the publication steps of a
+//! checkpoint it holds, both through the remote process.
+//!
+//! A restore of a checkpoint not held locally fetches the checkpoint's closure from the durable
+//! origin into a staging directory within the create's budget, places it under `snapshots/`,
+//! records it in the node database, then runs the create by restore over it: a crash after the
+//! fetch leaves a closure no row stands on, which the restart's reconcile and the sweep remove,
+//! and a redelivery fetches it again. A checkpoint the node holds restores as it is.
+//!
+//! A disk the publication stores as a chain is laid out under the placed closure before the
+//! closure is recorded: the image of its lowest layers (from the decoded store, else fetched
+//! into it, else holes) and one sealed delta of the layers above, read through the chain reader
+//! from the objects the node's publication store holds, else from the origin.
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use agentrun_artifact_format::DiskChainDocument;
+use agentrun_domain::{BootShape, Size};
+use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
+use agentrun_vmm_driver::Driver;
+
+use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND};
+use crate::entry::capture::{place, prepare_staging, record_checkpoint, remove_checkpoint};
+use crate::entry::create::load_checkpoint;
+use crate::entry::{CreateOutcome, CreateRequest, StartSource};
+use crate::error::{EngineError, Result};
+use crate::kp;
+use crate::restore::describe;
+use crate::subsystems::{PublishedDisk, RemoteFile};
+
+/// A checkpoint as its authorized descriptor names it: what the node fetches, and what its
+/// record keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteCheckpoint {
+    /// The checkpoint.
+    pub artifact_id: ArtifactId,
+    /// The sandbox it captured.
+    pub source_sandbox: SandboxId,
+    /// The closure's files: the backend's checkpoint files and each disk's image.
+    pub files: Vec<RemoteFile>,
+    /// The template the captured sandbox started from.
+    pub template: Option<String>,
+    /// The boot shape every checkpoint of the VM keeps.
+    pub boot_shape: BootShape,
+    /// The size at the capture.
+    pub size: Size,
+    /// The writable disk, in MiB.
+    pub disk_mib: u64,
+    /// The guest holds a `before_checkpoint` hook.
+    pub before_checkpoint: bool,
+    /// The guest holds an `after_restore` hook.
+    pub after_restore: bool,
+    /// The agent's wire major.
+    pub agent_wire: u32,
+    /// The CPU template the captured run started as.
+    pub cpu_template: String,
+}
+
+/// A disk of a remote checkpoint the publication stores as a chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteDisk {
+    /// The drive's index in the device layout.
+    pub drive: u32,
+    /// The chain document's bytes, as the publication root carries them.
+    pub document: Vec<u8>,
+    /// The flat image the chain's lowest layers assemble to: how many layers it stands for, and
+    /// the image's object; none where the chain has no base of the disk's size.
+    pub base: Option<(usize, RemoteFile)>,
+}
+
+/// Where the node's publication store holds an object: `<data>/published/objects/<name>`.
+fn held_object(data_dir: &Path, name: &str, size: u64) -> Option<PathBuf> {
+    let path = data_dir.join("published").join("objects").join(name);
+    std::fs::symlink_metadata(&path)
+        .is_ok_and(|meta| meta.is_file() && meta.len() == size)
+        .then_some(path)
+}
+
+/// The decoded store's file of an image object.
+pub(crate) fn decoded_image(data_dir: &Path, digest: &str) -> PathBuf {
+    let name: String = digest
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    data_dir.join("decoded").join(format!("{name}.img"))
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// Creates a sandbox by a restore of a checkpoint the node may not hold: its closure is
+    /// fetched through the remote process first, within the create's budget.
+    pub fn create_from_remote(
+        &self,
+        request: CreateRequest,
+        remote: RemoteCheckpoint,
+    ) -> Result<CreateOutcome> {
+        self.create_from_published(request, remote, Vec::new())
+    }
+
+    /// Creates a sandbox by a restore of a published checkpoint the node may not hold, whose
+    /// `disks` the publication stores as chains: the closure is fetched and each disk laid out
+    /// under it before the closure is recorded, within the create's budget.
+    pub fn create_from_published(
+        &self,
+        request: CreateRequest,
+        remote: RemoteCheckpoint,
+        disks: Vec<RemoteDisk>,
+    ) -> Result<CreateOutcome> {
+        let core = &self.core;
+        core.check_alive()?;
+        let StartSource::Checkpoint { artifact_id } = &request.source else {
+            return Err(EngineError::invalid(
+                "a restore of a remote checkpoint names the checkpoint",
+            ));
+        };
+        if *artifact_id != remote.artifact_id {
+            return Err(EngineError::invalid(
+                "the create names another checkpoint than its descriptor",
+            ));
+        }
+        if self.holds_checkpoint(artifact_id) {
+            return self.create(request);
+        }
+        let sealing = self.fetch_closure(&request, &remote, &disks)?;
+        let created = self.create(request);
+        drop(sealing);
+        created
+    }
+
+    /// Fetches the closure of a checkpoint the node does not hold, within the create's budget:
+    /// placed under `snapshots/`, each chained disk laid out under it, and recorded. Answers the
+    /// guard of the record, which the create holds while it restores.
+    pub(crate) fn fetch_closure(
+        &self,
+        request: &CreateRequest,
+        remote: &RemoteCheckpoint,
+        disks: &[RemoteDisk],
+    ) -> Result<agentrun_node_store::SealGuard> {
+        let core = &self.core;
+        let artifact_id = &remote.artifact_id;
+        if core.gate.in_inventory() {
+            return Err(EngineError::recovering("its inventory"));
+        }
+        if remote.files.is_empty() {
+            return Err(EngineError::invalid("a remote checkpoint names its files"));
+        }
+        let documents = disks
+            .iter()
+            .map(|disk| {
+                DiskChainDocument::decode(&disk.document)
+                    .map(|frozen| frozen.into_parts().0)
+                    .map_err(|error| EngineError::ArtifactUnavailable {
+                        what: format!("a disk chain of {artifact_id} does not decode: {error}"),
+                        location: snafu::location!(),
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let received = Instant::now();
+        let operation = request
+            .placement_operation_id
+            .unwrap_or_else(OperationId::new_create);
+        let root = core.settings.snapshots_dir();
+        let name = format!("remote-{artifact_id}");
+        let directory = root.join(&name);
+        let staging = root.join(format!(".{name}.tmp"));
+        prepare_staging(&staging)?;
+        let budget_left = request.budget.saturating_sub(received.elapsed());
+        let deadline_ms = core
+            .now_ms()
+            .saturating_add(i64::try_from(budget_left.as_millis()).unwrap_or(i64::MAX));
+        let fetched = core.remote.fetch(
+            &remote.files,
+            &staging,
+            u64::try_from(deadline_ms).unwrap_or(0),
+            Some(request.sandbox_id.tenant()),
+        );
+        if let Err(error) = fetched {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(Core::<D>::subsystem(
+                "remote process",
+                "fetch a checkpoint's closure",
+                error,
+            ));
+        }
+        if directory.exists() {
+            remove_checkpoint(core, operation, &directory)?;
+        }
+        place(&staging, &directory)?;
+        for (disk, document) in disks.iter().zip(documents) {
+            let laid = self.lay_out_remote_disk(
+                &directory,
+                disk,
+                document,
+                u64::try_from(deadline_ms).unwrap_or(0),
+                request.sandbox_id.tenant(),
+            );
+            if let Err(error) = laid {
+                let _ = remove_checkpoint(core, operation, &directory);
+                return Err(error);
+            }
+        }
+        if describe(core, &directory).is_none() {
+            let _ = remove_checkpoint(core, operation, &directory);
+            return Err(EngineError::ArtifactUnavailable {
+                what: format!("the fetched closure of {artifact_id} does not describe itself"),
+                location: snafu::location!(),
+            });
+        }
+        let record = CheckpointRecord {
+            sandbox_id: remote.source_sandbox,
+            operation_id: operation,
+            directory: directory.display().to_string(),
+            template: remote.template.clone(),
+            boot_shape: remote.boot_shape,
+            size: remote.size,
+            disk_mib: remote.disk_mib,
+            memory_form: "image".to_owned(),
+            before_checkpoint: remote.before_checkpoint,
+            after_restore: remote.after_restore,
+            agent_wire: remote.agent_wire,
+            cpu_template: remote.cpu_template.clone(),
+            tenancy: 0,
+            generation: 0,
+            disk_chain: None,
+        };
+        let sealing = record_checkpoint(core, *artifact_id, SNAPSHOT_KIND, &record, &operation)?;
+        kp::kp_rr1(&operation);
+        Ok(sealing)
+    }
+
+    /// Lays out one chained disk of a placed closure: its layers from the publication store or
+    /// the origin, its base image from the decoded store or the origin.
+    fn lay_out_remote_disk(
+        &self,
+        directory: &Path,
+        disk: &RemoteDisk,
+        document: DiskChainDocument,
+        deadline_unix_ms: u64,
+        reader: TenantId,
+    ) -> Result<()> {
+        let core = &self.core;
+        let data = &core.settings.data_dir;
+        let fetched = directory.with_file_name(format!(
+            ".{}.d{}.layers.tmp",
+            directory
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            disk.drive
+        ));
+        prepare_staging(&fetched)?;
+        let laid = (|| -> Result<()> {
+            let mut layers = Vec::with_capacity(document.lowers.len());
+            let mut wanted = Vec::new();
+            for (index, layer) in document.lowers.iter().enumerate() {
+                let name = layer.name.to_string();
+                match held_object(data, &name, layer.encoded_size) {
+                    Some(path) => layers.push(path),
+                    None => {
+                        let file = format!("layer-{index}");
+                        layers.push(fetched.join(&file));
+                        wanted.push(RemoteFile {
+                            digest: name,
+                            size: layer.encoded_size,
+                            name: file,
+                        });
+                    }
+                }
+            }
+            let base = match &disk.base {
+                Some((count, image)) => {
+                    let path = decoded_image(data, &image.digest);
+                    let held = std::fs::metadata(&path).is_ok_and(|meta| meta.len() == image.size);
+                    if !held {
+                        wanted.push(RemoteFile {
+                            digest: image.digest.clone(),
+                            size: image.size,
+                            name: "image".to_owned(),
+                        });
+                    }
+                    Some((*count, path, held))
+                }
+                None => None,
+            };
+            if !wanted.is_empty() {
+                core.remote
+                    .fetch(&wanted, &fetched, deadline_unix_ms, Some(reader))
+                    .map_err(|error| {
+                        Core::<D>::subsystem(
+                            "remote process",
+                            "fetch a disk chain's objects",
+                            error,
+                        )
+                    })?;
+            }
+            let base = match base {
+                Some((count, path, held)) => {
+                    if !held {
+                        let decoded = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                        std::fs::create_dir_all(&decoded).map_err(|error| EngineError::Io {
+                            what: "create the decoded store",
+                            path: decoded.clone(),
+                            error,
+                            location: snafu::location!(),
+                        })?;
+                        std::fs::rename(fetched.join("image"), &path).map_err(|error| {
+                            EngineError::Io {
+                                what: "place a fetched image",
+                                path: path.clone(),
+                                error,
+                                location: snafu::location!(),
+                            }
+                        })?;
+                    }
+                    Some((path, count))
+                }
+                None => None,
+            };
+            core.assembly
+                .lay_out_published(
+                    directory,
+                    &PublishedDisk {
+                        drive: disk.drive,
+                        document,
+                        layers,
+                        base,
+                    },
+                )
+                .map_err(|error| {
+                    Core::<D>::subsystem("start assembly", "lay out a published disk", error)
+                })
+        })();
+        let _ = std::fs::remove_dir_all(&fetched);
+        laid
+    }
+
+    /// The record of a checkpoint the node holds, as its seal wrote it.
+    pub fn checkpoint_record(&self, artifact_id: &ArtifactId) -> Result<CheckpointRecord> {
+        self.core.check_alive()?;
+        load_checkpoint(&self.core, artifact_id)
+    }
+
+    /// Whether the node holds the checkpoint `artifact_id` (its record and its files), so a
+    /// restore of it needs nothing fetched.
+    pub fn holds_artifact(&self, artifact_id: &ArtifactId) -> bool {
+        self.holds_checkpoint(artifact_id)
+    }
+
+    /// Whether the node holds the checkpoint: its record and its files.
+    pub(crate) fn holds_checkpoint(&self, artifact_id: &ArtifactId) -> bool {
+        load_checkpoint(&self.core, artifact_id).is_ok_and(|record| {
+            describe(&self.core, std::path::Path::new(&record.directory)).is_some()
+        })
+    }
+
+    /// Carries out one publication step of a checkpoint the node holds, under the job's
+    /// `fence`, through the publication plane; answers the step's outcome. The caller records
+    /// the outcome, then acknowledges it ([`Engine::acknowledge_publication`]).
+    pub fn publish_step(
+        &self,
+        artifact_id: ArtifactId,
+        fence: u64,
+        step: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let core = &self.core;
+        core.check_alive()?;
+        let record = load_checkpoint(core, &artifact_id)?;
+        core.publication
+            .publish(record.sandbox_id, artifact_id, fence, step)
+            .map_err(|error| Core::<D>::subsystem("publication", "carry out a step", error))
+    }
+
+    /// The outcome of the job's last step is recorded: the publisher forgets it.
+    pub fn acknowledge_publication(&self, artifact_id: ArtifactId, fence: u64) -> Result<()> {
+        self.core
+            .publication
+            .acknowledge(artifact_id, fence)
+            .map_err(|error| Core::<D>::subsystem("publication", "forget a step", error))
+    }
+}
+
+#[cfg(test)]
+#[path = "remote.test.rs"]
+mod tests;

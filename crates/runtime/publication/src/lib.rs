@@ -1,0 +1,36 @@
+//! What a publication lays out, encodes and sends.
+
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+extern crate self as agentrun_publication;
+
+pub mod canonical;
+pub mod disk;
+pub mod encode;
+mod error;
+pub mod journal;
+pub mod memory;
+mod metrics;
+pub mod ready;
+mod record;
+pub mod retry;
+pub mod runner;
+pub mod selected;
+pub mod send;
+mod stop;
+pub mod store;
+pub mod target;
+
+pub use error::{FailureClass, PublicationError, Result, SourceError};
+pub use metrics::{ENCODE_METRICS, EncodeMetrics, METRICS, PublicationMetrics};
+pub use record::{
+    ArtifactRow, Compression, CutDisk, DiskBase, DiskPlan, EncodeOrder, EncodedContent, FlatDisk,
+    LayoutEntry, LocalDisk, MemoryImage, MemoryPlan, PublicationOutcome, PublicationStep,
+    SendOrder, SentCopy, StepClass, StepKind, StepRecord, ToolsDrive,
+};
+pub use stop::Stop;
+
+#[cfg(test)]
+#[path = "testkit.test.rs"]
+mod testkit;

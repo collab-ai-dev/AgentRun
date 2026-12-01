@@ -1,0 +1,50 @@
+[package]
+name = "agentrun-node-api"
+description = "Every interface the control process serves, as transports over the engine: the node control verbs, the node admin routes, the standalone public API, the fact stream and the placement channel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agentrun-api.workspace = true
+agentrun-domain.workspace = true
+agentrun-error.workspace = true
+agentrun-fact-wire.workspace = true
+agentrun-identity.workspace = true
+agentrun-internal-api.workspace = true
+agentrun-launch.workspace = true
+agentrun-metrics.workspace = true
+agentrun-mounts.workspace = true
+agentrun-node.workspace = true
+agentrun-node-store.workspace = true
+agentrun-placement-wire.workspace = true
+agentrun-scheduling.workspace = true
+agentrun-telemetry.workspace = true
+agentrun-ticket.workspace = true
+agentrun-vmm-driver.workspace = true
+ahash.workspace = true
+axum = { workspace = true, features = ["http2"] }
+http.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+snafu.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tonic.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+agentrun-guest-wire.workspace = true
+agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
+http-body-util.workspace = true
+tempfile.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

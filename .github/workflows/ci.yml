@@ -1,0 +1,74 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  design:
+    name: design and vector copy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Documentation standard
+        run: python3 -I docs/tools/check_docs.py
+      - name: Vectors decode with the reference decoders (M0 set complete)
+        run: python3 -I docs/tools/check_vectors.py --m0
+      - name: The fixtures copy equals the design's vectors
+        run: |
+          python3 -I docs/tools/check_vectors.py --manifest > /tmp/design-manifest.sha256
+          diff -u /tmp/design-manifest.sha256 fixtures/vectors/MANIFEST.sha256
+
+  verify:
+    name: verify (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: musl C toolchain (C dependencies such as ring and jemalloc in the musl cross-check)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cache/agentrun
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'package-lock.json') }}
+      - name: Every gate
+        run: python3 scripts/verify.py --skip cargo-deny,e2b-conformance,doc-commands,store-postgres
+
+  deny:
+    name: third-party policy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: cargo-deny
+        run: |
+          cargo install cargo-deny --locked
+          python3 scripts/verify.py --only cargo-deny

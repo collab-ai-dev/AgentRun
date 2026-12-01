@@ -1,0 +1,79 @@
+//! The control process's engine.
+//!
+//! - [`Engine`]: what every part of the node reaches for (the node store, the VMM driver, the
+//!   guest link, the node's identity, the capacity and launch ledgers) and the lifecycle calls.
+//!   Every call is synchronous and runs in a [`Lane`] on a blocking thread.
+//! - The engine's primitives order every change to a sandbox: the per-sandbox lock
+//!   ([`SandboxLocks`], [`Access`], the [`RecoveryGate`]), the operation journal (each mutation
+//!   journals its intent with the state it moves to, in one transaction, before its first side
+//!   effect), and the start guards ([`StartGuard`]): nothing durable before a start is planned and
+//!   admitted, and what a start holds goes back at once unless a VM may exist.
+//! - The state machines: create by boot and by restore, kill, pause, a node's own pause, local
+//!   resume, snapshot, rollback, resize, touch, expiry and quarantine, cancel of a create, delete
+//!   of a row, the VMM exit watch and the agent probe.
+//! - The [`AdmissionFence`], [`NodeIdentity`] and the owner lease key, background work, and the
+//!   restart: inventory adopts every VMM whose owner claim verifies and names its row's run,
+//!   finishes or unwinds every operation a crash interrupted, and the settling phase asks each
+//!   adopted guest before the node serves.
+//! - Subsystems sit behind traits ([`subsystems`]) and call only the engine's primitives; the
+//!   restore path sits above them, the entry points above restore, recovery on top.
+//! - The egress worker supervisor ([`egress`]): groups, assignment, versions and spares, the
+//!   processes started through the binary's launcher.
+
+#![forbid(unsafe_code)]
+
+mod background;
+mod clock;
+pub mod egress;
+mod engine;
+mod entry;
+mod error;
+mod kp;
+mod metrics;
+mod placement;
+mod recovery;
+mod restore;
+mod settings;
+pub mod subsystems;
+
+pub use background::{Background, CHORE_THREADS, MEMORY_SAMPLE_PERIOD, parse_meminfo};
+pub use clock::{Clock, ManualClock, SystemClock};
+pub use engine::{
+    Access, AdmissionFence, AttemptGuard, AttemptJoin, Attempts, CHECKPOINT_KIND, CheckpointRecord,
+    DrainProgress, Engine, EngineBook, EngineParts, Entered, ErrorRecord, Exit, FenceReason,
+    GateState, Intent, Lane, LaneError, LaneKind, Lanes, NodeIdentity, OWNER_KEY_FILE,
+    OperationRequest, OwnPauseRetry, Phase, ProbeState, RecoveryGate, RestorePlace, RootfsSection,
+    SNAPSHOT_KIND, SandboxGuard, SandboxLocks, StartGuard, StockClaim, StockCount, StockView,
+    TimingSection, UnrecordedKill, UnrecordedKills, WarmStock, load_or_create_owner_key,
+    random_bytes,
+};
+pub use entry::{
+    ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage, ArchivedLease, CancelOutcome, Command,
+    CreateOutcome, CreateRequest, FenceOutcome, ForkOutcome, ForkRequest, JobPhase, KillOutcome,
+    LifecyclePolicy, Mutation, NetworkBinding, PauseRequest, ProbeReport, PublicationKind,
+    PublicationOrder, PublicationStatus, RemoteCheckpoint, RemoteDisk, ResizeOutcome,
+    ResizeRequest, RestoreStatus, RollbackRequest, SandboxView, SnapshotOutcome, SnapshotRequest,
+    StartOptions, StartSource, SweepReport, TakeRequest, TemplateDisk, TemplatePull,
+    WarmBuildRequest, WarmKillOutcome, WarmProbeReport, WarmProfile, accepts,
+};
+pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
+pub use kp::{Crash, Point};
+pub use metrics::{EngineMetrics, METRICS};
+pub use placement::{
+    ActorEvent, ActorSettings, OfferClaim, OfferView, PlacementActor, Redeemed, TicketEnd,
+    TicketRequest,
+};
+pub use recovery::{InventoryReport, SettleReport};
+pub use settings::{EngineSettings, LaneBounds};
+
+#[cfg(test)]
+#[path = "testing.test.rs"]
+mod testing;
+
+#[cfg(test)]
+#[path = "model.test.rs"]
+mod model;
+
+#[cfg(test)]
+#[path = "scenarios.test.rs"]
+mod scenarios;

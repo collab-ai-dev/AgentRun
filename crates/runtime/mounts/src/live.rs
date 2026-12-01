@@ -1,0 +1,243 @@
+//! Live mounts: a provider's volume the guest mounts over NFSv3 from a server of the node. Their
+//! data stays out of every checkpoint. This module holds the room each provider gives, the
+//! guest's mount of each, its port, and the remount generation a restored guest mounts at.
+
+use std::collections::{BTreeMap, HashMap};
+
+use agentrun_domain::{GuestPath, ProviderName};
+use agentrun_identity::{ExecutionGeneration, SandboxId, Tenancy};
+use parking_lot::Mutex;
+
+use crate::declaration::MountName;
+use crate::error::{InfeasibleSnafu, Result, conflict, invalid};
+
+/// The gateway port of the first live mount; the `i`-th, in name order, is at `2049 + i`.
+pub const NFS_BASE_PORT: u16 = 2049;
+
+/// The options every live mount takes: NFSv3, hard, no locks or ACLs, a superblock of its own,
+/// no devices or set-id, synchronous writes.
+pub const NFS_BASE_OPTIONS: &str = "vers=3,hard,nolock,noacl,nosharecache,nodev,nosuid,sync";
+
+/// The options of an uncached live mount.
+pub const NFS_UNCACHED_OPTIONS: &str = "noac,lookupcache=none";
+
+/// The options of a cached live mount: attributes for up to 60 s, every lookup cached, no
+/// close-to-open check, so the guest may see another writer's change up to 60 s late.
+pub const NFS_CACHED_OPTIONS: &str =
+    "acregmin=3,acregmax=60,acdirmin=30,acdirmax=60,lookupcache=all,nocto";
+
+/// The gateway port of the `index`-th live mount, in name order.
+pub fn gateway_port(index: usize) -> Result<u16> {
+    match u16::try_from(index)
+        .ok()
+        .and_then(|i| NFS_BASE_PORT.checked_add(i))
+    {
+        Some(port) => Ok(port),
+        None => invalid("the live mounts", "more mounts than gateway ports"),
+    }
+}
+
+/// The options of a live mount as the agent mounts it.
+pub fn nfs_options(read_only: bool, cached: bool) -> String {
+    let mut options = String::from(NFS_BASE_OPTIONS);
+    if read_only {
+        options.push_str(",ro");
+    }
+    options.push(',');
+    options.push_str(if cached {
+        NFS_CACHED_OPTIONS
+    } else {
+        NFS_UNCACHED_OPTIONS
+    });
+    options
+}
+
+/// The generation a live mount is mounted at: the run's tenancy above the node's execution
+/// generation. A restore on another node, whose execution generations start again, raises the
+/// tenancy, so a mount from before it is always of an earlier generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemountGeneration {
+    tenancy: Tenancy,
+    execution: ExecutionGeneration,
+}
+
+impl RemountGeneration {
+    /// The generation of a run.
+    pub const fn new(tenancy: Tenancy, execution: ExecutionGeneration) -> Self {
+        RemountGeneration { tenancy, execution }
+    }
+
+    /// The tenancy.
+    pub const fn tenancy(&self) -> Tenancy {
+        self.tenancy
+    }
+
+    /// The execution generation.
+    pub const fn execution(&self) -> ExecutionGeneration {
+        self.execution
+    }
+}
+
+/// A live mount as the agent mounts it, after readiness and the scratch disks: an empty
+/// read-only tmpfs where none is, then the export over it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GuestLiveMount {
+    pub name: MountName,
+    pub guest_path: GuestPath,
+    /// The gateway's port the guest reaches the mount's server at.
+    pub gateway_port: u16,
+    pub read_only: bool,
+    /// Whether the node's rule caches the mount.
+    pub cached: bool,
+    /// The full option string.
+    pub options: String,
+    /// A mount of an earlier generation is detached and mounted again.
+    pub generation: RemountGeneration,
+}
+
+/// A forward the network admission opens: the guest's gateway port to the mount's server.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Forward {
+    pub mount: MountName,
+    pub gateway_port: u16,
+    /// The server's port on the node's loopback.
+    pub server_port: u16,
+}
+
+#[derive(Debug, Default)]
+struct RoomState {
+    counts: BTreeMap<ProviderName, u32>,
+    held: HashMap<SandboxId, Vec<ProviderName>>,
+}
+
+/// The room each live mount provider gives on this node: at most `max_mounts` live mounts. A
+/// sandbox holds its count from admission to its end, paused or running, so its resume here
+/// finds room. The engine rebuilds the counts from the sandbox rows after a restart.
+#[derive(Debug)]
+pub struct LiveRoom {
+    limits: BTreeMap<ProviderName, u32>,
+    state: Mutex<RoomState>,
+}
+
+impl LiveRoom {
+    /// The room of these providers and limits.
+    pub fn new(limits: impl IntoIterator<Item = (ProviderName, u32)>) -> Self {
+        LiveRoom {
+            limits: limits.into_iter().collect(),
+            state: Mutex::new(RoomState::default()),
+        }
+    }
+
+    fn wanted(providers: &[ProviderName]) -> BTreeMap<&ProviderName, u32> {
+        let mut wanted: BTreeMap<&ProviderName, u32> = BTreeMap::new();
+        for provider in providers {
+            *wanted.entry(provider).or_default() += 1;
+        }
+        wanted
+    }
+
+    fn fits(&self, state: &RoomState, providers: &[ProviderName]) -> Result<()> {
+        for (provider, n) in LiveRoom::wanted(providers) {
+            let Some(limit) = self.limits.get(provider) else {
+                return InfeasibleSnafu {
+                    provider: provider.to_string(),
+                    reason: "the node does not register the provider",
+                }
+                .fail();
+            };
+            let held = state.counts.get(provider).copied().unwrap_or(0);
+            if held.saturating_add(n) > *limit {
+                return InfeasibleSnafu {
+                    provider: provider.to_string(),
+                    reason: "the provider serves its most live mounts here",
+                }
+                .fail();
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the providers have room for these mounts, taking none: a take before it moves
+    /// stock, a migration's hold on its target.
+    pub fn check(&self, providers: &[ProviderName]) -> Result<()> {
+        self.fits(&self.state.lock(), providers)
+    }
+
+    /// Takes a sandbox's count: one per live mount, for every provider or none. A sandbox that
+    /// holds the same count already holds it; another count is a conflict.
+    pub fn admit(&self, sandbox: SandboxId, providers: &[ProviderName]) -> Result<()> {
+        let mut providers = providers.to_vec();
+        providers.sort();
+        let mut state = self.state.lock();
+        if let Some(held) = state.held.get(&sandbox) {
+            if *held == providers {
+                return Ok(());
+            }
+            return conflict(
+                format!("the live mount count of sandbox {sandbox}"),
+                "the sandbox holds another count",
+            );
+        }
+        if providers.is_empty() {
+            return Ok(());
+        }
+        self.fits(&state, &providers)?;
+        for provider in &providers {
+            *state.counts.entry(provider.clone()).or_default() += 1;
+        }
+        state.held.insert(sandbox, providers);
+        Ok(())
+    }
+
+    /// Records a count a sandbox held before a restart, past the limits: the room was given
+    /// when the sandbox was admitted.
+    pub fn restore(&self, sandbox: SandboxId, providers: &[ProviderName]) {
+        let mut providers = providers.to_vec();
+        providers.sort();
+        let mut state = self.state.lock();
+        if providers.is_empty() || state.held.contains_key(&sandbox) {
+            return;
+        }
+        for provider in &providers {
+            *state.counts.entry(provider.clone()).or_default() += 1;
+        }
+        state.held.insert(sandbox, providers);
+    }
+
+    /// Gives a sandbox's count back at its end; `false` where it held none.
+    pub fn give_back(&self, sandbox: &SandboxId) -> bool {
+        let mut state = self.state.lock();
+        let Some(providers) = state.held.remove(sandbox) else {
+            return false;
+        };
+        for provider in providers {
+            if let Some(count) = state.counts.get_mut(&provider) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    state.counts.remove(&provider);
+                }
+            }
+        }
+        true
+    }
+
+    /// The live mounts a provider serves on this node.
+    pub fn held(&self, provider: &ProviderName) -> u32 {
+        self.state.lock().counts.get(provider).copied().unwrap_or(0)
+    }
+
+    /// Whether a sandbox holds a count.
+    pub fn holds(&self, sandbox: &SandboxId) -> bool {
+        self.state.lock().held.contains_key(sandbox)
+    }
+
+    /// The room a provider has left, where the node registers it.
+    pub fn room(&self, provider: &ProviderName) -> Option<u32> {
+        let limit = self.limits.get(provider)?;
+        Some(limit.saturating_sub(self.held(provider)))
+    }
+}
+
+#[cfg(test)]
+#[path = "live.test.rs"]
+mod tests;

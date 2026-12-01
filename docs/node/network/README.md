@@ -1,0 +1,142 @@
+# Node networking
+
+| Field | Value |
+|---|---|
+| Status | Normative. Proposed target design; no implementation exists. |
+| Scope | A node's native networking as a whole: what each process and the kernel hold, the pages of this area, the network probes and capability, restarts, invariants, failures and the network settings |
+| Owner area | node |
+| Depends on | [node/README.md](../README.md), [vmm/jail.md](../../vmm/jail.md), [contracts/node-channels.md](../../contracts/node-channels.md#the-network-channel) |
+
+## Purpose
+
+Every native guest gets a network link of its own, and the node enforces that guest's egress policy on
+the host. **The kernel's gates are the authority for every flow**: the control process records which
+run may use the network and opens or closes the gates; the network process serves owner ingress; egress
+workers carry intercepted TCP and UDP for bounded groups of executions; ICMP and trusted direct TCP stay
+on the kernel path. No process on a flow's path can open what the control process closed.
+
+| Page | Holds |
+|---|---|
+| [topology.md](topology.md) | The hub, slots and their generations, names, the slot stock, the TAP queue, the sweep, host requirements |
+| [enforcement.md](enforcement.md) | The hub's packet path, the policy table, the deny set, policy representation, admissions and marks, epochs, live updates, trusted direct routes |
+| [egress-workers.md](egress-workers.md) | Interception, DNS judged by answers, the resolver cache, egress audit, mount forwards, worker groups, versions, limits |
+| [ingress.md](ingress.md) | Owner ingress: routes, sessions, wake, the SDK route, desktop routes, usage, the hot upgrade |
+
+## Process split
+
+| Owner | Holds |
+|---|---|
+| Control process (root) | Topology records, admission records, the mark ledger, the policy table, the gates, the slot stock, the route projection |
+| Network process (`agentrun-net`) | The route table and owner ingress sessions, in memory |
+| Egress workers (`agentrun-net`) | Served admissions, interception listeners and live TCP and UDP flows, in memory |
+| Kernel | The hub, links, the policy and claim tables, gate sets, conntrack |
+
+The network process runs as its own account, never root and never the control account, with
+`CAP_NET_BIND_SERVICE` and `CAP_DAC_OVERRIDE` (its listener, the VMMs' vsock sockets, a desktop guest's
+framebuffer). Egress workers hold `CAP_NET_RAW`, `CAP_SYS_ADMIN` and `CAP_NET_BIND_SERVICE` (ambient and bounding; `NoNewPrivileges`, network namespaces only) to mark sockets, enter the hub and bind the low ports of a transparent listener.
+Their units hide the node's store, its secrets and every data directory that holds guests' disks or memory,
+on whichever disk the operator places it: each such directory is covered by an empty read-only file system.
+The control process reads each guest TAP's counters through a read-only view of the hub's sysfs that it
+takes once; egress workers read no link. The network process's crate cannot name the engine or the
+store: the workspace's dependency graph enforces it. **The network process and the egress workers hold
+no durable state and read no store.**
+
+## Network probes and capability
+
+The control process probes from the host namespace every `network.probe_interval_secs` (30); a result
+expires after `network.probe_ttl_secs` (90). It dials the configured IPv4 and IPv6 endpoints, asks the
+DNS resolver over UDP and TCP, and dials a NAT64 endpoint where one is configured. A native node refuses
+to start when its first DNS probe fails. The node reports, at registration and whenever it changes:
+`egress_connect_v4`, `egress_connect_v6`, `nat64`, `dns`, the guest families, the MTU and the probe's
+generation and validity. A create whose required capabilities the probes do not currently confirm is
+refused as capacity. The node reports `traffic_degraded` once the network process has not served for
+30 s; placement ranks such a node last and never filters by it.
+
+## Restart
+
+| Event | Interrupts | Continues |
+|---|---|---|
+| Ingress hot upgrade (`SIGUSR2`) | Agent streams reconnect at the handoff; other sessions end after a bounded grace | The candidate inherits the listeners, receives control state, and becomes the unit's main process; egress workers keep their flows |
+| Ingress restart | Owner ingress sessions | systemd keeps the data, management and metrics listeners; requests answer a retryable 503 until the control state is replayed; egress workers and kernel ICMP continue |
+| Ingress hang | Owner ingress until the watchdog restarts it | Egress workers |
+| Egress worker crash | The TCP and UDP flows of its execution group | systemd restarts the retained version; the control process replays admissions, each with the TAP's counters read again, and the worker counts its usage from them; other groups continue |
+| Control process restart | Transparent resumes; unconfirmed slot reuse | Ingress keeps routes and workers keep admissions and their usage baselines; recovery adopts worker ownership before replay and recovers the TAP queues |
+| Remote process restart | Nothing on the network path | Everything |
+| Host reboot | All kernel state and every guest | The next start begins a fresh mark epoch |
+
+## Invariants
+
+1. The kernel's gates decide what an admission may send: a message lost, late or repeated on a channel
+cannot open what the control process closed.
+
+2. The control process records an admission's phase before it changes the kernel, so a crash leaves a
+record recovery finishes, never an open gate nothing accounts for.
+
+3. A retired admission never reopens, and a mark never repeats within an epoch.
+
+4. A slot is reused only after its egress worker confirms the retirement, and the recycle moves it to a
+new slot generation: every element, translation and conntrack entry of a tenancy is keyed by its
+generation.
+
+5. A generation's addresses, zone and port are given out again only after the sweep deleted what the
+generation left in the kernel, and its addresses only after `network.native.reuse_delay_secs` (30) more.
+
+6. A slot's TAP queue is lent to one VMM at a time, and taken back only once that VMM has exited.
+
+7. An address with no dispatch element meets a terminal drop, and a generation with no `guest_open`
+element sends nothing past the hub: isolation holds for a slot nothing has bound.
+
+8. Nothing on a create, stop or checkpoint path waits for the network process or a worker.
+
+9. A create and a release start no program: every kernel change is a netlink request the node sends
+itself, and no build resolves a missing link name.
+
+10. A request that meets a route on its way to running waits inside the network process for the next route,
+for at most `network.ingress.handshake_timeout_ms`. No lifecycle path waits for the route to land.
+
+## Failures
+
+| Failure | Behavior |
+|---|---|
+| An egress worker refuses an admission | Logged and counted; no new gate opens |
+| Retirement not confirmed, or the VMM not exited, within 5 s | The slot is destroyed and the stock builds another |
+| A recycle step fails | The slot is destroyed; both its generations go to the sweep |
+| The VMM binary refuses an inherited TAP | The node does not start |
+| A sweep fails | Its generations wait for the next pass, a second later; none is given out meanwhile |
+| The hub cannot be made, or its tables do not install | The node does not start |
+| No ready slot and no build permit by a create's deadline | `unavailable` |
+| Marks spent or the epoch retiring | A native create is `unavailable`, retry after 1 s |
+| Transit pool exhausted | `capacity`, retry after 100 ms; where retired generations wait, the refusal wakes the sweep |
+| A gate change fails | The admission stays `closing`; recovery or the next close finishes the cut |
+| A channel of another major | Nothing is served until both run one major |
+| The kernel refuses a policy table transaction | The bind or release fails; a refused bind leaves the slot denied |
+| Topology incomplete at recovery | Recovery of that sandbox fails and is retried; its transit addresses stay held |
+| The kernel refuses a joined transaction | The leader sends each part alone; only the refused part fails, the others apply |
+| A guest TAP's counters cannot be read | The admission is served and its traffic is not counted; a usage ask is answered with none |
+| A route on its way to running does not move within the bound | The request is refused for its state, retryably (503) |
+
+## Settings
+
+Each page lists its own; [operations/configuration.md](../../operations/configuration.md#network) holds
+the whole table. The ones that shape every page:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `network.native.enabled` | `false` | Required with Firecracker (a node that runs Firecracker without it refuses to start); optional with Cloud Hypervisor and simulated |
+| `network.native.guest_profile` | `dual-stack` | `dual-stack`, `ipv4-only`, `ipv6-only` |
+| `network.native.ipv4_cidr`, `ipv6_cidr` | `10.240.0.0/16`, `fd42:7362:6e61::/48` | Transit pools; they never leave the host, so every node may use the same |
+| `network.native.guest_ipv4_cidr`, `guest_ipv6_cidr` | `169.254.0.20/30`, `fd42:7362:6e62:ffff::/126` | The fixed guest link, part of the snapshot ABI |
+| `network.native.dns_resolver` | `1.1.1.1:53` | The upstream resolver of a network that names no DNS servers |
+| `network.native.net_uid`, `control_uid`, `marks`, `claim_directory` | — | Accounts, mark range, host lock directory; two nodes on one host need distinct accounts and ranges |
+| `network.serving_threads` | 16 | Workers of the network process's runtime |
+| `network.metrics_listen` | `127.0.0.1:2676` | The network process's metrics |
+
+## Open work
+
+| Item | Where |
+|---|---|
+| Attributing an intercepted flow to the guest process that opened it | Excluded, needs approval ([product/capabilities.md](../../product/capabilities.md#excluded)) |
+| Host-held outbound credentials | Excluded, needs approval (the same table) |
+| No flow goes through an egress gateway; worker throughput, latency and density are not qualified | [decisions/open-questions.md](../../decisions/open-questions.md#egress-worker-qualification) |
+| A guest's bandwidth has a ceiling on its transmit side only, and new-flow rate has none | [decisions/open-questions.md](../../decisions/open-questions.md#receive-side-limits) |
+| An IPv6-only node reaches no IPv4 address a guest names itself (only names DNS64 synthesizes) | Excluded, needs approval |

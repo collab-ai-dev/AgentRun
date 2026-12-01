@@ -1,0 +1,476 @@
+// A node channel (contracts/node-channels.md): both ends ship in one node release. Framed as a 4-byte big-endian length
+// and one message, at most 64 MiB. Field numbers are the contract; unknown fields are ignored.
+// The channel between a node's control process and its network process.
+//
+// Field 1 of every top-level message is its version: an end reads it before
+// anything else, and reads nothing more of a message of another major. Within
+// a major a minor only adds -- a field, an enum value, a member of a oneof --
+// and nothing is renumbered, retyped or given a new meaning.
+//
+// The control process states what the node routes and which admissions it
+// permits when it connects, hands the network process the jail of each as a
+// descriptor, and then sends every change in commit order. An admission is one
+// lifetime of one sandbox run's permission to use the network, named by a mark;
+// the network process serves it from listeners it binds inside the jail and
+// stops serving it when told to retire it. What an admission may do is decided
+// by the kernel's gates, which the control process owns, so nothing here is
+// the authority for a flow: it is what the network process is asked to serve.
+//
+// A change the network process does not know ends the connection, and the
+// control process states everything again when it reconnects. So a change of a
+// kind a network process could not apply is a major, not a minor.
+//
+// Paths are bytes.
+syntax = "proto3";
+
+package agentrun.net.v1;
+
+message Version {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+// What the control process sends.
+message ToNet {
+  Version version = 1;
+  oneof message {
+    // Everything the node routes, and which admissions it permits, as of now.
+    // The first message on every connection, and it replaces what the network
+    // process held.
+    State state = 2;
+    // One sandbox's route, as its row now commits it.
+    RouteChange route = 3;
+    // A sandbox the node no longer routes.
+    Unroute unroute = 4;
+    // How an asked-for resume ended, sent after the route it committed.
+    Resumed resumed = 7;
+    // Serve one admission. Sent with exactly one descriptor: the jail's
+    // network namespace, which the network process holds while it serves.
+    Admit admit = 8;
+    // Stop serving one admission, and say when nothing of it is left.
+    Retire retire = 9;
+    PolicyContent policy_content = 10;
+    PolicyBinding policy_binding = 11;
+    ForgetPolicyContent forget_policy_content = 12;
+    PolicyTransfer policy_transfer = 13;
+    // What crossed one admission's guest interface, answered by a
+    // UsageAnswer with the same ask.
+    UsageAsk usage = 14;
+    // Read inventory without taking over the management connection or
+    // replacing any admission. Valid only as the first frame.
+    Inspect inspect = 15;
+    // An image the export server reads, sent with exactly one descriptor:
+    // the image, open for reading. Sent before each admission and each
+    // ExportAdd that names its digest.
+    ExportImage export_image = 16;
+    // Add entries to the export table of a served admission, answered by an
+    // ExportAdded with the same ask.
+    ExportAdd export_add = 17;
+  }
+  reserved 5, 6;
+}
+
+// The tree of the export server an entry is listed in.
+enum ExportTree {
+  EXPORT_TREE_UNSPECIFIED = 0;
+  // The toolkit mounts, named by their indexes.
+  EXPORT_TREE_MOUNTS = 1;
+  // The exports, named as the export calls named them.
+  EXPORT_TREE_EXPORTS = 2;
+}
+
+// One entry of an execution's export table.
+message ExportEntry {
+  uint32 index = 1;
+  ExportTree tree = 2;
+  string name = 3;
+  // The image's SHA-256 digest: 32 bytes.
+  bytes digest = 4;
+  // The toolkit's artifact ID, for what the network process logs.
+  string toolkit = 5;
+}
+
+// What an admission's export server serves: the gateway addresses the guest
+// reaches it at, one of each family, and the table.
+message Exports {
+  repeated Listener guests = 1;
+  repeated ExportEntry entries = 2;
+}
+
+message ExportImage {
+  // The image's SHA-256 digest: 32 bytes.
+  bytes digest = 1;
+  // The image's length in bytes.
+  uint64 length = 2;
+}
+
+message ExportAdd {
+  uint64 ask = 1;
+  AdmissionKey key = 2;
+  repeated ExportEntry entries = 3;
+}
+
+message UsageAsk {
+  uint64 ask = 1;
+  AdmissionKey key = 2;
+  // The counters of the admission's TAP as the control process reads them
+  // now. The answer counts them against the admission's baseline. Absent
+  // where the control process could not read them; the answer then carries
+  // no traffic.
+  optional LinkCounters counters = 3;
+}
+
+// A link's counters as the kernel keeps them, from the host's side: for a
+// guest's TAP, what it received is what the guest sent.
+message LinkCounters {
+  uint64 rx_bytes = 1;
+  uint64 rx_packets = 2;
+  uint64 tx_bytes = 3;
+  uint64 tx_packets = 4;
+}
+
+message Inspect {}
+
+message EgressWorker {
+  bytes id = 1;
+  string version = 2;
+  uint32 max_executions = 3;
+}
+
+// A served key and the execution that owns it. Policy-transfer aliases can
+// name the same execution; this record is ownership, not authorization.
+message AdmissionOwnership {
+  AdmissionKey key = 1;
+  string sandbox_id = 2;
+  uint64 generation = 3;
+}
+
+message Inventory {
+  Status status = 1;
+  optional EgressWorker worker = 2;
+  repeated AdmissionOwnership admissions = 3;
+}
+
+// Which admission: the network epoch its mark was handed out in, and the mark.
+// A mark is unique within an epoch and means nothing without it.
+message AdmissionKey {
+  string network_epoch = 1;
+  uint32 mark = 2;
+}
+
+message State {
+  repeated Route routes = 2;
+  // The admissions the node permits now, each of which is sent as an Admit
+  // after this message. An admission the network process serves that is not
+  // among them is retired.
+  repeated AdmissionKey admissions = 3;
+  // Admissions the node has retired and is waiting to hear are gone. The
+  // network process says so for each, whether it served it or not.
+  repeated AdmissionKey retiring = 4;
+}
+
+// A kernel object as the kernel names it: a namespace is one by its device and
+// inode, whatever name it is found by.
+message NamespaceIdentity {
+  uint64 device = 1;
+  uint64 inode = 2;
+}
+
+message AdmissionIdentity {
+  string network_epoch = 1;
+  string sandbox_id = 2;
+  uint64 generation = 3;
+  uint64 admission = 4;
+  uint32 mark = 5;
+  string policy_digest = 6;
+}
+
+message Admit {
+  AdmissionIdentity identity = 1;
+  // The namespace the descriptor must be, the hub; one that is another is
+  // refused.
+  NamespaceIdentity jail = 2;
+  // The slot's TAP in the hub, whose counters are the guest's usage.
+  string interface = 3;
+  // Where the slot generation's listeners are bound in the hub, one of each
+  // family the slot has.
+  repeated Listener listeners = 4;
+  // The run's live mounts: a connection the guest opens to `guest` goes to
+  // `host`, the mount's server on the node's loopback, and past no policy.
+  repeated Forward forwards = 5;
+  // The run's toolkit mounts and exports, which the network process serves
+  // itself on the export port of the guest's gateway, past no policy.
+  optional Exports exports = 6;
+  // The TAP's counters as the control process read them just before it sent
+  // this: the usage baseline where the network process does not serve the
+  // admission yet. Absent where they could not be read; the admission's
+  // traffic is then not counted.
+  optional LinkCounters counters = 7;
+}
+
+message Forward {
+  Listener guest = 1;
+  Listener host = 2;
+}
+
+message Listener {
+  // Four or sixteen bytes.
+  bytes address = 1;
+  uint32 port = 2;
+}
+
+message Retire {
+  AdmissionKey key = 1;
+}
+
+enum Lifecycle {
+  LIFECYCLE_UNSPECIFIED = 0;
+  LIFECYCLE_CREATING = 1;
+  LIFECYCLE_CREATING_FROM_ARTIFACT = 2;
+  LIFECYCLE_RUNNING = 3;
+  LIFECYCLE_SNAPSHOTTING = 4;
+  LIFECYCLE_PAUSING = 5;
+  LIFECYCLE_PAUSED_LOCAL_READY = 6;
+  LIFECYCLE_RESUMING = 7;
+  LIFECYCLE_FORKING = 8;
+  LIFECYCLE_ROLLING_BACK = 9;
+  LIFECYCLE_KILLING = 10;
+  LIFECYCLE_ARCHIVING = 11;
+  reserved 12; // reconciling, which no node entered
+  LIFECYCLE_QUARANTINED = 13;
+  LIFECYCLE_TERMINAL_LOCAL = 14;
+}
+
+enum ResumeMode {
+  RESUME_MODE_UNSPECIFIED = 0;
+  RESUME_MODE_MEMORY_RESTORE = 1;
+  RESUME_MODE_COLD_BOOT = 2;
+}
+
+message Route {
+  string sandbox_id = 1;
+  Lifecycle state = 2;
+  // A generation and a data-plane epoch; the run below replaced them.
+  reserved 3, 4;
+  optional ResumeMode resume_mode = 5;
+  // The hybrid vsock socket of the VMM serving the guest, while one does.
+  optional bytes vsock = 6;
+  // The run the row is at: the tenancy its owner was given and the execution,
+  // 16 bytes, empty for a row with none. A change of either closes the
+  // sandbox's open sessions.
+  uint64 tenancy = 7;
+  bytes execution_id = 8;
+  // The e2b SDK daemon's route, for a sandbox whose template runs one: the
+  // network process must hold the daemon's port to it.
+  optional SdkRoute sdk = 9;
+  // Whether the control process lets a new session reach the guest. A peer
+  // that ignored it would serve a guest the control process holds.
+  DataPlane data_plane = 10;
+}
+
+enum DataPlane {
+  DATA_PLANE_UNSPECIFIED = 0;
+  // The guest runs and takes sessions, whatever operation the sandbox is in.
+  DATA_PLANE_OPEN = 1;
+  // The control process holds the guest in a state a session must not meet:
+  // a filesystem it detached, or one it froze.
+  DATA_PLANE_HELD = 2;
+}
+
+message SdkRoute {
+  uint32 port = 1;
+  // Which daemon of the sandbox: one more for each that replaced another.
+  uint64 epoch = 3;
+  // The credential the daemon was initialized with; absent while the route is
+  // closed for the daemon's start, initialization or replacement.
+  optional string credential = 2;
+}
+
+message RouteChange {
+  Route route = 1;
+}
+
+message Unroute {
+  string sandbox_id = 1;
+}
+
+message Resumed {
+  uint64 ask = 1;
+  oneof outcome {
+    ResumedTo resumed = 2;
+    ResumeRefused refused = 3;
+  }
+}
+
+message ResumedTo {
+  // A generation; the run below replaced it.
+  reserved 1;
+  // The run the resume started.
+  uint64 tenancy = 2;
+  bytes execution_id = 3;
+}
+
+message ResumeRefused {
+  string reason = 1;
+  // When asking again could go differently, where the control process knows.
+  optional uint64 retry_after_ms = 2;
+  // Asking again never goes differently: only an explicit resume resumes the
+  // sandbox. Absent from a 2.0 peer, which answers every refusal as one to
+  // ask again.
+  bool explicit_resume_required = 3;
+}
+
+// What the network process sends.
+message FromNet {
+  Version version = 1;
+  oneof message {
+    // Alive, and what its sessions are doing.
+    Beat beat = 2;
+    // Resume a paused sandbox a request came for.
+    Resume resume = 3;
+    // This connection will not be served, and why.
+    Refused refused = 4;
+    // An admission is served: its listeners are bound in its jail.
+    Admitted admitted = 5;
+    // An admission cannot be served, and why.
+    AdmitRefused admit_refused = 6;
+    // An admission is gone: nothing of it holds a socket in its jail.
+    Retired retired = 7;
+    // A sandbox's SDK route is closed and no request is forwarded on it.
+    SdkClosed sdk_closed = 8;
+    PolicyTransferAck policy_transfer_ack = 9;
+    // The answer to a UsageAsk.
+    UsageAnswer usage = 10;
+    Inventory inventory = 11;
+    // The answer to an ExportAdd.
+    ExportAdded export_added = 12;
+  }
+}
+
+message ExportAdded {
+  uint64 ask = 1;
+  // Why the entries were not added; absent where each is in the table.
+  optional string refused = 2;
+}
+
+message UsageAnswer {
+  uint64 ask = 1;
+  // Absent where the admission is not served here, has no baseline, or the
+  // ask carried no counters.
+  optional GuestTraffic traffic = 2;
+}
+
+// What crossed a guest's network interface, from the guest's side: every frame
+// it received and sent, intercepted or not, since since_ms. The count starts
+// at the counters sent with the admission to the process that serves it. A
+// restart of that process starts it again from the counters of the admission
+// sent again; a restart of the control process keeps it.
+message GuestTraffic {
+  uint64 to_guest_bytes = 1;
+  uint64 to_guest_packets = 2;
+  uint64 from_guest_bytes = 3;
+  uint64 from_guest_packets = 4;
+  // Milliseconds since the Unix epoch.
+  int64 since_ms = 5;
+}
+
+message SdkClosed {
+  string sandbox_id = 1;
+  // The epoch of the closed route this answers.
+  uint64 epoch = 2;
+}
+
+message Admitted {
+  AdmissionKey key = 1;
+  // Whether the admission's export service is served.
+  bool exports = 2;
+}
+
+message AdmitRefused {
+  AdmissionKey key = 1;
+  string reason = 2;
+}
+
+message Retired {
+  AdmissionKey key = 1;
+}
+
+message Beat {
+  Status status = 1;
+  // Every sandbox it routes that has had a session since the process started.
+  repeated Activity activity = 3;
+  reserved 2, 4;
+  reserved "metrics";
+}
+
+message Status {
+  int32 pid = 1;
+  uint64 start_time = 2;
+  // When it started, in unix seconds.
+  int64 started_at = 3;
+  uint64 active_sessions = 4;
+  uint64 routes = 5;
+  // Admissions it serves.
+  uint64 admissions = 6;
+}
+
+message Activity {
+  string sandbox_id = 1;
+  oneof idle {
+    // A session is opening or open.
+    Busy busy = 2;
+    // No session since this unix time.
+    int64 since = 3;
+  }
+}
+
+message Busy {}
+
+message Resume {
+  uint64 ask = 1;
+  string sandbox_id = 2;
+  // A generation; the run below replaced it.
+  reserved 3;
+  // The run the request found paused.
+  uint64 paused_tenancy = 4;
+  bytes paused_execution_id = 5;
+}
+
+message Refused {
+  string reason = 1;
+}
+
+// Compiler output is transferred once per bounded preparation window. It is
+// disposable, while admitted compositions pin every component they use.
+message PolicyContent { string digest = 1; bytes canonical = 2; }
+message PolicyBinding {
+  string digest = 1;
+  repeated string restrictions = 2;
+  bool has_grants = 3;
+  repeated string grants = 4;
+  bool inspection = 5;
+  // The DNS servers the network process asks for the guest, in order, each
+  // an address and a port as a listener is. None asks the node's resolver.
+  repeated Listener dns = 6;
+}
+message ForgetPolicyContent {}
+
+enum PolicyTransferPhase {
+  POLICY_TRANSFER_PHASE_UNSPECIFIED = 0;
+  POLICY_TRANSFER_PHASE_PREPARE = 1;
+  POLICY_TRANSFER_PHASE_PUBLISH = 2;
+  POLICY_TRANSFER_PHASE_CLOSE = 3;
+}
+message PolicyTransfer {
+  bytes operation = 1;
+  AdmissionIdentity previous = 2;
+  AdmissionIdentity next = 3;
+  PolicyTransferPhase phase = 4;
+  uint32 budget_ms = 5;
+}
+message PolicyTransferAck {
+  bytes operation = 1;
+  AdmissionKey key = 2;
+  PolicyTransferPhase phase = 3;
+  optional string error = 4;
+}

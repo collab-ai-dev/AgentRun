@@ -1,0 +1,252 @@
+//! The routers of one listener: the public tenant API (`/v1`), the internal routes of nodes,
+//! operators and platform services (`/internal/v1`), the health probes, and the E2B facade under
+//! its prefix.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentrun_cp_e2b::{RateDecision, RateGroup, RateHeaders, RateVerdict};
+use agentrun_domain::IdempotencyKey;
+use agentrun_error::{OperationKind, PublicCode};
+use agentrun_internal_api::models::{InternalError, InternalErrorCode};
+use agentrun_metrics::Registry;
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+
+use crate::answer::{
+    Answer, IDEMPOTENCY_KEY, RATE_LIMIT_LIMIT, RATE_LIMIT_REMAINING, RATE_LIMIT_RESET,
+    error_response, respond,
+};
+use crate::auth::Auth;
+use crate::error::{ApiError, Result};
+use crate::nodes::{NodeClient, NodeTable};
+use crate::placement::Placer;
+use crate::policy::TenantCaller;
+use crate::resources::Resources;
+use crate::service::ApiService;
+use crate::store::StoreClient;
+
+mod internal;
+mod public;
+pub mod query;
+
+pub use internal::internal_router;
+pub use public::public_router;
+
+/// What every handler shares.
+#[derive(Debug)]
+pub struct Shared {
+    /// The native operations.
+    pub service: Arc<ApiService>,
+    /// The store-backed resources.
+    pub resources: Arc<Resources>,
+    /// Authorization.
+    pub auth: Arc<Auth>,
+    /// The node table.
+    pub nodes: Arc<NodeTable>,
+    /// The node client.
+    pub client: Arc<NodeClient>,
+    /// The store client.
+    pub store: Arc<StoreClient>,
+    /// The placement step, for readiness.
+    pub placer: Arc<dyn Placer>,
+    /// The registry the metrics route encodes.
+    pub registry: &'static Registry,
+    /// The freshness window a node's beats must fit three times.
+    pub placement_max_staleness_secs: u64,
+}
+
+/// The state of every router.
+pub type State = Arc<Shared>;
+
+/// The whole router of one listener: the public API, the internal routes and the probes. The
+/// caller nests the E2B facade under its prefix.
+pub fn router(state: State) -> Router {
+    Router::new()
+        .merge(public_router())
+        .merge(internal_router())
+        .route("/healthz", axum::routing::get(healthz))
+        .route("/readyz", axum::routing::get(readyz))
+        .fallback(fallback)
+        .with_state(state)
+}
+
+async fn healthz() -> Response {
+    (StatusCode::OK, "ok").into_response()
+}
+
+async fn readyz(axum::extract::State(state): axum::extract::State<State>) -> Response {
+    if state.placer.is_ready() {
+        (StatusCode::OK, "ready").into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the placement engine cannot run a round",
+        )
+            .into_response()
+    }
+}
+
+async fn fallback() -> Response {
+    error_response(
+        &ApiError::refused(PublicCode::NotFound, "no such route"),
+        OperationKind::Other,
+    )
+}
+
+/// The idempotency key a mutation must carry.
+pub fn idempotency_key(headers: &HeaderMap) -> Result<IdempotencyKey> {
+    let value = headers.get(IDEMPOTENCY_KEY).ok_or_else(|| {
+        ApiError::refused(PublicCode::InvalidRequest, "Idempotency-Key is required")
+    })?;
+    IdempotencyKey::from_bytes(value.as_bytes()).map_err(|_| {
+        ApiError::refused(
+            PublicCode::InvalidRequest,
+            "Idempotency-Key is not 1 to 256 bytes of visible ASCII",
+        )
+    })
+}
+
+fn insert_rate_headers(response: &mut Response, headers: Option<RateHeaders>) {
+    let Some(rate) = headers else { return };
+    let h = response.headers_mut();
+    for (name, value) in [
+        (RATE_LIMIT_LIMIT, rate.limit),
+        (RATE_LIMIT_REMAINING, rate.remaining),
+        (RATE_LIMIT_RESET, rate.reset_secs),
+    ] {
+        if let Ok(value) = HeaderValue::from_str(&value.to_string()) {
+            h.insert(name, value);
+        }
+    }
+}
+
+/// The answer of a request its budget refused.
+pub fn rate_limited(decision: RateDecision, kind: OperationKind) -> Option<Response> {
+    let RateVerdict::Limited { retry_after_secs } = decision.verdict else {
+        return None;
+    };
+    let error = ApiError::refused(
+        PublicCode::RateLimited,
+        format!("retry after {retry_after_secs} s"),
+    )
+    .with_retry_after(Duration::from_secs(retry_after_secs));
+    let mut response = error_response(&error, kind);
+    insert_rate_headers(&mut response, decision.headers);
+    Some(response)
+}
+
+/// Runs a tenant's route: authenticate and authorize, check the rate of `group`, then run.
+pub async fn tenant_route<F>(
+    state: &Shared,
+    headers: &HeaderMap,
+    group: impl FnOnce(&TenantCaller) -> RateGroup,
+    kind: OperationKind,
+    run: F,
+) -> Response
+where
+    F: AsyncFnOnce(TenantCaller) -> Result<Answer>,
+{
+    let caller = match state.auth.tenant(headers) {
+        Ok(caller) => caller,
+        Err(error) => return error_response(&error, kind),
+    };
+    let decision = state.auth.check_rate(caller.tenant, group(&caller));
+    if let Some(refused) = rate_limited(decision, kind) {
+        return refused;
+    }
+    let mut response = respond(run(caller).await, kind);
+    insert_rate_headers(&mut response, decision.headers);
+    response
+}
+
+/// The internal error code of a public code; a code the internal enumeration lacks is
+/// `internal`.
+fn internal_code(code: PublicCode) -> InternalErrorCode {
+    serde_json::from_value(serde_json::Value::String(code.as_str().to_owned()))
+        .unwrap_or(InternalErrorCode::Internal)
+}
+
+/// The internal error body of an error, on an internal route: a peer's answer passes through.
+pub fn internal_error(error: &ApiError) -> Response {
+    let (code, message, retryable, wait) = match error {
+        ApiError::Answered {
+            code,
+            message,
+            retryable,
+            retry_after,
+            ..
+        } => (*code, message.clone(), *retryable, *retry_after),
+        other => {
+            let answer = other.public_answer(OperationKind::Other);
+            if answer.code == PublicCode::Internal || other.is_unreachable() {
+                tracing::warn!(error = ?other, "an internal route failed");
+            }
+            (
+                internal_code(answer.code),
+                other.public_message(OperationKind::Other),
+                answer.retryable,
+                agentrun_error::ErrorExt::retry_after(other),
+            )
+        }
+    };
+    let body = InternalError {
+        code,
+        message,
+        retryable,
+        request_id: agentrun_telemetry::request_id_or_new().uuid(),
+    };
+    let status = match code {
+        InternalErrorCode::InvalidRequest | InternalErrorCode::UnsupportedCombination => {
+            StatusCode::BAD_REQUEST
+        }
+        InternalErrorCode::Unauthenticated => StatusCode::UNAUTHORIZED,
+        InternalErrorCode::Forbidden => StatusCode::FORBIDDEN,
+        InternalErrorCode::NotFound => StatusCode::NOT_FOUND,
+        InternalErrorCode::Gone => StatusCode::GONE,
+        InternalErrorCode::QuotaExceeded => StatusCode::TOO_MANY_REQUESTS,
+        InternalErrorCode::Internal
+        | InternalErrorCode::CreateOutcomeAmbiguous
+        | InternalErrorCode::OperationOutcomeAmbiguous => {
+            if retryable {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+        _ if retryable => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::CONFLICT,
+    };
+    let mut response = Response::new(Body::from(serde_json::to_vec(&body).unwrap_or_default()));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if retryable {
+        let secs = wait.map_or(1, |w| w.as_millis().div_ceil(1000).max(1));
+        if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
+    }
+    response
+}
+
+/// The answer of an internal route.
+pub fn internal_respond(result: Result<Answer>) -> Response {
+    match result {
+        Ok(answer) => answer.into_response(),
+        Err(error) => internal_error(&error),
+    }
+}
+
+/// Splits a path segment `{id}:{verb}`.
+pub fn split_verb(segment: &str) -> Option<(&str, &str)> {
+    segment.rsplit_once(':')
+}
+
+#[cfg(test)]
+#[path = "mod.test.rs"]
+mod tests;

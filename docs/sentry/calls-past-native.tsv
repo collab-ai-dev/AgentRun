@@ -1,0 +1,155 @@
+# The group calls of the sentry performance comparison at switcher revision 30: each case's time of one turn
+# natively, in the sentry, and in the sentry past native, in ns (medians of three rounds), with its band.
+# Page: docs/sentry/costs.md, section "What one call costs past native"; the cases are in bench-cases.toml.
+# Evidence (sandbox-lab): historical measurement (M-265). The sentry column of 137 cases is of the full run of
+# M-220 to M-223; the two sleeps of zero time are of the sentry that sleeps a timer slack (M-267). The native
+# column is the kept native of another boot, measured on the same kernel.
+#
+# Bands, by the time past native of this table:
+#   switcher      below 100 ns: the switcher answers the call with no exit to the sentry
+#   long-native   100 to below 460 ns: one round trip against a long native path
+#   floor         460 to below 760 ns: one round trip and little else, the round-trip floor
+#   one-question  760 to below 1,000 ns: one round trip and one question of the guest kernel, or a path
+#   work          1,000 ns and above: two or three round trips a turn, or work of the call's own
+#   sleep         a sleep of zero time, read by its ratio to native and not by its time past native
+#
+# case	native_ns	sentry_ns	past_native_ns	band
+call_create_unlink	6243.9	11266.1	5022.2	work
+call_rename_pair	6405.2	11202.3	4797.1	work
+call_mkdir_rmdir	13614.1	18408.9	4794.8	work
+call_sock_sendmmsg_recvmmsg	864.5	4186.4	3321.9	work
+call_socketpair_close	3230.7	6468.3	3237.6	work
+call_getxattr_acl	391.2	3402.1	3010.9	work
+call_getxattr_none	429.4	3435.8	3006.4	work
+call_pipe2_close	1505.7	4493.0	2987.3	work
+call_sock_sendmsg_recvmsg	824.6	3797.9	2973.3	work
+call_openat_dir_close	623.5	3149.5	2526.0	work
+call_open_close	662.2	3060.9	2398.7	work
+call_mmap_munmap	1315.3	3334.9	2019.6	work
+call_chdir_dot	266.9	2253.9	1987.0	work
+call_chmod_path	747.4	2719.5	1972.1	work
+call_utimensat_now	724.7	2682.6	1957.9	work
+call_statfs_path	382.5	2249.5	1867.0	work
+call_socket_close	1524.7	3304.8	1780.1	work
+call_epoll_ctl_add_del	640.2	2288.4	1648.2	work
+call_dgram_sendto_recvfrom	698.2	2298.2	1600.0	work
+call_sock_writev_readv	788.4	2379.7	1591.3	work
+call_sock_sendto_recvfrom	607.5	2175.9	1568.4	work
+call_fcntl_dupfd_close	225.1	1535.8	1310.7	work
+call_times_call	231.2	1538.8	1307.6	work
+call_select_rw	309.4	1597.5	1288.1	work
+call_getdents_end	721.9	1983.2	1261.3	work
+call_pipe_write_read	392.5	1606.6	1214.1	work
+call_eventfd_write_read	302.9	1482.1	1179.2	work
+call_sock_write_read	688.9	1867.7	1178.8	work
+call_getrusage_thread	181.9	1279.5	1097.6	work
+call_signal_self_handled	1365.6	2459.8	1094.2	work
+call_dup_close	219.8	1299.8	1080.0	work
+call_fcntl_getlk	195.8	1264.5	1068.7	work
+call_statx_path	366.0	1396.9	1030.9	work
+call_access_path	278.9	1298.8	1019.9	work
+call_writev_file_2	334.1	1350.8	1016.7	work
+call_mprotect_toggle	714.1	1714.6	1000.5	work
+call_lstat_path	372.2	1371.5	999.3	one-question
+call_stat_path	372.0	1369.9	997.9	one-question
+call_getrusage_self	286.5	1281.6	995.1	one-question
+call_fstatfs	239.6	1225.8	986.2	one-question
+call_open_missing	374.3	1335.5	961.2	one-question
+call_pselect_1	261.5	1212.2	950.7	one-question
+call_select_1	254.2	1204.3	950.1	one-question
+call_shutdown_notconn	123.5	1066.4	942.9	one-question
+call_lgetxattr_selinux	436.4	1377.0	940.6	one-question
+call_timerfd_gettime	183.1	1121.6	938.5	one-question
+call_llistxattr_path	310.7	1242.5	931.8	one-question
+call_sysinfo_call	207.1	1135.6	928.5	one-question
+call_listxattr_path	308.4	1235.7	927.3	one-question
+call_stat_missing	240.3	1158.4	918.1	one-question
+call_poll_2	191.5	1106.9	915.4	one-question
+call_readlink_notlink	256.8	1166.8	910.0	one-question
+call_fcntl_setlk	276.0	1185.1	909.1	one-question
+call_munmap_nothing	127.6	1027.5	899.9	one-question
+call_ppoll_1	201.9	1100.3	898.4	one-question
+call_poll_1	177.8	1058.2	880.4	one-question
+call_poll_1_ready	178.3	1056.8	878.5	one-question
+call_recvfrom_addr_nothing	172.7	1044.6	871.9	one-question
+call_prctl_set_name	125.4	991.0	865.6	one-question
+call_writev_null	151.8	1005.3	853.5	one-question
+call_epoll_ctl_mod	155.7	988.9	833.2	one-question
+call_getsockopt_type	192.2	1021.4	829.2	one-question
+call_getsockopt_error	198.3	1019.4	821.1	one-question
+call_fgetxattr_none	219.5	1038.5	819.0	one-question
+call_timerfd_settime	311.4	1117.6	806.2	one-question
+call_statx_fd	205.7	1010.8	805.1	one-question
+call_getpeername	186.4	972.9	786.5	one-question
+call_ioctl_fionbio	127.8	910.6	782.8	one-question
+call_getsockname	170.1	951.1	781.0	one-question
+call_futex_wait_changed	226.1	991.6	765.5	one-question
+call_setsockopt_rcvbuf	180.5	939.1	758.6	floor
+call_read_zero_1	118.1	874.8	756.7	floor
+call_fchmod	523.6	1275.7	752.1	floor
+call_nanosleep_0	53332.7	54083.9	751.2	sleep
+call_prctl_get_name	113.7	861.4	747.7	floor
+call_ftruncate_same	1564.3	2307.3	743.0	floor
+call_clock_nanosleep_0	53343.0	54083.3	740.3	sleep
+call_gettimeofday_call	136.4	868.2	731.8	floor
+call_getcpu	93.2	822.6	729.4	floor
+call_clock_process_cpu	208.3	937.0	728.7	floor
+call_ioctl_fionread_sock	128.9	854.5	725.6	floor
+call_ioctl_fionread_pipe	141.9	857.8	715.9	floor
+call_epoll_pwait_0	91.2	807.1	715.9	floor
+call_epoll_wait_0	89.2	804.5	715.3	floor
+call_sched_getaffinity	139.5	853.1	713.6	floor
+call_flock_sh	172.8	880.5	707.7	floor
+call_clock_thread_cpu	201.5	908.4	706.9	floor
+call_flistxattr	134.3	836.5	702.2	floor
+call_accept_nothing	1254.4	1939.5	685.1	floor
+call_sigtimedwait_0	153.6	836.6	683.0	floor
+call_fadvise	108.6	786.5	677.9	floor
+call_fcntl_setfl	110.4	783.9	673.5	floor
+call_getitimer	177.5	833.5	656.0	floor
+call_readv_file	232.9	886.0	653.1	floor
+call_mincore_page	300.2	947.5	647.3	floor
+call_pwrite_file_1	268.0	889.7	621.7	floor
+call_recv_nothing	166.4	757.1	590.7	floor
+call_fstat_sock	177.0	764.9	587.9	floor
+call_fstat_pipe	176.5	763.8	587.3	floor
+call_getcwd	143.3	707.7	564.4	floor
+call_brk_0	102.5	657.0	554.5	floor
+call_tgkill_self_0	308.8	852.1	543.3	floor
+call_uname_call	189.5	728.9	539.4	floor
+call_sigaction_install	133.8	672.3	538.5	floor
+call_fcntl_getfd	89.6	624.0	534.4	floor
+call_getrandom_16	311.3	843.2	531.9	floor
+call_getpriority	79.6	611.4	531.8	floor
+call_umask_call	78.9	608.9	530.0	floor
+call_fcntl_getfl	89.9	619.8	529.9	floor
+call_capget	150.2	679.3	529.1	floor
+call_sigaltstack_get	100.5	626.1	525.6	floor
+call_sigaction_get	123.3	646.6	523.3	floor
+call_getgroups	77.2	599.4	522.2	floor
+call_sigprocmask_set	122.8	644.9	522.1	floor
+call_dup3	115.8	636.7	520.9	floor
+call_dup2_same	118.2	635.6	517.4	floor
+call_clock_monotonic_call	137.3	651.8	514.5	floor
+call_sigprocmask_get	98.6	612.8	514.2	floor
+call_kill_self_0	229.0	742.3	513.3	floor
+call_fdatasync_null	85.1	591.0	505.9	floor
+call_getuid	78.4	583.4	505.0	floor
+call_prlimit_get	133.1	638.1	505.0	floor
+call_futex_wake_none	155.5	656.2	500.7	floor
+call_getpgid	81.4	581.3	499.9	floor
+call_fcntl_setfd	106.1	597.2	491.1	floor
+call_sigpending	120.4	610.1	489.7	floor
+call_getppid	84.2	573.4	489.2	floor
+call_ioctl_fioclex	128.2	613.9	485.7	floor
+call_madvise_normal	99.8	579.8	480.0	floor
+call_ioctl_tcgets_notty	117.8	593.0	475.2	floor
+call_wait4_nochild	176.2	613.0	436.8	long-native
+call_waitid_nochild	201.4	618.9	417.5	long-native
+call_readlink_exe	773.6	1124.8	351.2	long-native
+call_lseek_cur	89.6	119.3	29.7	switcher
+call_read_seq_wrap	195.8	220.1	24.3	switcher
+call_fstat_file	181.1	198.4	17.3	switcher
+call_read_file_1	189.9	206.9	17.0	switcher
+call_sched_yield	205.2	209.4	4.2	switcher
+call_write_null_1	99.6	81.4	-18.2	switcher

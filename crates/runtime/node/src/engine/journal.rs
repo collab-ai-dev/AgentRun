@@ -1,0 +1,358 @@
+//! The engine's records: the operation journal's entries as the lifecycle writes them, the
+//! sections of a row the engine owns, and the checkpoint records of the node database.
+
+use agentrun_domain::{BootShape, Size};
+use agentrun_error::{Disposition, ErrorExt, InternalCode};
+use agentrun_identity::{ArtifactId, ExecutionGeneration, OperationId, SandboxId, SemanticDigest};
+use agentrun_node_store::{
+    OperationDraft, OperationEntry, OperationKind, OperationPhase, OperationRecord, Section,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use snafu::ResultExt;
+
+use crate::error::{EngineError, RecordSnafu, RecordedSnafu, Result};
+
+/// The kind text of a checkpoint a pause sealed.
+pub const CHECKPOINT_KIND: &str = "checkpoint";
+/// The kind text of a checkpoint a snapshot sealed.
+pub const SNAPSHOT_KIND: &str = "snapshot";
+
+/// A section of a serializable value.
+pub(crate) fn section<T: Serialize>(value: &T) -> Result<Option<Section>> {
+    Section::of(value).context(RecordSnafu {
+        what: "a row section",
+    })
+}
+
+/// A section's value decoded.
+pub(crate) fn decode<T: DeserializeOwned>(section: &Section, what: &'static str) -> Result<T> {
+    section.decode().context(RecordSnafu { what })
+}
+
+/// Who owns an archive, and so what a failure does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveOwner {
+    /// An archived pause the API answered: a failure ends the archive and tells the operation.
+    Operation,
+    /// The node's own archive after the tenant's delay: a failure arms a fresh attempt.
+    Node,
+}
+
+/// The archive a pause owes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ArchivePlan {
+    /// Who owns it.
+    pub owner: ArchiveOwner,
+    /// The delay after the seal, in seconds; 0 archives at once.
+    pub delay_secs: u64,
+}
+
+/// The `rootfs` section the engine writes: the disk the row is charged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootfsSection {
+    /// The writable disk charged, in MiB.
+    pub disk_mib: u64,
+}
+
+/// The `timing` section of a create's answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimingSection {
+    /// From the start's place to the row admitted.
+    pub admit_ms: u64,
+    /// From the row admitted to the VMM started.
+    pub vmm_ms: u64,
+    /// From the VMM started to the guest's answer.
+    pub guest_ms: u64,
+    /// The whole start.
+    pub total_ms: u64,
+}
+
+/// A checkpoint the node sealed, as its `artifacts` row records it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointRecord {
+    /// The sandbox captured.
+    pub sandbox_id: SandboxId,
+    /// The operation that sealed it.
+    pub operation_id: OperationId,
+    /// The checkpoint's directory.
+    pub directory: String,
+    /// The template the sandbox started from.
+    pub template: Option<String>,
+    /// The boot shape every checkpoint of the VM keeps.
+    pub boot_shape: BootShape,
+    /// The size at the capture.
+    pub size: Size,
+    /// The writable disk charged, in MiB.
+    pub disk_mib: u64,
+    /// The memory form.
+    pub memory_form: String,
+    /// The guest holds a `before_checkpoint` hook.
+    pub before_checkpoint: bool,
+    /// The guest holds an `after_restore` hook.
+    pub after_restore: bool,
+    /// The agent's wire major.
+    pub agent_wire: u32,
+    /// The CPU template the run started as.
+    pub cpu_template: String,
+    /// The run's tenancy at the capture.
+    pub tenancy: u64,
+    /// The run's execution generation at the capture.
+    pub generation: u64,
+    /// The disk chain the capture retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_chain: Option<serde_json::Value>,
+}
+
+/// What a lifecycle operation asked, as its journal entry keeps it: what recovery and a replay
+/// read back.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OperationRequest {
+    /// A kill.
+    Kill,
+    /// A pause.
+    Pause {
+        /// The pause keeps the disk alone.
+        filesystem_only: bool,
+        /// The guest drops its clean page cache first.
+        drop_page_cache: bool,
+        /// The bound of the guest's hook, in milliseconds.
+        hook_timeout_ms: Option<u64>,
+        /// A node's own pause.
+        own: bool,
+        /// The artifact the checkpoint is named by.
+        artifact_id: ArtifactId,
+        /// The checkpoint's directory.
+        directory: String,
+        /// The generation of the run paused.
+        generation: u64,
+        /// The archive the pause owes, where it owes one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archive: Option<ArchivePlan>,
+    },
+    /// A local resume.
+    Resume {
+        /// The checkpoint restored.
+        artifact_id: ArtifactId,
+        /// The generation of the restored run.
+        generation: u64,
+    },
+    /// A snapshot: a fork source with no children.
+    ForkSource {
+        /// The artifact the checkpoint is named by.
+        artifact_id: ArtifactId,
+        /// The checkpoint's directory.
+        directory: String,
+        /// The digest of the child plan; a snapshot's is empty.
+        child_plan: Option<String>,
+    },
+    /// A rollback.
+    Rollback {
+        /// The checkpoint restored.
+        artifact_id: ArtifactId,
+        /// The generation of the run replaced.
+        from_generation: u64,
+        /// The generation of the restored run.
+        generation: u64,
+    },
+    /// A resize.
+    Resize {
+        /// The size before.
+        from: Size,
+        /// The size asked.
+        target: Size,
+    },
+    /// A touch.
+    Touch,
+}
+
+impl OperationRequest {
+    /// The journal's kind of the request.
+    pub fn kind(&self) -> OperationKind {
+        match self {
+            OperationRequest::Kill => OperationKind::Kill,
+            OperationRequest::Pause { .. } => OperationKind::Pause,
+            OperationRequest::Resume { .. } => OperationKind::Resume,
+            OperationRequest::ForkSource { .. } => OperationKind::ForkSource,
+            OperationRequest::Rollback { .. } => OperationKind::Rollback,
+            OperationRequest::Resize { .. } => OperationKind::Resize,
+            OperationRequest::Touch => OperationKind::Touch,
+        }
+    }
+
+    /// The request a journal entry keeps.
+    pub fn of(entry: &OperationEntry) -> Result<OperationRequest> {
+        let section = entry.record.request.as_ref().ok_or_else(|| {
+            EngineError::ambiguous(format!(
+                "operation {}: its request is missing",
+                entry.operation_id
+            ))
+        })?;
+        decode(section, "an operation's request")
+    }
+}
+
+/// A failure an operation ended with, as its journal entry keeps it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorRecord {
+    /// The internal code.
+    pub code: String,
+    /// What happened.
+    pub message: String,
+    /// Whether the same request may succeed later.
+    pub retryable: bool,
+}
+
+impl ErrorRecord {
+    /// The record of an engine error.
+    pub fn of(error: &EngineError) -> Self {
+        let code = match error.status_code() {
+            agentrun_error::StatusCode::Internal(code) => code.as_str().to_owned(),
+            agentrun_error::StatusCode::Public(answer) => answer.code.as_str().to_owned(),
+        };
+        ErrorRecord {
+            code,
+            message: error.to_string(),
+            retryable: error.is_retryable(),
+        }
+    }
+
+    /// A record of `code`.
+    pub fn new(code: InternalCode, message: impl Into<String>, retryable: bool) -> Self {
+        ErrorRecord {
+            code: code.as_str().to_owned(),
+            message: message.into(),
+            retryable,
+        }
+    }
+
+    /// The error a replay of the failed operation answers.
+    pub fn to_error(&self, operation: OperationId) -> EngineError {
+        let code = self.code.parse().unwrap_or(InternalCode::Conflict);
+        RecordedSnafu {
+            operation,
+            code,
+            message: self.message.clone(),
+            retryable: self.retryable,
+        }
+        .build()
+    }
+}
+
+/// A new operation in flight: phase `prepared`, no disposition.
+pub(crate) fn begin(
+    operation_id: OperationId,
+    sandbox: SandboxId,
+    request: &OperationRequest,
+    digest: Option<SemanticDigest>,
+) -> Result<OperationDraft> {
+    Ok(OperationDraft {
+        operation_id,
+        request_operation_id: None,
+        completed_at_ms: None,
+        record: OperationRecord {
+            sandbox_id: sandbox,
+            kind: request.kind(),
+            request: section(request)?,
+            digest,
+            phase: OperationPhase::Prepared,
+            disposition: None,
+            result: None,
+            error: None,
+            quiesce: None,
+            encoding: None,
+        },
+    })
+}
+
+/// The operation moved to `phase`, still in flight.
+pub(crate) fn advance(draft: &OperationDraft, phase: OperationPhase) -> OperationDraft {
+    let mut next = draft.clone();
+    next.record.phase = phase;
+    next
+}
+
+/// The operation moved to `phase` and marked `indeterminate`, still in flight: recovery runs it
+/// again.
+pub(crate) fn in_doubt(draft: &OperationDraft, phase: OperationPhase) -> OperationDraft {
+    let mut next = advance(draft, phase);
+    next.record.disposition = Some(Disposition::Indeterminate);
+    next
+}
+
+/// The operation applied, with its result.
+pub(crate) fn applied(
+    draft: &OperationDraft,
+    result: Option<serde_json::Value>,
+    now_ms: i64,
+) -> OperationDraft {
+    let mut next = draft.clone();
+    next.record.phase = OperationPhase::Applied;
+    next.record.disposition = Some(Disposition::Applied);
+    next.record.result = result.and_then(Section::new);
+    next.record.error = None;
+    next.completed_at_ms = Some(now_ms);
+    next
+}
+
+/// The operation ended without its effect, or with an effect it cannot name: `disposition`
+/// says which.
+pub(crate) fn failed(
+    draft: &OperationDraft,
+    disposition: Disposition,
+    error: &ErrorRecord,
+    now_ms: i64,
+) -> Result<OperationDraft> {
+    let mut next = draft.clone();
+    next.record.phase = OperationPhase::Failed;
+    next.record.disposition = Some(disposition);
+    next.record.error = section(error)?;
+    next.completed_at_ms = Some(now_ms);
+    Ok(next)
+}
+
+/// What a replay of a journaled operation answers: its result once it applied, its failure once
+/// it failed, and a retryable refusal while it is in flight.
+pub(crate) fn replay(entry: &OperationEntry) -> Result<Option<serde_json::Value>> {
+    if entry.in_flight() {
+        return Err(EngineError::recovering(format!(
+            "operation {} is in flight",
+            entry.operation_id
+        )));
+    }
+    match entry.record.phase {
+        OperationPhase::Applied => Ok(entry
+            .record
+            .result
+            .as_ref()
+            .map(|result| result.value().clone())),
+        _ => {
+            let error = match &entry.record.error {
+                Some(section) => decode::<ErrorRecord>(section, "an operation's error")?,
+                None => ErrorRecord::new(
+                    InternalCode::Ambiguous,
+                    "the operation ended with no recorded cause",
+                    true,
+                ),
+            };
+            Err(error.to_error(entry.operation_id))
+        }
+    }
+}
+
+/// The next execution generation, refusing an overflow.
+pub(crate) fn next_generation(generation: ExecutionGeneration) -> Result<ExecutionGeneration> {
+    generation
+        .next()
+        .map_err(|error| EngineError::invalid(error.to_string()))
+}
+
+#[cfg(test)]
+#[path = "journal.test.rs"]
+mod tests;

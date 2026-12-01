@@ -1,0 +1,36 @@
+[
+  {
+    "name": "hello",
+    "message": "agentrun.placement.v1.SchedulerFrame",
+    "value": {
+      "sequence": 1,
+      "hello": {
+        "version": {
+          "major": 1
+        },
+        "scheduler_instance_id": "0190f000aaaa7bbb8ccc0dddeeeefff0",
+        "node_id": "node-a",
+        "instance_uid": "0190f00011117222833304445555aaaa",
+        "stream_epoch": 3,
+        "sections": [
+          "STATE_SECTION_TOTALS"
+        ]
+      }
+    },
+    "bytes_hex": "080112550a020801122030313930663030306161616137626262386363633064646465656565666666301a066e6f64652d61222030313930663030303131313137323232383333333034343435353535616161612803320101"
+  },
+  {
+    "name": "a rejection",
+    "message": "agentrun.placement.v1.CreateReply",
+    "value": {
+      "operation_id": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+      "rejected": {
+        "operation_id": "0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+        "code": "REJECTION_CODE_NODE_BUSY",
+        "phase": "REJECTION_PHASE_DIRECT_CREATE",
+        "retry_after_ms": 250
+      }
+    },
+    "bytes_hex": "0a20303139306631653264336334376135623863366437653866393061316232633322290a2030313930663165326433633437613562386336643765386639306131623263331002180138fa01"
+  }
+]

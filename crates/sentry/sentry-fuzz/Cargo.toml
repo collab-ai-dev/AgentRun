@@ -1,0 +1,25 @@
+[package]
+name = "agentrun-sentry-fuzz"
+description = "The sentry's dispatch fuzzer: a program that runs inside the sentry and forks children that make seeded random system calls, whose only oracle is a sentry that survives"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "agentrun-sentry-fuzz"
+path = "src/main.rs"
+
+[dependencies]
+agentrun-allocator.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+agentrun-sentry-kernel.workspace = true
+parking_lot.workspace = true
+
+[lints]
+workspace = true

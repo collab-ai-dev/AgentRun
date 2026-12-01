@@ -1,0 +1,922 @@
+//! The simulated backend through the driver interface, as the node drives it.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use agentrun_domain::Size;
+use agentrun_guest_wire::{
+    AgentRequest, AgentResponse, GuestFrame, GuestWireVersion, Hello, HostFrame, IdempotencyKey,
+    RequestFrame, RestoreSeed, decode_control, encode_control, read_frame,
+};
+use agentrun_identity::{OperationId, SandboxId};
+use agentrun_vmm_driver::cpu_template::CpuTemplateCatalog;
+use agentrun_vmm_driver::discovery::{AdoptionExpectation, UnownedReason};
+use agentrun_vmm_driver::{
+    CaptureForm, CaptureRequest, CreateRequest, DiskFate, Disposition, Driver, DriverError,
+    ExitStatus, MemoryForm, MemorySource, NetworkAttachment, ResizeRequest, RestoreRequest,
+    StartRequest, Vm,
+};
+use agentrun_vmm_ir::test_support::{linux_spec, networked_spec, resizable_spec};
+use agentrun_vmm_ir::{
+    Adoption, OWNER_MANIFEST_FILE, OverlayTransport, OwnerClaim, OwnerKey, OwnerManifest,
+    RestoreMode, VmDescription, VmSpec,
+};
+use agentrun_vmm_simulated::{
+    AGENT_PORT, CHECKPOINT_FILE, Fault, MEMORY_FILE, SimBackend, SimConfig, SimHost, SimVm, VmState,
+};
+
+const GENERATION: u64 = 3;
+
+struct Node {
+    dir: tempfile::TempDir,
+    host: SimHost,
+    backend: SimBackend,
+    key: OwnerKey,
+}
+
+fn node() -> Node {
+    let dir = tempfile::Builder::new().prefix("s").tempdir().unwrap();
+    let key = OwnerKey::from_bytes([5; 32]);
+    let host = SimHost::new();
+    let backend = SimBackend::new(config(dir.path(), &key), host.clone()).unwrap();
+    Node {
+        dir,
+        host,
+        backend,
+        key,
+    }
+}
+
+fn config(dir: &Path, key: &OwnerKey) -> SimConfig {
+    let mut config = SimConfig::new(dir, key.clone());
+    config.kill_exit_bound = Duration::from_millis(50);
+    config
+}
+
+impl Node {
+    /// A restarted control process: a new backend over the same host and directory.
+    fn restart(&self) -> SimBackend {
+        SimBackend::new(config(self.dir.path(), &self.key), self.host.clone()).unwrap()
+    }
+
+    fn description(&self, spec: VmSpec) -> VmDescription {
+        let mut spec = spec;
+        spec.cpu_template = self.backend.cpu_template();
+        VmDescription::new(spec).unwrap()
+    }
+
+    fn claim(&self) -> OwnerClaim {
+        OwnerClaim::sign(
+            &self.key,
+            sandbox(),
+            Some(sandbox().tenant()),
+            GENERATION,
+            [8; 32],
+        )
+    }
+
+    fn capture_dir(&self, name: &str) -> PathBuf {
+        self.dir.path().join("snapshots").join(name)
+    }
+}
+
+fn sandbox() -> SandboxId {
+    SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6").unwrap()
+}
+
+fn op() -> OperationId {
+    OperationId::new_create()
+}
+
+fn start<'a>(description: &'a VmDescription, claim: &'a OwnerClaim) -> StartRequest<'a> {
+    StartRequest {
+        description,
+        owner: claim,
+        template: "t0a1b2c3/base:1",
+        network_adapter_profile_version: 1,
+        network: NetworkAttachment::None,
+        devices: Vec::new(),
+        deadline: Instant::now() + Duration::from_secs(30),
+    }
+}
+
+fn create(
+    node: &Node,
+    backend: &SimBackend,
+    description: &VmDescription,
+) -> Result<SimVm, DriverError> {
+    let claim = node.claim();
+    backend.create(
+        op(),
+        CreateRequest {
+            start: start(description, &claim),
+            kernel: None,
+            boot_args: "console=off",
+        },
+    )
+}
+
+fn capture(dir: &Path) -> CaptureRequest<'_> {
+    CaptureRequest {
+        dir,
+        memory: MemoryForm::Image,
+        deadline: Instant::now() + Duration::from_secs(30),
+    }
+}
+
+fn restore(
+    node: &Node,
+    description: &VmDescription,
+    checkpoint: &Path,
+) -> Result<SimVm, DriverError> {
+    let claim = node.claim();
+    let memory = checkpoint.join(MEMORY_FILE);
+    node.backend.restore(
+        op(),
+        RestoreRequest {
+            start: start(description, &claim),
+            checkpoint,
+            memory: MemorySource::LocalImage {
+                path: &memory,
+                lineage: &[],
+            },
+            mode: RestoreMode::Mmap,
+        },
+    )
+}
+
+/// A host client of the VM's agent, over hybrid vsock.
+struct Agent {
+    reader: BufReader<UnixStream>,
+    writer: UnixStream,
+}
+
+impl Agent {
+    fn connect(vm: &SimVm, timeout: Duration) -> Agent {
+        let stream = UnixStream::connect(vm.vsock_socket()).unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        writer
+            .write_all(format!("CONNECT {AGENT_PORT}\n").as_bytes())
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("OK "), "{line:?}");
+        Agent { reader, writer }
+    }
+
+    fn send(&mut self, frame: &HostFrame) {
+        self.writer
+            .write_all(&encode_control(frame).unwrap())
+            .unwrap();
+    }
+
+    fn recv(&mut self) -> Option<GuestFrame> {
+        let mut payload = Vec::new();
+        read_frame(&mut self.reader, &mut payload).ok()?;
+        Some(decode_control(&payload).unwrap())
+    }
+
+    fn hello(&mut self, seed: Option<&str>) -> Option<GuestFrame> {
+        self.send(&HostFrame::Hello(Hello {
+            wire: GuestWireVersion::CURRENT,
+            restore: seed.map(|id| RestoreSeed {
+                machine_id: id.into(),
+                wall_clock_unix_nanos: 42,
+            }),
+            reclaim_min_age_ms: None,
+        }));
+        self.recv()
+    }
+
+    fn probe(&mut self) -> Option<GuestFrame> {
+        self.send(&HostFrame::Request(RequestFrame {
+            request_id: 9,
+            idempotency_key: IdempotencyKey::try_from("probe".to_string()).unwrap(),
+            request: AgentRequest::Probe,
+        }));
+        self.recv()
+    }
+}
+
+fn answers(vm: &SimVm) -> bool {
+    let mut agent = Agent::connect(vm, Duration::from_secs(5));
+    matches!(agent.hello(None), Some(GuestFrame::HelloAck(_)))
+        && matches!(agent.recv(), Some(GuestFrame::Ready(_)))
+        && matches!(
+            agent.probe(),
+            Some(GuestFrame::Response(r)) if r.response == AgentResponse::Alive
+        )
+}
+
+fn vms_dir(node: &Node) -> PathBuf {
+    node.dir.path().join("vms")
+}
+
+fn run_dirs(node: &Node) -> usize {
+    std::fs::read_dir(vms_dir(node)).unwrap().count()
+}
+
+#[test]
+fn a_created_vm_runs_answers_and_is_described_by_its_owner_manifest() {
+    let node = node();
+    let description = node.description(linux_spec("/srv/x").unwrap());
+    let vm = create(&node, &node.backend, &description).unwrap();
+    assert_eq!(vm.state(), VmState::Running);
+    assert!(answers(&vm));
+    let bytes = std::fs::read(vm.run_dir().join(OWNER_MANIFEST_FILE)).unwrap();
+    let manifest = OwnerManifest::decode(&bytes).unwrap();
+    assert_eq!(manifest.backend_id, vm.backend_id());
+    assert_eq!(manifest.pid, vm.pid());
+    assert_eq!(manifest.spec, description);
+    manifest.owner_lease.verify(&node.key).unwrap();
+    let shape = node.backend.vm_shape(&vm);
+    assert_eq!(shape.size, description.spec().size);
+    assert_eq!(node.backend.capabilities().adoption, Adoption::OwnerClaim);
+    assert!(node.backend.capabilities().in_process);
+    assert_eq!(node.backend.restore_format_key().layout_tag(), "sim-v1");
+    let events = node.host.events();
+    assert_eq!(events[0].call, "create");
+    assert_eq!(events[0].backend_id, Some(vm.backend_id()));
+    assert!(events[0].op.is_some() && events[0].failed.is_none());
+
+    let ended = node.backend.kill(op(), vm).unwrap();
+    assert_eq!(ended.status, ExitStatus::KILLED);
+    assert!(!ended.already_exited);
+    assert_eq!(run_dirs(&node), 0);
+    assert!(node.host.live().is_empty());
+}
+
+#[test]
+fn a_preflight_refusal_starts_nothing() {
+    let node = node();
+    let other_template = VmDescription::new(linux_spec("/srv/x").unwrap()).unwrap();
+    let error = create(&node, &node.backend, &other_template).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    let networked = node.description(networked_spec("/srv/x").unwrap());
+    let error = create(&node, &node.backend, &networked).unwrap_err();
+    assert!(error.to_string().contains("no TAP queue"), "{error}");
+    let mut pmem = linux_spec("/srv/x").unwrap();
+    pmem.overlay.as_mut().unwrap().transport = OverlayTransport::Pmem;
+    let error = create(&node, &node.backend, &node.description(pmem)).unwrap_err();
+    assert!(error.to_string().contains("pmem"), "{error}");
+    assert_eq!(run_dirs(&node), 0);
+    assert!(node.host.live().is_empty());
+    let failed: Vec<_> = node.host.events().iter().map(|e| e.failed).collect();
+    assert_eq!(failed, [Some(Disposition::NotApplied); 3]);
+}
+
+#[test]
+fn a_start_fails_with_the_disposition_of_what_happened() {
+    let node = node();
+    let description = node.description(linux_spec("/srv/x").unwrap());
+
+    node.host.inject(Fault::SpawnFails);
+    let error = create(&node, &node.backend, &description).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(agentrun_error::ErrorExt::retry_after(&error).is_some());
+    assert_eq!(run_dirs(&node), 0);
+
+    node.host.inject(Fault::VmmKilledDuringStart {
+        run_dir_stays: false,
+    });
+    let error = create(&node, &node.backend, &description).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(run_dirs(&node), 0);
+
+    node.host.inject(Fault::VmmKilledDuringStart {
+        run_dir_stays: true,
+    });
+    let error = create(&node, &node.backend, &description).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Gone);
+    assert_eq!(run_dirs(&node), 1);
+    let found = node.backend.discover().unwrap();
+    assert_eq!(found.gone.len(), 1);
+    assert!(found.owned.is_empty());
+
+    node.host.inject(Fault::StartSurvivesKill);
+    let error = create(&node, &node.backend, &description).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+    assert_eq!(node.host.live().len(), 1, "the process survived");
+    let found = node.backend.discover().unwrap();
+    assert_eq!(found.owned.len(), 1, "discovery finds it by its claim");
+    assert_eq!(node.host.armed(), 0);
+}
+
+#[test]
+fn an_agent_that_never_says_hello_leaves_the_vm_running() {
+    let node = node();
+    node.host.inject(Fault::AgentNeverHello);
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    assert_eq!(vm.state(), VmState::Running);
+    let mut agent = Agent::connect(&vm, Duration::from_millis(150));
+    assert!(agent.hello(None).is_none());
+    assert_eq!(vm.guest().hellos(), 0);
+    node.backend.kill(op(), vm).unwrap();
+}
+
+#[test]
+fn a_suspended_guest_answers_only_once_it_runs_again() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    node.backend.suspend(op(), &vm).unwrap();
+    assert_eq!(vm.state(), VmState::Suspended);
+    let error = node.backend.suspend(op(), &vm).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    let mut agent = Agent::connect(&vm, Duration::from_millis(100));
+    assert!(agent.hello(None).is_none());
+    node.backend.unsuspend(op(), &vm).unwrap();
+    agent
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    assert!(matches!(agent.recv(), Some(GuestFrame::HelloAck(_))));
+    node.backend.kill(op(), vm).unwrap();
+}
+
+#[test]
+fn a_failed_pause_reads_the_vm_state() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    node.host.inject_for(
+        vm.backend_id(),
+        Fault::PauseFails {
+            reports_running: true,
+        },
+    );
+    let error = node.backend.suspend(op(), &vm).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::StillRunning);
+    assert_eq!(vm.state(), VmState::Running);
+    node.host.inject_for(
+        vm.backend_id(),
+        Fault::PauseFails {
+            reports_running: false,
+        },
+    );
+    let error = node.backend.suspend(op(), &vm).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+    node.backend.kill(op(), vm).unwrap();
+}
+
+#[test]
+fn a_snapshot_runs_on_and_cuts_each_writable_disk() {
+    let node = node();
+    let description = node.description(linux_spec("/srv/x").unwrap());
+    let vm = create(&node, &node.backend, &description).unwrap();
+    let dir = node.capture_dir("a");
+    let capture = node.backend.snapshot(op(), &vm, capture(&dir)).unwrap();
+    assert_eq!(capture.form, CaptureForm::Resumes);
+    assert_eq!(vm.state(), VmState::Running);
+    assert!(answers(&vm));
+    assert_eq!(
+        capture.disks.len(),
+        1,
+        "the overlay upper is the one writable drive"
+    );
+    assert_eq!(capture.disks[0].fate, DiskFate::Cut);
+    assert_eq!(capture.memory_bytes, 2048 << 20);
+    assert!(
+        capture
+            .files
+            .iter()
+            .any(|file| file.name == CHECKPOINT_FILE)
+    );
+    let described = node.backend.describe_snapshot(&dir).unwrap().unwrap();
+    assert_eq!(described.description, description);
+    assert_eq!(described.template, "t0a1b2c3/base:1");
+    node.backend.validate_snapshot(&dir).unwrap();
+    assert!(
+        node.backend
+            .describe_snapshot(&node.capture_dir("none"))
+            .unwrap()
+            .is_none()
+    );
+    node.backend.delete_snapshot(op(), &dir).unwrap();
+    assert!(node.backend.describe_snapshot(&dir).unwrap().is_none());
+    node.backend.kill(op(), vm).unwrap();
+}
+
+#[test]
+fn a_checkpoint_ends_the_vm_and_a_restore_brings_it_back_with_its_seed() {
+    let node = node();
+    let description = node.description(linux_spec("/srv/x").unwrap());
+    let vm = create(&node, &node.backend, &description).unwrap();
+    let mut agent = Agent::connect(&vm, Duration::from_secs(5));
+    assert!(matches!(
+        agent.hello(Some("boot-id")),
+        Some(GuestFrame::HelloAck(_))
+    ));
+    assert!(
+        matches!(agent.recv(), Some(GuestFrame::Ready(ready)) if ready.restored.as_deref() == Some("boot-id"))
+    );
+    let dir = node.capture_dir("c");
+    let checkpointed = node.backend.checkpoint(op(), vm, capture(&dir)).unwrap();
+    assert_eq!(checkpointed.exit.status(), Some(ExitStatus::KILLED));
+    assert_eq!(checkpointed.capture.disks[0].fate, DiskFate::SealedInPlace);
+    assert_eq!(run_dirs(&node), 0);
+    assert!(agent.recv().is_none(), "the old guest's connections ended");
+
+    let restored = restore(&node, &description, &dir).unwrap();
+    assert_eq!(restored.state(), VmState::Restored);
+    assert_eq!(restored.guest().machine_id().as_deref(), Some("boot-id"));
+    let mut agent = Agent::connect(&restored, Duration::from_millis(100));
+    assert!(
+        agent.hello(Some("restore-1")).is_none(),
+        "paused until resumed"
+    );
+    node.backend.reconnect_io(op(), &restored).unwrap();
+    node.backend.resume_restored(op(), &restored).unwrap();
+    agent
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    assert!(matches!(agent.recv(), Some(GuestFrame::HelloAck(_))));
+    assert_eq!(restored.guest().machine_id().as_deref(), Some("restore-1"));
+    let error = node.backend.reconnect_io(op(), &restored).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    node.backend.guest_answered(&restored);
+    node.backend.kill(op(), restored).unwrap();
+}
+
+#[test]
+fn a_restore_refuses_what_it_cannot_read() {
+    let node = node();
+    let description = node.description(linux_spec("/srv/x").unwrap());
+    let vm = create(&node, &node.backend, &description).unwrap();
+    let dir = node.capture_dir("r");
+    node.backend.checkpoint(op(), vm, capture(&dir)).unwrap();
+
+    let resizable = node.description(resizable_spec("/srv/x").unwrap());
+    let error = restore(&node, &resizable, &dir).unwrap_err();
+    assert!(error.to_string().contains("boot shape"), "{error}");
+    let error = restore(&node, &description, &node.capture_dir("none")).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+
+    // Another restore format family.
+    let path = dir.join(CHECKPOINT_FILE);
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    value["format_key"]["state"]["major"] = serde_json::json!(2);
+    std::fs::write(&path, value.to_string()).unwrap();
+    assert!(node.backend.validate_snapshot(&dir).is_err());
+    let error = restore(&node, &description, &dir).unwrap_err();
+    assert!(error.to_string().contains("restore format"), "{error}");
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(node.host.live().is_empty());
+}
+
+#[test]
+fn a_held_checkpoint_keeps_the_vm_paused_until_it_runs_again() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    let dir = node.capture_dir("h");
+    let held = node
+        .backend
+        .checkpoint_held(op(), &vm, capture(&dir))
+        .unwrap();
+    assert_eq!(held.form, CaptureForm::Held);
+    assert_eq!(vm.state(), VmState::Held);
+    node.host
+        .inject_for(vm.backend_id(), Fault::ResumeHeldFails);
+    let error = node.backend.resume_held(op(), &vm, &held).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(
+        vm.state(),
+        VmState::Held,
+        "a VM that cannot take its pages back does not run"
+    );
+    node.backend.resume_held(op(), &vm, &held).unwrap();
+    assert_eq!(vm.state(), VmState::Running);
+    assert!(
+        !dir.join(CHECKPOINT_FILE).exists(),
+        "the checkpoint is removed"
+    );
+    assert!(answers(&vm));
+    node.backend.kill(op(), vm).unwrap();
+}
+
+#[test]
+fn a_capture_failure_leaves_the_vm_as_its_disposition_says() {
+    let node = node();
+    let description = node.description(linux_spec("/srv/x").unwrap());
+    let cases = [
+        (Disposition::NotApplied, Some(VmState::Running), false),
+        (Disposition::StillRunning, Some(VmState::Running), false),
+        (Disposition::Applied, Some(VmState::Running), true),
+        (Disposition::Indeterminate, Some(VmState::Held), false),
+        (Disposition::Gone, Some(VmState::Exited), false),
+    ];
+    for (i, (disposition, state, written)) in cases.into_iter().enumerate() {
+        let vm = create(&node, &node.backend, &description).unwrap();
+        node.host
+            .inject_for(vm.backend_id(), Fault::CaptureFails(disposition));
+        let dir = node.capture_dir(&format!("f{i}"));
+        let error = node.backend.snapshot(op(), &vm, capture(&dir)).unwrap_err();
+        assert_eq!(error.disposition(), disposition);
+        assert_eq!(Some(vm.state()), state, "{disposition}");
+        assert_eq!(dir.join(CHECKPOINT_FILE).exists(), written, "{disposition}");
+        let ended = node.backend.kill(op(), vm).unwrap();
+        assert_eq!(ended.already_exited, disposition == Disposition::Gone);
+    }
+    let failed: Vec<_> = node
+        .host
+        .events()
+        .into_iter()
+        .filter(|e| e.call == "snapshot")
+        .map(|e| e.failed)
+        .collect();
+    assert_eq!(failed.len(), 5);
+    assert_eq!(run_dirs(&node), 0);
+}
+
+#[test]
+fn a_failed_checkpoint_gives_the_handle_back_unless_the_vm_is_gone() {
+    let node = node();
+    let description = node.description(linux_spec("/srv/x").unwrap());
+
+    let vm = create(&node, &node.backend, &description).unwrap();
+    node.host.inject_for(
+        vm.backend_id(),
+        Fault::CaptureFails(Disposition::StillRunning),
+    );
+    let back = node
+        .backend
+        .checkpoint(op(), vm, capture(&node.capture_dir("1")))
+        .unwrap_err();
+    assert_eq!(back.disposition(), Disposition::StillRunning);
+    let vm = back.vm.unwrap();
+    assert_eq!(vm.state(), VmState::Running);
+
+    node.host
+        .inject_for(vm.backend_id(), Fault::CheckpointSigkillFails);
+    let back = node
+        .backend
+        .checkpoint(op(), vm, capture(&node.capture_dir("2")))
+        .unwrap_err();
+    assert_eq!(back.disposition(), Disposition::Indeterminate);
+    let vm = back.vm.unwrap();
+    assert_eq!(vm.state(), VmState::Held, "nothing runs the guest again");
+    node.backend.kill(op(), vm).unwrap();
+
+    let vm = create(&node, &node.backend, &description).unwrap();
+    node.host
+        .inject_for(vm.backend_id(), Fault::CaptureFails(Disposition::Gone));
+    let back = node
+        .backend
+        .checkpoint(op(), vm, capture(&node.capture_dir("3")))
+        .unwrap_err();
+    assert_eq!(back.disposition(), Disposition::Gone);
+    assert!(back.vm.is_none());
+    assert_eq!(run_dirs(&node), 0);
+}
+
+#[test]
+fn a_checkpoint_whose_vmm_survives_its_sigkill_stands() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    let id = vm.backend_id();
+    node.host.inject_for(id, Fault::KillSurvives);
+    let checkpointed = node
+        .backend
+        .checkpoint(op(), vm, capture(&node.capture_dir("s")))
+        .unwrap();
+    assert_eq!(
+        checkpointed.exit.status(),
+        None,
+        "the launch stays reserved"
+    );
+    assert_eq!(node.host.live(), [id]);
+    assert!(node.host.crash(id));
+    assert!(checkpointed.exit.wait(Duration::from_secs(1)).is_some());
+}
+
+#[test]
+fn a_resize_is_accepted_within_the_shape_and_recorded() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(resizable_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    let request = |vcpus, mem| ResizeRequest {
+        target: Size::new(vcpus, mem).unwrap(),
+        deadline: Instant::now() + Duration::from_secs(60),
+        limits: None,
+    };
+    let resized = node
+        .backend
+        .resize(op(), &vm, request(4, 2048 + 512))
+        .unwrap();
+    assert_eq!(resized.reached, Size::new(4, 2560).unwrap());
+    assert_eq!(node.backend.vm_shape(&vm).size, resized.reached);
+    let manifest =
+        OwnerManifest::decode(&std::fs::read(vm.run_dir().join(OWNER_MANIFEST_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(manifest.spec.spec().size, resized.reached);
+    // Back down: the shape is movable.
+    node.backend.resize(op(), &vm, request(1, 2048)).unwrap();
+
+    let error = node
+        .backend
+        .resize(op(), &vm, request(5, 2048))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    node.host.inject_for(
+        vm.backend_id(),
+        Fault::ResizeFails {
+            after_cap_moved: false,
+        },
+    );
+    let error = node
+        .backend
+        .resize(op(), &vm, request(2, 2048))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    node.host.inject_for(
+        vm.backend_id(),
+        Fault::ResizeFails {
+            after_cap_moved: true,
+        },
+    );
+    let error = node
+        .backend
+        .resize(op(), &vm, request(2, 2048))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+    assert_eq!(node.backend.vm_shape(&vm).size, Size::new(1, 2048).unwrap());
+    node.backend.kill(op(), vm).unwrap();
+}
+
+#[test]
+fn a_fixed_vm_refuses_a_resize() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    let error = node
+        .backend
+        .resize(
+            op(),
+            &vm,
+            ResizeRequest {
+                target: Size::new(1, 2048).unwrap(),
+                deadline: Instant::now(),
+                limits: None,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    node.backend.kill(op(), vm).unwrap();
+}
+
+#[test]
+fn a_kill_the_vmm_survives_keeps_the_vm_registered() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    let id = vm.backend_id();
+    node.host.inject_for(id, Fault::KillSurvives);
+    let back = node.backend.kill(op(), vm).unwrap_err();
+    assert_eq!(back.disposition(), Disposition::StillRunning);
+    let vm = back.vm.unwrap();
+    assert_eq!(node.host.live(), [id]);
+    assert!(answers(&vm));
+    node.backend.kill(op(), vm).unwrap();
+    assert!(node.host.live().is_empty());
+}
+
+#[test]
+fn end_then_wait_then_kill_releases_the_vm() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    let watch = node.backend.when_ended(&vm);
+    assert_eq!(
+        node.backend.wait_ended(&vm, Duration::from_millis(10)),
+        None
+    );
+    node.backend.end(op(), &vm).unwrap();
+    assert_eq!(
+        node.backend.wait_ended(&vm, Duration::from_secs(1)),
+        Some(ExitStatus::KILLED)
+    );
+    assert_eq!(watch.status(), Some(ExitStatus::KILLED));
+    let error = node.backend.suspend(op(), &vm).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Gone);
+    let ended = node.backend.kill(op(), vm).unwrap();
+    assert!(ended.already_exited);
+    assert_eq!(run_dirs(&node), 0);
+}
+
+#[test]
+fn a_crashed_vmm_is_seen_by_its_watch_and_by_discovery() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    let watch = node.backend.when_ended(&vm);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    watch.on_exit(move |status| sender.send(status).unwrap());
+    assert!(node.host.crash(vm.backend_id()));
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(1)).unwrap(),
+        ExitStatus::Signaled(11)
+    );
+    let found = node.backend.discover().unwrap();
+    assert_eq!(found.gone.len(), 1);
+    let ended = node.backend.kill(op(), vm).unwrap();
+    assert!(ended.already_exited);
+}
+
+#[test]
+fn a_restarted_node_discovers_and_adopts_its_running_vms() {
+    let node = node();
+    let description = node.description(linux_spec("/srv/x").unwrap());
+    let first = create(&node, &node.backend, &description).unwrap();
+    let second = create(&node, &node.backend, &description).unwrap();
+    let ids = [first.backend_id(), second.backend_id()];
+    let crashed = create(&node, &node.backend, &description).unwrap();
+    node.host.crash(crashed.backend_id());
+    // The control process ends; its handles go with it, its VMMs run on.
+    drop((first, second, crashed));
+
+    let restarted = node.restart();
+    let found = restarted.discover().unwrap();
+    let mut owned: Vec<_> = found.owned.iter().map(|vm| vm.backend_id).collect();
+    owned.sort();
+    assert_eq!(owned, ids);
+    assert_eq!(found.gone.len(), 1);
+    assert!(found.unowned.is_empty());
+
+    let expect = AdoptionExpectation {
+        sandbox_id: sandbox(),
+        tenant: Some(sandbox().tenant()),
+        generation: GENERATION,
+        io_engine: None,
+        track_dirty_pages: None,
+        vmm_uid: None,
+    };
+    let lost_tail = AdoptionExpectation {
+        generation: GENERATION + 1,
+        ..expect.clone()
+    };
+    let error = restarted.adopt(&found.owned[0], &lost_tail).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    let adopted: Vec<SimVm> = found
+        .owned
+        .iter()
+        .map(|vm| restarted.adopt(vm, &expect).unwrap())
+        .collect();
+    for vm in &adopted {
+        assert!(answers(vm));
+    }
+    // New VMs of the restarted node take IDs of its own start.
+    let fresh = create(&node, &restarted, &description).unwrap();
+    assert_ne!(fresh.backend_id().start(), ids[0].start());
+    for vm in adopted {
+        restarted.kill(op(), vm).unwrap();
+    }
+    restarted.kill(op(), fresh).unwrap();
+    for gone in &found.gone {
+        agentrun_vmm_driver::discovery::remove_run_dir(&gone.run_dir).unwrap();
+    }
+    assert_eq!(run_dirs(&node), 0);
+}
+
+#[test]
+fn a_restarted_node_with_another_key_quarantines_what_it_cannot_verify() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    let id = vm.backend_id();
+    drop(vm);
+    let stranger = SimBackend::new(
+        config(node.dir.path(), &OwnerKey::from_bytes([6; 32])),
+        node.host.clone(),
+    )
+    .unwrap();
+    let found = stranger.discover().unwrap();
+    assert!(found.owned.is_empty());
+    assert_eq!(found.unowned.len(), 1);
+    assert_eq!(found.unowned[0].backend_id, id);
+    assert_eq!(found.unowned[0].reason, UnownedReason::ClaimDoesNotVerify);
+    assert_eq!(stranger.reclaim_pool_leftovers().unwrap(), 0);
+    node.host.crash(id);
+}
+
+#[test]
+fn a_configured_catalog_refuses_the_simulated_backend() {
+    let node = node();
+    let set = node.backend.cpu_templates(None).unwrap();
+    assert!(set.derived);
+    assert_eq!(set.pinned, node.backend.cpu_template());
+    let catalog = CpuTemplateCatalog::new(Vec::new()).unwrap();
+    let error = node.backend.cpu_templates(Some(&catalog)).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert!(
+        node.backend
+            .probe()
+            .lines
+            .iter()
+            .any(|l| l.feature == "in_process")
+    );
+}
+
+#[test]
+fn optional_operations_keep_their_defaults() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    assert!(!node.backend.takes_rounds(&vm));
+    assert!(node.backend.exit_fd(&vm).is_none());
+    assert!(node.backend.tap_queues(&vm).unwrap().is_empty());
+    assert_eq!(node.backend.vm_usage(&vm).unwrap().memory_bytes, 2048 << 20);
+    for error in [
+        node.backend.cut_root(op(), &vm).unwrap_err(),
+        node.backend.give_back_rounds(op(), &vm).unwrap_err(),
+        node.backend.start_pool_refill().unwrap_err(),
+        node.backend
+            .snapshot_observed(op(), &vm, capture(&node.capture_dir("o")))
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.disposition(), Disposition::NotApplied);
+        assert!(error.to_string().contains("unsupported"), "{error}");
+    }
+    let back = node.backend.end_keeping_disks(op(), vm).unwrap_err();
+    assert_eq!(back.disposition(), Disposition::NotApplied);
+    node.backend.kill(op(), back.vm.unwrap()).unwrap();
+}
+
+#[test]
+fn many_vms_run_at_once() {
+    let node = node();
+    let description = node.description(linux_spec("/srv/x").unwrap());
+    let vms: Vec<SimVm> = (0..16)
+        .map(|_| create(&node, &node.backend, &description).unwrap())
+        .collect();
+    std::thread::scope(|scope| {
+        for vm in &vms {
+            scope.spawn(|| assert!(answers(vm)));
+        }
+    });
+    assert_eq!(node.host.live().len(), 16);
+    for vm in vms {
+        node.backend.kill(op(), vm).unwrap();
+    }
+    assert!(node.host.live().is_empty());
+}
