@@ -62,13 +62,18 @@ pub struct SeedTaker {
     pub sets_clock: bool,
     /// The reclaim age a seed gave, for the reclaim it starts.
     pub reclaim_min_age_ms: parking_lot::Mutex<Option<u64>>,
+    /// The freezes a capture took, which a seed thaws.
+    pub freezer: Arc<crate::freeze::Freezer>,
 }
 
 impl SeedTaker {
-    /// Takes a seed's plan: releases the reclaim hold with one store, sets the clock, writes
-    /// the machine ID, and keeps the reclaim age.
+    /// Takes a seed's plan: releases the reclaim hold with one store, thaws what a capture
+    /// froze, sets the clock, writes the machine ID, and keeps the reclaim age.
     pub fn take(&self, plan: &SeedPlan) -> Result<(), AgentError> {
         self.reclaim_hold.store(false, Ordering::Relaxed);
+        if self.freezer.holds() {
+            self.freezer.thaw()?;
+        }
         if let Some(clock) = plan.set_clock_unix_nanos
             && self.sets_clock
         {

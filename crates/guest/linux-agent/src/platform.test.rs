@@ -51,6 +51,7 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
             reclaim_hold: Arc::new(AtomicBool::new(true)),
             sets_clock: false,
             reclaim_min_age_ms: Mutex::new(None),
+            freezer: Arc::new(crate::freeze::Freezer::of_system()),
         },
         guard: Arc::new(GuardShared::default()),
         oom: Arc::new(OomRecord::default()),

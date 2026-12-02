@@ -97,6 +97,14 @@ kill_points! {
     kp_rp1 => "RP1";
     /// Replica release, before it is sent.
     kp_rp2 => "RP2";
+    /// Memory encode, its objects written, before the select transaction.
+    kp_e1 => "E1";
+    /// Memory encode, after the select committed, before the artifact install.
+    kp_e2 => "E2";
+    /// Memory encode, the artifact projection installed, before the sandbox install.
+    kp_e3 => "E3";
+    /// Memory encode, the sandbox projection installed, before the row is finished.
+    kp_e4 => "E4";
 }
 
 /// Just before a commit of a step of `operation`.

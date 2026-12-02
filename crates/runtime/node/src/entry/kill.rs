@@ -100,7 +100,13 @@ impl<D: Driver + 'static> Engine<D> {
             None,
             unfiled,
         ) {
-            Ok(ended) => Ok(KillOutcome::Ended(self.view(ended))),
+            Ok(ended) => {
+                // A pause's encode ends with the paused state: a later encode writes nothing.
+                if prior == NodeState::Paused {
+                    crate::entry::encode::end_pause_encode(core, sandbox);
+                }
+                Ok(KillOutcome::Ended(self.view(ended)))
+            }
             Err(error) => {
                 // The VM would not stop: a healthy run runs on, any other is quarantined.
                 let mut draft = killing.to_draft();

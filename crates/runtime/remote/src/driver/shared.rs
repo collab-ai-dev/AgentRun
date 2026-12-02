@@ -170,7 +170,6 @@ impl SharedDevices {
             devices: Arc::clone(self),
             shared: Arc::clone(shared),
             member,
-            events,
             liveness,
         }))
     }
@@ -225,7 +224,6 @@ impl SharedDevices {
             devices: Arc::clone(self),
             shared,
             member,
-            events,
             liveness,
         }))
     }
@@ -312,7 +310,6 @@ struct Membership {
     devices: Arc<SharedDevices>,
     shared: Arc<SharedDevice>,
     member: u64,
-    events: BackingEvents,
     liveness: Arc<Liveness>,
 }
 

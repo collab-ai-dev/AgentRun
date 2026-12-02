@@ -466,6 +466,7 @@ impl<D: Driver + 'static> Engine<D> {
             tenancy: 0,
             generation: 0,
             disk_chain: None,
+            memory_chain: None,
         };
         let sealing = record_checkpoint(core, *artifact_id, SNAPSHOT_KIND, &record, &operation)?;
         kp::kp_rr1(&operation);

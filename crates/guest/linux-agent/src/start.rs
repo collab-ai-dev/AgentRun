@@ -165,6 +165,7 @@ mod linux {
                 reclaim_hold: Arc::new(AtomicBool::new(false)),
                 sets_clock: pid1,
                 reclaim_min_age_ms: Mutex::new(boot.reclaim_min_age_ms),
+                freezer: Arc::new(crate::freeze::Freezer::of_system()),
             },
             guard: Arc::clone(&guard_shared),
             oom: Arc::clone(&oom),

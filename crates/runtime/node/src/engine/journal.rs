@@ -128,6 +128,9 @@ pub struct CheckpointRecord {
     /// The disk chain the capture retained.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_chain: Option<serde_json::Value>,
+    /// Its memory chain, which an encode installs from its selected result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_chain: Option<serde_json::Value>,
 }
 
 /// What a lifecycle operation asked, as its journal entry keeps it: what recovery and a replay

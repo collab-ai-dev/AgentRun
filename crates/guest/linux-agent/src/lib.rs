@@ -1,7 +1,7 @@
 //! The Linux platform under the agent core, and `agentrun-agent`'s parts: its start, the vsock
 //! listeners, processes and PTYs on birth threads, the network init, the workload cgroup and
-//! its memory guard, the OOM record, the restore seed's system calls and the SDK daemon's
-//! metadata address.
+//! its memory guard, the OOM record, the restore seed's system calls, the freeze of the
+//! filesystems and the SDK daemon's metadata address.
 
 #![deny(unsafe_code)]
 
@@ -11,6 +11,7 @@ pub mod cgroup;
 pub mod env_exec;
 pub mod env_file;
 pub mod error;
+pub mod freeze;
 pub mod guard;
 pub mod log;
 pub mod metadata;

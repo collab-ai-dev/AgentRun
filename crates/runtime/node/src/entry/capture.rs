@@ -137,6 +137,7 @@ pub(crate) fn checkpoint_record(
         tenancy: record.tenancy.0,
         generation: record.execution_generation.0,
         disk_chain,
+        memory_chain: None,
     }
 }
 

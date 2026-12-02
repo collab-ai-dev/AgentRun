@@ -434,6 +434,7 @@ fn ublk_plane(root: &Path) -> Option<agentrun_remote::driver::ublk::UblkPlane> {
         update_size: false,
         cachestat: false,
     };
+    std::fs::create_dir_all(root.join("marks")).unwrap();
     Some(agentrun_remote::driver::ublk::UblkPlane::start(2, None, caps, &root.join("marks")).unwrap())
 }
 

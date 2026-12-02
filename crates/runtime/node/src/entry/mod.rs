@@ -11,6 +11,7 @@ mod death;
 mod delete;
 pub(crate) mod diagnostics;
 pub(crate) mod disk_pause;
+pub(crate) mod encode;
 pub(crate) mod environment;
 pub(crate) mod fork;
 pub(crate) mod handoff;

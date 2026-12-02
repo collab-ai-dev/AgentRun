@@ -225,6 +225,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) probes: Mutex<AHashMap<SandboxId, ProbeState>>,
     pub(crate) own_pauses: Mutex<AHashMap<SandboxId, OwnPauseRetry>>,
     pub(crate) unreserved: Mutex<AHashSet<SandboxId>>,
+    /// The memory encodes running, one for each artifact.
+    pub(crate) encodes: crate::entry::encode::EncodeFlights,
     pub(crate) unaccounted: Mutex<AHashSet<BackendId>>,
     pub(crate) lanes: Lanes,
     pub(crate) started_ms: i64,
@@ -367,6 +369,7 @@ impl<D: Driver + 'static> Engine<D> {
             probes: Mutex::new(AHashMap::new()),
             own_pauses: Mutex::new(AHashMap::new()),
             unreserved: Mutex::new(AHashSet::new()),
+            encodes: crate::entry::encode::EncodeFlights::default(),
             unaccounted: Mutex::new(AHashSet::new()),
             lanes,
             started_ms,
