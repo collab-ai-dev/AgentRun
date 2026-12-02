@@ -32,6 +32,8 @@
 #                         patches apply to it)
 #   --cross-compile <p>   the cross compiler prefix (default: x86_64-linux-gnu- for an x86_64
 #                         recipe on another machine)
+#   --config-only         stop after the configuration check; `config` holds the resolved
+#                         configuration and no kernel is built
 set -euo pipefail
 export LC_ALL=C
 
@@ -63,6 +65,7 @@ firecracker=$repo/upstream/firecracker
 patches=$repo/upstream/patches/linux
 source_tag=
 cross=
+config_only=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --recipe) recipe=$2; shift 2 ;;
@@ -74,6 +77,7 @@ while [ $# -gt 0 ]; do
         --patches) patches=$2; shift 2 ;;
         --source-tag) source_tag=$2; shift 2 ;;
         --cross-compile) cross=$2; shift 2 ;;
+        --config-only) config_only=1; shift ;;
         -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown argument $1" ;;
     esac
@@ -283,6 +287,12 @@ done
 if [ "${#check_failures[@]}" -gt 0 ]; then
     printf 'build-kernel: the resolved configuration refuses the kernel: %s\n' "${check_failures[@]}" >&2
     exit 1
+fi
+
+if [ "$config_only" = 1 ]; then
+    cp "$build/.config" "$dest/config"
+    echo "build-kernel: $recipe: the resolved configuration holds the recipe (config only, no kernel built)"
+    exit 0
 fi
 
 # Build.

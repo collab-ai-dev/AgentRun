@@ -46,8 +46,11 @@ src=$work/busybox-$BUSYBOX_VERSION-$arch
 rm -rf "$src"
 mkdir -p "$src"
 tar -xjf "$tarball" -C "$src" --strip-components=1
+# Another architecture's binary is stripped and archived by its GNU cross binutils.
+cross=
+[ "$arch" = "$(uname -m)" ] || cross=$arch-linux-gnu-
 bmake() {
-    make -C "$src" CC="$cc" HOSTCC=gcc ARCH="$arch" \
+    make -C "$src" CROSS_COMPILE="$cross" CC="$cc" HOSTCC=gcc ARCH="$arch" \
         EXTRA_CFLAGS="-isystem $headers" EXTRA_LDFLAGS=-static "$@"
 }
 # allnoconfig, the fragment's options turned on, then oldconfig takes the defaults of what they
