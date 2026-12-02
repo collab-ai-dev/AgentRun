@@ -2105,15 +2105,16 @@ fn recv_one(
         // its sender.
         *half.unread_sender.lock() = (data.len() >= want).then_some(sender);
     }
-    // A part the host gave no credentials (PID 0) was sent with neither end asking for them:
-    // nobody, whatever the part before it carried.
     let creds = received.creds.map(|(pid, _, _)| {
-        if pid == 0 {
-            return None;
-        }
         token_sender
             .or_else(|| s.half.as_ref().and_then(|h| *h.unread_sender.lock()))
-            .or_else(|| s.half.as_ref().and_then(|h| h.peer()))
+            .or_else(|| {
+                if pid == 0 {
+                    None
+                } else {
+                    s.half.as_ref().and_then(|h| h.peer())
+                }
+            })
     });
     let name = tenant_addr(ctx, &s, &m.name);
     Ok((
