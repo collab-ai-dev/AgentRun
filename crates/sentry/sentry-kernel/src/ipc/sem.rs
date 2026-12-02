@@ -268,6 +268,7 @@ pub fn semget(ctx: &mut ThreadContext) -> SysResult<u64> {
         &ns.sem,
         &creds,
         GetRules {
+            owner: &ns.owner(),
             key,
             flags,
             check: &|s: &SemSet| {
@@ -364,7 +365,10 @@ fn semtimed(ctx: &mut ThreadContext, timeout: Option<(i64, i64)>) -> SysResult<u
         if max >= s.inner.len() {
             return Err(Errno::EFBIG);
         }
-        if !s.perm.allows(&creds, if alters { WRITE } else { READ }) {
+        if !s
+            .perm
+            .allows(&creds, &ns.owner(), if alters { WRITE } else { READ })
+        {
             return Err(Errno::EACCES);
         }
         if s.removed {
@@ -473,11 +477,12 @@ pub fn semctl(ctx: &mut ThreadContext) -> SysResult<u64> {
             };
             let record = {
                 let s = obj.state.lock();
-                if cmd != SEM_STAT_ANY && !s.perm.allows(&creds, READ) {
+                if cmd != SEM_STAT_ANY && !s.perm.allows(&creds, &ns.owner(), READ) {
                     return Err(Errno::EACCES);
                 }
                 let mut out = [0u8; DS_SIZE];
-                s.perm.encode(&mut out[..PERM_SIZE]);
+                s.perm
+                    .encode(&mut out[..PERM_SIZE], &ctx.thread.creds.get().userns);
                 put_i64(&mut out, 48, s.inner.otime);
                 put_i64(&mut out, 64, s.inner.ctime);
                 put_u64(&mut out, 80, s.inner.len() as u64);
@@ -490,10 +495,10 @@ pub fn semctl(ctx: &mut ThreadContext) -> SysResult<u64> {
             let record = read_mem(ctx, arg, DS_SIZE)?;
             let obj = ns.sem.lock().by_id(id)?;
             let mut s = obj.state.lock();
-            if !s.perm.may_change(&creds) {
+            if !s.perm.may_change(&creds, &ns.owner()) {
                 return Err(Errno::EPERM);
             }
-            s.perm.set_from(&record)?;
+            s.perm.set_from(&record, &creds.userns)?;
             s.inner.ctime = now_secs(ctx);
             Ok(0)
         }
@@ -514,7 +519,7 @@ pub fn semctl(ctx: &mut ThreadContext) -> SysResult<u64> {
                 if num < 0 || num as usize >= s.inner.len() {
                     return Err(Errno::EINVAL);
                 }
-                if !s.perm.allows(&creds, WRITE) {
+                if !s.perm.allows(&creds, &ns.owner(), WRITE) {
                     return Err(Errno::EACCES);
                 }
                 if s.removed {
@@ -539,7 +544,7 @@ pub fn semctl(ctx: &mut ThreadContext) -> SysResult<u64> {
             let len = {
                 let s = obj.state.lock();
                 let right = if cmd == SETALL { WRITE } else { READ };
-                if !s.perm.allows(&creds, right) {
+                if !s.perm.allows(&creds, &ns.owner(), right) {
                     return Err(Errno::EACCES);
                 }
                 s.inner.len()
@@ -621,7 +626,7 @@ fn remove(
 ) -> SysResult<Vec<Arc<Thread>>> {
     let mut reg = ns.sem.lock();
     let mut s = obj.state.lock();
-    if !s.perm.may_change(creds) {
+    if !s.perm.may_change(creds, &ns.owner()) {
         return Err(Errno::EPERM);
     }
     s.removed = true;

@@ -802,6 +802,7 @@ async fn verbs_of_subsystems_the_engine_does_not_run_decode_then_refuse() {
         ("POST", verb(&id, "publish-template")),
         ("POST", verb(&id, "checkpoint-rootfs")),
         ("PUT", format!("/internal/v1/sandboxes/{id}/environment")),
+        ("PUT", format!("/internal/v1/sandboxes/{id}/network-policy")),
         ("PUT", "/internal/v1/template-targets".to_owned()),
         ("POST", "/internal/v1/sandboxes:materialize".to_owned()),
         ("POST", "/internal/v1/toolkits:build".to_owned()),
@@ -1383,4 +1384,61 @@ async fn the_environment_of_a_run_is_read_and_updated_at_its_owner() {
     .await;
     assert_eq!(application.status, StatusCode::OK, "{:#}", application.body);
     valid::<internal::ApplicationStatus>(&application.body);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_policy_update_on_a_node_with_no_native_network_is_refused_before_any_side_effect() {
+    let node = TestNode::new();
+    let router = node.router();
+    let sandbox = node.create();
+    let id = sandbox.to_string();
+    let path = format!("/internal/v1/sandboxes/{id}/network-policy");
+    let row = node.engine().get(sandbox).unwrap();
+    let update = json!({
+        "mutation": mutation(tenant()),
+        "expected_instance": {"node_id": node.engine().identity().node_id().as_str(), "instance_uid": node.instance().uuid()},
+        "run": {"tenancy": row.entry().record.tenancy.0.to_string(), "execution_id": row.execution_id().unwrap().uuid()},
+        "expected_revision": 1,
+        "network": {
+            "egress_mode": "native",
+            "required_capabilities": [],
+            "adapter_profile_version": 1,
+            "inspection": "packet",
+            "policy": {"mandatory_epoch": 0, "restrictions": []},
+        },
+        "budget_ms": 1000,
+    });
+    valid::<internal::NodeUpdateNetworkPolicyRequest>(&update);
+    let refused = call(
+        &router,
+        "PUT",
+        &path,
+        Some(CONTROL),
+        &[],
+        Some(update.clone()),
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:#}",
+        refused.body
+    );
+    assert_eq!(refused.code(), "unsupported_combination");
+    // Another incarnation is refused first.
+    let mut stale = update;
+    stale["expected_instance"]["instance_uid"] = json!(Uuid::now_v7());
+    let refused = call(&router, "PUT", &path, Some(CONTROL), &[], Some(stale)).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:#}", refused.body);
+    // The binding still reads revision 1.
+    let read = call(
+        &router,
+        "GET",
+        &format!("{path}?tenant_id={}", tenant()),
+        Some(CONTROL),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(read.body["recorded_revision"], 1);
 }

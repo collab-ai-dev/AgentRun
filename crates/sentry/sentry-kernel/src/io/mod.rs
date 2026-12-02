@@ -213,6 +213,21 @@ pub trait HostIo {
     /// read whole from its own private procfs, at most 1 MiB.
     fn guest_proc(&self, name: &[u8]) -> SysResult<Vec<u8>>;
 
+    /// A node of the guest's sysfs tree `tree` at `path` below the tree's root (empty: the root):
+    /// a directory's files and directories (no links), or a file's bytes, at most 64 KiB. Opened
+    /// beneath the tree's descriptor with no link followed; a name outside `[A-Za-z0-9_.:-]`
+    /// `ENOENT`, and so is every node of a tree the sentry did not open.
+    fn guest_sys(&self, _tree: SysTree, _path: &[u8]) -> SysResult<GuestSys> {
+        Err(crate::platform::Errno::ENOENT)
+    }
+
+    /// The guest's `status` of the sentry thread `host_tid`, with its voluntary and involuntary
+    /// switches when it took its tenant thread; else the sentry process's `status` with no base;
+    /// none when neither reads.
+    fn sentry_thread_status(&self, _host_tid: i32) -> Option<(Vec<u8>, Option<[u64; 2]>)> {
+        None
+    }
+
     /// A network file of the guest's `/proc` (`tcp`, `unix`, ...) of the first network namespace,
     /// read through the calling sentry thread's own process directory, at most 1 MiB.
     fn guest_net(&self, _name: &[u8]) -> SysResult<Vec<u8>> {
@@ -224,4 +239,24 @@ pub trait HostIo {
     fn io_ioctl(&self, _fd: i32, _request: u32, _arg: &mut [u8]) -> SysResult<i64> {
         Err(crate::platform::Errno::ENOTTY)
     }
+}
+
+/// A guest sysfs tree the sentry's `/sys` shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SysTree {
+    /// `/sys/devices/system/cpu`.
+    Cpu,
+    /// `/sys/devices/system/node`.
+    Node,
+    /// The sentry's own cgroup2 directory.
+    Cgroup,
+}
+
+/// What a node of a guest sysfs tree is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuestSys {
+    /// A directory: each entry's name and whether it is a directory.
+    Dir(Vec<(Vec<u8>, bool)>),
+    /// A file's bytes.
+    File(Vec<u8>),
 }

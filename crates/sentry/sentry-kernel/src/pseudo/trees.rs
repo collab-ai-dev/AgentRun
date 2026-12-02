@@ -15,6 +15,7 @@ use crate::io::file::{
     Device, FileRef, O_ACCMODE, O_RDONLY, SentryFile, SentryKind, Sink, sentry_file,
 };
 use crate::io::rw::{SEEK_CUR, SEEK_END, SEEK_SET};
+use crate::io::{GuestSys, SysTree};
 use crate::lock::Lock;
 use crate::platform::{Errno, SysResult};
 use crate::pseudo::proc::{self, GUEST_FILES, NS_NAMES, OWN_FILES, PID_DIRS, PID_FILES};
@@ -64,6 +65,54 @@ pub enum Dir {
     DevptsRoot(u32),
     /// `/proc/pressure`: the guest's files that it has.
     Pressure,
+    /// `/sys/devices/system`: `cpu` and `node` where the guest has them.
+    System,
+    /// A directory of a guest sysfs tree, by its path below the tree's root.
+    GuestSys(SysTree, Vec<u8>),
+}
+
+/// The cgroup2 files `/sys/fs/cgroup` shows where the sentry's cgroup has them.
+pub const CGROUP_FILES: [&str; 22] = [
+    "cgroup.controllers",
+    "cgroup.type",
+    "cpu.max",
+    "cpu.pressure",
+    "cpu.stat",
+    "cpu.weight",
+    "cpuset.cpus.effective",
+    "cpuset.mems.effective",
+    "io.pressure",
+    "memory.current",
+    "memory.events",
+    "memory.high",
+    "memory.low",
+    "memory.max",
+    "memory.min",
+    "memory.peak",
+    "memory.pressure",
+    "memory.stat",
+    "memory.swap.current",
+    "memory.swap.max",
+    "pids.current",
+    "pids.max",
+];
+
+/// The node of a guest sysfs tree at `path` (names below the tree's root).
+fn guest_sys_node(ctx: &ThreadContext, tree: SysTree, path: &[&[u8]]) -> SysResult<Node> {
+    // The cgroup directory shows its root and the listed files alone.
+    if tree == SysTree::Cgroup {
+        match path {
+            [] => {}
+            [name] if find(&CGROUP_FILES, name).is_some() => {}
+            _ => return Err(Errno::ENOENT),
+        }
+    }
+    let joined = path.join(&b'/');
+    match ctx.kernel.host().guest_sys(tree, &joined)? {
+        GuestSys::Dir(_) if tree == SysTree::Cgroup && !joined.is_empty() => Err(Errno::ENOENT),
+        GuestSys::Dir(_) => Ok(Node::Dir(Dir::GuestSys(tree, joined))),
+        GuestSys::File(_) => Ok(Node::File(FileNode::GuestSys(tree, joined))),
+    }
 }
 
 /// The files of `/proc/pressure`, as the guest names them below its `/proc`.
@@ -97,6 +146,8 @@ pub enum FileNode {
     Sysctl(Vec<u8>),
     /// A file of `/sys` of fixed text.
     Sys(&'static str),
+    /// A file of a guest sysfs tree, by its path below the tree's root.
+    GuestSys(SysTree, Vec<u8>),
     /// `/proc/<pid>/mem`.
     Mem(Arc<Process>),
 }
@@ -125,6 +176,13 @@ pub enum Node {
     Magic(Vec<u8>),
     /// A namespace's file (`ns/<name>`): it reads as its link text and opens as the namespace.
     Ns(crate::proc::ns::NsRef),
+    /// `fd/N`: its link text and its open file; a real file of a stored view path opens by that
+    /// path, any other object as itself.
+    Fd {
+        text: Vec<u8>,
+        file: Arc<OpenFile>,
+        by_path: bool,
+    },
 }
 
 /// The tree's anonymous device.
@@ -164,7 +222,7 @@ pub fn resolve(ctx: &ThreadContext, tree: Tree, inner: &[u8]) -> SysResult<Node>
     let path = names(inner);
     match tree {
         Tree::Proc => resolve_proc(ctx, &path),
-        Tree::Sys => resolve_sys(&path),
+        Tree::Sys => resolve_sys(ctx, &path),
         Tree::Dev => resolve_dev(ctx, &path),
         Tree::Devpts(n) => resolve_devpts(ctx, n, &path),
         _ => Err(Errno::ENOENT),
@@ -283,7 +341,15 @@ fn resolve_task(
                 let fd = number(n).ok_or(Errno::ENOENT)?;
                 let table = proc::table_of(&p).ok_or(Errno::ENOENT)?;
                 let file = table.get(fd).ok_or(Errno::ENOENT)?;
-                Ok(Node::Link(proc::fd_link(ctx, &file, fd)))
+                let text = proc::fd_link(ctx, &file, fd);
+                let by_path = file.real.is_some()
+                    && matches!(file.kind, FileKind::Directory | FileKind::Fifo)
+                    && file.view_path().is_some_and(|p| *p == *text);
+                Ok(Node::Fd {
+                    text,
+                    file,
+                    by_path,
+                })
             }
             _ => Err(Errno::ENOTDIR),
         },
@@ -371,7 +437,7 @@ fn resolve_sysctl(ctx: &ThreadContext, rest: &[&[u8]]) -> SysResult<Node> {
     }
 }
 
-fn resolve_sys(path: &[&[u8]]) -> SysResult<Node> {
+fn resolve_sys(ctx: &ThreadContext, path: &[&[u8]]) -> SysResult<Node> {
     static ROOT: [&str; 3] = ["devices", "fs", "kernel"];
     static DEVICES: [&str; 1] = ["system"];
     static KERNEL: [&str; 1] = ["mm"];
@@ -381,7 +447,13 @@ fn resolve_sys(path: &[&[u8]]) -> SysResult<Node> {
     Ok(Node::Dir(match path {
         [] => Dir::Fixed(&ROOT, b"/"),
         [b"devices"] => Dir::Fixed(&DEVICES, b"/devices"),
-        [b"devices", b"system"] => Dir::Fixed(&[], b"/devices/system"),
+        [b"devices", b"system"] => Dir::System,
+        [b"devices", b"system", b"cpu", rest @ ..] => {
+            return guest_sys_node(ctx, SysTree::Cpu, rest);
+        }
+        [b"devices", b"system", b"node", rest @ ..] => {
+            return guest_sys_node(ctx, SysTree::Node, rest);
+        }
         [b"kernel"] => Dir::Fixed(&KERNEL, b"/kernel"),
         [b"kernel", b"mm"] => Dir::Fixed(&MM, b"/kernel/mm"),
         [b"kernel", b"mm", b"transparent_hugepage"] => {
@@ -395,7 +467,7 @@ fn resolve_sys(path: &[&[u8]]) -> SysResult<Node> {
             return Ok(Node::File(FileNode::Sys(n)));
         }
         [b"fs"] => Dir::Fixed(&FS, b"/fs"),
-        [b"fs", b"cgroup"] => Dir::Fixed(&[], b"/fs/cgroup"),
+        [b"fs", b"cgroup", rest @ ..] => return guest_sys_node(ctx, SysTree::Cgroup, rest),
         [b"hypervisor"] => Dir::Fixed(&[], b"/hypervisor"),
         _ => return Err(Errno::ENOENT),
     }))
@@ -505,6 +577,12 @@ pub fn stat_of(ctx: &ThreadContext, tree: Tree, inner: &[u8], node: &Node) -> Sy
         Node::Ns(ns) => Stat {
             mode: S_IFLNK | 0o777,
             size: ns.link(&ctx.kernel).len() as i64,
+            ..base
+        },
+        // `fd` links have size 0.
+        Node::Fd { .. } => Stat {
+            mode: S_IFLNK | 0o777,
+            size: 0,
             ..base
         },
         Node::Link(text) => Stat {
@@ -728,6 +806,26 @@ pub fn list(ctx: &ThreadContext, dir: &Dir) -> SysResult<Vec<(Vec<u8>, u8)>> {
                 add(n.trim_start_matches("pressure/"), DT_REG);
             }
         }
+        Dir::System => {
+            for (name, tree) in [("cpu", SysTree::Cpu), ("node", SysTree::Node)] {
+                if ctx.kernel.host().guest_sys(tree, b"").is_ok() {
+                    add(name, DT_DIR);
+                }
+            }
+        }
+        Dir::GuestSys(tree, path) => {
+            if let GuestSys::Dir(entries) = ctx.kernel.host().guest_sys(*tree, path)? {
+                for (name, dir) in entries {
+                    let name = String::from_utf8_lossy(&name).into_owned();
+                    if *tree == SysTree::Cgroup
+                        && (dir || find(&CGROUP_FILES, name.as_bytes()).is_none())
+                    {
+                        continue;
+                    }
+                    add(&name, if dir { DT_DIR } else { DT_REG });
+                }
+            }
+        }
         Dir::DevptsRoot(n) => {
             add("ptmx", DT_CHR);
             for i in devpts::instance(ctx, *n)?.indexes() {
@@ -797,6 +895,10 @@ pub fn render(ctx: &ThreadContext, node: &FileNode) -> SysResult<Vec<u8>> {
             .find(|(x, _)| x == n)
             .map(|(_, v)| v.as_bytes().to_vec())
             .ok_or(Errno::ENOENT),
+        FileNode::GuestSys(tree, path) => match ctx.kernel.host().guest_sys(*tree, path)? {
+            GuestSys::File(bytes) => Ok(bytes),
+            GuestSys::Dir(_) => Err(Errno::EISDIR),
+        },
     }
 }
 
@@ -822,6 +924,8 @@ pub struct PseudoFile {
     splice: bool,
     /// The opener's credentials: a write of an ID map needs the opener's rights too.
     opener: Option<Arc<crate::task::Credentials>>,
+    /// The node's stat at the open, which `fstat` answers.
+    stat: Option<Stat>,
 }
 
 impl PseudoFile {
@@ -829,7 +933,7 @@ impl PseudoFile {
         let (sentry_kind, seek_end, splice) = match &node {
             FileNode::Mem(_) => (SentryKind::ProcMem, SeekEnd::Invalid, false),
             FileNode::Sysctl(_) => (SentryKind::Proc { sysctl: true }, SeekEnd::Zero, true),
-            FileNode::Sys(_) => (SentryKind::Sys, SeekEnd::Page, true),
+            FileNode::Sys(_) | FileNode::GuestSys(..) => (SentryKind::Sys, SeekEnd::Page, true),
             FileNode::Pid(_, _, n) if matches!(*n, "environ" | "cmdline" | "auxv") => {
                 (SentryKind::Proc { sysctl: false }, SeekEnd::Zero, false)
             }
@@ -855,6 +959,7 @@ impl PseudoFile {
             seek_end,
             splice,
             opener: None,
+            stat: None,
         }
     }
 
@@ -879,6 +984,15 @@ const MAX_READ: usize = 1 << 20;
 impl SentryFile for PseudoFile {
     fn kind(&self) -> SentryKind {
         self.sentry_kind
+    }
+
+    fn stat(&self) -> SysResult<Stat> {
+        Ok(self.stat.unwrap_or(Stat {
+            mode: S_IFREG | 0o444,
+            nlink: 1,
+            blksize: 4096,
+            ..Stat::default()
+        }))
     }
 
     fn read(
@@ -1004,6 +1118,8 @@ pub struct PseudoDir {
     dir: Dir,
     tree: Tree,
     pos: Lock<u64>,
+    /// The directory's stat at the open, which `fstat` answers.
+    stat: Stat,
 }
 
 impl PseudoDir {
@@ -1016,6 +1132,10 @@ impl PseudoDir {
 impl SentryFile for PseudoDir {
     fn kind(&self) -> SentryKind {
         SentryKind::PseudoDir
+    }
+
+    fn stat(&self) -> SysResult<Stat> {
+        Ok(self.stat)
     }
 
     fn read(
@@ -1065,16 +1185,36 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
     let status = crate::fs::fd::open_status(flags);
     let path: Arc<[u8]> = Arc::from(canonical(tree, inner).as_slice());
     match node {
-        Node::Link(_) | Node::Magic(_) => Err(Errno::ELOOP),
+        Node::Link(_) | Node::Magic(_) | Node::Fd { by_path: true, .. } => Err(Errno::ELOOP),
+        // An object no path opens: a regular file or a memfd opens again through its descriptor;
+        // a socket opens only as a path; anything else is the same open file.
+        Node::Fd { file, .. } => {
+            if file.kind == FileKind::Socket && flags & crate::io::file::O_PATH == 0 {
+                return Err(Errno::ENXIO);
+            }
+            if matches!(file.kind, FileKind::Regular | FileKind::MemFd)
+                && let Some(real) = file.raw()
+            {
+                return super::fdopen::reopen(ctx, &file, real, flags);
+            }
+            if flags & O_DIRECTORY != 0
+                && !matches!(file.kind, FileKind::Directory | FileKind::PseudoDir)
+            {
+                return Err(Errno::ENOTDIR);
+            }
+            Ok(file)
+        }
         Node::Ns(ns) => Ok(crate::proc::ns::ns_file(&ctx.kernel, ns, status)),
         Node::Dir(dir) => {
             if flags & O_ACCMODE != O_RDONLY {
                 return Err(Errno::EISDIR);
             }
+            let stat = stat_of(ctx, tree, inner, &Node::Dir(dir.clone()))?;
             let d = Arc::new(PseudoDir {
                 dir,
                 tree,
                 pos: Lock::with_class(0, "pseudo::trees position"),
+                stat,
             });
             Ok(sentry_file(FileKind::PseudoDir, status, d, Some(path)))
         }
@@ -1119,8 +1259,10 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
                     }
                 }
             }
+            let stat = stat_of(ctx, tree, inner, &Node::File(f.clone())).ok();
             let mut file = PseudoFile::new(f, content);
             file.opener = Some(ctx.thread.creds.get());
+            file.stat = stat;
             let file = Arc::new(file);
             Ok(sentry_file(FileKind::Pseudo, status, file, Some(path)))
         }
@@ -1184,6 +1326,25 @@ impl Trees for PseudoTrees {
             Node::Link(text) => Ok(ViewNode::Link(text)),
             Node::Magic(path) => Ok(ViewNode::Magic(Some(path))),
             Node::Ns(ns) => Ok(ViewNode::Magic(Some(ns.link(&ctx.kernel)))),
+            Node::Fd {
+                text,
+                by_path: true,
+                ..
+            } => Ok(ViewNode::Magic(Some(text))),
+            Node::Fd { text, file, .. } => {
+                let host = ctx.kernel.host();
+                let stat = file
+                    .raw()
+                    .and_then(|real| crate::fs::HostFs::fstat(&**host, real).ok())
+                    .or_else(|| file.object.as_ref().and_then(|o| o.stat().ok()))
+                    .unwrap_or(Stat {
+                        mode: 0o600,
+                        nlink: 1,
+                        blksize: 4096,
+                        ..Stat::default()
+                    });
+                Ok(ViewNode::Object { text, stat })
+            }
             other => Ok(ViewNode::Plain(stat_of(ctx, tree, inner, &other)?)),
         }
     }

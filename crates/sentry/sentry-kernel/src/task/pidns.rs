@@ -33,9 +33,20 @@ pub struct PidNamespace {
     parent: Option<Arc<PidNamespace>>,
     state: Lock<NsState>,
     live: Option<Arc<AtomicUsize>>,
+    owner: std::sync::OnceLock<super::userns::NsRef>,
 }
 
 impl PidNamespace {
+    /// The user namespace that owns it (unset: the first).
+    pub fn owner(&self) -> super::userns::NsRef {
+        self.owner.get().cloned().unwrap_or(None)
+    }
+
+    /// Records the owner of a namespace a process made, once.
+    pub fn set_owner(&self, owner: super::userns::NsRef) {
+        let _ = self.owner.set(owner);
+    }
+
     /// The first namespace: its IDs are the table's.
     pub fn first() -> Arc<PidNamespace> {
         Arc::new(PidNamespace {
@@ -48,6 +59,7 @@ impl PidNamespace {
                 init_ended: false,
             }),
             live: None,
+            owner: std::sync::OnceLock::new(),
         })
     }
 
@@ -78,6 +90,7 @@ impl PidNamespace {
                 init_ended: false,
             }),
             live: Some(Arc::clone(live)),
+            owner: std::sync::OnceLock::new(),
         }))
     }
 

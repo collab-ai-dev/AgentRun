@@ -403,18 +403,33 @@ pub(crate) fn reopen_admission<D: Driver + 'static>(
     entry: &agentrun_node_store::SandboxEntry,
     generation: u64,
 ) -> Result<Option<u32>> {
+    reopen_admission_with(core, operation, entry, generation, None)
+}
+
+/// [`reopen_admission`], with `forwards` in place of the last admission's where named: a resume
+/// whose live mounts' servers were acquired again on other ports.
+pub(crate) fn reopen_admission_with<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    entry: &agentrun_node_store::SandboxEntry,
+    generation: u64,
+    forwards: Option<&[(u16, u16)]>,
+) -> Result<Option<u32>> {
     let Some(binding) = binding_of(entry) else {
         return Ok(None);
     };
     let sandbox = entry.sandbox_id;
-    let forwards = core
-        .store
-        .shard_for(&sandbox)
-        .read(|view| view.admission(&sandbox))
-        .context(StoreSnafu)?
-        .and_then(|row| record_of(&row))
-        .map(|record| record.forwards)
-        .unwrap_or_default();
+    let forwards = match forwards {
+        Some(forwards) => forwards.to_vec(),
+        None => core
+            .store
+            .shard_for(&sandbox)
+            .read(|view| view.admission(&sandbox))
+            .context(StoreSnafu)?
+            .and_then(|row| record_of(&row))
+            .map(|record| record.forwards)
+            .unwrap_or_default(),
+    };
     open_admission(core, operation, sandbox, generation, &binding, &forwards).map(Some)
 }
 

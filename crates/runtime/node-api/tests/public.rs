@@ -769,6 +769,39 @@ async fn the_catalogs_and_a_sandbox_s_reads_answer_as_described() {
     let binding = read(format!("/v1/sandboxes/{id}/network-policy")).await;
     valid::<public::NetworkBindingStatus>(&binding);
     assert_eq!(binding["phase"], "applied");
+    // A live update needs the native network this node does not run; a key is required.
+    let update = json!({"expected_revision": 1, "policy": {"restrictions": []}});
+    let unkeyed = call(
+        &router,
+        "PUT",
+        &format!("/v1/sandboxes/{id}/network-policy"),
+        Some(TENANT_TOKEN),
+        &[],
+        Some(update.clone()),
+    )
+    .await;
+    assert_eq!(
+        unkeyed.status,
+        StatusCode::BAD_REQUEST,
+        "{:#}",
+        unkeyed.body
+    );
+    let refused = call(
+        &router,
+        "PUT",
+        &format!("/v1/sandboxes/{id}/network-policy"),
+        Some(TENANT_TOKEN),
+        &[("idempotency-key", &key())],
+        Some(update),
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:#}",
+        refused.body
+    );
+    assert_eq!(refused.code(), "unsupported_combination");
     let usage = read(format!("/v1/sandboxes/{id}/usage")).await;
     valid::<public::SandboxUsage>(&usage);
     assert_eq!(usage["sandbox_id"], json!(id));

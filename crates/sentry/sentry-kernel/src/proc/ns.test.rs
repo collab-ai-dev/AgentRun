@@ -223,3 +223,28 @@ fn a_clone_gives_the_child_its_creators_namespaces() {
         &uts_of(&ctx.thread).unwrap_or_else(|| panic!("no uts"))
     ));
 }
+
+#[test]
+fn namespaces_made_with_a_user_namespace_are_owned_by_it() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let flags = CLONE_NEWUSER | CLONE_NEWIPC | CLONE_NEWNET | CLONE_NEWPID;
+    assert_eq!(sys(&mut ctx, unshare, [flags, 0, 0, 0, 0, 0]), Ok(0));
+    let mine = ctx.thread.creds.get().userns.clone();
+    let mine_id = crate::task::userns::id_of(&mine);
+    assert_ne!(mine_id, crate::task::userns::FIRST_USERNS_ID);
+    let ipc = ipc::namespace_of(&world.kernel, &ctx.thread);
+    assert_eq!(crate::task::userns::id_of(&ipc.owner()), mine_id);
+    let net = net::namespace_of(&world.kernel, &ctx.thread);
+    assert_eq!(crate::task::userns::id_of(&net.owner()), mine_id);
+    let pid = ctx.thread.proc.pidns_children.lock().clone();
+    let pid = pid.unwrap_or_else(|| panic!("no PID namespace for children"));
+    assert_eq!(crate::task::userns::id_of(&pid.owner()), mine_id);
+    // A namespace file names that owner.
+    let owner = NsRef::Ipc(Arc::clone(&ipc)).owner();
+    assert_eq!(owner.map(|o| crate::task::userns::id_of(&o)), Some(mine_id));
+    // The first namespaces are owned by the first user namespace.
+    let other = world.context();
+    let first = ipc::namespace_of(&world.kernel, &other.thread);
+    assert!(first.owner().is_none());
+}

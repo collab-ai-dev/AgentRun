@@ -456,7 +456,9 @@ impl EgressFeeds {
                 descriptor: None,
             });
             Self::queue(feed, frames);
-            state.waiters.insert(waiting.clone(), Waiter { connection, answer });
+            state
+                .waiters
+                .insert(waiting.clone(), Waiter { connection, answer });
         }
         let outcome = answered
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))

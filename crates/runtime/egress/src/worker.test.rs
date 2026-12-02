@@ -278,7 +278,11 @@ fn prepared_content_and_a_binding_judge_the_admission_and_a_transfer_replaces_it
     assert_eq!(replaced.identity.mark, 6);
     assert_eq!(worker.served(), 1);
     assert_eq!(
-        worker.admission(&AdmissionKey::of(&key(5))).unwrap().identity.mark,
+        worker
+            .admission(&AdmissionKey::of(&key(5)))
+            .unwrap()
+            .identity
+            .mark,
         6
     );
     let cut = replaced.cut.clone();

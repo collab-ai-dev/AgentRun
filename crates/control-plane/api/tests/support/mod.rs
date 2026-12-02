@@ -60,6 +60,8 @@ pub struct FakeNode {
     pub identity_token: String,
     pub records: Mutex<HashMap<String, internal::NodeSandboxRecord>>,
     journal: Mutex<HashMap<agentrun_identity::Uuid, (String, Value)>>,
+    /// Every live policy update the node was sent.
+    pub policy_updates: Mutex<Vec<internal::NodeUpdateNetworkPolicyRequest>>,
 }
 
 impl FakeNode {
@@ -73,6 +75,7 @@ impl FakeNode {
             identity_token: format!("{name}-identity-0123456789"),
             records: Mutex::new(HashMap::new()),
             journal: Mutex::new(HashMap::new()),
+            policy_updates: Mutex::new(Vec::new()),
         })
     }
 
@@ -199,6 +202,10 @@ impl FakeNode {
                 "/internal/v1/sandboxes/{segment}",
                 get(node_get).post(node_verb).patch(node_patch),
             )
+            .route(
+                "/internal/v1/sandboxes/{segment}/network-policy",
+                axum::routing::put(node_policy_update),
+            )
             .with_state(Arc::clone(self))
     }
 
@@ -299,6 +306,54 @@ async fn node_query(
         next_cursor: None,
     })
     .into_response()
+}
+
+/// A live policy update: the binding moves to the next revision, applied.
+async fn node_policy_update(
+    State(node): State<Arc<FakeNode>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if !node.authorized(&headers) {
+        return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let value: Value = serde_json::from_slice(&body).unwrap();
+    assert!(
+        matches!(
+            agentrun_internal_api::validate::validate("NodeUpdateNetworkPolicyRequest", &value),
+            Some(Ok(()))
+        ),
+        "{value:#}"
+    );
+    let request: internal::NodeUpdateNetworkPolicyRequest = serde_json::from_value(value).unwrap();
+    node.journaled(&request.mutation, || {
+        let records = node.records.lock();
+        let Some(record) = records.get(&id) else {
+            return refusal(StatusCode::NOT_FOUND, "not_found");
+        };
+        let Some(run) = record.execution_id else {
+            return refusal(StatusCode::CONFLICT, "conflict");
+        };
+        if request.expected_revision != record.effective_network.binding_revision {
+            return refusal(StatusCode::CONFLICT, "conflict");
+        }
+        let revision = request.expected_revision + 1;
+        let answer = json!({
+            "run_id": run,
+            "operation_id": request.mutation.operation_id,
+            "desired_revision": revision,
+            "active_revision": revision,
+            "last_applied_revision": revision,
+            "recorded_revision": revision,
+            "phase": "applied",
+            "observed_at_ms": 0,
+        });
+        drop(records);
+        node.policy_updates.lock().push(request.clone());
+        node.remember(&request.mutation, &answer);
+        axum::Json(answer).into_response()
+    })
 }
 
 async fn node_patch(

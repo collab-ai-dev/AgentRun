@@ -235,6 +235,9 @@ fn unsupported(message: &str) -> ApiError {
     ApiError::refused(PublicCode::UnsupportedCombination, message)
 }
 
+/// The budget a node's live policy update is given: the most it takes.
+const POLICY_UPDATE_BUDGET_MS: u32 = 30_000;
+
 fn run_fence(record: &internal::NodeSandboxRecord) -> Result<internal::NodeRunFence> {
     let execution = record.execution_id.ok_or_else(|| {
         ApiError::refused(
@@ -1408,6 +1411,66 @@ impl ApiService {
         Ok(Reply {
             status: StatusCode::OK,
             body: same_shape("environment", &answer.body)?,
+            replayed: answer.replayed,
+        })
+    }
+
+    /// Updates a running sandbox's network policy live at its owner: the selection resolved
+    /// and pinned as a create's, under the run's own egress mode, inspection profile and DNS
+    /// servers (a live update keeps them); answered once the node applied it.
+    pub async fn update_network_policy(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        request: public::UpdateNetworkPolicyRequest,
+        key: &IdempotencyKey,
+    ) -> Result<Reply<public::NetworkBindingStatus>> {
+        let (_, mutation) = mutation(
+            caller.tenant,
+            &sandbox,
+            DigestRoute::SandboxesNetworkPolicyUpdate,
+            &request,
+            key,
+        )?;
+        let (binding, inline) = self
+            .creator()
+            .selection(caller.tenant, &caller.policy, &request.policy)
+            .await?;
+        let path = format!("/internal/v1/sandboxes/{sandbox}/network-policy");
+        let (_, answer) = self
+            .on_owner::<internal::NetworkBindingStatus>(
+                caller,
+                sandbox,
+                OwnerCall {
+                    method: Method::PUT,
+                    path: &path,
+                    deadline: nodes::VM_WORK,
+                },
+                |record| {
+                    let effective = &record.effective_network;
+                    let body = internal::NodeUpdateNetworkPolicyRequest {
+                        mutation: mutation.clone(),
+                        expected_instance: record.owner.clone(),
+                        run: run_fence(record)?,
+                        expected_revision: request.expected_revision,
+                        network: internal::NodeNetworkInput {
+                            egress_mode: effective.egress_mode,
+                            required_capabilities: effective.required_capabilities.clone(),
+                            adapter_profile_version: effective.adapter_profile_version,
+                            inspection: effective.inspection,
+                            policy: binding.clone(),
+                            inline: inline.clone(),
+                            dns: effective.dns.clone(),
+                        },
+                        budget_ms: POLICY_UPDATE_BUDGET_MS,
+                    };
+                    encode("network policy update", &body).map(Some)
+                },
+            )
+            .await?;
+        Ok(Reply {
+            status: StatusCode::OK,
+            body: same_shape("network binding", &answer.body)?,
             replayed: answer.replayed,
         })
     }

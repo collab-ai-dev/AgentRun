@@ -249,11 +249,16 @@ pub struct NodeHost {
 }
 
 impl NodeHost {
-    /// A host of these settings. It reserves the spawn block, so it is made before the control
-    /// process opens anything else.
+    /// A host of these settings. It takes the spawn block the process reserved at its start
+    /// ([`SpawnBlock::reserve_at_start`]), else reserves it, so it is then made before the
+    /// control process opens anything else.
     pub fn new(config: NodeHostConfig, runtime: Handle) -> Result<Arc<Self>, DriverError> {
-        let block = SpawnBlock::reserve(config.spawn_threads)
-            .map_err(|error| DriverError::io("the spawn block", Disposition::NotApplied, error))?;
+        let block = match SpawnBlock::take_reserved(config.spawn_threads) {
+            Some(block) => block,
+            None => SpawnBlock::reserve(config.spawn_threads).map_err(|error| {
+                DriverError::io("the spawn block", Disposition::NotApplied, error)
+            })?,
+        };
         negotiate(config.landlock_abi)?;
         let pool = ProcessPool::new(config.pool, &config.stock, Instant::now())?;
         let epoch = ProcessEpoch::new_v7();
@@ -286,6 +291,7 @@ impl NodeHost {
         &self,
         shape: JailShape,
         taps: &[BorrowedFd<'_>],
+        chain_dir: Option<&Path>,
         deadline: Instant,
     ) -> Result<Launched, DriverError> {
         let not_applied = |what: &str, error: io::Error| {
@@ -335,11 +341,16 @@ impl NodeHost {
         }
         let mut ruleset = self.config.ruleset.clone();
         ruleset.run_dir = run_dir.path().to_path_buf();
-        ruleset.delta_dir = self
-            .config
-            .delta_vms
-            .as_ref()
-            .map(|dir| dir.join(backend_id.to_string()));
+        // The VM's chain directory where the start names one, else the one a pooled process
+        // would be given under its ID.
+        ruleset.delta_dir = match chain_dir {
+            Some(dir) => Some(dir.to_path_buf()),
+            None => self
+                .config
+                .delta_vms
+                .as_ref()
+                .map(|dir| dir.join(backend_id.to_string())),
+        };
         let abi = negotiate(self.config.landlock_abi)?;
         let spawned = (|| {
             let given = self
@@ -415,7 +426,7 @@ impl NodeHost {
     /// Builds one stocked process and marks its run directory.
     fn build(&self, shape: JailShape) -> Result<Launched, DriverError> {
         let deadline = Instant::now() + self.config.api_ready;
-        let mut launched = self.spawn(shape, &[], deadline)?;
+        let mut launched = self.spawn(shape, &[], None, deadline)?;
         let marker = PoolMarker {
             pid: launched.process.pid(),
             start_ticks: launched.process.start_ticks(),
@@ -582,8 +593,10 @@ fn read_key(text: &str, key: &str) -> Option<u64> {
 
 impl VmmHost for NodeHost {
     fn launch(&self, request: LaunchRequest<'_>) -> Result<Launched, DriverError> {
-        let stocked =
-            request.tap_queues.is_empty() && request.shape.network == JailNetwork::Isolated;
+        // A pooled process reaches no chain directory of a VM's own.
+        let stocked = request.tap_queues.is_empty()
+            && request.shape.network == JailNetwork::Isolated
+            && request.chain_dir.is_none();
         if stocked
             && let Take::Slot(mut slot) = self.pool.lock().take(request.shape, Instant::now())
         {
@@ -594,7 +607,12 @@ impl VmmHost for NodeHost {
             }
             end_units(vec![slot]);
         }
-        self.spawn(request.shape, &request.tap_queues, request.deadline)
+        self.spawn(
+            request.shape,
+            &request.tap_queues,
+            request.chain_dir.as_deref(),
+            request.deadline,
+        )
     }
 
     fn adopt(&self, manifest: &OwnerManifest, run_dir: &RunDir) -> Result<Adopted, DriverError> {

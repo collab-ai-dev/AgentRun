@@ -7,7 +7,8 @@
 #
 # Output in <out-dir>:
 #   base-rootfs.ext4    the tree as a plain ext4 filesystem (--base-rootfs)
-#   base-rootfs.erofs   the tree as one EROFS layer, uncompressed, 4096-byte blocks: the lower
+#   base-rootfs.erofs   the tree as one EROFS layer as a template layer is made (4096-byte blocks,
+#                       no inline data, label ar-noinline, padded to whole 2 MiB): the lower
 #                       image an overlay root mounts (agentrun_lower)
 #   disk.ext4           an empty sparse writable disk with upper/ and work/ (agentrun_root), of
 #                       --disk-mib MiB (default 1024)
@@ -76,10 +77,10 @@ e2fsck -fn "$out/base-rootfs.ext4" >/dev/null || die "e2fsck refuses base-rootfs
 
 # The EROFS layer.
 rm -f "$out/base-rootfs.erofs"
-"$mkfs" -b 4096 -T0 -U "$ROOT_UUID" -L base-rootfs --tar=f "$out/base-rootfs.erofs" "$work/root.tar" \
+"$mkfs" -b 4096 -T0 --mkfs-time -E noinline_data -U "$ROOT_UUID" -L ar-noinline --tar=f "$out/base-rootfs.erofs" "$work/root.tar" \
     >"$work/mkfs.log" || die "mkfs.erofs failed (see $work/mkfs.log)"
 size=$(stat -c %s "$out/base-rootfs.erofs")
-truncate -s $(((size + 4095) / 4096 * 4096)) "$out/base-rootfs.erofs"
+truncate -s $(((size + 2097151) / 2097152 * 2097152)) "$out/base-rootfs.erofs"
 fsck.erofs "$out/base-rootfs.erofs" >/dev/null || die "fsck.erofs refuses base-rootfs.erofs"
 
 # The writable disk: upper/ and work/, root's, mode 0755.

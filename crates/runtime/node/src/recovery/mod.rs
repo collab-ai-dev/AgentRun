@@ -106,7 +106,29 @@ impl<D: Driver + 'static> Engine<D> {
         core.fence.close(FenceReason::Recovering);
         core.gate.begin_inventory();
         let mut report = InventoryReport::default();
+        // What each row's start admitted of its mounts, before a capture or a resume reads it.
+        for entry in core.store.live_rows() {
+            if let Some(mounts) = crate::entry::slots::mounts_of(&entry) {
+                core.mounts.restore(entry.sandbox_id, &mounts);
+            }
+        }
         let deferred = self.inventory(&mut report)?;
+        // Attachments of a sandbox whose row ended or went while nothing tore them down.
+        for sandbox in core.mounts.holders() {
+            let orphaned = core
+                .row(&sandbox)
+                .is_none_or(|entry| entry.state == NodeState::Ended);
+            if orphaned {
+                match core.mounts.release(sandbox) {
+                    Ok(()) => {
+                        tracing::info!(%sandbox, "an orphaned sandbox's mounts were torn down")
+                    }
+                    Err(error) => {
+                        tracing::warn!(%sandbox, %error, "an orphaned sandbox's mounts were not torn down")
+                    }
+                }
+            }
+        }
         core.gate.end_inventory();
         *core.phase.lock() = Phase::Settling;
         for work in deferred {

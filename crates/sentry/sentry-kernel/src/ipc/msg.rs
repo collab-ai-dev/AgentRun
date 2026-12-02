@@ -158,6 +158,7 @@ pub fn msgget(ctx: &mut ThreadContext) -> SysResult<u64> {
         &ns.msg,
         &creds,
         GetRules {
+            owner: &ns.owner(),
             key,
             flags,
             check: &|_| Ok(()),
@@ -195,7 +196,7 @@ pub fn msgsnd(ctx: &mut ThreadContext) -> SysResult<u64> {
     let mut woken = Vec::new();
     let got = ctx.thread.block_until(&host, None, Watch::Park, |_| {
         let mut s = obj.state.lock();
-        if !s.perm.allows(&creds, WRITE) {
+        if !s.perm.allows(&creds, &ns.owner(), WRITE) {
             return Some(Err(Errno::EACCES));
         }
         if s.removed {
@@ -263,7 +264,7 @@ pub fn msgrcv(ctx: &mut ThreadContext) -> SysResult<u64> {
     let mut woken = Vec::new();
     let got = ctx.thread.block_until(&host, None, Watch::Park, |_| {
         let mut s = obj.state.lock();
-        if !s.perm.allows(&creds, READ) {
+        if !s.perm.allows(&creds, &ns.owner(), READ) {
             return Some(Err(Errno::EACCES));
         }
         if s.removed {
@@ -355,7 +356,7 @@ pub fn msgctl(ctx: &mut ThreadContext) -> SysResult<u64> {
             };
             let record = {
                 let s = obj.state.lock();
-                if cmd != MSG_STAT_ANY && !s.perm.allows(&creds, READ) {
+                if cmd != MSG_STAT_ANY && !s.perm.allows(&creds, &ns.owner(), READ) {
                     return Err(Errno::EACCES);
                 }
                 encode(ctx, &s.perm, &s.inner)
@@ -368,14 +369,14 @@ pub fn msgctl(ctx: &mut ThreadContext) -> SysResult<u64> {
             let obj = ns.msg.lock().by_id(id)?;
             let woken = {
                 let mut s = obj.state.lock();
-                if !s.perm.may_change(&creds) {
+                if !s.perm.may_change(&creds, &ns.owner()) {
                     return Err(Errno::EPERM);
                 }
                 let qbytes = super::ns::get_u64(&record, 88);
                 if qbytes > MSGMNB && !creds.has(CAP_SYS_RESOURCE) {
                     return Err(Errno::EPERM);
                 }
-                s.perm.set_from(&record)?;
+                s.perm.set_from(&record, &creds.userns)?;
                 s.inner.qbytes = qbytes;
                 s.inner.ctime = now_secs(ctx);
                 s.inner.waiters.take()
@@ -401,7 +402,7 @@ fn remove(
 ) -> SysResult<Vec<Arc<crate::task::Thread>>> {
     let mut reg = ns.msg.lock();
     let mut s = obj.state.lock();
-    if !s.perm.may_change(creds) {
+    if !s.perm.may_change(creds, &ns.owner()) {
         return Err(Errno::EPERM);
     }
     s.removed = true;
@@ -429,7 +430,7 @@ fn ns_totals(ns: &IpcNamespace) -> (u64, u64) {
 
 fn encode(ctx: &ThreadContext, perm: &Perm, q: &MsgQueue) -> [u8; DS_SIZE] {
     let mut out = [0u8; DS_SIZE];
-    perm.encode(&mut out[..PERM_SIZE]);
+    perm.encode(&mut out[..PERM_SIZE], &ctx.thread.creds.get().userns);
     put_i64(&mut out, 48, q.stime);
     put_i64(&mut out, 56, q.rtime);
     put_i64(&mut out, 64, q.ctime);

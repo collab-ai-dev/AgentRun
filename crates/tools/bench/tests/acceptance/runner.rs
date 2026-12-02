@@ -108,6 +108,9 @@ fn parse_args() -> Args {
             "--exact" => args.exact = true,
             "--list" => args.list = true,
             "--ignored" => args.ignored_only = true,
+            "--backend" => {
+                let _ = words.next();
+            }
             "--skip" => {
                 if let Some(name) = words.next() {
                     args.skips.push(name);
@@ -125,6 +128,7 @@ fn parse_args() -> Args {
                     args.threads = n.parse().ok();
                 } else if let Some(name) = other.strip_prefix("--skip=") {
                     args.skips.push(name.to_owned());
+                } else if other.starts_with("--backend=") {
                 } else if !other.starts_with('-') {
                     args.filters.push(other.to_owned());
                 }
@@ -183,6 +187,9 @@ fn run_one(scenario: &Scenario, body: fn() -> Outcome) -> Verdict {
         ),
         Ok(_) => match receiver.recv_timeout(scenario.bound) {
             Ok(Ok(Ok(()))) => ("pass", String::new()),
+            Ok(Ok(Err(reason))) if reason.starts_with(crate::real::SIM_ONLY) => {
+                ("sim-only", reason[crate::real::SIM_ONLY.len()..].to_owned())
+            }
             Ok(Ok(Err(reason))) => ("fail", reason),
             Ok(Err(panic)) => ("fail", format!("panicked: {}", message(&*panic))),
             Err(_) => (
@@ -212,15 +219,21 @@ fn write_scoreboard(path: &PathBuf, verdicts: &[Verdict]) -> std::io::Result<()>
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let host = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+    let host = format!(
+        "{} {} ({:?} backend)",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        crate::real::backend()
+    );
     let count = |status: &str| verdicts.iter().filter(|v| v.status == status).count();
     let mut text = String::from("{\n");
     text.push_str(&format!("  \"host\": {},\n", json_text(&host)));
     text.push_str(&format!(
-        "  \"counts\": {{\"pass\": {}, \"fail\": {}, \"needs-linux\": {}}},\n",
+        "  \"counts\": {{\"pass\": {}, \"fail\": {}, \"needs-linux\": {}, \"sim-only\": {}}},\n",
         count("pass"),
         count("fail"),
-        count("needs-linux")
+        count("needs-linux"),
+        count("sim-only")
     ));
     text.push_str("  \"scenarios\": [\n");
     for (at, verdict) in verdicts.iter().enumerate() {
@@ -295,6 +308,9 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
                     let shown = match verdict.status {
                         "pass" => "ok".to_owned(),
                         "fail" => "FAILED".to_owned(),
+                        "sim-only" => {
+                            format!("ignored, simulated backend only: {}", verdict.reason)
+                        }
                         _ => format!("ignored, needs Linux/KVM: {}", verdict.reason),
                     };
                     let mut out = std::io::stdout().lock();
@@ -314,7 +330,7 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
     let passed = verdicts.iter().filter(|v| v.status == "pass").count();
     let linux = verdicts
         .iter()
-        .filter(|v| v.status == "needs-linux")
+        .filter(|v| v.status == "needs-linux" || v.status == "sim-only")
         .count();
     if !failed.is_empty() {
         println!("\nfailures:\n");

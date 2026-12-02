@@ -103,7 +103,8 @@ impl PlaneMounts {
     /// Reads back the mounts each sandbox holds in the ledger, frozen as its start wrote them,
     /// with the live mount count it took, so a restarted process tears them down and captures
     /// by them; a sandbox told of already keeps what it was told. The capture policy is not in
-    /// the ledger: a sandbox read back takes the default. Answers the sandboxes read back.
+    /// the ledger: a sandbox read back takes the default until its row restores it
+    /// ([`MountPlane::restore`]). Answers the sandboxes read back.
     pub fn recover(&self) -> Result<usize, BoxError> {
         let mut held: BTreeMap<SandboxId, Vec<Declaration>> = BTreeMap::new();
         for row in self.plane.ledger().attachments()? {
@@ -139,6 +140,14 @@ impl PlaneMounts {
 
     fn mounted(&self, sandbox: &SandboxId) -> Option<Mounted> {
         self.mounted.lock().get(sandbox).cloned()
+    }
+
+    /// The capture policy the adapter holds of `sandbox`'s live mounts.
+    pub fn policy_of(&self, sandbox: &SandboxId) -> Option<LiveFsCapture> {
+        self.mounted
+            .lock()
+            .get(sandbox)
+            .map(|mounted| mounted.policy)
     }
 
     fn live(set: &MountSet) -> Vec<Declaration> {
@@ -278,6 +287,44 @@ impl MountPlane for PlaneMounts {
                 guest: armed.guest.live,
             })
             .map_err(BoxError::new)
+    }
+
+    fn holders(&self) -> Vec<SandboxId> {
+        self.mounted.lock().keys().copied().collect()
+    }
+
+    fn restore(&self, sandbox: SandboxId, mounts: &LiveMounts) {
+        let policy = mounts.live_fs.unwrap_or(DEFAULT_LIVE_FS);
+        let mut mounted = self.mounted.lock();
+        if let Some(known) = mounted.get_mut(&sandbox) {
+            // Read back from the ledger, which keeps no policy.
+            known.policy = policy;
+            return;
+        }
+        let live: Vec<Declaration> = mounts
+            .mounts
+            .iter()
+            .filter(|declaration| declaration.kind() == SourceKind::Provider)
+            .cloned()
+            .collect();
+        if live.is_empty() {
+            return;
+        }
+        let set = match MountSet::new(live) {
+            Ok(set) => set,
+            Err(error) => {
+                tracing::warn!(%sandbox, %error, "a row's live mounts do not form a set");
+                return;
+            }
+        };
+        // The count its admission took, which a resume here finds.
+        let providers: Vec<_> = set
+            .live()
+            .filter_map(Declaration::live)
+            .map(|live| live.provider.clone())
+            .collect();
+        self.plane.room().restore(sandbox, &providers);
+        mounted.insert(sandbox, Mounted { set, policy });
     }
 
     fn activate(&self, sandbox: SandboxId) -> Result<(), BoxError> {

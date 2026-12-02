@@ -128,7 +128,7 @@ fn a_zip_archive_becomes_one_tar_stream_keeping_unix_modes_and_links() {
             deflate: false,
         },
         Spec {
-            name: "docs/",
+            name: "notes/",
             mode: None,
             data: b"",
             deflate: false,

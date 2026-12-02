@@ -13,6 +13,9 @@ use crate::map::{FastMap, fast_map};
 use crate::platform::{Errno, SysResult};
 use crate::task::Credentials;
 use crate::task::cred::{CAP_IPC_OWNER, CAP_SYS_ADMIN};
+use crate::task::userns::{
+    NsRef as UserNsRef, gid_munged, to_kernel_gid, to_kernel_uid, uid_munged,
+};
 
 /// The private key: every `get` of it makes an object.
 pub const IPC_PRIVATE: i32 = 0;
@@ -70,8 +73,9 @@ impl Perm {
     }
 
     /// The mode check: the owner bits for the owner or creator, the group bits for a member of
-    /// the owner's or creator's group, else the others'; `CAP_IPC_OWNER` passes.
-    pub fn allows(&self, creds: &Credentials, requested: u16) -> bool {
+    /// the owner's or creator's group, else the others'; `CAP_IPC_OWNER` over the namespace's
+    /// owner passes.
+    pub fn allows(&self, creds: &Credentials, owner: &UserNsRef, requested: u16) -> bool {
         let requested = (requested >> 6 | requested >> 3 | requested) & 0o7;
         let mut granted = self.mode;
         if creds.euid == self.cuid || creds.euid == self.uid {
@@ -79,33 +83,39 @@ impl Perm {
         } else if in_group(creds, self.cgid) || in_group(creds, self.gid) {
             granted >>= 3;
         }
-        requested & !granted & 0o7 == 0 || creds.has(CAP_IPC_OWNER)
+        requested & !granted & 0o7 == 0 || creds.capable_over(owner, CAP_IPC_OWNER)
     }
 
-    /// The check of a change (`IPC_SET`, `IPC_RMID`): the owner or creator, or `CAP_SYS_ADMIN`.
-    pub fn may_change(&self, creds: &Credentials) -> bool {
-        creds.euid == self.cuid || creds.euid == self.uid || creds.has(CAP_SYS_ADMIN)
+    /// The check of a change (`IPC_SET`, `IPC_RMID`): the owner or creator, or `CAP_SYS_ADMIN`
+    /// over the namespace's owner.
+    pub fn may_change(&self, creds: &Credentials, owner: &UserNsRef) -> bool {
+        creds.euid == self.cuid
+            || creds.euid == self.uid
+            || creds.capable_over(owner, CAP_SYS_ADMIN)
     }
 
-    /// The 48-byte record, the IDs as the reader sees them.
-    pub fn encode(&self, out: &mut [u8]) {
+    /// The 48-byte record, the IDs as a reader in user namespace `reader` sees them (the
+    /// overflow ID where it maps none).
+    pub fn encode(&self, out: &mut [u8], reader: &UserNsRef) {
         put_i32(out, 0, self.key);
-        put_u32(out, 4, self.uid);
-        put_u32(out, 8, self.gid);
-        put_u32(out, 12, self.cuid);
-        put_u32(out, 16, self.cgid);
+        put_u32(out, 4, uid_munged(reader, self.uid));
+        put_u32(out, 8, gid_munged(reader, self.gid));
+        put_u32(out, 12, uid_munged(reader, self.cuid));
+        put_u32(out, 16, gid_munged(reader, self.cgid));
         put_u16(out, 20, self.mode);
         put_u16(out, 24, self.seq);
     }
 
-    /// `IPC_SET`: the owner, group and `mode & 0777` from a record; an ID that maps to no user
-    /// answers `EINVAL`.
-    pub fn set_from(&mut self, record: &[u8]) -> SysResult<()> {
+    /// `IPC_SET`: the owner, group and `mode & 0777` from a record, its IDs of the caller's user
+    /// namespace `caller`; an ID that maps to no user answers `EINVAL`.
+    pub fn set_from(&mut self, record: &[u8], caller: &UserNsRef) -> SysResult<()> {
         let uid = get_u32(record, 4);
         let gid = get_u32(record, 8);
         if uid == u32::MAX || gid == u32::MAX {
             return Err(Errno::EINVAL);
         }
+        let uid = to_kernel_uid(caller, uid).ok_or(Errno::EINVAL)?;
+        let gid = to_kernel_gid(caller, gid).ok_or(Errno::EINVAL)?;
         let mode = get_u16(record, 20);
         self.uid = uid;
         self.gid = gid;
@@ -348,9 +358,21 @@ pub struct IpcNamespace {
     /// The namespace's pages of shared memory.
     pub(crate) shm_pages: AtomicU64,
     pub(crate) mq: Lock<MqDir>,
+    /// The user namespace that owns it, set once at its making (unset: the first).
+    owner: std::sync::OnceLock<UserNsRef>,
 }
 
 impl IpcNamespace {
+    /// The user namespace that owns it.
+    pub fn owner(&self) -> UserNsRef {
+        self.owner.get().cloned().unwrap_or(None)
+    }
+
+    /// Records the owner of a namespace a process made.
+    pub fn set_owner(&self, owner: UserNsRef) {
+        let _ = self.owner.set(owner);
+    }
+
     /// The first namespace.
     pub fn first(shared: Arc<Shared>) -> Arc<IpcNamespace> {
         Arc::new(IpcNamespace::with(shared, 0, true, 0))
@@ -385,6 +407,7 @@ impl IpcNamespace {
             semaphores: AtomicU64::new(0),
             shm_pages: AtomicU64::new(0),
             mq: Lock::new(MqDir::default()),
+            owner: std::sync::OnceLock::new(),
         }
     }
 
@@ -434,6 +457,8 @@ impl fmt::Debug for IpcNamespace {
 pub struct GetRules<'a, S> {
     pub key: i32,
     pub flags: i32,
+    /// The namespace's owner, for `CAP_IPC_OWNER`.
+    pub owner: &'a UserNsRef,
     /// The kind's own check of an existing object (a size): `EINVAL`.
     pub check: &'a dyn Fn(&S) -> SysResult<()>,
 }
@@ -462,7 +487,10 @@ pub fn get<S>(
     }
     let s = obj.state.lock();
     (rules.check)(&s.inner)?;
-    if !s.perm.allows(creds, (rules.flags & 0o777) as u16) {
+    if !s
+        .perm
+        .allows(creds, rules.owner, (rules.flags & 0o777) as u16)
+    {
         return Err(Errno::EACCES);
     }
     Ok(obj.id)

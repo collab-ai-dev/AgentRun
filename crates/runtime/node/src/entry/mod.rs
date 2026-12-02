@@ -31,7 +31,7 @@ pub(crate) mod replica;
 mod resize;
 pub(crate) mod resume;
 mod rollback;
-mod slots;
+pub(crate) mod slots;
 pub(crate) mod snapshot;
 mod startup;
 mod sweep;

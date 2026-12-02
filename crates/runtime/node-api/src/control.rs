@@ -92,7 +92,7 @@ impl ControlVerbs {
             )
             .route(
                 "/internal/v1/sandboxes/{target}/network-policy",
-                get(network_policy_read::<D>).put(network_policy_update),
+                get(network_policy_read::<D>).put(network_policy_update::<D>),
             )
             .route(
                 "/internal/v1/sandboxes/{target}/exports",
@@ -2144,8 +2144,56 @@ async fn application_restart<D: Driver + 'static>(
     answer(result.await, OperationKind::Other)
 }
 
-async fn network_policy_update(body: Bytes) -> Response {
-    unsupported::<internal::NodeUpdateNetworkPolicyRequest>(&body, "a network policy update")
+async fn network_policy_update<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let sandbox = sandbox_id(&target)?;
+        let request: internal::NodeUpdateNetworkPolicyRequest = decode(&body)?;
+        check_incarnation(&shared, &request.expected_instance)?;
+        let (tenancy, run) = run_of(&request.run)?;
+        let mutation = mutation_of(&request.mutation, &sandbox, Some(run))?;
+        let tenant = sandbox.tenant();
+        let budget = Duration::from_millis(u64::from(request.budget_ms.max(1)))
+            .min(agentrun_node::MAX_POLICY_BUDGET);
+        let native = shared.settings.native();
+        crate::start::ensure_policies(
+            &native,
+            shared.settings.policy_sync.as_ref(),
+            &tenant,
+            &request.network,
+            budget,
+        )
+        .await?;
+        let (binding, bound) = crate::start::update_binding(&request.network, &tenant, &native)?;
+        let expected_revision = request.expected_revision;
+        let (view, replayed) = shared
+            .run(LaneKind::Mutations, move |engine| {
+                check_tenancy(engine, sandbox, tenancy)?;
+                let replayed =
+                    journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
+                if !replayed {
+                    let current = engine.network_binding(sandbox)?.active_digest;
+                    crate::start::check_update(&native, current.as_deref(), bound.as_ref())?;
+                }
+                let update = agentrun_node::PolicyUpdate {
+                    mutation,
+                    expected_revision,
+                    binding,
+                    budget,
+                };
+                Ok((engine.update_network_policy(sandbox, update)?, replayed))
+            })
+            .await?;
+        Ok(replayable(
+            StatusCode::OK,
+            &crate::reads::binding_status(&view)?,
+            replayed,
+        ))
+    };
+    answer(result.await, OperationKind::Other)
 }
 
 async fn export(body: Bytes) -> Response {

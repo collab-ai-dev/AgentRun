@@ -80,7 +80,7 @@ impl PublicRoutes {
             )
             .route(
                 "/v1/sandboxes/{target}/network-policy",
-                get(network_policy_read::<D>).put(sub_resource::<D>),
+                get(network_policy_read::<D>).put(network_policy_update::<D>),
             )
             .route("/v1/sandboxes/{target}/usage", get(usage_read::<D>))
             .route(
@@ -1135,6 +1135,52 @@ async fn network_policy_read<D: Driver + 'static>(
         let status: public::NetworkBindingStatus =
             crate::reads::public_of("a network binding", &crate::reads::binding_status(&view)?)?;
         Ok(replayable(StatusCode::OK, &status, false))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn network_policy_update<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let (tenant, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let request: public::UpdateNetworkPolicyRequest = decode(&body, false)?;
+        let mutation = mutation_of(
+            &headers,
+            tenant,
+            &sandbox,
+            DigestRoute::SandboxesNetworkPolicyUpdate,
+            &request,
+        )?;
+        let native = shared.settings.native();
+        let (view, replayed) = shared
+            .run(LaneKind::Mutations, move |engine| {
+                let replayed =
+                    journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
+                let current = engine.network_binding(sandbox)?.active_digest;
+                let (binding, bound) = crate::start::public_update_binding(
+                    &request.policy,
+                    current.as_deref(),
+                    &native,
+                )?;
+                if !replayed {
+                    crate::start::check_update(&native, current.as_deref(), bound.as_ref())?;
+                }
+                let update = agentrun_node::PolicyUpdate {
+                    mutation,
+                    expected_revision: request.expected_revision,
+                    binding,
+                    budget: agentrun_node::MAX_POLICY_BUDGET,
+                };
+                Ok((engine.update_network_policy(sandbox, update)?, replayed))
+            })
+            .await?;
+        let status: public::NetworkBindingStatus =
+            crate::reads::public_of("a network binding", &crate::reads::binding_status(&view)?)?;
+        Ok(replayable(StatusCode::OK, &status, replayed))
     };
     answer(result.await, OperationKind::Other)
 }

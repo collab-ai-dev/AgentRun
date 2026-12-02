@@ -176,7 +176,9 @@ pub fn notify_parent(kernel: &Kernel, child: &Arc<Process>, code: i32, status: i
         && action_of(&parent, SIGCHLD).flags & SA_NOCLDSTOP != 0;
     if !quiet {
         let pid = parent.pidns().local_id(child.id()).unwrap_or(0);
-        let uid = child.credentials().ruid;
+        // The child's real uid as the parent's user namespace reads it.
+        let uid =
+            crate::task::userns::uid_munged(&parent.credentials().userns, child.credentials().ruid);
         let info = SigInfo::child(SIGCHLD, code, pid, uid, status);
         let _ = send_process(kernel, &parent, info, false);
     }
@@ -290,11 +292,18 @@ pub fn queue_thread(
 }
 
 /// The sender's info: its process ID in the target's namespace (0 when not visible there) and
-/// its real uid. A **queued** info keeps the IDs its sender wrote.
+/// its real uid as the target's user namespace reads it. A **queued** info keeps the IDs its
+/// sender wrote, its uid read from the sender's user namespace into the target's.
 fn translated(ctx: &ThreadContext, target: &Process, mut info: SigInfo) -> SigInfo {
+    use crate::task::userns::{same, to_kernel_uid, uid_munged};
+    let mine = ctx.thread.creds.get();
+    let theirs = target.credentials();
     if !info.has(super::MARK_QUEUED) {
         info.pid = target.pidns().local_id(ctx.process.id()).unwrap_or(0);
-        info.uid = ctx.thread.creds.get().ruid;
+        info.uid = uid_munged(&theirs.userns, mine.ruid);
+    } else if !same(&mine.userns, &theirs.userns) {
+        let kernel = to_kernel_uid(&mine.userns, info.uid).unwrap_or(u32::MAX);
+        info.uid = uid_munged(&theirs.userns, kernel);
     }
     info
 }

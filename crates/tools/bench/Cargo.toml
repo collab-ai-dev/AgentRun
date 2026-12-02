@@ -52,6 +52,7 @@ agentrun-sdk.workspace = true
 agentrun-ticket.workspace = true
 agentrun-tls.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
+agentrun-vmm-driver.workspace = true
 agentrun-vmm-simulated.workspace = true
 axum.workspace = true
 parking_lot.workspace = true

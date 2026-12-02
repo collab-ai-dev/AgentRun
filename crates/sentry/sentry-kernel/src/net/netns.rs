@@ -53,9 +53,20 @@ pub struct NetNamespace {
     helper: Option<Helper>,
     ping_range: Lock<(u32, u32)>,
     ports: Lock<Vec<SharedPort>>,
+    owner: std::sync::OnceLock<crate::task::userns::NsRef>,
 }
 
 impl NetNamespace {
+    /// The user namespace that owns it (unset: the first).
+    pub fn owner(&self) -> crate::task::userns::NsRef {
+        self.owner.get().cloned().unwrap_or(None)
+    }
+
+    /// Records the owner of a namespace a process made, once.
+    pub fn set_owner(&self, owner: crate::task::userns::NsRef) {
+        let _ = self.owner.set(owner);
+    }
+
     /// The first namespace: the guest's own.
     pub fn first() -> Arc<NetNamespace> {
         Arc::new(NetNamespace {
@@ -63,6 +74,7 @@ impl NetNamespace {
             helper: None,
             ping_range: Lock::new(FIRST_PING_RANGE),
             ports: Lock::new(Vec::new()),
+            owner: std::sync::OnceLock::new(),
         })
     }
 
@@ -77,6 +89,7 @@ impl NetNamespace {
             }),
             ping_range: Lock::new((1, 0)),
             ports: Lock::new(Vec::new()),
+            owner: std::sync::OnceLock::new(),
         })
     }
 

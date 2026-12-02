@@ -129,3 +129,103 @@ fn a_restore_binds_live_mounts_too() {
         .unwrap();
     assert_eq!(node.guest.script.lock().mounted.len(), 1);
 }
+
+/// A node over a fresh adapter of `adapter`'s plane: what a restarted process holds before it
+/// reads anything back.
+fn restarted(node: &mut FakeNode, adapter: &std::sync::Arc<crate::subsystems::PlaneMounts>) {
+    let fresh = std::sync::Arc::new(crate::subsystems::PlaneMounts::new(std::sync::Arc::clone(
+        adapter.plane(),
+    )));
+    // The daemon reads the ledger back before inventory.
+    fresh.recover().unwrap();
+    node.mounts = Some(std::sync::Arc::clone(&fresh) as _);
+    node.restart();
+}
+
+#[test]
+fn a_paused_sandbox_s_live_mounts_and_their_policy_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = live_mounts(dir.path(), 4);
+    let mut node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+    let id = sandbox();
+    node.engine()
+        .create_with_options(
+            node.boot_request(id),
+            mounted(vec![live_mount("data", "/data", "vol-a")]),
+        )
+        .unwrap();
+    node.engine()
+        .pause(
+            id,
+            crate::PauseRequest {
+                mutation: mutation(),
+                filesystem_only: false,
+                drop_page_cache: false,
+                hook_timeout_ms: None,
+                archived: false,
+            },
+        )
+        .unwrap();
+    // The pause released the servers: the ledger holds nothing of the sandbox now.
+    assert!(adapter.plane().ledger().attachments().unwrap().is_empty());
+    let before = node.guest.script.lock().mounted.len();
+    restarted(&mut node, &adapter);
+    // The resume acquires the live mounts again from the row, and the guest mounts them.
+    node.engine().resume(id, mutation()).unwrap();
+    assert_eq!(node.guest.script.lock().mounted.len(), before + 1);
+    assert_eq!(adapter.plane().ledger().attachments().unwrap().len(), 1);
+}
+
+#[test]
+fn a_running_sandbox_s_capture_policy_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = live_mounts(dir.path(), 4);
+    let mut node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+    let id = sandbox();
+    let mut options = mounted(vec![live_mount("data", "/data", "vol-a")]);
+    options.mounts.live_fs = Some(agentrun_mounts::LiveFsCapture::RemountOnResume);
+    node.engine()
+        .create_with_options(node.boot_request(id), options)
+        .unwrap();
+    let fresh = std::sync::Arc::new(crate::subsystems::PlaneMounts::new(std::sync::Arc::clone(
+        adapter.plane(),
+    )));
+    fresh.recover().unwrap();
+    // The ledger keeps no policy: read back alone, the sandbox takes the default.
+    assert_eq!(
+        fresh.policy_of(&id),
+        Some(agentrun_mounts::LiveFsCapture::DetachOnPause)
+    );
+    node.mounts = Some(std::sync::Arc::clone(&fresh) as _);
+    node.restart();
+    assert_eq!(
+        fresh.policy_of(&id),
+        Some(agentrun_mounts::LiveFsCapture::RemountOnResume),
+        "the row restores the policy its start named"
+    );
+}
+
+#[test]
+fn the_mounts_of_a_sandbox_whose_row_went_are_torn_down_at_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = live_mounts(dir.path(), 1);
+    let mut node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+    let id = sandbox();
+    node.engine()
+        .create_with_options(
+            node.boot_request(id),
+            mounted(vec![live_mount("data", "/data", "vol-a")]),
+        )
+        .unwrap();
+    // The row goes while nothing tears its mounts down (a crash between the two).
+    node.engine()
+        .store()
+        .shard_for(&id)
+        .write(agentrun_node_store::WriterUse::Step, |txn| {
+            txn.delete_row(&id)
+        })
+        .unwrap();
+    assert_eq!(adapter.plane().ledger().attachments().unwrap().len(), 1);
+    restarted(&mut node, &adapter);
+    assert!(adapter.plane().ledger().attachments().unwrap().is_empty());
+}

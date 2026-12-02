@@ -229,8 +229,13 @@ of `agentrun-mounts`, yet the node store depends on neither the mount plane nor 
 `agentrun-node`, which links both, implements the port over the node store's `mount_sessions` and `mount_attachments` rows (each
 compare-and-set one transaction of the node database's writer, a holder count the count of a session's rows), bound to the store
 once the engine over it exists and holding it weakly. The node store gained one read: every attachment, which a reconciliation
-pass reads whole. The ledger holds no `live_fs` capture policy, so a sandbox whose mounts a restarted node reads back takes the
-default, `detach_on_pause`.
+pass reads whole. The ledger holds no `live_fs` capture policy: a start writes its mounts and their policy into its row's `mounts`
+section, and a restarted node restores both from the row before its inventory (a sandbox the ledger read back keeps its declarations
+and takes the row's policy; a paused sandbox, whose live attachments its pause released, gets its live declarations and its count back
+from the row, so its resume acquires them again). A sandbox whose row ended or went while its attachments stayed (a crash between the
+two) is torn down after the inventory. A resume acquires the live mounts' servers again before its network, admits the run with
+their new forwards, and has the guest mount them at the run's remount generation once it runs; a guest that does not mount them is
+logged, not yet quarantined.
 
 ### Scratch disks and live filesystems the engine does not hand a VM
 
@@ -1400,8 +1405,7 @@ refuses a host off its allow list (the endpoint's too), and a host that resolves
 address included), unspecified, multicast or broadcast address, checked before the origin client resolves it again; no redirect is
 followed; an S3 source is read path-style at its endpoint and signed with SigV4 where it carries a key. The image is stored as a new
 physical copy, `objects/sha256:<hex>.<copy>`, whose key the build answers as `origin`; at most 2 builds run at once (a third answers
-`capacity_unavailable`, retryable) and an ended build's result is kept an hour. **Meanwhile**: a `directory` source (an S3 prefix) and a
-`zip` source are refused; the child runs with a bounded heap and enters no network namespace nor account the node names.
+`capacity_unavailable`, retryable) and an ended build's result is kept an hour (the `zip` and `directory` sources: below). **Meanwhile**: the child runs with a bounded heap and enters no network namespace nor account the node names.
 
 ### Which publications encode their memory
 
@@ -1458,8 +1462,11 @@ learns a new release at its next policy poll, not at the registration's read-bac
 bases, and [control-plane/templates.md](../control-plane/templates.md#mount-slots) gives a version slots each create binds. **Reading
 taken**: a node file's template declares slots (the domain's `MountSlot`, checked together at registration and kept in the row); each
 create of the template binds its provider mounts to them before anything is admitted (a mount of no slot, a changed fixed field, more access
-and an unbound required slot are `invalid_request`); warm stock binds none. **Meanwhile**: no boot places the read-only placeholders (the
-Linux agent runs no `place_nfs_placeholders`), and a registration prepares no scratch base, since a template names no scratch disk shape:
+and an unbound required slot are `invalid_request`); warm stock binds none. The Linux agent answers `place_nfs_placeholders`: an empty
+read-only `tmpfs` (`size=4k`, `nodev,nosuid,noexec`, source `agentrun-placeholder`) at each path where nothing is mounted, its directory
+made first, a path already mounted left as it is; a path that is not absolute and plain, or is above or below `/dev`, `/proc`, `/sys` or
+the agent's `/run/agentrun*` trees, refuses the request. **Meanwhile**: no boot asks it yet (the node sends no placeholder at a boot of a
+template with slots), and a registration prepares no scratch base, since a template names no scratch disk shape:
 a base is built at the first start of its shape.
 
 ### A toolkit's zip source
@@ -1468,8 +1475,10 @@ a base is built at the first start of its shape.
 **Reading taken**: the archive is read in memory through its central directory; each entry stored or deflated is checked against its size
 and CRC; a Unix archiver's mode, directories and symbolic links are kept, another host's entries become files of mode 0644 and directories
 of 0755; zip64, encryption, another method, a device node, an absolute, empty-component or `..` name, and more than four times the source
-bound unpacked are refused. The tar stream then passes the child's filter as any other. **Meanwhile**: a `directory` source (an S3 prefix)
-is still refused.
+bound unpacked are refused. The tar stream then passes the child's filter as any other. A `directory` source is an `s3://<bucket>/<prefix>`
+at its endpoint (another scheme is refused), listed with ListObjectsV2 page by page, each request signed with SigV4 where the source carries
+a key; the prefix's own marker and keys ending in `/` are no entries, a key outside the prefix refuses the listing, the listed sizes and the
+count are checked against 64 MiB and 65,536 entries before any object is read, and an object that is not its listed size is refused.
 
 ## Found while building remote reads (M6)
 
@@ -1598,3 +1607,42 @@ ask): the vCPUs resume, the guest thaws, the row goes. The node's kill points ar
 extent sweep the page asks before the cut is not asked (the guest wire offers no trim of its own); a build sandbox carries no `build`
 role on its row and a start's inventory does not end one, the node ending it at once after its capture; `memory: source` is refused
 `unsupported_combination`.
+
+## Found while building the live network policy update
+
+### Where a transfer goes
+
+[contracts/node-channels.md](../contracts/node-channels.md#the-network-channel) lists `PolicyTransfer` among the network channel's messages
+and [node/network/README.md](../node/network/README.md#process-split) gives admissions to the egress workers alone. **Reading taken**: a
+transfer goes on the feed of the worker group that serves the admission (its replacement placed in the same group at `PREPARE`) and waits
+for that connection's `PolicyTransferAck` of the operation, replacement and phase until the update's deadline; a connection that ends fails
+every transfer waiting on it. The network process (owner ingress) is never sent one and still answers one as serving no admission. A node
+whose admissions no worker serves (no native network) refuses an update `unsupported_combination` before any side effect.
+
+### A transfer that fails before its commit
+
+[node/network/enforcement.md](../node/network/enforcement.md#live-policy-updates) has "a failed transfer" close both marks. **Reading
+taken**, for availability: an update the kernel did not commit (a refused stage, a worker that does not prepare, a commit whose evidence
+reads back uncommitted) is abandoned: the worker is sent `CLOSE`, the replacement's mark is cut in both gates, the hold chain goes and the
+evidence is written again stating the binding that stands, which keeps its revision; the update fails `network_unavailable`, retryable,
+and the binding reads `applied` with the failure. Only a failure after the commit (a publication the worker does not acknowledge, or a
+commit whose evidence does not read) closes both marks; a later update of a closed binding is a repair, a fresh admission under its digest.
+
+### The fields a live update leaves open
+
+**Reading taken**: the run fence of the evidence is the SHA-256 of `<sandbox ID>:<execution ID>`; the hold chain's serial is the revision
+the update moves to; an update to the digest that stands moves the revision alone, with no kernel change; at most 32 updates prepare at
+once on a node, one past them refused `capacity_unavailable`, retryable; the update's kill points are `NP1` (staged), `NP2` (committed,
+before the replacement is recorded) and `NP3` (published, before the outcome). A restart settles an update it finds in flight by the
+kernel's evidence: a commit of its operation and replacement mark is applied, a close of its operation stays closed, anything else is
+abandoned and journaled not applied. A standalone node's `PUT` names a selection alone: its update keeps the inspection profile and the
+DNS servers of the binding that stands, and the cell's API server sends the owner the run's own egress mode, required capabilities,
+adapter profile and inspection with the selection pinned as a create's. The canonical request digest of the public `PUT` takes the
+operation name `sandboxes.network_policy.update`, which [contracts/identity.md](../contracts/identity.md#canonical-request-digest) lacks.
+
+### The sockets a transfer retags
+
+`PREPARE` "retags proven surviving sockets". **Meanwhile**: at `PUBLISH` the worker re-keys the served admission to the replacement
+(its identity, so a new upstream connection carries the replacement's mark, and its policy), the previous key naming it still; a socket
+connected before the update keeps the previous mark, which the commit removed from the `open` sets, so its flow stops passing. Retagging
+needs the worker to hold each live socket of an admission, which it does not yet.

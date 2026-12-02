@@ -76,6 +76,29 @@ pub trait SpaceCore: Send + Sync + fmt::Debug {
     /// Resident and swapped pages.
     fn stat(&self) -> SysResult<(u64, u64)>;
 
+    /// The resident pages by kind, the swapped pages and the page tables' bytes. Default: the
+    /// resident pages as anonymous ones, from [`SpaceCore::stat`].
+    fn counts(&self) -> SysResult<SpaceCounts> {
+        let (resident, swapped) = self.stat()?;
+        Ok(SpaceCounts {
+            resident,
+            swapped,
+            anon: resident,
+            ..SpaceCounts::default()
+        })
+    }
+
     /// The key of the space's private futexes; no two live spaces share one.
     fn id(&self) -> usize;
+}
+
+/// The switcher's counts of one address space, in pages but the page tables'.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SpaceCounts {
+    pub resident: u64,
+    pub swapped: u64,
+    pub anon: u64,
+    pub file: u64,
+    pub shmem: u64,
+    pub page_table_bytes: u64,
 }

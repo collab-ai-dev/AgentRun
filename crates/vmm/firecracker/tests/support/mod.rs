@@ -558,6 +558,10 @@ pub struct FakeHost {
     pub fail_memory_max: AtomicBool,
     /// Faults each next launched VMM starts with.
     pub armed: Mutex<Vec<(String, Behavior, usize)>>,
+    /// The files the driver gave to a VMM's account.
+    pub given: Mutex<Vec<PathBuf>>,
+    /// The chain directory each launch asked its VMM to reach.
+    pub chain_dirs: Mutex<Vec<Option<PathBuf>>>,
     view: FakeView,
 }
 
@@ -602,6 +606,8 @@ impl FakeHost {
             fail_launch: AtomicBool::new(false),
             fail_memory_max: AtomicBool::new(false),
             armed: Mutex::new(Vec::new()),
+            given: Mutex::new(Vec::new()),
+            chain_dirs: Mutex::new(Vec::new()),
             view,
         })
     }
@@ -638,6 +644,8 @@ impl FakeHost {
             fail_launch: AtomicBool::new(false),
             fail_memory_max: AtomicBool::new(false),
             armed: Mutex::new(Vec::new()),
+            given: Mutex::new(Vec::new()),
+            chain_dirs: Mutex::new(Vec::new()),
             view: FakeView::default(),
         });
         *host.view.live.lock() = other.view.live.lock().clone();
@@ -652,6 +660,7 @@ impl VmmHost for FakeHost {
             taps: request.tap_queues.len(),
             resizable: request.shape.resizable,
         });
+        self.chain_dirs.lock().push(request.chain_dir.clone());
         if self.fail_launch.load(Ordering::Relaxed) {
             return Err(DriverError::retry_after(
                 "the VMM's spawn",
@@ -748,7 +757,8 @@ impl VmmHost for FakeHost {
         None
     }
 
-    fn give(&self, _path: &Path, _account: Option<&VmmAccount>) -> std::io::Result<()> {
+    fn give(&self, path: &Path, _account: Option<&VmmAccount>) -> std::io::Result<()> {
+        self.given.lock().push(path.to_path_buf());
         Ok(())
     }
 

@@ -655,6 +655,8 @@ impl<D: Driver + 'static> Engine<D> {
         draft.record.served_from = Some(ServedFrom::Warm);
         draft.record.network =
             network_section(options.network.as_ref()).map_err(TakeFailure::Destroy)?;
+        draft.record.mounts =
+            super::slots::mounts_section(&options.mounts).map_err(TakeFailure::Destroy)?;
         let mut records = Vec::new();
         if let Some((journal, execution, backend)) = restored {
             draft.record.execution_id = Some(execution);

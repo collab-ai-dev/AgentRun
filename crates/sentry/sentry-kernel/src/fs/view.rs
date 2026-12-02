@@ -641,6 +641,33 @@ impl View {
         self.read().mounts.iter().find(|m| m.id == id).cloned()
     }
 
+    /// The holder of `path` among the mounts a descriptor of the directory `dir`, opened through
+    /// the mount `recorded`, meets: the recorded mount, the newest mounts on it at places strictly
+    /// below `dir`, and the mounts on those, by the cover rules of the visible set. None where the
+    /// table no longer holds the recorded mount, or holds it where `dir` does not lie below it.
+    pub fn seen_holder(&self, recorded: u64, dir: &[u8], path: &[u8]) -> Option<SysResult<Held>> {
+        let t = self.read();
+        let m = t.mounts.iter().find(|m| m.id == recorded)?;
+        below(&m.path, dir)?;
+        let mut seen: Vec<Arc<Mount>> = Vec::new();
+        for c in subtree_of(&t.mounts, recorded) {
+            let on_seen = seen.iter().any(|s| s.id == c.parent);
+            let keep = c.id == recorded
+                || (on_seen
+                    && (c.parent != recorded
+                        || below(dir, &c.path).is_some_and(|r| !r.is_empty())));
+            if keep {
+                seen.push(c);
+            }
+        }
+        drop(t);
+        let table = MountTable {
+            visible: visible_of(&seen),
+            mounts: seen,
+        };
+        Some(table.holder(path))
+    }
+
     /// A path in the detached place of a tree that `move_mount` has attached since: the same path
     /// below the tree's root where the root is mounted now. A detached place is named by its
     /// root's mount ID, so the root is followed through later moves as well; none for a path in

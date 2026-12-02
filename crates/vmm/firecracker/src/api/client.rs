@@ -1,9 +1,10 @@
 //! The API client: HTTP/1.1 over the VMM's Unix socket, one connection a request, with the
 //! descriptors a request lends sent as `SCM_RIGHTS` on its first bytes.
 //!
-//! The driver's calls block (the node runs each on a thread of its own); the client runs each
-//! exchange on the node's async runtime through its handle and never starts a runtime of its
-//! own. A call from a thread of that runtime is refused rather than stalling a worker.
+//! The driver's calls block (the node runs each on a blocking thread of its runtime); the
+//! client runs each exchange as a task of the node's async runtime and waits for its answer, and
+//! never starts a runtime of its own. A call from the one thread of a current-thread runtime is
+//! refused: that thread alone could run the exchange it would wait for.
 
 use std::io::{self, IoSlice};
 use std::mem::MaybeUninit;
@@ -22,7 +23,7 @@ use serde::de::DeserializeOwned;
 use snafu::ResultExt;
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::UnixStream;
-use tokio::runtime::Handle;
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 use super::call::ApiCall;
 use super::model::FaultBody;
@@ -67,7 +68,9 @@ impl ApiClient {
     /// Sends `call`, lending `fds`, and waits at most `bound` for the answer. An answer that is
     /// not a success is a [`FirecrackerError::Fault`] with its `fault_message`.
     pub fn call(&self, call: &ApiCall, fds: &[BorrowedFd<'_>], bound: Duration) -> Result<Answer> {
-        if Handle::try_current().is_ok() {
+        if Handle::try_current()
+            .is_ok_and(|current| current.runtime_flavor() == RuntimeFlavor::CurrentThread)
+        {
             return OnRuntimeThreadSnafu { call: call.name() }.fail();
         }
         // The request's own copies close with the request.
@@ -76,17 +79,24 @@ impl ApiClient {
             .map(|fd| fd.try_clone_to_owned())
             .collect::<io::Result<Vec<OwnedFd>>>()
             .map_err(|error| FirecrackerError::host("a lent descriptor cannot be copied", error))?;
-        let exchange = send(&self.socket, call, owned);
-        self.runtime.block_on(async move {
-            match tokio::time::timeout(bound, exchange).await {
-                Ok(answer) => answer,
-                Err(_) => NoAnswerSnafu {
-                    call: call.name(),
-                    waited: bound,
-                }
-                .fail(),
+        let name = call.name();
+        let socket = self.socket.clone();
+        let request = call.clone();
+        // The exchange is a task of the runtime; this thread (a blocking thread of the runtime,
+        // or one of its own) waits for its answer.
+        let (answered, answer) = std::sync::mpsc::sync_channel(1);
+        self.runtime.spawn(async move {
+            let exchange = send(&socket, &request, owned);
+            let _ = answered.send(tokio::time::timeout(bound, exchange).await);
+        });
+        match answer.recv() {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) | Err(_) => NoAnswerSnafu {
+                call: name,
+                waited: bound,
             }
-        })
+            .fail(),
+        }
     }
 
     /// Sends `call` and decodes its answer's body.

@@ -966,6 +966,7 @@ impl<D: Driver + 'static> Engine<D> {
         options: &'a StartOptions,
     ) -> Result<Admitted<'a>> {
         draft.record.network = network_section(options.network.as_ref())?;
+        draft.record.mounts = super::slots::mounts_section(&options.mounts)?;
         let core = &self.core;
         let sandbox = draft.sandbox_id;
         let charge: Charge =

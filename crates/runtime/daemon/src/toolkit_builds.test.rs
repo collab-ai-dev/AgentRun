@@ -95,7 +95,6 @@ fn each_format_becomes_one_tar_stream() {
         tar_of(Vec::new(), F::Zip, true, "x").is_err(),
         "an empty zip archive"
     );
-    assert!(tar_of(Vec::new(), F::Directory, true, "x").is_err());
 }
 
 struct Fixed(Vec<u8>);
@@ -187,4 +186,103 @@ fn a_build_runs_the_child_over_the_stream_and_keeps_the_image() {
     small.max_image_bytes = 16;
     let past = builder.build(&small, deadline).unwrap_err();
     assert!(past.contains("past its bound"), "{past}");
+}
+
+#[test]
+fn a_listing_page_names_its_objects_under_the_prefix_and_its_next_token() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>tools</Name><Prefix>kit/</Prefix><KeyCount>3</KeyCount>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>tok&amp;1</NextContinuationToken>
+  <Contents><Key>kit/</Key><Size>0</Size></Contents>
+  <Contents><Key>kit/bin/run.sh</Key><Size>12</Size></Contents>
+  <Contents><Key>kit/a &amp; b.txt</Key><Size>3</Size></Contents>
+</ListBucketResult>"#;
+    let page = listing_page(xml, "kit/").unwrap();
+    assert_eq!(
+        page.objects,
+        vec![
+            ("kit/bin/run.sh".to_owned(), "bin/run.sh".to_owned(), 12),
+            ("kit/a & b.txt".to_owned(), "a & b.txt".to_owned(), 3),
+        ],
+        "the prefix's own marker is no entry"
+    );
+    assert_eq!(page.next.as_deref(), Some("tok&1"));
+    let last = listing_page(
+        "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>kit/x</Key><Size>1</Size></Contents></ListBucketResult>",
+        "kit/",
+    )
+    .unwrap();
+    assert_eq!(last.next, None);
+    // An entry without a size, or a key outside the prefix, is refused.
+    assert!(
+        listing_page(
+            "<ListBucketResult><Contents><Key>kit/x</Key></Contents></ListBucketResult>",
+            "kit/"
+        )
+        .is_err()
+    );
+    assert!(
+        listing_page(
+            "<ListBucketResult><Contents><Key>other/x</Key><Size>1</Size></Contents></ListBucketResult>",
+            "kit/"
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn a_listed_prefix_becomes_one_tar_stream_of_files_0644_within_its_bounds() {
+    let objects = vec![
+        ("kit/bin/run.sh".to_owned(), "bin/run.sh".to_owned(), 5),
+        ("kit/readme".to_owned(), "readme".to_owned(), 2),
+    ];
+    let mut read = Vec::new();
+    let tar = directory_tar(&objects, 1 << 20, 16, |key, size| {
+        read.push(key.to_owned());
+        Ok(vec![b'x'; usize::try_from(size).unwrap()])
+    })
+    .unwrap();
+    assert_eq!(read, vec!["kit/bin/run.sh", "kit/readme"]);
+    let mut archive = tar::Archive::new(tar.as_slice());
+    let mut seen = Vec::new();
+    for entry in archive.entries().unwrap() {
+        let entry = entry.unwrap();
+        seen.push((
+            entry.path().unwrap().display().to_string(),
+            entry.header().mode().unwrap(),
+            entry.header().size().unwrap(),
+        ));
+    }
+    assert_eq!(
+        seen,
+        vec![
+            ("bin/run.sh".to_owned(), 0o644, 5),
+            ("readme".to_owned(), 0o644, 2)
+        ]
+    );
+    // The listed sizes are checked against the bounds before any object is read.
+    let refused = directory_tar(&objects, 6, 16, |_, _| panic!("nothing is read"));
+    assert!(refused.unwrap_err().contains("past"));
+    let refused = directory_tar(&objects, 1 << 20, 1, |_, _| panic!("nothing is read"));
+    assert!(refused.unwrap_err().contains("entries"));
+    // An object that is not its listed size is refused.
+    let short = directory_tar(&objects, 1 << 20, 16, |_, _| Ok(vec![b'x'; 1]));
+    assert!(short.is_err());
+}
+
+#[test]
+fn a_directory_build_takes_the_listed_stream_as_it_is() {
+    let stream = one_tar("bin/run.sh", b"echo hi\n");
+    assert_eq!(
+        tar_of(
+            stream.clone(),
+            internal::NodeToolkitFormat::Directory,
+            true,
+            "x"
+        )
+        .unwrap(),
+        stream
+    );
 }

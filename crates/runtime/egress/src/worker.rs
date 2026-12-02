@@ -288,7 +288,11 @@ impl<B: Binder> Worker<B> {
     /// Stops serving `key` (or the admission a transfer re-keyed from it): its flows end, its
     /// sockets close.
     pub fn retire(&mut self, key: &AdmissionKey) {
-        let target = self.aliases.get(key).cloned().unwrap_or_else(|| key.clone());
+        let target = self
+            .aliases
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.clone());
         if let Some(served) = self.served.remove(&target) {
             served.admission.cut.cancel();
         }

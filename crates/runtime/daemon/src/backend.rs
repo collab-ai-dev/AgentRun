@@ -156,7 +156,36 @@ pub fn probe_context(configuration: Option<&NodeConfiguration>) -> ProbeContext 
         });
     }
     context.vmm_paths = paths;
+    let groups = std::fs::read_to_string("/etc/group").unwrap_or_default();
+    let kvm_gid = std::fs::metadata("/dev/kvm")
+        .ok()
+        .map(|metadata| std::os::unix::fs::MetadataExt::gid(&metadata));
+    context.vmm_account = Some(probe_account(configuration, &groups, kvm_gid));
     context
+}
+
+/// The account the probes judge the VMMs' paths for: a VMM account of the backend the node file
+/// names (the first of its range, `account_base`, which owns no file), a member of the VMMs'
+/// group and of `/dev/kvm`'s group, as `/etc/group` (`group_file`) and `/dev/kvm` (`kvm_gid`)
+/// name them; a group the host lacks is left out.
+pub fn probe_account(
+    configuration: &NodeConfiguration,
+    group_file: &str,
+    kvm_gid: Option<u32>,
+) -> agentrun_capability::VmmAccount {
+    let kind = match configuration.vmm.backend {
+        Some(Configured::CloudHv) => BackendKind::CloudHypervisor,
+        _ => BackendKind::Firecracker,
+    };
+    let account = vmm_account(configuration, kind);
+    let gids = group_id(group_file, &account.account_group)
+        .into_iter()
+        .chain(kvm_gid)
+        .collect();
+    agentrun_capability::VmmAccount {
+        uid: account.account_base,
+        gids,
+    }
 }
 
 fn setting(choice: Choice) -> Setting {
@@ -447,16 +476,28 @@ impl BackendInputs<'_> {
     }
 
     /// What every VMM may read beside its own run and delta directories: its kernel's
-    /// directory, and the decoded store and assembled images of each data directory, the first
-    /// one's scratch bases too.
+    /// directory, the node's tools drives' directories, and the tools store, the decoded store
+    /// and the assembled images of each data directory, the first one's scratch bases too.
     fn read_only_dirs(&self, kernel: Option<&Path>) -> Vec<PathBuf> {
-        let mut dirs: Vec<PathBuf> = kernel
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .into_iter()
-            .collect();
+        let vmm = &self.configuration.vmm;
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for file in [
+            kernel,
+            vmm.tools_drive.as_deref(),
+            vmm.tools_drive_envd.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(dir) = file.parent()
+                && !dirs.iter().any(|known| known == dir)
+            {
+                dirs.push(dir.to_path_buf());
+            }
+        }
         let data_dirs = self.configuration.node.data_dirs();
         for dir in &data_dirs {
+            dirs.push(dir.join("tools"));
             dirs.push(dir.join("decoded"));
             dirs.push(dir.join("materialized"));
         }
@@ -607,6 +648,7 @@ pub fn cloud_hypervisor_config(
         config.ruleset.landlock_abi = abi;
     }
     config.kernel.clone_from(&settings.kernel);
+    config.ruleset.read_only_dirs = inputs.read_only_dirs(settings.kernel.as_deref());
     config.host_cpu_identity.clone_from(&host.cpu_identity);
     config.netns_path.clone_from(&inputs.netns);
     config.disk_queues = settings.disk_queues;

@@ -12,7 +12,8 @@ use agentrun_vmm_ir::{KvmAbiClass, OwnerKey};
 
 use super::{
     BackendInputs, BackendKind, HostFacts, choose, cloud_hypervisor_config, cpu_identity,
-    decided_capabilities, firecracker_config, group_id, kvm_abi, landlock_abi, probe_context,
+    decided_capabilities, firecracker_config, group_id, kvm_abi, landlock_abi, probe_account,
+    probe_context,
 };
 
 fn configured(backend: Configured) -> NodeConfiguration {
@@ -98,6 +99,26 @@ fn the_probes_read_the_node_file_s_binaries_families_and_paths() {
         probe_context(None),
         agentrun_capability::ProbeContext::default()
     );
+}
+
+#[test]
+fn the_probes_judge_the_paths_for_a_vmm_account_of_the_named_backend() {
+    let groups = "root:x:0:\nkvm:x:993:\nagentrun-vmm:x:983:\nchv:x:984:\n";
+    let mut configuration = configured(Configured::Firecracker);
+    configuration.vmm.firecracker.account_base = 400_000;
+    let account = probe_account(&configuration, groups, Some(993));
+    assert_eq!(account.uid, 400_000);
+    assert_eq!(account.gids, vec![983, 993]);
+    configuration.vmm.backend = Some(Configured::CloudHv);
+    configuration.vmm.cloud_hv.account_base = 500_000;
+    configuration.vmm.cloud_hv.account_group = "chv".to_owned();
+    let account = probe_account(&configuration, groups, None);
+    assert_eq!((account.uid, account.gids), (500_000, vec![984]));
+    // A group the host lacks gives no group: the probe then judges the paths by their other bits.
+    configuration.vmm.cloud_hv.account_group = "missing".to_owned();
+    assert!(probe_account(&configuration, groups, None).gids.is_empty());
+    // The probes' context names the account wherever a node file is read.
+    assert!(probe_context(Some(&configuration)).vmm_account.is_some());
 }
 
 #[test]
@@ -275,6 +296,7 @@ fn the_firecracker_driver_is_composed_from_the_node_file_and_the_host() {
     let mut configuration = configured(Configured::Firecracker);
     configuration.vmm.firecracker.binary = Some(binary.clone());
     configuration.vmm.firecracker.kernel = Some("/opt/fc/kernels/vmlinux".into());
+    configuration.vmm.tools_drive = Some("/opt/agentrun/tools/tools.erofs".into());
     configuration.vmm.firecracker.guest_disk_read_ahead_kib = 2_048;
     configuration.vmm.firecracker.disk_queues = 2;
     configuration.pool.process.high_watermark = 64;
@@ -315,6 +337,18 @@ fn the_firecracker_driver_is_composed_from_the_node_file_and_the_host() {
             .read_only_dirs
             .contains(&PathBuf::from("/opt/fc/kernels"))
     );
+    // The VMM reads the node's tools drive and the tools store's images in place.
+    for dir in [
+        PathBuf::from("/opt/agentrun/tools"),
+        configuration.node.system_dir.join("tools"),
+    ] {
+        assert!(
+            host_config.ruleset.read_only_dirs.contains(&dir),
+            "{} is not read: {:?}",
+            dir.display(),
+            host_config.ruleset.read_only_dirs
+        );
+    }
     assert!(host_config.change_owners);
 
     // Without the host's facts, or with a binary that lacks a required flag, it is refused.
@@ -373,6 +407,19 @@ fn the_cloud_hypervisor_driver_is_composed_from_the_node_file_and_the_host() {
     assert_eq!(config.timeouts.api_ready.as_millis(), 5_000);
     assert_eq!(config.account.group_gid, 991);
     assert_eq!(config.ruleset.landlock_abi, 6);
+    // The VMM reads its kernel, the tools store and the decoded store in place.
+    for dir in [
+        PathBuf::from("/opt/ch"),
+        configuration.node.system_dir.join("tools"),
+        configuration.node.system_dir.join("decoded"),
+    ] {
+        assert!(
+            config.ruleset.read_only_dirs.contains(&dir),
+            "{} is not read: {:?}",
+            dir.display(),
+            config.ruleset.read_only_dirs
+        );
+    }
 
     // A binary the process did not qualify is refused.
     let unqualified = decided(&[HostCapability::Landlock]);

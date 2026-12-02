@@ -308,6 +308,19 @@ impl HostIo for LinuxHost {
         sys::read_file(-100, &path, 1 << 20)
     }
 
+    fn sentry_thread_status(&self, host_tid: i32) -> Option<(Vec<u8>, Option<[u64; 2]>)> {
+        let own = format!("/proc/{}/status", self.pid());
+        let read = |path: String| sys::read_file(-100, path.as_bytes(), 1 << 16).ok();
+        let (text, base) = match (host_tid > 0)
+            .then(|| read(format!("/proc/{}/task/{host_tid}/status", self.pid())))
+            .flatten()
+        {
+            Some(t) => (t, Some(super::host::switch_base(host_tid))),
+            None => (read(own)?, None),
+        };
+        Some((text, base))
+    }
+
     /// Through the calling sentry thread's own `/proc/<pid>/task/<tid>/net`, never `/proc/self`
     /// or `/proc/net`; a name of anything but the alphabet of the files is none.
     fn guest_net(&self, name: &[u8]) -> SysResult<Vec<u8>> {

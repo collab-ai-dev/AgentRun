@@ -99,9 +99,38 @@ fn modules(intel: bool, amd: bool, pvm: bool) -> KvmModules {
         intel,
         amd,
         pvm,
+        core: false,
+        vendorless: false,
         pvm_installed: false,
         cmdline: String::new(),
     }
+}
+
+#[test]
+fn an_arm64_host_s_kvm_is_served_by_the_core_module() {
+    // On arm64 KVM has no vendor module: the core module (built in or loaded) serves it.
+    let mut arm = modules(false, false, false);
+    arm.vendorless = true;
+    arm.core = true;
+    assert_eq!(
+        judge_kvm(Ok(()), &arm),
+        ProbeOutcome::present("kvm serves /dev/kvm")
+    );
+    let closed = judge_kvm(Err("Permission denied".to_owned()), &arm);
+    assert!(!closed.present);
+    assert!(closed.found.contains("Permission denied"), "{}", closed.found);
+    arm.core = false;
+    assert_eq!(
+        judge_kvm(Ok(()), &arm),
+        ProbeOutcome::absent("no KVM module is loaded")
+    );
+    // On x86_64 the core module alone serves nothing: a vendor module (or kvm_pvm) must.
+    let mut x86 = modules(false, false, false);
+    x86.core = true;
+    assert_eq!(
+        judge_kvm(Ok(()), &x86),
+        ProbeOutcome::absent("no KVM module is loaded")
+    );
 }
 
 #[test]

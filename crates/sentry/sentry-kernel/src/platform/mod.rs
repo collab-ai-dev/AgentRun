@@ -24,7 +24,7 @@ mod types;
 
 pub use fd::{FdNumber, HostFd, NumberHold, RealFile};
 pub use host::HostCore;
-pub use space::SpaceCore;
+pub use space::{SpaceCore, SpaceCounts};
 pub use types::{
     Answer, CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, Errno, Exit, FileIdentity, FrameFpu,
     POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, POLLPRI, PollEntry, Regs, SysResult, TaskSleep,

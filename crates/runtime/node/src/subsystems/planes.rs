@@ -209,11 +209,12 @@ impl NetworkPlane for NoNetwork {
 
 /// The live mounts a start or a take binds: the request's declarations and the capture policy of
 /// its live filesystems.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LiveMounts {
     /// The request's live mounts, bound to the version's slots.
     pub mounts: Vec<Declaration>,
     /// The `live_fs` capture policy; none takes the plane's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_fs: Option<LiveFsCapture>,
 }
 
@@ -309,6 +310,16 @@ pub trait MountPlane: Send + Sync {
     }
 
     /// The guest mounted its live mounts: they are active.
+    /// Restores what a restarted process knows of `sandbox`'s mounts from its row: the live
+    /// mounts its start admitted and their capture policy, so a paused sandbox whose servers
+    /// were released resumes with them and a capture follows its policy.
+    fn restore(&self, _sandbox: SandboxId, _mounts: &LiveMounts) {}
+
+    /// The sandboxes whose mounts the plane holds (what the ledger read back included).
+    fn holders(&self) -> Vec<SandboxId> {
+        Vec::new()
+    }
+
     fn activate(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
         Ok(())
     }

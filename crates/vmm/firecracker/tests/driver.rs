@@ -285,6 +285,24 @@ fn a_create_configures_the_vm_in_order_and_starts_it() {
     assert_eq!(manifest.io_engine, Some(IoEngine::Sync));
     assert_eq!(manifest.track_dirty_pages, Some(true));
     assert!(matches!(node.host.calls()[1], HostCall::MemoryMax(_)));
+    // The VMM was made to reach the writer's chain directory.
+    assert_eq!(
+        node.host.chain_dirs.lock().as_slice(),
+        [fs::canonicalize(&node.writer)
+            .unwrap()
+            .parent()
+            .map(Path::to_path_buf)]
+    );
+    // The writable disk's writer is the VMM account's before the VMM opens it.
+    assert!(
+        node.host
+            .given
+            .lock()
+            .iter()
+            .any(|path| fs::canonicalize(path).ok() == fs::canonicalize(&node.writer).ok()),
+        "the writer was not given: {:?}",
+        node.host.given.lock()
+    );
 }
 
 #[test]

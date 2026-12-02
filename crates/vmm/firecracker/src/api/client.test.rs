@@ -179,8 +179,12 @@ fn a_socket_that_takes_no_connection_fails_to_connect() {
 }
 
 #[test]
-fn a_call_from_the_runtime_is_refused() {
-    let rt = runtime();
+fn a_call_from_a_current_thread_runtime_is_refused() {
+    // Its one thread would wait for the exchange it alone could run.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let client = ApiClient::new(dir.path().join("api.sock"), rt.handle().clone());
     let error = rt
@@ -190,6 +194,32 @@ fn a_call_from_the_runtime_is_refused() {
         matches!(error, FirecrackerError::OnRuntimeThread { .. }),
         "{error:?}"
     );
+}
+
+#[test]
+fn a_call_from_a_blocking_thread_of_the_runtime_is_answered() {
+    // The node's lanes run each driver call on a blocking thread of its runtime.
+    let rt = runtime();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("api.sock");
+    let body = "{\"state\":\"Running\",\"id\":\"x\"}";
+    let answer: &'static str = Box::leak(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_boxed_str(),
+    );
+    let _seen = serve_once(UnixListener::bind(&socket).unwrap(), answer, Duration::ZERO);
+    let client = ApiClient::new(socket, rt.handle().clone());
+    let call = rt.spawn_blocking(move || {
+        client.get::<crate::api::model::InstanceInfo>(
+            &ApiCall::GetInstanceInfo,
+            Duration::from_secs(5),
+        )
+    });
+    let info = rt.block_on(call).unwrap().unwrap();
+    assert_eq!(info.state, "Running");
 }
 
 #[test]

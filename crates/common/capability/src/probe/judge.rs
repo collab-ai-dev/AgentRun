@@ -211,6 +211,11 @@ pub(crate) struct KvmModules {
     pub(crate) intel: bool,
     pub(crate) amd: bool,
     pub(crate) pvm: bool,
+    /// Whether the core `kvm` module is present (built in or loaded).
+    pub(crate) core: bool,
+    /// Whether the host's architecture has no vendor module (arm64): there the core module
+    /// serves `/dev/kvm` on its own.
+    pub(crate) vendorless: bool,
     /// Whether `kvm_pvm` is installed for the running kernel, loaded or not.
     pub(crate) pvm_installed: bool,
     /// The kernel's boot arguments.
@@ -239,7 +244,9 @@ pub(crate) fn pvm_missing_arguments(cmdline: &str) -> Vec<&'static str> {
         .collect()
 }
 
-/// `kvm`: `/dev/kvm` opens (`opens` is its error otherwise) and exactly one module kind serves it.
+/// `kvm`: `/dev/kvm` opens (`opens` is its error otherwise) and exactly one module kind serves it:
+/// a vendor module or `kvm_pvm`, or on an architecture without vendor modules (arm64) the core
+/// module.
 pub(crate) fn judge_kvm(opens: Result<(), String>, modules: &KvmModules) -> ProbeOutcome {
     let hint = || {
         if !modules.pvm_installed {
@@ -258,18 +265,23 @@ pub(crate) fn judge_kvm(opens: Result<(), String>, modules: &KvmModules) -> Prob
     if modules.intel && modules.amd {
         return ProbeOutcome::absent("kvm_intel and kvm_amd are both loaded");
     }
+    let core_only = modules.vendorless && modules.core;
     match (modules.vendor(), modules.pvm) {
         (Some(vendor), true) => {
             return ProbeOutcome::absent(format!(
                 "kvm_pvm and {vendor} are both loaded; blacklist {vendor} in modprobe.d"
             ));
         }
-        (None, false) => {
+        (None, false) if !core_only => {
             return ProbeOutcome::absent(format!("no KVM module is loaded{}", hint()));
         }
-        (Some(_), false) | (None, true) => {}
+        (Some(_) | None, false) | (None, true) => {}
     }
-    let kind = modules.vendor().unwrap_or("kvm_pvm");
+    let kind = match (modules.vendor(), modules.pvm) {
+        (Some(vendor), _) => vendor,
+        (None, true) => "kvm_pvm",
+        (None, false) => "kvm",
+    };
     match opens {
         Ok(()) => ProbeOutcome::present(format!("{kind} serves /dev/kvm")),
         Err(error) => ProbeOutcome::absent(format!("{kind} is loaded; /dev/kvm: {error}")),

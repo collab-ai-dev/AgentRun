@@ -508,7 +508,13 @@ impl<D: Driver + 'static> Engine<D> {
             phase: BindingPhase::Preparing,
             failure: None,
         });
-        let entry = commit_section(core, &operation, entry, &network, &[draft.clone()])?;
+        let entry = commit_section(
+            core,
+            &operation,
+            entry,
+            &network,
+            std::slice::from_ref(&draft),
+        )?;
         let step = |step| core.network.policy_step(sandbox, &transfer, step);
         if let Err(error) = step(PolicyStep::Stage) {
             return Err(self.abandon(&entry, &draft, &transfer, format!("the stage: {error}")));

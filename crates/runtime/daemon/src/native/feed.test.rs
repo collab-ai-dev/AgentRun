@@ -328,3 +328,81 @@ fn with_no_place_left_an_assignment_is_refused() {
         .unwrap_err();
     assert!(refused.contains("no prepared"), "{refused}");
 }
+
+#[test]
+fn a_transfer_waits_for_its_workers_acknowledgement_and_moves_the_execution_s_place() {
+    let setup = setup();
+    let binds = Binds::default();
+    let (stop, thread) = worker(
+        &management_socket(&setup.run_dir, &setup.group),
+        binds.clone(),
+    );
+    let execution = ExecutionKey {
+        epoch: 4,
+        sandbox: sandbox(),
+        generation: 2,
+    };
+    setup.feeds.assign((4, 0x8000_0001), execution).unwrap();
+    setup.plane.admit(&admission(0x8000_0001)).unwrap();
+    // Before the feed is connected, a transfer fails at once.
+    let identity = |mark: u32, admission: u64| wire::AdmissionIdentity {
+        network_epoch: "e4".into(),
+        sandbox_id: sandbox().to_string(),
+        generation: 2,
+        admission,
+        mark,
+        policy_digest: DIGEST.into(),
+    };
+    let (previous, next) = (identity(0x8000_0001, 1), identity(0x8000_0002, 2));
+    let deadline = || Instant::now() + Duration::from_secs(5);
+    let not_connected = setup.feeds.transfer(
+        &previous,
+        &next,
+        wire::PolicyTransferPhase::Prepare,
+        &[3; 16],
+        deadline(),
+    );
+    assert!(not_connected.unwrap_err().contains("not connected"));
+    assert_eq!(setup.feeds.maintain(), 1);
+    wait("the worker binds the admission", || {
+        !binds.0.lock().is_empty()
+    });
+    // The worker acknowledges each phase of this operation and admission.
+    for phase in [
+        wire::PolicyTransferPhase::Prepare,
+        wire::PolicyTransferPhase::Publish,
+    ] {
+        setup
+            .feeds
+            .transfer(&previous, &next, phase, &[3; 16], deadline())
+            .unwrap();
+    }
+    setup.feeds.transferred((4, 0x8000_0001), (4, 0x8000_0002));
+    // A refusal the worker answers is the transfer's failure: it serves no such admission.
+    let unknown = identity(0x8000_0009, 9);
+    let refused = setup.feeds.transfer(
+        &unknown,
+        &next,
+        wire::PolicyTransferPhase::Prepare,
+        &[4; 16],
+        deadline(),
+    );
+    assert!(refused.unwrap_err().contains("not served"));
+    // The replacement holds the execution's place: its retirement frees it.
+    setup.plane.retire(sandbox(), 4, 0x8000_0002).unwrap();
+    wait("the replacement's retirement is confirmed", || {
+        setup.retired.lock().contains(&(4, 0x8000_0002))
+    });
+    assert!(setup.supervisor.executions_of(&setup.group).is_empty());
+    // A transfer whose feed ends while it waits fails.
+    stop.cancel();
+    thread.join().unwrap();
+    let ended = setup.feeds.transfer(
+        &previous,
+        &next,
+        wire::PolicyTransferPhase::Prepare,
+        &[5; 16],
+        Instant::now() + Duration::from_millis(300),
+    );
+    assert!(ended.is_err());
+}

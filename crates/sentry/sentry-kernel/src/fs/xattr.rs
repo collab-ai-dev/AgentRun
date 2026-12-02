@@ -250,15 +250,20 @@ fn get_room(size: u64) -> usize {
     usize::try_from(size).map_or(XATTR_SIZE_MAX, |s| s.min(XATTR_SIZE_MAX))
 }
 
-/// Writes a value the guest answered, or answers its length for a size of 0.
+/// Writes a value the guest answered, or answers its length for a size of 0. An ACL's IDs are
+/// read in the caller's user namespace.
 fn answer_value(
     ctx: &ThreadContext,
     addr: u64,
-    buf: &[u8],
+    buf: &mut [u8],
     n: usize,
     room: usize,
+    name: &[u8],
 ) -> SysResult<u64> {
     if room > 0 {
+        if super::acl::is_acl(name) {
+            super::acl::ids_out(&super::acl::caller_ns(ctx), &mut buf[..n]);
+        }
         user::write(ctx, addr, &buf[..n])?;
     }
     Ok(n as u64)
@@ -295,7 +300,7 @@ fn get_path(ctx: &mut ThreadContext, follow: bool) -> SysResult<u64> {
         }
         Err(hidden_get(ctx, class, false))
     })?;
-    answer_value(ctx, value, &buf, n, room)
+    answer_value(ctx, value, &mut buf, n, room, &name)
 }
 
 /// `fgetxattr(fd, name, value, size)`: the name first, then the descriptor (`O_PATH` `EBADF`).
@@ -316,7 +321,7 @@ fn sys_fgetxattr(ctx: &mut ThreadContext) -> SysResult<u64> {
     if class.allowed() {
         let mut buf = vec![0u8; room];
         let n = ctx.kernel.host().xattr_get(real, false, &name, &mut buf)?;
-        return answer_value(ctx, value, &buf, n, room);
+        return answer_value(ctx, value, &mut buf, n, room, &name);
     }
     if class == Class::Unknown {
         ctx.kernel.host().access_at(real, b"", R_OK, 0)?;
@@ -366,7 +371,10 @@ fn set_args(
         return Err(Errno::EINVAL);
     }
     let name = read_name(ctx, name)?;
-    let value = read_value(ctx, value, size)?;
+    let mut value = read_value(ctx, value, size)?;
+    if super::acl::is_acl(&name) {
+        super::acl::ids_in(&super::acl::caller_ns(ctx), &mut value)?;
+    }
     Ok((name, value, flags as u32))
 }
 

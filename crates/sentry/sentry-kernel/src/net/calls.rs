@@ -1091,9 +1091,10 @@ fn peercred(ctx: &ThreadContext, s: &Socket) -> [u8; 12] {
             } else {
                 ctx.process.pidns().local_id(id.pid).unwrap_or(0)
             };
+            let (uid, gid) = crate::proc::userns::ids_for(&ctx.thread, id.uid, id.gid);
             out[..4].copy_from_slice(&pid.to_le_bytes());
-            out[4..8].copy_from_slice(&id.uid.to_le_bytes());
-            out[8..].copy_from_slice(&id.gid.to_le_bytes());
+            out[4..8].copy_from_slice(&uid.to_le_bytes());
+            out[8..].copy_from_slice(&gid.to_le_bytes());
         }
         None => {
             out[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
@@ -1270,14 +1271,17 @@ fn check_creds(ctx: &ThreadContext, (pid, uid, gid): (i32, u32, u32)) -> SysResu
         return Err(Errno::EINVAL);
     }
     let c = ctx.thread.creds.get();
+    // The IDs name users of the sender's user namespace.
+    let uid = crate::task::userns::to_kernel_uid(&c.userns, uid).ok_or(Errno::EINVAL)?;
+    let gid = crate::task::userns::to_kernel_gid(&c.userns, gid).ok_or(Errno::EINVAL)?;
     let own = ctx.process.pidns().local_id(ctx.process.id()).unwrap_or(0);
-    if pid != own && !c.has(CAP_SYS_ADMIN) {
+    if pid != own && !c.capable_over(&ctx.process.pidns().owner(), CAP_SYS_ADMIN) {
         return Err(Errno::EPERM);
     }
-    if uid != c.ruid && uid != c.euid && uid != c.suid && !c.has(CAP_SETUID) {
+    if uid != c.ruid && uid != c.euid && uid != c.suid && !c.has_own(CAP_SETUID) {
         return Err(Errno::EPERM);
     }
-    if gid != c.rgid && gid != c.egid && gid != c.sgid && !c.has(CAP_SETGID) {
+    if gid != c.rgid && gid != c.egid && gid != c.sgid && !c.has_own(CAP_SETGID) {
         return Err(Errno::EPERM);
     }
     let global = if pid == own {
@@ -2153,11 +2157,10 @@ fn next_part_from(ctx: &ThreadContext, raw: i32, sender: Identity, any: bool) ->
 fn creds_bytes(ctx: &ThreadContext, id: Option<Identity>) -> [u8; 12] {
     let mut out = [0u8; 12];
     let (pid, uid, gid) = match id {
-        Some(i) => (
-            ctx.process.pidns().local_id(i.pid).unwrap_or(0),
-            i.uid,
-            i.gid,
-        ),
+        Some(i) => {
+            let (uid, gid) = crate::proc::userns::ids_for(&ctx.thread, i.uid, i.gid);
+            (ctx.process.pidns().local_id(i.pid).unwrap_or(0), uid, gid)
+        }
         None => (0, 65_534, 65_534),
     };
     out[..4].copy_from_slice(&pid.to_le_bytes());

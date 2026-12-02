@@ -183,6 +183,8 @@ fn kvm_modules() -> KvmModules {
         intel: loaded("kvm_intel"),
         amd: loaded("kvm_amd"),
         pvm: loaded("kvm_pvm"),
+        core: loaded("kvm"),
+        vendorless: cfg!(target_arch = "aarch64"),
         pvm_installed,
         cmdline: std::fs::read_to_string("/proc/cmdline").unwrap_or_default(),
     }

@@ -243,6 +243,18 @@ impl SpaceCore for LinuxSpace {
         Ok((s.resident, s.swapped))
     }
 
+    fn counts(&self) -> SysResult<agentrun_sentry_kernel::platform::SpaceCounts> {
+        let s = device::stat(self.fd())?;
+        Ok(agentrun_sentry_kernel::platform::SpaceCounts {
+            resident: s.resident,
+            swapped: s.swapped,
+            anon: s.resident_anon,
+            file: s.resident_file,
+            shmem: s.resident_shmem,
+            page_table_bytes: s.page_table_bytes,
+        })
+    }
+
     fn id(&self) -> usize {
         Arc::as_ptr(&self.first) as usize
     }

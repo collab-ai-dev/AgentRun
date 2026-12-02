@@ -726,3 +726,49 @@ async fn the_gate_refuses_a_waiter_past_its_bound() {
         waiter.abort();
     }
 }
+
+#[test]
+fn a_live_update_keeps_the_dns_servers_of_the_binding_it_replaces() {
+    let catalog = PolicyCatalog::in_memory();
+    let servers = dns(&[("192.0.2.53", None)]);
+    let current = catalog
+        .bind_inline(
+            Some(&document("10.0.0.0/8")),
+            internal::NetworkInspectionProfile::Packet,
+            Some(&servers),
+        )
+        .unwrap();
+    let kept = catalog
+        .bind_inline(
+            Some(&document("192.168.0.0/16")),
+            internal::NetworkInspectionProfile::Packet,
+            Some(&servers),
+        )
+        .unwrap();
+    catalog
+        .check_update(&current.effective.to_string(), &kept)
+        .unwrap();
+    let changed = catalog
+        .bind_inline(
+            Some(&document("192.168.0.0/16")),
+            internal::NetworkInspectionProfile::Packet,
+            Some(&dns(&[("198.51.100.53", None)])),
+        )
+        .unwrap();
+    let refused = catalog
+        .check_update(&current.effective.to_string(), &changed)
+        .unwrap_err();
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::Internal(InternalCode::InvalidRequest)
+    );
+    // A binding the node does not hold proves nothing of its servers.
+    let unknown = format!("sha256:{}", "e".repeat(64));
+    assert_eq!(
+        catalog
+            .check_update(&unknown, &kept)
+            .unwrap_err()
+            .status_code(),
+        StatusCode::Internal(InternalCode::NetworkUnavailable)
+    );
+}

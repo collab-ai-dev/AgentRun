@@ -303,7 +303,7 @@ fn cell_pause_memory() -> Outcome {
             resumed.execution_id != created.execution_id,
             "a resume runs a new execution"
         );
-        let (code, _) = exec(&client, &id, &["/usr/bin/true"]).await?;
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
         ensure!(code == 0, "the resumed guest's exec answered {code}");
         Ok(())
     })
@@ -572,7 +572,7 @@ fn redis_loss() -> Outcome {
                 ));
             }
         }
-        let (code, _) = exec(&client, &id, &["/usr/bin/true"]).await?;
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
         ensure!(code == 0, "exec answered {code}");
         let ended = client
             .delete_sandbox(&id)
@@ -659,7 +659,7 @@ fn replica_loss() -> Outcome {
         }
         for id in &usable {
             until_running(&surviving, id, SETTLE).await?;
-            let (code, _) = exec(&surviving, id, &["/usr/bin/true"]).await?;
+            let (code, _) = exec(&surviving, id, &["/bin/sh", "-c", "true"]).await?;
             ensure!(code == 0, "{id} is not usable");
         }
         // Every sandbox an attempt left is listed by the surviving replica, and its delete is safe.

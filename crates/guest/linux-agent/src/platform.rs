@@ -264,6 +264,17 @@ impl GuestPlatform for LinuxGuest {
                         .map(AgentResponse::Application)
                 });
             }
+            AgentRequest::PlaceNfsPlaceholders(request) => {
+                std::fs::read_to_string("/proc/self/mountinfo")
+                    .map_err(|error| {
+                        agentrun_agent_core::internal(format!("cannot read the mounts: {error}"))
+                    })
+                    .and_then(|mountinfo| {
+                        crate::placeholders::place_placeholders(&request, &mountinfo)
+                            .map_err(agentrun_agent_core::invalid)
+                    })
+                    .map(AgentResponse::NfsPlaceholdersPlaced)
+            }
             AgentRequest::ServeMetadata(request) => {
                 let metadata = Arc::clone(&self.metadata);
                 return Box::pin(async move { metadata.serve(request.document).await });

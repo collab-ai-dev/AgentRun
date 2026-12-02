@@ -990,3 +990,34 @@ fn a_view_copied_into_a_new_user_namespace_locks_its_mounts() {
         Err(Errno::EINVAL)
     );
 }
+
+#[test]
+fn a_descriptor_meets_the_mounts_below_it_after_a_cover_above() {
+    let mut c = world();
+    let dir = c.open(b"/src", O_DIRECTORY | O_RDONLY, 0).unwrap() as u64;
+    // A bind below the directory, then a cover of the directory's place.
+    assert_eq!(
+        mount(
+            &mut c,
+            b"/src/sub",
+            b"/src/sub",
+            b"",
+            u64::from(MS_BIND),
+            b""
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        mount(&mut c, b"/mnt", b"/src", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    // By path the cover answers, and it holds no `sub`.
+    assert_eq!(c.stat(b"/src/sub/g").map(|_| ()), Err(Errno::ENOENT));
+    // The descriptor meets the bind below it on its own mount.
+    let name = c.str(b"sub/g");
+    let f = c.call(nr::OPENAT, &[dir, name, 0, 0]);
+    assert!(f.is_ok(), "{f:?}");
+    let name = c.str(b"f");
+    let f = c.call(nr::OPENAT, &[dir, name, 0, 0]);
+    assert!(f.is_ok(), "{f:?}");
+}

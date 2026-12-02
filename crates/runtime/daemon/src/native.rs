@@ -978,7 +978,8 @@ impl NativeNetwork {
         use agentrun_net::EvidencePhase;
         let previous_mark =
             AdmissionMark::new(self.marks, transfer.previous.mark).map_err(BoxError::new)?;
-        let next_mark = AdmissionMark::new(self.marks, transfer.next.mark).map_err(BoxError::new)?;
+        let next_mark =
+            AdmissionMark::new(self.marks, transfer.next.mark).map_err(BoxError::new)?;
         let claim = agentrun_net::nft::model::TableRef::inet(self.names.claim_table());
         let worker = |phase| {
             self.feeds
@@ -1004,10 +1005,11 @@ impl NativeNetwork {
                     policy.effective,
                     EvidencePhase::Staged,
                 )?;
-                let stage =
-                    self.policy
-                        .lock()
-                        .stage(&policy.binding(generation), transfer.serial, &evidence);
+                let stage = self.policy.lock().stage(
+                    &policy.binding(generation),
+                    transfer.serial,
+                    &evidence,
+                );
                 self.kernel.root(&stage, "a live update's stage")
             }
             PolicyStep::Prepare => worker(wire::PolicyTransferPhase::Prepare),
@@ -1028,10 +1030,10 @@ impl NativeNetwork {
                     &self.tables.transfer(previous_mark, next_mark),
                     "a live update's hub gate",
                 )?;
-                let commit = self
-                    .policy
-                    .lock()
-                    .commit_update(&claim, &binding, previous_mark, &evidence);
+                let commit =
+                    self.policy
+                        .lock()
+                        .commit_update(&claim, &binding, previous_mark, &evidence);
                 if let Err(error) = self.kernel.root(&commit, "a live update's commit") {
                     // A lost acknowledgement is never read as a rollback: the evidence decides.
                     match self.read_back(generation) {
@@ -1049,10 +1051,11 @@ impl NativeNetwork {
                         digest: transfer.next.policy_digest.clone(),
                     },
                 );
-                if let Err(error) = self.kernel.hub(
-                    &self.tables.bind(generation.mark(), policy.inspected),
-                    "a binding's interception",
-                ) {
+                // The interception follows the new profile: both elements go and the profile's
+                // comes back, in one batch.
+                let mut interception = self.tables.unbind(generation.mark());
+                interception.append(self.tables.bind(generation.mark(), policy.inspected));
+                if let Err(error) = self.kernel.hub(&interception, "an update's interception") {
                     tracing::warn!(%sandbox, %error, "an update's interception element was refused");
                 }
                 self.slots
@@ -1128,8 +1131,7 @@ impl NativeNetwork {
                 self.kernel.root(&close, "a live update's close")?;
                 for admission in [&transfer.previous, &transfer.next] {
                     self.slots.retiring((admission.epoch, admission.mark));
-                    if let Err(error) = self.net.retire(sandbox, admission.epoch, admission.mark)
-                    {
+                    if let Err(error) = self.net.retire(sandbox, admission.epoch, admission.mark) {
                         tracing::warn!(%sandbox, %error, "a closed transfer's retirement was not queued");
                     }
                 }
@@ -1164,8 +1166,9 @@ impl NetworkPlane for NativeNetwork {
         let Some((_, claimed)) = self.slots.claimed(&sandbox) else {
             return Ok(None);
         };
-        Ok(self.read_back(claimed.generation)?.map(|evidence| {
-            PolicyEvidence {
+        Ok(self
+            .read_back(claimed.generation)?
+            .map(|evidence| PolicyEvidence {
                 operation: evidence.operation,
                 fence: evidence.fence,
                 revision: evidence.revision,
@@ -1176,8 +1179,7 @@ impl NetworkPlane for NativeNetwork {
                     agentrun_net::EvidencePhase::Closed => 'c',
                 },
                 digest: evidence.digest.to_string(),
-            }
-        }))
+            }))
     }
 
     fn hand_over(&self, sandbox: SandboxId) -> std::result::Result<(), BoxError> {

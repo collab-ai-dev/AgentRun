@@ -339,7 +339,10 @@ fn the_catalog_resolves_an_admission_s_digest_to_the_binding_its_start_kept() {
     assert!(source.resolve(DIGEST).is_none());
 }
 
-fn transfer(previous: &EgressAdmission, revision: u64) -> agentrun_node::subsystems::PolicyTransfer {
+fn transfer(
+    previous: &EgressAdmission,
+    revision: u64,
+) -> agentrun_node::subsystems::PolicyTransfer {
     let mut next = previous.clone();
     next.mark = previous.mark + 1;
     next.admission = previous.admission + 1;
@@ -399,7 +402,10 @@ fn a_live_update_stages_commits_and_reads_its_evidence_back() {
         .policy_step(sandbox(), &transfer, PolicyStep::Stage)
         .unwrap();
     let staged = node.native.policy_evidence(sandbox()).unwrap().unwrap();
-    assert_eq!((staged.phase, staged.revision, staged.mark), ('s', 2, 0x8000_0002));
+    assert_eq!(
+        (staged.phase, staged.revision, staged.mark),
+        ('s', 2, 0x8000_0002)
+    );
     // Nothing is permitted to the replacement yet.
     assert_eq!(open_marks(&node), vec![0x8000_0001]);
     // The commit's answer is lost: the evidence proves it, and the plane moves on.
@@ -413,6 +419,17 @@ fn a_live_update_stages_commits_and_reads_its_evidence_back() {
     assert_eq!(committed.digest, narrow_digest());
     assert_eq!(open_marks(&node), vec![0x8000_0002]);
     assert_eq!(hub_open(&node), vec![0x8000_0002]);
+    // The interception follows the new profile: inspected now, and no longer DNS alone.
+    {
+        let state = node.kernel.state.lock();
+        let sets: Vec<&str> = state
+            .hub_elements
+            .iter()
+            .filter(|(set, _)| set.starts_with("intercept_"))
+            .map(|(set, _)| set.as_str())
+            .collect();
+        assert_eq!(sets, vec!["intercept_inspected"]);
+    }
     // The plane permits the replacement: a feed's restatement names it.
     let permitted: Vec<u32> = node.net.admissions().iter().map(|a| a.mark).collect();
     assert_eq!(permitted, vec![0x8000_0002]);
@@ -452,7 +469,10 @@ fn a_refused_commit_is_abandoned_and_the_gate_that_stood_stays() {
     assert_eq!(open_marks(&node), vec![0x8000_0001]);
     assert_eq!(hub_open(&node), vec![0x8000_0001]);
     let restored = node.native.policy_evidence(sandbox()).unwrap().unwrap();
-    assert_eq!((restored.phase, restored.revision, restored.mark), ('a', 1, 0x8000_0001));
+    assert_eq!(
+        (restored.phase, restored.revision, restored.mark),
+        ('a', 1, 0x8000_0001)
+    );
     assert_eq!(
         restored.digest,
         OnePolicy.resolve(DIGEST).unwrap().effective.to_string()
@@ -481,7 +501,11 @@ fn a_worker_step_with_no_connected_feed_fails_and_a_close_cuts_both_marks() {
     assert!(open_marks(&node).is_empty());
     assert!(hub_open(&node).is_empty());
     assert_eq!(
-        node.native.policy_evidence(sandbox()).unwrap().unwrap().phase,
+        node.native
+            .policy_evidence(sandbox())
+            .unwrap()
+            .unwrap()
+            .phase,
         'c'
     );
     // Both admissions are retiring until their worker confirms.

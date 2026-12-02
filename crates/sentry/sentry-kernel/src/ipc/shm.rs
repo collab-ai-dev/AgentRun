@@ -138,6 +138,7 @@ pub fn shmget(ctx: &mut ThreadContext) -> SysResult<u64> {
         &ns.shm,
         &creds,
         GetRules {
+            owner: &ns.owner(),
             key,
             flags,
             check: &|s: &Segment| {
@@ -253,7 +254,7 @@ pub fn shmat_checks(ctx: &mut ThreadContext) -> SysResult<ShmMap> {
     let obj = ns.shm.lock().by_id(id)?;
     let creds = ctx.thread.creds.get();
     let s = obj.state.lock();
-    if !s.perm.allows(&creds, want) {
+    if !s.perm.allows(&creds, &ns.owner(), want) {
         return Err(Errno::EACCES);
     }
     if s.removed {
@@ -425,12 +426,13 @@ pub fn shmctl(ctx: &mut ThreadContext) -> SysResult<u64> {
             };
             let record = {
                 let s = obj.state.lock();
-                if cmd != SHM_STAT_ANY && !s.perm.allows(&creds, READ) {
+                if cmd != SHM_STAT_ANY && !s.perm.allows(&creds, &ns.owner(), READ) {
                     return Err(Errno::EACCES);
                 }
                 let seg = &s.inner;
                 let mut out = [0u8; DS_SIZE];
-                s.perm.encode(&mut out[..PERM_SIZE]);
+                s.perm
+                    .encode(&mut out[..PERM_SIZE], &ctx.thread.creds.get().userns);
                 put_u64(&mut out, 48, seg.size);
                 put_i64(&mut out, 56, seg.atime);
                 put_i64(&mut out, 64, seg.dtime);
@@ -447,10 +449,10 @@ pub fn shmctl(ctx: &mut ThreadContext) -> SysResult<u64> {
             let record = read_mem(ctx, buf, DS_SIZE)?;
             let obj = ns.shm.lock().by_id(id)?;
             let mut s = obj.state.lock();
-            if !s.perm.may_change(&creds) {
+            if !s.perm.may_change(&creds, &ns.owner()) {
                 return Err(Errno::EPERM);
             }
-            s.perm.set_from(&record)?;
+            s.perm.set_from(&record, &creds.userns)?;
             s.inner.ctime = now_secs(ctx);
             Ok(0)
         }
@@ -458,7 +460,7 @@ pub fn shmctl(ctx: &mut ThreadContext) -> SysResult<u64> {
             let obj = ns.shm.lock().by_id(id)?;
             let mut reg = ns.shm.lock();
             let mut s = obj.state.lock();
-            if !s.perm.may_change(&creds) {
+            if !s.perm.may_change(&creds, &ns.owner()) {
                 return Err(Errno::EPERM);
             }
             if s.inner.attachments() == 0 {

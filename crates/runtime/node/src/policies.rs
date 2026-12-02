@@ -1082,6 +1082,26 @@ impl PolicyCatalog {
         })
     }
 
+    /// Checks a live update from the binding `current` (an effective digest) to `next`: a live
+    /// update keeps the DNS servers, so one that changes them is refused as invalid, and one
+    /// from a binding the node does not hold is refused as `network_unavailable` (it cannot
+    /// tell the servers are kept).
+    pub fn check_update(&self, current: &str, next: &BoundPolicy) -> Result<()> {
+        let digest = PolicyDigest::parse(current)
+            .map_err(|error| PolicyError::unavailable(format!("the binding {current}: {error}")))?;
+        let Some(kept) = self.inner.bindings.lock().get(&digest).cloned() else {
+            return Err(PolicyError::unavailable(format!(
+                "the binding {current} the run is admitted under is not held here"
+            )));
+        };
+        if kept.dns != next.dns {
+            return Err(PolicyError::unbindable(
+                "a live update keeps the DNS servers: this one changes them",
+            ));
+        }
+        Ok(())
+    }
+
     /// The bindings held.
     pub fn binding_count(&self) -> usize {
         self.inner.bindings.lock().len()

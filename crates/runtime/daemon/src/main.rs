@@ -184,6 +184,13 @@ fn serve_control(configuration: NodeConfiguration, dev: bool) -> Result<ExitCode
         kind.capability()
             .is_some_and(|capability| prober.probe(capability).present)
     })?;
+    if kind == BackendKind::Firecracker {
+        // The spawn block's numbers are the lowest: reserved before the runtime, the store and
+        // the listeners open anything.
+        let starts = usize::try_from(configuration.node.lanes.starts.max(1)).unwrap_or(1);
+        agentrun_vmm_firecracker::spawn::SpawnBlock::reserve_at_start(starts)
+            .map_err(|error| DaemonError::refused(format!("the spawn block: {error}")))?;
+    }
     let threads = usize::try_from(configuration.node.runtime_threads.max(1)).unwrap_or(1);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)

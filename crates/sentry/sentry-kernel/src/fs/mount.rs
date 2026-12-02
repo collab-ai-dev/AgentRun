@@ -180,7 +180,7 @@ pub(super) fn walk_at(
         && follow
         && matches!(
             trees::lookup(ctx, tree, &path::tree_path(&target.rel))?,
-            Node::Magic(_)
+            Node::Magic(_) | Node::Object { .. }
         )
     {
         return Err(Errno::ENOENT);

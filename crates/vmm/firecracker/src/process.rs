@@ -49,6 +49,9 @@ pub struct LaunchRequest<'a> {
     pub shape: JailShape,
     /// The jail's TAP queues, given to the VMM at 3 on.
     pub tap_queues: Vec<BorrowedFd<'a>>,
+    /// The chain directory of the VM's writable disks, which its VMM reads and writes; a
+    /// pooled process, made for none, serves only a VM without one.
+    pub chain_dir: Option<std::path::PathBuf>,
     pub deadline: Instant,
 }
 

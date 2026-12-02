@@ -22,7 +22,7 @@ fn field<'a>(text: &'a str, name: &str) -> &'a str {
 /// The text of a link, or of a magic link (a namespace's).
 fn link(ctx: &ThreadContext, tree: Tree, inner: &[u8]) -> Vec<u8> {
     match PseudoTrees.lookup(ctx, tree, inner).unwrap() {
-        ViewNode::Link(t) | ViewNode::Magic(Some(t)) => t,
+        ViewNode::Link(t) | ViewNode::Magic(Some(t)) | ViewNode::Object { text: t, .. } => t,
         other => panic!("not a link: {other:?}"),
     }
 }
@@ -581,4 +581,68 @@ fn proc_files_open_for_writing_by_their_owner_or_the_override() {
         open_tree(&mut ctx, Tree::Proc, b"/version", O_WRONLY).map(|_| ()),
         Err(Errno::EACCES)
     );
+}
+
+#[test]
+fn the_resident_sizes_come_from_the_spaces_counts() {
+    let (world, mut ctx) = io_world();
+    world.host.set_cpu(4242, 0, 0);
+    world.space_of(&ctx).set_resident(300);
+    let status = cat(&mut ctx, Tree::Proc, b"/self/status");
+    assert_eq!(field(&status, "VmRSS").trim(), "1200 kB");
+    assert_eq!(field(&status, "RssAnon").trim(), "1200 kB");
+    assert!(field(&status, "VmHWM").trim().starts_with("1200"));
+    let statm = cat(&mut ctx, Tree::Proc, b"/self/statm");
+    assert_eq!(statm.split(' ').nth(1), Some("300"));
+    let stat = cat(&mut ctx, Tree::Proc, b"/self/stat");
+    let (_, rest) = stat.split_once(") ").unwrap();
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    // Field 24, the resident pages; field 3 is the first after the name.
+    assert_eq!(f[24 - 3], "300");
+    // The peak stays at the highest a read saw.
+    world.space_of(&ctx).set_resident(10);
+    let status = cat(&mut ctx, Tree::Proc, b"/self/status");
+    assert_eq!(field(&status, "VmRSS").trim(), "40 kB");
+    assert_eq!(field(&status, "VmHWM").trim(), "1200 kB");
+}
+
+#[test]
+fn sys_shows_the_guests_cpus_and_the_sentrys_cgroup() {
+    let (_world, mut ctx) = io_world();
+    let names = |ctx: &ThreadContext, inner: &[u8]| -> Vec<String> {
+        let Node::Dir(d) = resolve(ctx, Tree::Sys, inner).unwrap() else {
+            panic!("not a directory");
+        };
+        let mut v: Vec<String> = list(ctx, &d)
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| String::from_utf8(n).unwrap())
+            .collect();
+        v.sort();
+        v
+    };
+    // `node` is absent: the guest has none.
+    assert_eq!(names(&ctx, b"/devices/system"), ["cpu"]);
+    assert_eq!(
+        names(&ctx, b"/devices/system/cpu"),
+        ["cpu0", "cpu1", "online"]
+    );
+    assert_eq!(
+        cat(&mut ctx, Tree::Sys, b"/devices/system/cpu/online"),
+        "0-1\n"
+    );
+    assert_eq!(
+        cat(
+            &mut ctx,
+            Tree::Sys,
+            b"/devices/system/cpu/cpu0/topology/core_id"
+        ),
+        "0\n"
+    );
+    assert!(resolve(&ctx, Tree::Sys, b"/devices/system/node").is_err());
+    // The cgroup shows its listed files alone, no directory.
+    assert_eq!(names(&ctx, b"/fs/cgroup"), ["cpu.max", "memory.max"]);
+    assert_eq!(cat(&mut ctx, Tree::Sys, b"/fs/cgroup/memory.max"), "max\n");
+    assert!(resolve(&ctx, Tree::Sys, b"/fs/cgroup/child").is_err());
+    assert!(resolve(&ctx, Tree::Sys, b"/fs/cgroup/memory.min").is_err());
 }

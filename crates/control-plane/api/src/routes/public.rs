@@ -510,11 +510,15 @@ async fn update_network_policy(
         &headers,
         |_| RateGroup::Mutate,
         OTHER,
-        async |_caller| {
-            let _ = sandbox_id(&id)?;
-            idempotency_key(&headers)?;
-            let _: public::UpdateNetworkPolicyRequest = decode_public(&body)?;
-            Err(not_offered("a live network policy update"))
+        async |caller| {
+            let sandbox = sandbox_id(&id)?;
+            let key = idempotency_key(&headers)?;
+            let request: public::UpdateNetworkPolicyRequest = decode_public(&body)?;
+            let reply = s
+                .service
+                .update_network_policy(&caller, sandbox, request, &key)
+                .await?;
+            Ok(Answer::ok(&reply.body)?.replayed(reply.replayed))
         },
     )
     .await

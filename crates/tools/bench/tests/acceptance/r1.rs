@@ -434,7 +434,7 @@ fn lifecycle_snapshot() -> Outcome {
             "the source answers `{}` after its snapshot",
             state(&read)
         );
-        let (code, _) = exec(&client, &id, &["/usr/bin/true"]).await?;
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
         ensure!(
             code == 0,
             "the source's exec after its snapshot answered {code}"
@@ -479,7 +479,7 @@ fn lifecycle_fork() -> Outcome {
             node.live_vmms()
         );
         let child = id_of(&result.sandboxes[0])?;
-        let (code, _) = exec(&client, &child, &["/usr/bin/true"]).await?;
+        let (code, _) = exec(&client, &child, &["/bin/sh", "-c", "true"]).await?;
         ensure!(code == 0, "a child's exec answered {code}");
         Ok(())
     })
@@ -581,7 +581,7 @@ fn lifecycle_kill() -> Outcome {
 /// control process crashes there and starts again.
 fn crash_during<F, Fut>(
     node: &mut Node,
-    breakpoint: &agentrun_vmm_simulated::Breakpoint,
+    breakpoint: &crate::node::Breakpoint,
     operation: F,
 ) -> Outcome
 where
@@ -654,7 +654,7 @@ fn restart_create(edge: Edge) -> Outcome {
         }
         // The node serves: a fresh create, exec and kill.
         let fresh = id_of(&create_running(&client).await?)?;
-        let (code, _) = exec(&client, &fresh, &["/usr/bin/true"]).await?;
+        let (code, _) = exec(&client, &fresh, &["/bin/sh", "-c", "true"]).await?;
         ensure!(code == 0, "a fresh exec answered {code}");
         client
             .delete_sandbox(&fresh)
@@ -704,7 +704,7 @@ fn restart_cr4() -> Outcome {
 /// A running sandbox, then `operation` on it interrupted at `breakpoint`, then a restart; the
 /// record must reach one of `wanted`.
 fn restart_mutation<F, Fut>(
-    arm: impl FnOnce(&Node) -> agentrun_vmm_simulated::Breakpoint,
+    arm: impl FnOnce(&Node) -> crate::node::Breakpoint,
     operation: F,
     wanted: &[&str],
 ) -> Result<(Node, agentrun_sdk::SandboxId), String>
@@ -726,6 +726,16 @@ where
 }
 
 fn restart_p1() -> Outcome {
+    if crate::real::is_real() {
+        // A real guest's hook is not held from here: the control process dies at the kill point
+        // after the pause's accepted commit instead, where the pause stands before its hook.
+        return restart_mutation(
+            |node| node.host.kill_point("P1"),
+            |client, id| async move { answered(pause(&client, &id, json!({})).await) },
+            &["paused", "running"],
+        )
+        .map(drop);
+    }
     let mut node = node()?;
     let client = node.client()?;
     let id = node.block_on(async { id_of(&create_running(&client).await?) })?;
@@ -814,7 +824,7 @@ fn restart_s1() -> Outcome {
     )?;
     let client = node.client()?;
     node.block_on(async {
-        let (code, _) = exec(&client, &id, &["/usr/bin/true"]).await?;
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
         ensure!(code == 0, "the source's exec answered {code}");
         Ok(())
     })
@@ -828,7 +838,7 @@ fn restart_s2() -> Outcome {
     )?;
     let client = node.client()?;
     node.block_on(async {
-        let (code, _) = exec(&client, &id, &["/usr/bin/true"]).await?;
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
         ensure!(code == 0, "the source's exec answered {code}");
         Ok(())
     })
@@ -876,7 +886,7 @@ fn restart_rs2() -> Outcome {
                 state(&resumed)
             );
         }
-        let (code, _) = exec(&client, &id, &["/usr/bin/true"]).await?;
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
         ensure!(code == 0, "the resumed guest's exec answered {code}");
         Ok(())
     })
@@ -898,7 +908,7 @@ fn restart_adoption() -> Outcome {
     node.block_on(async {
         for id in &ids {
             until_state(&client, id, &["running"], SETTLE).await?;
-            let (code, _) = exec(&client, id, &["/usr/bin/true"]).await?;
+            let (code, _) = exec(&client, id, &["/bin/sh", "-c", "true"]).await?;
             ensure!(code == 0, "{id}'s exec answered {code}");
         }
         ensure!(
@@ -945,7 +955,7 @@ fn restart_remote_process() -> Outcome {
         "the guest ended with the remote process"
     );
     node.block_on(async {
-        let (code, _) = exec(&client, &id, &["/usr/bin/true"]).await?;
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
         ensure!(
             code == 0,
             "exec after the remote process restarted answered {code}"
@@ -1023,6 +1033,7 @@ fn warm_take_burst() -> Outcome {
 }
 
 fn warm_stock_held() -> Outcome {
+    crate::real::needs_sim("the scenario takes stock through the engine in process")?;
     let mut setup = crate::node::NodeSetup::standalone("node-a");
     setup.extra.push_str("\n[warm]\nprobe_period_secs = 1\n");
     let mut node = Node::new(setup)?;
@@ -1140,7 +1151,7 @@ fn burst_simulated() -> Outcome {
             ids.len()
         );
         for id in &ids {
-            let (code, _) = exec(&client, id, &["/usr/bin/true"]).await?;
+            let (code, _) = exec(&client, id, &["/bin/sh", "-c", "true"]).await?;
             ensure!(code == 0, "{id} is not usable");
         }
         for id in &ids {

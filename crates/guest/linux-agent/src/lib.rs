@@ -19,6 +19,7 @@ pub mod metrics;
 pub mod mounts;
 pub mod net;
 pub mod oom;
+pub mod placeholders;
 pub mod platform;
 pub mod reaper;
 pub mod seed;

@@ -907,6 +907,34 @@ impl HostIo for TestHost {
         object(fd).map(|_| ()).ok_or(Errno::EBADF)
     }
 
+    /// A guest with CPUs 0 and 1 (`online` and `cpu0/topology/core_id`), no NUMA nodes, and a
+    /// cgroup of `memory.max`, `cpu.max` and a child directory.
+    fn guest_sys(&self, tree: crate::io::SysTree, path: &[u8]) -> SysResult<crate::io::GuestSys> {
+        use crate::io::{GuestSys, SysTree};
+        let dir = |names: &[(&str, bool)]| {
+            GuestSys::Dir(
+                names
+                    .iter()
+                    .map(|(n, d)| (n.as_bytes().to_vec(), *d))
+                    .collect(),
+            )
+        };
+        Ok(match (tree, path) {
+            (SysTree::Cpu, b"") => dir(&[("online", false), ("cpu0", true), ("cpu1", true)]),
+            (SysTree::Cpu, b"online") => GuestSys::File(b"0-1\n".to_vec()),
+            (SysTree::Cpu, b"cpu0" | b"cpu1") => dir(&[("topology", true)]),
+            (SysTree::Cpu, b"cpu0/topology") => dir(&[("core_id", false)]),
+            (SysTree::Cpu, b"cpu0/topology/core_id") => GuestSys::File(b"0\n".to_vec()),
+            (SysTree::Cgroup, b"") => {
+                dir(&[("memory.max", false), ("cpu.max", false), ("child", true)])
+            }
+            (SysTree::Cgroup, b"memory.max") => GuestSys::File(b"max\n".to_vec()),
+            (SysTree::Cgroup, b"cpu.max") => GuestSys::File(b"max 100000\n".to_vec()),
+            (SysTree::Cgroup, b"child") => dir(&[]),
+            _ => return Err(Errno::ENOENT),
+        })
+    }
+
     fn guest_proc(&self, name: &[u8]) -> SysResult<Vec<u8>> {
         Ok(match name {
             b"loadavg" => b"0.25 0.50 0.75 1/100 999\n".to_vec(),

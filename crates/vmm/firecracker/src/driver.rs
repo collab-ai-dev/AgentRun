@@ -162,6 +162,23 @@ pub(crate) fn host_error(
     )
 }
 
+/// The chain directory of a VM's writable disks: the directory of the first writable drive
+/// whose file is a delta writer.
+fn chain_dir(description: &VmDescription) -> Option<PathBuf> {
+    description
+        .layout()
+        .drives()
+        .iter()
+        .filter(|slot| !slot.read_only)
+        .find_map(|slot| {
+            let file = fs::canonicalize(slot.path.as_path()).ok()?;
+            fs::metadata(&file)
+                .is_ok_and(|meta| meta.is_file())
+                .then(|| file.parent().map(Path::to_path_buf))
+                .flatten()
+        })
+}
+
 impl FirecrackerDriver {
     /// A driver of these settings over a host.
     pub fn new(config: FirecrackerConfig, host: Arc<dyn VmmHost>) -> Result<Self> {
@@ -293,6 +310,12 @@ impl FirecrackerDriver {
             "a start the node abandoned",
             &log,
         );
+        tracing::warn!(
+            backend_id = %launched.backend_id,
+            operation,
+            cause = ?cause,
+            "why the node abandoned the start"
+        );
         let _ = launched.process.kill();
         if launched
             .process
@@ -360,6 +383,24 @@ impl FirecrackerDriver {
                 return Err(Box::new((
                     parts,
                     FirecrackerError::host(format!("link {}", at.display()), error),
+                )));
+            }
+        }
+        // Each writable drive's file (a delta writer) is the VMM account's: the VMM opens it to
+        // read and write, and the node, as root, still reaches it.
+        for slot in description
+            .layout()
+            .drives()
+            .iter()
+            .filter(|slot| !slot.read_only)
+        {
+            let file = fs::canonicalize(slot.path.as_path())
+                .unwrap_or_else(|_| slot.path.as_path().to_path_buf());
+            let regular = fs::metadata(&file).is_ok_and(|meta| meta.is_file());
+            if regular && let Err(error) = self.host.give(&file, launched.account.as_ref()) {
+                return Err(Box::new((
+                    parts,
+                    FirecrackerError::host(format!("give {}", file.display()), error),
                 )));
             }
         }
@@ -656,6 +697,7 @@ impl FirecrackerDriver {
         let launched = self.host.launch(LaunchRequest {
             shape: agentrun_vmm_ir::JailShape::of(&description),
             tap_queues: taps,
+            chain_dir: chain_dir(&description),
             deadline: start.deadline,
         })?;
         let inner = self
@@ -823,6 +865,7 @@ impl FirecrackerDriver {
         let launched = self.host.launch(LaunchRequest {
             shape: agentrun_vmm_ir::JailShape::of(&description),
             tap_queues: network_fds(start),
+            chain_dir: chain_dir(&description),
             deadline: start.deadline,
         })?;
         let inner = self

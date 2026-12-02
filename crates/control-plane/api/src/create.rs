@@ -815,7 +815,37 @@ impl CreateBoundary {
         requested: Option<&public::NetworkInput>,
     ) -> Result<ResolvedNetwork> {
         let input = requested.cloned().unwrap_or_else(default_network);
-        let selection = &input.policy;
+        let (binding, inline) = self.selection(tenant, policy, &input.policy).await?;
+        let native = input.egress_mode == public::EgressMode::Native;
+        Ok(ResolvedNetwork {
+            native,
+            input: internal::NodeNetworkInput {
+                egress_mode: same_shape("egress mode", &input.egress_mode)?,
+                required_capabilities: Vec::new(),
+                adapter_profile_version: input.adapter_profile_version,
+                inspection: same_shape("inspection", &input.inspection)?,
+                policy: binding,
+                inline,
+                dns: input
+                    .dns
+                    .as_ref()
+                    .map(|dns| same_shape("dns", dns))
+                    .transpose()?,
+            },
+        })
+    }
+
+    /// A policy selection resolved for a node: each named version pinned to its content, the
+    /// tenant's mandatory epoch and ceiling, and the inline document with its digest.
+    pub async fn selection(
+        &self,
+        tenant: TenantId,
+        policy: &internal::TenantPolicy,
+        selection: &public::NetworkPolicySelection,
+    ) -> Result<(
+        internal::NetworkPolicyBinding,
+        Option<internal::NetworkPolicyDocument>,
+    )> {
         let named = selection.restrictions.len() + selection.grants.as_ref().map_or(0, Vec::len);
         if named > 16 {
             return Err(invalid("a selection names at most 16 policy versions"));
@@ -855,29 +885,16 @@ impl CreateBoundary {
             }
             None => None,
         };
-        let native = input.egress_mode == public::EgressMode::Native;
-        Ok(ResolvedNetwork {
-            native,
-            input: internal::NodeNetworkInput {
-                egress_mode: same_shape("egress mode", &input.egress_mode)?,
-                required_capabilities: Vec::new(),
-                adapter_profile_version: input.adapter_profile_version,
-                inspection: same_shape("inspection", &input.inspection)?,
-                policy: internal::NetworkPolicyBinding {
-                    mandatory_epoch: policy.auth_epoch,
-                    ceiling,
-                    restrictions,
-                    grants,
-                    inline_digest,
-                },
-                inline,
-                dns: input
-                    .dns
-                    .as_ref()
-                    .map(|dns| same_shape("dns", dns))
-                    .transpose()?,
+        Ok((
+            internal::NetworkPolicyBinding {
+                mandatory_epoch: policy.auth_epoch,
+                ceiling,
+                restrictions,
+                grants,
+                inline_digest,
             },
-        })
+            inline,
+        ))
     }
 
     fn resources(

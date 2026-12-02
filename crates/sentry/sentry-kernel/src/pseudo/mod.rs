@@ -17,6 +17,7 @@
 
 pub mod dev;
 pub mod devpts;
+mod fdopen;
 pub mod mem;
 pub mod proc;
 pub mod pty;

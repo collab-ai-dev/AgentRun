@@ -21,6 +21,7 @@
 //! root (or an anchor below it) under the view scope. The sentry resolves every link itself, and
 //! the view mount of the resolved file decides every check of the view.
 
+pub mod acl;
 pub mod cwd;
 pub mod fd;
 mod fdcalls;
@@ -264,6 +265,18 @@ pub trait HostFs {
         _resolve: u64,
     ) -> SysResult<(i32, FileId)> {
         Err(Errno::ENOSYS)
+    }
+
+    /// Opens the object `fd` names again through the sentry's own `/proc/self/fd/<fd>`, with
+    /// `flags`, in the worn identity: a new open file with its own offset and status.
+    fn reopen(&self, fd: i32, flags: u32) -> SysResult<(i32, FileId)> {
+        self.open_at(
+            types::AT_FDCWD,
+            format!("/proc/self/fd/{fd}").as_bytes(),
+            flags,
+            0,
+            0,
+        )
     }
 
     /// The stat of `path` below `dir`; an empty path stats `dir` itself.

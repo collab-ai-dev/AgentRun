@@ -54,7 +54,31 @@ pub struct SpawnBlock {
     leases: SpawnSlots,
 }
 
+/// The block a process reserved at its start, until its host takes it: the threads it serves
+/// and the block.
+static RESERVED: Mutex<Option<(usize, SpawnBlock)>> = Mutex::new(None);
+
 impl SpawnBlock {
+    /// Reserves the block for `threads` threads at the process's start, before it opens anything
+    /// else, and keeps it until a host takes it ([`SpawnBlock::take_reserved`]).
+    pub fn reserve_at_start(threads: usize) -> io::Result<()> {
+        let block = SpawnBlock::reserve(threads)?;
+        *RESERVED.lock() = Some((threads, block));
+        Ok(())
+    }
+
+    /// The block reserved at the process's start, where it serves `threads` threads; once.
+    pub fn take_reserved(threads: usize) -> Option<SpawnBlock> {
+        let mut reserved = RESERVED.lock();
+        match reserved.take() {
+            Some((served, block)) if served >= threads => Some(block),
+            other => {
+                *reserved = other;
+                None
+            }
+        }
+    }
+
     /// Reserves the block for `threads` threads that can spawn at once (two slots each). Every
     /// number must be free: the control process reserves it before it opens anything else.
     pub fn reserve(threads: usize) -> io::Result<Self> {

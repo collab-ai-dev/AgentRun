@@ -286,7 +286,17 @@ fn open_target(
     mode: u32,
     follow: bool,
 ) -> SysResult<Opened> {
-    if t.tree().is_some() {
+    if let Some(tree) = t.tree() {
+        // A followed link, or a magic link to an object a path opens, goes to the walk.
+        if follow {
+            match super::trees::lookup(ctx, tree, &path::tree_path(&t.rel)) {
+                Ok(super::trees::Node::Link(_)) => return Err(Errno::ELOOP),
+                Ok(super::trees::Node::Magic(Some(p))) if p.starts_with(b"/") => {
+                    return Err(Errno::ELOOP);
+                }
+                _ => {}
+            }
+        }
         return Ok(Opened::Tree(t.clone()));
     }
     let flags = read_only_checks(ctx, t, flags, follow)?;

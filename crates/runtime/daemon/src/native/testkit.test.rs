@@ -211,10 +211,12 @@ impl HubKernel for FakeKernel {
             .elements
             .iter()
             .filter(|((name, of, _), _)| *name == table.name && of == set)
-            .map(|((_, _, key), comment)| agentrun_net::nft::model::DumpedElement {
-                key: key.clone(),
-                comment: comment.clone(),
-            })
+            .map(
+                |((_, _, key), comment)| agentrun_net::nft::model::DumpedElement {
+                    key: key.clone(),
+                    comment: comment.clone(),
+                },
+            )
             .collect())
     }
 

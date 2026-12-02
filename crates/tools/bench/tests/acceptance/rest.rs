@@ -122,6 +122,18 @@ fn named() -> Vec<Scenario> {
             "the writes come from a real guest through the VMM's multi-queue virtio-blk device, and rounds harvest the VMM's dirty pages",
         ),
         Scenario::run(
+            "named.live-policy-update-refused",
+            "R1",
+            "A live network policy update on a node with no native network is refused before any side effect; the binding stands",
+            live_policy_update_refused,
+        ),
+        Scenario::linux(
+            "named.live-policy-update",
+            "R1",
+            "A live network policy update moves a running sandbox's egress to another policy without ending its flows",
+            "the update stages and commits nf_tables elements and transfers an egress worker's served admission; the simulated backend runs no native network",
+        ),
+        Scenario::run(
             "named.contract-descriptions",
             "R1",
             "Every route of the node's public API answers what its description says",
@@ -473,7 +485,7 @@ fn migration_running() -> Outcome {
     ensure!(most <= 1, "{most} VMMs ran the sandbox at once");
     cell.block_on(async {
         until_state(&client, &id, &["running"], SETTLE).await?;
-        let (code, _) = exec(&client, &id, &["/usr/bin/true"]).await?;
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
         ensure!(code == 0, "the moved guest's exec answered {code}");
         Ok(())
     })
@@ -629,6 +641,47 @@ async fn replica_of(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Option<serde_j
     let anchor = cell.anchor(&id.to_string()).ok()?;
     let replica = anchor.get("replica")?.clone();
     (!replica.is_null()).then_some(replica)
+}
+
+fn live_policy_update_refused() -> Outcome {
+    let mut node = Node::standalone("node-a")?;
+    let client = node.client()?;
+    let id = node.block_on(async {
+        let created = client
+            .create_sandbox(&crate::steps::boot_request()?)
+            .await
+            .ctx("create")?;
+        id_of(&created)
+    })?;
+    let path = format!("/v1/sandboxes/{id}/network-policy");
+    let token = crate::node::TENANT_TOKEN;
+    let update = json!({"expected_revision": 1, "policy": {"restrictions": []}});
+    let unkeyed = crate::raw::call(node.api, "PUT", &path, token, &[], Some(&update))?;
+    ensure!(
+        unkeyed.status == 400,
+        "an update with no key answers {} {}",
+        unkeyed.status,
+        unkeyed.body
+    );
+    let key = [("idempotency-key", "policy-key-1")];
+    let refused = crate::raw::call(node.api, "PUT", &path, token, &key, Some(&update))?;
+    ensure!(
+        refused.status == 400 && refused.code() == "unsupported_combination",
+        "an update on a node with no native network answers {} {}",
+        refused.status,
+        refused.body
+    );
+    let binding = crate::raw::call(node.api, "GET", &path, token, &[], None)?;
+    ensure!(
+        binding.status == 200
+            && binding.body["recorded_revision"] == json!(1)
+            && binding.body["phase"] == json!("applied"),
+        "the binding reads {} {}",
+        binding.status,
+        binding.body
+    );
+    node.stop();
+    Ok(())
 }
 
 fn delayed_collector_delete() -> Outcome {
@@ -1327,6 +1380,7 @@ fn v18() -> Outcome {
     // Target B fails its restore after the commit.
     cell.nodes[target]
         .host
+        .sim()?
         .inject(agentrun_vmm_simulated::Fault::SpawnFails);
     let answer = cell.migrate(&id.to_string(), &cell.nodes[target].setup.name, "m-1")?;
     ensure!(
@@ -1387,6 +1441,7 @@ fn v21() -> Outcome {
     let vmm = *node.host.live().first().ok_or("no VMM runs the sandbox")?;
     // The VMM is held in I/O at the kill: it outlives its SIGKILL until the test lets it exit.
     node.host
+        .sim()?
         .inject_for(vmm, agentrun_vmm_simulated::Fault::KillSurvives);
     let answered = node.block_on(async {
         tokio::time::timeout(Duration::from_secs(30), client.delete_sandbox(&id)).await
@@ -1729,7 +1784,7 @@ fn archived_filesystem_pause() -> Outcome {
             "the archived resume answers `{}`",
             state(&resumed)
         );
-        let (code, _) = exec(&client, &id, &["/usr/bin/true"]).await?;
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
         ensure!(code == 0, "the booted guest's exec answered {code}");
         Ok(())
     })

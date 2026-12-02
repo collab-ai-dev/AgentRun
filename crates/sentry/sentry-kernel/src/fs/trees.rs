@@ -78,6 +78,10 @@ pub enum Node {
     /// A magic link (`/proc/<pid>/fd/N`, `cwd`, `root`, `exe`): the view path of its object, or
     /// none for an object with no path.
     Magic(Option<Vec<u8>>),
+    /// A magic link to an object no path opens (a pipe, a socket, an anonymous file, a memfd, a
+    /// regular file, which opens again through its descriptor): its link text and the object's
+    /// stat, which a followed stat answers. A walk ends at it, and its open is the tree's.
+    Object { text: Vec<u8>, stat: Stat },
 }
 
 /// The pseudo files' part of the view: the nodes of each tree. `inner` is the path inside the

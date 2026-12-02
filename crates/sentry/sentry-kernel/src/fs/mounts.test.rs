@@ -146,3 +146,31 @@ fn masked_paths_show_nothing() {
     assert_eq!(held.rel, b"/null");
     assert_eq!(c.path_call(nr::UNLINK, b"/keys/k", &[]), Err(Errno::EROFS));
 }
+
+#[test]
+fn tree_links_and_fd_links_open_their_targets() {
+    use crate::fs::types::O_DIRECTORY;
+    let mut c = world();
+    // A link of a tree opens its target; a tree directory stats as a directory.
+    assert!(c.open(b"/proc/mounts", 0, 0).is_ok());
+    let d = c.open(b"/proc", O_DIRECTORY, 0).unwrap();
+    let st = c.call(nr::FSTAT, &[d as u64, 0x50_0000]);
+    assert_eq!(st, Ok(0));
+    let mode = u32::from_ne_bytes(c.read(0x50_0000 + 24, 4).try_into().unwrap());
+    assert_eq!(mode & 0o170_000, 0o040_000);
+    // `fd/N` of a real file opens its path; of an object, the same open file.
+    let f = c.open(b"/etc/hosts", 0, 0).unwrap();
+    assert!(
+        c.open(format!("/proc/self/fd/{f}").as_bytes(), 0, 0)
+            .is_ok()
+    );
+    let fds = c.alloc(8);
+    assert_eq!(c.call(nr::PIPE2, &[fds, 0]), Ok(0));
+    let r = i32::from_ne_bytes(c.read(fds, 4).try_into().unwrap());
+    let again = c
+        .open(format!("/proc/self/fd/{r}").as_bytes(), 0, 0)
+        .unwrap();
+    let a = crate::fs::fd::file(&mut c.ctx, r).unwrap();
+    let b = crate::fs::fd::file(&mut c.ctx, again).unwrap();
+    assert!(Arc::ptr_eq(&a, &b));
+}

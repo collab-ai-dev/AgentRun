@@ -7,8 +7,10 @@
 //! durable origin as a new physical copy through the remote process.
 //!
 //! A `zip` source is read through its central directory into the tar stream. A source of the
-//! `directory` format (an S3 prefix listed as a tar stream) is refused: this build lists no
-//! prefix.
+//! `directory` format is an S3 prefix (`s3://<bucket>/<prefix>` at its endpoint): it is listed
+//! page by page with ListObjectsV2, each request signed with SigV4 where the source carries a key,
+//! its sizes checked against the bounds before any object is read, and each object written into
+//! the tar stream as a file of mode 0644 at its key below the prefix.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, ToSocketAddrs};
@@ -25,6 +27,9 @@ use sha2::Digest as _;
 /// The most bytes a source is fetched to.
 pub const MAX_SOURCE_BYTES: u64 = 64 << 20;
 
+/// The most entries a source holds.
+pub const MAX_SOURCE_ENTRIES: usize = 65_536;
+
 /// The bound of one source request's head and of each frame of its body.
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -36,6 +41,108 @@ pub trait SourceFetch: Send + Sync {
         source: &internal::NodeToolkitSource,
         deadline: Instant,
     ) -> Result<Vec<u8>, String>;
+
+    /// The tar stream of a `directory` source: its prefix listed and each object an entry.
+    fn fetch_directory(
+        &self,
+        _source: &internal::NodeToolkitSource,
+        _deadline: Instant,
+    ) -> Result<Vec<u8>, String> {
+        Err("this build lists no directory source".to_owned())
+    }
+}
+
+/// One page of a ListObjectsV2 listing: each object's key, its name below the prefix and its
+/// size, and the token of the next page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListingPage {
+    /// `(key, name below the prefix, size)` of each object, the prefix's own marker and the
+    /// markers of empty directories (keys ending in `/`) left out.
+    pub objects: Vec<(String, String, u64)>,
+    /// The token of the next page, where the listing is truncated.
+    pub next: Option<String>,
+}
+
+/// Parses one ListObjectsV2 answer of the listing of `prefix`.
+pub fn listing_page(xml: &str, prefix: &str) -> Result<ListingPage, String> {
+    use agentrun_origin::xml;
+    let mut objects = Vec::new();
+    for entry in xml::elements(xml, "Contents") {
+        let (Some(key), Some(size)) = (
+            xml::text(entry, "Key"),
+            xml::text(entry, "Size").and_then(|size| size.parse::<u64>().ok()),
+        ) else {
+            return Err("a listing names an object without its key or size".to_owned());
+        };
+        let Some(name) = key.strip_prefix(prefix) else {
+            return Err(format!("a listing names {key}, outside its prefix"));
+        };
+        if name.is_empty() || name.ends_with('/') {
+            continue;
+        }
+        objects.push((key.to_string(), name.to_owned(), size));
+    }
+    let truncated = xml::text(xml, "IsTruncated").is_some_and(|text| text == "true");
+    let next = xml::text(xml, "NextContinuationToken").map(|text| text.into_owned());
+    Ok(ListingPage {
+        objects,
+        next: if truncated { next } else { None },
+    })
+}
+
+/// Checks a listing against `max_bytes` (the sum of its sizes) and `max_entries`.
+pub fn check_listing(
+    objects: &[(String, String, u64)],
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<(), String> {
+    if objects.len() > max_entries {
+        return Err(format!(
+            "the source lists {} entries, more than {max_entries}",
+            objects.len()
+        ));
+    }
+    let total = objects
+        .iter()
+        .fold(0u64, |total, (_, _, size)| total.saturating_add(*size));
+    if total > max_bytes {
+        return Err(format!("the source is {total} bytes, past {max_bytes}"));
+    }
+    Ok(())
+}
+
+/// The tar stream of a listed prefix: each object read by `read` (its key and listed size) and
+/// written as a file of mode 0644 at its name. The listed sizes and the count are checked
+/// against `max_bytes` and `max_entries` before any object is read; an object that is not its
+/// listed size is refused.
+pub fn directory_tar(
+    objects: &[(String, String, u64)],
+    max_bytes: u64,
+    max_entries: usize,
+    mut read: impl FnMut(&str, u64) -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    check_listing(objects, max_bytes, max_entries)?;
+    let mut builder = tar::Builder::new(Vec::new());
+    for (key, name, size) in objects {
+        let bytes = read(key, *size)?;
+        if bytes.len() as u64 != *size {
+            return Err(format!(
+                "{key} is {} bytes, not the {size} its listing names",
+                bytes.len()
+            ));
+        }
+        let mut header = tar::Header::new_gnu();
+        header.set_size(*size);
+        header.set_mode(0o644);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, name, bytes.as_slice())
+            .map_err(|error| format!("the source's entry {name}: {error}"))?;
+    }
+    builder
+        .into_inner()
+        .map_err(|error| format!("the source's stream: {error}"))
 }
 
 /// The source's URL as a build reads it: its scheme, host, port and path.
@@ -164,9 +271,8 @@ pub fn tar_of(
         (F::Zip, true) => {
             crate::toolkit_zip::tar_of_zip(&bytes, MAX_SOURCE_BYTES.saturating_mul(4))
         }
-        (F::Directory, _) => {
-            Err("a directory source (an S3 prefix) is not listed by this build".to_owned())
-        }
+        // The listing made the stream already.
+        (F::Directory, _) => Ok(bytes),
     }
 }
 
@@ -286,7 +392,11 @@ impl ToolkitBuilder for DaemonToolkitBuilder {
                 ));
             }
         }
-        let bytes = self.fetch.fetch(&request.source, deadline)?;
+        let bytes = if request.format == internal::NodeToolkitFormat::Directory {
+            self.fetch.fetch_directory(&request.source, deadline)?
+        } else {
+            self.fetch.fetch(&request.source, deadline)?
+        };
         let name = url.file_name().unwrap_or("toolkit");
         let stream = tar_of(bytes, request.format, request.extract, name)?;
         let work = self
@@ -351,6 +461,101 @@ impl Drop for WorkDir {
 #[derive(Debug, Default)]
 pub struct HttpSourceFetch;
 
+/// Checks that `host` resolves only to addresses a build reaches.
+fn check_reachable(url: &SourceUrl) -> Result<(), String> {
+    let port = url
+        .port
+        .unwrap_or(if url.scheme == "http" { 80 } else { 443 });
+    let addresses: Vec<_> = (url.host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|error| format!("{} does not resolve: {error}", url.host))?
+        .collect();
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|address| !address_allowed(address.ip()))
+    {
+        return Err(format!(
+            "{} resolves to an address no build reaches",
+            url.host
+        ));
+    }
+    Ok(())
+}
+
+/// The signer of a source that carries a key.
+fn signer_of(
+    source: &internal::NodeToolkitSource,
+    https: bool,
+) -> Option<agentrun_origin::SigV4Authorizer> {
+    source.access_key_id.as_ref().map(|key| {
+        agentrun_origin::SigV4Authorizer::new(
+            Arc::new(agentrun_origin::Credentials::new(
+                key.clone(),
+                source.secret_access_key.clone().unwrap_or_default(),
+                source.session_token.clone(),
+                None,
+            )),
+            source.region.as_deref().unwrap_or("us-east-1"),
+            https,
+        )
+    })
+}
+
+/// One signed `GET` of `target`, at most `max` bytes of answer, before `deadline`.
+async fn get(
+    client: &agentrun_origin::OriginClient,
+    signer: Option<&agentrun_origin::SigV4Authorizer>,
+    target: &str,
+    deadline: Instant,
+    max: u64,
+) -> Result<Vec<u8>, String> {
+    let uri: http::Uri = target
+        .parse()
+        .map_err(|error| format!("the source's URI: {error}"))?;
+    let mut request = agentrun_origin::OriginRequest::new(
+        http::Method::GET,
+        uri,
+        SOURCE_TIMEOUT,
+        "a toolkit's source",
+    );
+    request.deadline = Some(tokio::time::Instant::from_std(deadline));
+    let auth = signer.map(|signer| signer as &dyn agentrun_origin::Authorize);
+    let mut response = client
+        .send(request, auth)
+        .await
+        .map_err(|error| error.to_string())?;
+    let status = response.status.as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("the source answered {status}"));
+    }
+    let bytes = response
+        .body
+        .collect()
+        .await
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > max {
+        return Err(format!("the source is past {max} bytes"));
+    }
+    Ok(bytes.to_vec())
+}
+
+fn client() -> Result<(tokio::runtime::Runtime, agentrun_origin::OriginClient), String> {
+    let settings = agentrun_origin::ClientSettings {
+        max_response_bytes: MAX_SOURCE_BYTES,
+        max_redirects: 0,
+        ..agentrun_origin::ClientSettings::default()
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let client = runtime
+        .block_on(async { agentrun_origin::OriginClient::new(settings) })
+        .map_err(|error| error.to_string())?;
+    Ok((runtime, client))
+}
+
 impl SourceFetch for HttpSourceFetch {
     fn fetch(
         &self,
@@ -379,77 +584,89 @@ impl SourceFetch for HttpSourceFetch {
                 .to_owned(),
         };
         let reached = SourceUrl::parse(&target)?;
-        let port = reached
-            .port
-            .unwrap_or(if reached.scheme == "http" { 80 } else { 443 });
-        let addresses: Vec<_> = (reached.host.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|error| format!("{} does not resolve: {error}", reached.host))?
-            .collect();
-        if addresses.is_empty()
-            || addresses
-                .iter()
-                .any(|address| !address_allowed(address.ip()))
-        {
-            return Err(format!(
-                "{} resolves to an address no build reaches",
-                reached.host
-            ));
+        check_reachable(&reached)?;
+        let signer = signer_of(source, reached.scheme == "https");
+        let (runtime, client) = client()?;
+        runtime.block_on(get(
+            &client,
+            signer.as_ref(),
+            &target,
+            deadline,
+            MAX_SOURCE_BYTES,
+        ))
+    }
+
+    fn fetch_directory(
+        &self,
+        source: &internal::NodeToolkitSource,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, String> {
+        let url = SourceUrl::parse(&source.url)?;
+        if url.scheme != "s3" {
+            return Err("a directory source is an s3:// prefix".to_owned());
         }
-        let uri: http::Uri = target
-            .parse()
-            .map_err(|error| format!("the source's URI: {error}"))?;
-        let settings = agentrun_origin::ClientSettings {
-            max_response_bytes: MAX_SOURCE_BYTES,
-            max_redirects: 0,
-            ..agentrun_origin::ClientSettings::default()
-        };
-        let signer = source.access_key_id.as_ref().map(|key| {
-            agentrun_origin::SigV4Authorizer::new(
-                Arc::new(agentrun_origin::Credentials::new(
-                    key.clone(),
-                    source.secret_access_key.clone().unwrap_or_default(),
-                    source.session_token.clone(),
-                    None,
-                )),
-                source.region.as_deref().unwrap_or("us-east-1"),
-                reached.scheme == "https",
-            )
-        });
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| error.to_string())?;
-        runtime.block_on(async move {
-            let client =
-                agentrun_origin::OriginClient::new(settings).map_err(|error| error.to_string())?;
-            let mut request = agentrun_origin::OriginRequest::new(
-                http::Method::GET,
-                uri,
-                SOURCE_TIMEOUT,
-                "a toolkit's source",
-            );
-            request.deadline = Some(tokio::time::Instant::from_std(deadline));
-            let auth = signer
-                .as_ref()
-                .map(|signer| signer as &dyn agentrun_origin::Authorize);
-            let mut response = client
-                .send(request, auth)
-                .await
-                .map_err(|error| error.to_string())?;
-            let status = response.status.as_u16();
-            if !(200..300).contains(&status) {
-                return Err(format!("the source answered {status}"));
+        let endpoint = source
+            .endpoint
+            .as_deref()
+            .ok_or_else(|| "an s3 source names its endpoint".to_owned())?
+            .trim_end_matches('/')
+            .to_owned();
+        let reached = SourceUrl::parse(&endpoint)?;
+        check_reachable(&reached)?;
+        let signer = signer_of(source, reached.scheme == "https");
+        let prefix = url.path.trim_start_matches('/').to_owned();
+        let bucket = agentrun_origin::sigv4::uri_encode(&url.host, true);
+        let (runtime, client) = client()?;
+        runtime.block_on(async {
+            let mut objects = Vec::new();
+            let mut token: Option<String> = None;
+            loop {
+                let mut query = format!(
+                    "list-type=2&prefix={}",
+                    agentrun_origin::sigv4::uri_encode(&prefix, true)
+                );
+                if let Some(token) = &token {
+                    query.push_str("&continuation-token=");
+                    query.push_str(&agentrun_origin::sigv4::uri_encode(token, true));
+                }
+                let target = format!("{endpoint}/{bucket}?{query}");
+                let answer = get(
+                    &client,
+                    signer.as_ref(),
+                    &target,
+                    deadline,
+                    MAX_SOURCE_BYTES,
+                )
+                .await?;
+                let text =
+                    String::from_utf8(answer).map_err(|_| "a listing is not UTF-8".to_owned())?;
+                let page = listing_page(&text, &prefix)?;
+                objects.extend(page.objects);
+                if objects.len() > MAX_SOURCE_ENTRIES {
+                    return Err(format!(
+                        "the source lists more than {MAX_SOURCE_ENTRIES} entries"
+                    ));
+                }
+                match page.next {
+                    Some(next) => token = Some(next),
+                    None => break,
+                }
             }
-            let bytes = response
-                .body
-                .collect()
-                .await
-                .map_err(|error| error.to_string())?;
-            if bytes.len() as u64 > MAX_SOURCE_BYTES {
-                return Err(format!("the source is past {MAX_SOURCE_BYTES} bytes"));
+            check_listing(&objects, MAX_SOURCE_BYTES, MAX_SOURCE_ENTRIES)?;
+            let mut reads = Vec::with_capacity(objects.len());
+            for (key, _, size) in &objects {
+                let target = format!(
+                    "{endpoint}/{bucket}/{}",
+                    agentrun_origin::sigv4::uri_encode(key, false)
+                );
+                reads.push(get(&client, signer.as_ref(), &target, deadline, *size).await);
             }
-            Ok(bytes.to_vec())
+            let mut reads = reads.into_iter();
+            directory_tar(&objects, MAX_SOURCE_BYTES, MAX_SOURCE_ENTRIES, |_, _| {
+                reads
+                    .next()
+                    .unwrap_or_else(|| Err("an object went unread".to_owned()))
+            })
         })
     }
 }

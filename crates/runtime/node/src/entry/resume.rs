@@ -518,9 +518,29 @@ fn commit_running<D: Driver + 'static>(
         None => None,
     };
     let backend = live.backend_id;
-    if let Err(error) =
-        crate::entry::admit::reopen_admission(core, &operation.operation_id, row, live.generation.0)
-    {
+    let generation = live.generation;
+    // The live mounts' servers, released after the capture, are acquired again before the
+    // network, at the run's remount generation.
+    let mounted = core
+        .mounts
+        .set_up_live(
+            sandbox,
+            operation.operation_id,
+            row.record.tenancy,
+            generation,
+        )
+        .unwrap_or_else(|error| {
+            tracing::warn!(%sandbox, %error, "a restored run's live mounts were not set up");
+            crate::subsystems::MountedLive::default()
+        });
+    let forwards = (!mounted.forwards.is_empty()).then_some(mounted.forwards.as_slice());
+    if let Err(error) = crate::entry::admit::reopen_admission_with(
+        core,
+        &operation.operation_id,
+        row,
+        generation.0,
+        forwards,
+    ) {
         tracing::warn!(%sandbox, %error, "a restored run was not admitted");
     }
     core.live.file(sandbox, live);
@@ -544,6 +564,26 @@ fn commit_running<D: Driver + 'static>(
             core.host_memory.guest_ready(reservation);
         }
     });
+    if !mounted.guest.is_empty() {
+        // The guest mounts each live mount at the new generation once it runs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let remounted = core
+            .target(&running, backend, generation)
+            .ok_or_else(|| "a running row names no execution".to_owned())
+            .and_then(|target| {
+                core.guest
+                    .mount_live(&target, &mounted.guest, deadline)
+                    .map_err(|error| error.to_string())
+            })
+            .and_then(|()| {
+                core.mounts
+                    .activate(sandbox)
+                    .map_err(|error| error.to_string())
+            });
+        if let Err(error) = remounted {
+            tracing::warn!(%sandbox, %error, "a restored guest did not mount its live mounts");
+        }
+    }
     Ok(running)
 }
 

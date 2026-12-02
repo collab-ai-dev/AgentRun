@@ -405,8 +405,10 @@ impl NsRef {
             NsRef::Uts(Some(ns)) => Some(ns.owner().clone()),
             NsRef::Cgroup(Some(ns)) => Some(ns.owner().clone()),
             NsRef::Mnt(view) => Some(super::userns::by_id(view.owner())),
-            // The owners of the other kinds are not kept: the first namespace.
-            _ => Some(None),
+            NsRef::Ipc(ns) => Some(ns.owner()),
+            NsRef::Net(ns) => Some(ns.owner()),
+            NsRef::Pid(ns) => Some(ns.owner()),
+            NsRef::Uts(None) | NsRef::Cgroup(None) => Some(None),
         }
     }
 }
@@ -468,11 +470,15 @@ pub fn make_namespaces_in(
         )?);
     }
     if flags & CLONE_NEWNET != 0 {
-        made.net = Some(net::new_namespace(&ctx.kernel)?);
+        let ns = net::new_namespace(&ctx.kernel)?;
+        ns.set_owner(owner.clone());
+        made.net = Some(ns);
     }
     if flags & CLONE_NEWIPC != 0 {
         let uid = ctx.thread.creds.get().fsuid;
-        made.ipc = Some(ipc::new_namespace(&ctx.kernel, uid)?);
+        let ns = ipc::new_namespace(&ctx.kernel, uid)?;
+        ns.set_owner(owner.clone());
+        made.ipc = Some(ns);
     }
     if flags & CLONE_NEWUTS != 0 {
         let names = uts_names(&ctx.kernel, &ctx.thread);
@@ -483,6 +489,15 @@ pub fn make_namespaces_in(
         made.context = Some(fs::copy_for_new_view(&ctx.kernel, &context, owner_id)?);
     }
     Ok(made)
+}
+
+/// The user namespace that owns the namespaces `made` holds: the new user namespace, else the
+/// caller's.
+pub fn made_owner(ctx: &ThreadContext, made: &Made) -> UserNsRef {
+    made.creds.as_ref().map_or_else(
+        || ctx.thread.creds.get().userns.clone(),
+        |c| c.userns.clone(),
+    )
 }
 
 /// A new thread's namespaces: the made ones, else its creator's.
@@ -557,6 +572,9 @@ pub fn unshare(ctx: &mut ThreadContext) -> SysResult<u64> {
         None
     };
     let made = make_namespaces(ctx, flags)?;
+    if let Some(p) = &pidns {
+        p.set_owner(made_owner(ctx, &made));
+    }
     // Then, in order: the credentials, PID for children, network, the undo record, IPC, cgroup,
     // UTS, the table, the context.
     if let Some(creds) = made.creds.clone() {

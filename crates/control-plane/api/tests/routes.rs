@@ -1119,3 +1119,61 @@ async fn a_template_publication_is_refused_before_anything_is_staged() {
     let name = publish(json!({"name": "-bad", "origin": "o"}), "p-4").await;
     assert_eq!(name.body["code"], "invalid_request", "{}", name.body);
 }
+
+#[tokio::test]
+async fn a_live_policy_update_reaches_the_owner_under_the_run_s_own_network() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let path = format!("/v1/sandboxes/{id}/network-policy");
+    let update = json!({
+        "expected_revision": 1,
+        "policy": {
+            "restrictions": [],
+            "inline": {"allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": ["198.51.100.0/24"], "ports": [{"first": 443, "last": 443}]}]}, "deny": []},
+        },
+    });
+    let missing = cell
+        .call_with(
+            Method::PUT,
+            &path,
+            Some(TENANT_TOKEN),
+            Some(update.clone()),
+            NO_KEY,
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    let applied = cell
+        .call_with(
+            Method::PUT,
+            &path,
+            Some(TENANT_TOKEN),
+            Some(update.clone()),
+            &key("np-1"),
+        )
+        .await;
+    assert_eq!(applied.status, StatusCode::OK, "{}", applied.body);
+    assert_eq!(applied.body["phase"], "applied");
+    assert_eq!(applied.body["recorded_revision"], 2);
+    let sent: Vec<_> = cell
+        .nodes
+        .iter()
+        .flat_map(|node| node.policy_updates.lock().clone())
+        .collect();
+    assert_eq!(sent.len(), 1);
+    let sent = &sent[0];
+    assert_eq!(sent.expected_revision, 1);
+    // The selection is resolved as a create's: the inline content and its digest.
+    assert!(sent.network.inline.is_some());
+    assert!(sent.network.policy.inline_digest.is_some());
+    let again = cell
+        .call_with(
+            Method::PUT,
+            &path,
+            Some(TENANT_TOKEN),
+            Some(update),
+            &key("np-1"),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(again.header("idempotency-replayed"), Some("true"));
+}

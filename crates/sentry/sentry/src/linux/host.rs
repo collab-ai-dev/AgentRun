@@ -105,6 +105,19 @@ static CLOCK_BASES: Mutex<Option<HashMap<i32, [u64; 3]>>> = Mutex::new(None);
 /// count on, which an absolute time of the tenant's is shifted by.
 static THREAD_TIMERS: Mutex<Option<HashMap<i32, u64>>> = Mutex::new(None);
 
+/// The voluntary and involuntary switches of each pooled sentry thread when it took its current
+/// tenant thread, by host thread ID, which a tenant's `status` shows its counts past.
+static SWITCH_BASES: Mutex<Option<HashMap<i32, [u64; 2]>>> = Mutex::new(None);
+
+/// The switch base of sentry thread `tid`.
+pub fn switch_base(tid: i32) -> [u64; 2] {
+    SWITCH_BASES
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&tid).copied())
+        .unwrap_or_default()
+}
+
 /// The base of the CPU clock `clock_id` (a thread's clock: negative, bit 2 set) of a sentry
 /// thread: its scheduling, profiling or virtual base by the clock's kind; none for another clock.
 fn thread_clock_base(clock_id: i32) -> Option<u64> {
@@ -163,7 +176,10 @@ impl LinuxHost {
     /// Forgets every kept filesystem type: a mount that can bring a new superblock into a view
     /// (a tenant `tmpfs`, an added bind) may reuse a freed device number.
     pub fn forget_magics(&self) {
-        self.magics.write().unwrap_or_else(|e| e.into_inner()).clear();
+        self.magics
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// The host: takes the placeholder from the device and keeps the spare space.
@@ -470,10 +486,14 @@ fn thread_clocks(tid: i32) -> SysResult<[u64; 3]> {
 /// Takes the usage base and the CPU clock base of the calling thread: a tenant thread's usage
 /// and CPU time count from here.
 pub fn take_usage_base() {
+    let tid = sys::gettid();
     if let Ok(u) = rusage_thread() {
         USAGE_BASE.with(|b| b.set(u));
+        SWITCH_BASES
+            .lock()
+            .get_or_insert_with(HashMap::new)
+            .insert(tid, [u.voluntary_switches, u.involuntary_switches]);
     }
-    let tid = sys::gettid();
     if let Ok(base) = thread_clocks(tid) {
         CLOCK_BASES
             .lock()
@@ -486,6 +506,9 @@ pub fn take_usage_base() {
 pub fn drop_clock_base() {
     let tid = sys::gettid();
     if let Some(m) = CLOCK_BASES.lock().as_mut() {
+        m.remove(&tid);
+    }
+    if let Some(m) = SWITCH_BASES.lock().as_mut() {
         m.remove(&tid);
     }
 }

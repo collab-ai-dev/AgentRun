@@ -22,7 +22,7 @@ use agentrun_error::{ErrorExt as _, InternalCode};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, TenantId, canon};
 use agentrun_internal_api::models as internal;
 use agentrun_mounts::{Declaration, LiveFsCapture};
-use agentrun_node::policies::{PolicyCatalog, PolicyError};
+use agentrun_node::policies::{BoundPolicy, PolicyCatalog, PolicyError};
 use agentrun_node::subsystems::LiveMounts;
 use agentrun_node::{
     CreateRequest, LifecyclePolicy, NetworkBinding, StartOptions, StartSource, StockBuild,
@@ -387,6 +387,125 @@ pub(crate) fn network_binding(
     Ok(Some(NetworkBinding {
         policy_digest: bound.effective.to_string(),
     }))
+}
+
+/// The binding a live update moves a run to, named as a start's is, and the composition the
+/// node's catalog bound (none on a node that keeps no catalog). A node with no native network
+/// carries no live update.
+pub(crate) fn update_binding(
+    network: &internal::NodeNetworkInput,
+    tenant: &TenantId,
+    native: &Native,
+) -> Result<(NetworkBinding, Option<BoundPolicy>)> {
+    if !native.enabled {
+        return Err(NodeApiError::unsupported(
+            "a live policy update: this node runs no native network",
+        ));
+    }
+    let Some(catalog) = &native.catalog else {
+        return Ok((
+            NetworkBinding {
+                policy_digest: digest_of("a network policy", &network.policy)?.to_string(),
+            },
+            None,
+        ));
+    };
+    let bound = catalog
+        .bind(
+            tenant,
+            &network.policy,
+            network.inline.as_ref(),
+            network.inspection,
+            network.dns.as_ref(),
+        )
+        .map_err(policy_refusal)?;
+    Ok((
+        NetworkBinding {
+            policy_digest: bound.effective.to_string(),
+        },
+        Some(bound),
+    ))
+}
+
+/// The binding a standalone node's live update moves a run to: the selection's inline document
+/// alone, under the inspection profile and the DNS servers of the binding `current` the run is
+/// admitted under (a live update keeps both).
+pub(crate) fn public_update_binding(
+    selection: &public::NetworkPolicySelection,
+    current: Option<&str>,
+    native: &Native,
+) -> Result<(NetworkBinding, Option<BoundPolicy>)> {
+    if !native.enabled {
+        return Err(NodeApiError::unsupported(
+            "a live policy update: this node runs no native network",
+        ));
+    }
+    if !selection.restrictions.is_empty()
+        || selection.grants.as_ref().is_some_and(|g| !g.is_empty())
+    {
+        return Err(NodeApiError::unsupported(
+            "a network policy reference: a standalone node holds no network policy",
+        ));
+    }
+    let Some(catalog) = &native.catalog else {
+        return Ok((
+            NetworkBinding {
+                policy_digest: digest_of("a network policy", selection)?.to_string(),
+            },
+            None,
+        ));
+    };
+    let kept = current
+        .and_then(|digest| catalog.binding(digest))
+        .ok_or_else(|| {
+            NodeApiError::refused(
+                InternalCode::NetworkUnavailable,
+                "the binding the run is admitted under is not held here",
+            )
+        })?;
+    let profile = if kept.inspected {
+        internal::NetworkInspectionProfile::HttpTlsSni
+    } else {
+        internal::NetworkInspectionProfile::Packet
+    };
+    let dns = (!kept.dns.is_empty()).then(|| internal::NetworkDns {
+        servers: kept
+            .dns
+            .iter()
+            .map(|server| internal::NetworkDnsServer {
+                address: server.ip().to_string(),
+                port: Some(u32::from(server.port())),
+            })
+            .collect(),
+    });
+    let inline: Option<internal::NetworkPolicyDocument> = selection
+        .inline
+        .as_ref()
+        .map(|document| same_shape("an inline network policy", document))
+        .transpose()?;
+    let bound = catalog
+        .bind_inline(inline.as_ref(), profile, dns.as_ref())
+        .map_err(policy_refusal)?;
+    Ok((
+        NetworkBinding {
+            policy_digest: bound.effective.to_string(),
+        },
+        Some(bound),
+    ))
+}
+
+/// Refuses a live update from the binding `current` to `next` that changes its DNS servers.
+pub(crate) fn check_update(
+    native: &Native,
+    current: Option<&str>,
+    next: Option<&BoundPolicy>,
+) -> Result<()> {
+    match (&native.catalog, current, next) {
+        (Some(catalog), Some(current), Some(next)) => {
+            catalog.check_update(current, next).map_err(policy_refusal)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The most mounts a start declares.

@@ -237,7 +237,17 @@ pub fn target_of(
     path: &[u8],
     anchor: Option<(&HostFd, u64, &[u8])>,
 ) -> SysResult<Target> {
-    let held = view.holder(path)?;
+    let mut held = view.holder(path)?;
+    // A cover of a place above the anchor since its open: the lookup meets the mounts the
+    // anchor's own mount holds below it.
+    if let Some((_, recorded, at)) = anchor
+        && held.mount.id != recorded
+        && below(at, path).is_some()
+        && view.holder(at).is_ok_and(|h| h.mount.id != recorded)
+        && let Some(seen) = view.seen_holder(recorded, at, path)
+    {
+        held = seen?;
+    }
     let (dir, rel, keep) = match &held.mount.source {
         Source::Real { root, file } => match anchor {
             Some((fd, mount, at))
@@ -292,8 +302,11 @@ pub fn stat_target(ctx: &ThreadContext, t: &Target, follow: bool) -> SysResult<S
     if let Some(tree) = t.tree() {
         return match trees::lookup(ctx, tree, &tree_path(&t.rel))? {
             Node::Plain(s) => Ok(s),
+            Node::Object { stat, .. } if follow => Ok(stat),
             Node::Link(_) | Node::Magic(_) if follow => Err(Errno::ELOOP),
             Node::Link(text) => Ok(link_stat(text.len())),
+            // `fd` links have size 0.
+            Node::Object { .. } => Ok(link_stat(0)),
             Node::Magic(path) => Ok(link_stat(path.map_or(0, |p| p.len()))),
         };
     }
@@ -311,7 +324,7 @@ pub fn stat_target(ctx: &ThreadContext, t: &Target, follow: bool) -> SysResult<S
 pub fn readlink_target(ctx: &ThreadContext, t: &Target) -> SysResult<Vec<u8>> {
     if let Some(tree) = t.tree() {
         return match trees::lookup(ctx, tree, &tree_path(&t.rel))? {
-            Node::Link(text) => Ok(text),
+            Node::Link(text) | Node::Object { text, .. } => Ok(text),
             Node::Magic(path) => Ok(path.unwrap_or_default()),
             Node::Plain(_) => Err(Errno::EINVAL),
         };
@@ -395,7 +408,7 @@ fn probe(ctx: &ThreadContext, view: &View, path: &[u8]) -> SysResult<(Kind, Targ
         let kind = match trees::lookup(ctx, tree, &tree_path(&t.rel))? {
             Node::Plain(s) => kind_of(&s),
             Node::Link(_) => Kind::Link,
-            Node::Magic(_) => Kind::Magic,
+            Node::Magic(_) | Node::Object { .. } => Kind::Magic,
         };
         return Ok((kind, t));
     }
@@ -595,6 +608,7 @@ fn magic_path(ctx: &ThreadContext, t: &Target) -> SysResult<Option<Vec<u8>>> {
     match t.tree() {
         Some(tree) => match trees::lookup(ctx, tree, &tree_path(&t.rel))? {
             Node::Magic(path) => Ok(path.filter(|p| p.starts_with(b"/"))),
+            Node::Object { .. } => Ok(None),
             _ => Err(Errno::ENOENT),
         },
         None => Err(Errno::ENOENT),

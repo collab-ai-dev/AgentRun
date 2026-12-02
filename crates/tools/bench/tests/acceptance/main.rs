@@ -2,6 +2,8 @@
 //! (the node daemon's control and network processes over the simulated backend; the control
 //! store, API servers, admin worker, collector and public ingress of a cell) with the SDK and
 //! the CLI as the clients, and the guests' workload behind the simulated backend's agent port.
+//! With `--backend firecracker` or `--backend cloud-hypervisor` the nodes are the node daemon's
+//! processes over that backend instead, with real guests ([`real`]).
 //!
 //! Every scenario of the acceptance list either runs here (pass or fail) or is reported as
 //! needing a Linux/KVM host with the reason a mock would test nothing of ours. A scenario that
@@ -18,6 +20,7 @@ mod node;
 mod r1;
 mod r2;
 mod raw;
+mod real;
 mod rest;
 mod runner;
 mod steps;
@@ -55,6 +58,10 @@ impl std::io::Write for LogFile {
 }
 
 fn main() {
+    if let Err(error) = real::choose() {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
     logs();
     let mut catalog = Vec::new();
     catalog.extend(r1::catalog());

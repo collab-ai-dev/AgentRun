@@ -12,6 +12,25 @@ use agentrun_mounts::{Declaration, Source};
 
 use crate::error::{EngineError, Result};
 
+/// The row's `mounts` section: the mounts a start admitted and their capture policy, which a
+/// restarted process restores ([`crate::subsystems::MountPlane::restore`]). A start with no mount
+/// writes none.
+pub(crate) fn mounts_section(
+    mounts: &crate::subsystems::LiveMounts,
+) -> Result<Option<agentrun_node_store::Section>> {
+    if mounts.is_empty() {
+        return Ok(None);
+    }
+    crate::engine::section(mounts)
+}
+
+/// The mounts a row's `mounts` section keeps.
+pub(crate) fn mounts_of(
+    entry: &agentrun_node_store::SandboxEntry,
+) -> Option<crate::subsystems::LiveMounts> {
+    entry.record.mounts.as_ref()?.decode().ok()
+}
+
 fn invalid(what: impl Into<String>) -> EngineError {
     EngineError::invalid(what.into())
 }

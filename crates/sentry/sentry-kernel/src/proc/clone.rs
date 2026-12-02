@@ -322,6 +322,9 @@ pub fn do_clone(ctx: &mut ThreadContext, args: CloneArgs) -> SysResult<u64> {
         base_pidns
     };
     let made = ns::make_namespaces_in(ctx, f, userns)?;
+    if f & CLONE_NEWPID != 0 {
+        pidns.set_owner(ns::made_owner(ctx, &made));
+    }
     // 16.
     let id = ctx.kernel.table.lock().new_id().ok_or(Errno::EAGAIN)?;
     // 17.

@@ -839,6 +839,19 @@ impl TestHost {
 }
 
 impl HostFs for TestHost {
+    fn reopen(&self, fd: i32, flags: u32) -> SysResult<(i32, FileId)> {
+        let new = self.fs_reopen(fd, false)?;
+        let mut m = locked(&self.fs.mem);
+        let d = m.desc(new)?;
+        let dev = m.mounts[d.gm].dev;
+        let kind = m.inode(dev, d.ino)?.mode & crate::fs::types::S_IFMT;
+        let ino = d.ino;
+        if let Some(desc) = m.fds.get_mut(&new) {
+            desc.flags = flags;
+        }
+        Ok((new, FileId { kind, dev, ino }))
+    }
+
     fn retire(&self, fd: i32) {
         self.fs.record(FsLog::Retire(fd));
     }

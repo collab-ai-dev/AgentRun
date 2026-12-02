@@ -337,7 +337,7 @@ pub fn status(
     let _ = writeln!(o, "NSsid:\t{}", local(ctx, sid));
     let _ = writeln!(o, "Kthread:\t0");
     if !ended(p) {
-        for (name, kb) in vm_lines(p) {
+        for (name, kb) in vm_lines(ctx, p) {
             let _ = writeln!(o, "{name}:\t{kb:>8} kB");
         }
         let _ = writeln!(o, "HugetlbPages:\t{:>8} kB", 0);
@@ -379,7 +379,51 @@ pub fn status(
         .and_then(|t| t.proc.filter.lock().as_ref().map(|f| f.count()))
         .unwrap_or(0);
     let _ = writeln!(o, "Seccomp_filters:\t{filters}");
-    Ok(o.into_bytes())
+    let host_tid = if ended(p) {
+        0
+    } else {
+        thread.as_ref().map_or(0, |t| t.host_tid())
+    };
+    let mut o = o.into_bytes();
+    if let Some((text, base)) = ctx.kernel.host().sentry_thread_status(host_tid) {
+        o.extend_from_slice(&sentry_lines(&text, base));
+    }
+    Ok(o)
+}
+
+/// The six lines of the guest's `status` of a sentry thread that a tenant's `status` ends with:
+/// the CPUs and memory nodes allowed, then the switches past `base` (0 with no base: the
+/// sentry process's lines). A line the guest lacks is absent.
+pub fn sentry_lines(text: &[u8], base: Option<[u64; 2]>) -> Vec<u8> {
+    let text = String::from_utf8_lossy(text);
+    let value = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(":\t")))
+    };
+    let mut out = String::new();
+    for name in [
+        "Cpus_allowed",
+        "Cpus_allowed_list",
+        "Mems_allowed",
+        "Mems_allowed_list",
+    ] {
+        if let Some(v) = value(name) {
+            let _ = writeln!(out, "{name}:\t{v}");
+        }
+    }
+    for (i, name) in ["voluntary_ctxt_switches", "nonvoluntary_ctxt_switches"]
+        .into_iter()
+        .enumerate()
+    {
+        if let Some(v) = value(name) {
+            let n = match base {
+                Some(b) => v.trim().parse::<u64>().unwrap_or(0).saturating_sub(b[i]),
+                None => 0,
+            };
+            let _ = writeln!(out, "{name}:\t{n}");
+        }
+    }
+    out.into_bytes()
 }
 
 fn limit_text(v: u64) -> String {
@@ -452,8 +496,14 @@ pub fn stat(ctx: &ThreadContext, p: &Arc<Process>, t: Option<&Arc<Thread>>) -> S
     f.push(nthreads.to_string());
     f.push("0".to_owned());
     f.push(start.to_string());
-    f.push("0".to_owned());
-    f.push("0".to_owned());
+    // The virtual bytes and the resident pages of a live process.
+    if ended(p) {
+        f.push("0".to_owned());
+        f.push("0".to_owned());
+    } else {
+        f.push(p.mm.map.get().lock().mapped().to_string());
+        f.push(counts_of(ctx, p).resident.to_string());
+    }
     f.push(u64::MAX.to_string());
     // startcode, endcode, startstack: the memory places of the address map's records.
     f.extend(["1", "1", "0"].map(String::from));
@@ -561,13 +611,23 @@ pub fn fd_link(ctx: &ThreadContext, file: &OpenFile, fd: i32) -> Vec<u8> {
     }
 }
 
+/// The switcher's counts of the process's address space; zeros where no space is reached.
+fn counts_of(ctx: &ThreadContext, p: &Process) -> crate::platform::SpaceCounts {
+    space_of(ctx, p)
+        .and_then(|s| s.counts().ok())
+        .unwrap_or_default()
+}
+
 /// The memory lines of `status`, in kB, from the process's address map: the peak and the size
-/// of the mapped bytes, the locked pages, the peak resident size the end records, the data, the
-/// stack, the program's text and the libraries' text. The resident sizes are not known to the
-/// map and read 0.
-fn vm_lines(p: &Process) -> [(&'static str, u64); 15] {
+/// of the mapped bytes, the locked pages, the peak resident size, the data, the stack, the
+/// program's text and the libraries' text; the resident, page-table and swap sizes from the
+/// switcher's counts of the space. The peaks are the highest a read saw.
+fn vm_lines(ctx: &ThreadContext, p: &Process) -> [(&'static str, u64); 15] {
+    let c = counts_of(ctx, p);
     let map = p.mm.map.get();
-    let m = map.lock();
+    let mut m = map.lock();
+    m.peak_resident = m.peak_resident.max(c.resident);
+    m.peak = m.peak.max(m.mapped());
     let kb = |bytes: u64| bytes / 1024;
     let stack: u64 = m
         .iter()
@@ -587,24 +647,25 @@ fn vm_lines(p: &Process) -> [(&'static str, u64); 15] {
         ("VmLck", m.locked_pages() * 4),
         ("VmPin", 0),
         ("VmHWM", m.peak_resident * 4),
-        ("VmRSS", 0),
-        ("RssAnon", 0),
-        ("RssFile", 0),
-        ("RssShmem", 0),
+        ("VmRSS", c.resident * 4),
+        ("RssAnon", c.anon * 4),
+        ("RssFile", c.file * 4),
+        ("RssShmem", c.shmem * 4),
         ("VmData", m.data_pages() * 4),
         ("VmStk", kb(stack)),
         ("VmExe", kb(exe)),
         ("VmLib", kb(lib)),
-        ("VmPTE", 0),
-        ("VmSwap", 0),
+        ("VmPTE", c.page_table_bytes / 1024),
+        ("VmSwap", c.swapped * 4),
     ]
 }
 
-/// `statm`: the mapped pages, then the resident and shared pages (not known to the map, 0) and
-/// four zeros.
-fn statm(p: &Process) -> Vec<u8> {
+/// `statm`: the mapped pages, the resident pages and the resident pages of files and shared
+/// memory, then four zeros.
+fn statm(ctx: &ThreadContext, p: &Process) -> Vec<u8> {
+    let c = counts_of(ctx, p);
     let pages = p.mm.map.get().lock().mapped() / 4096;
-    format!("{pages} 0 0 0 0 0 0\n").into_bytes()
+    format!("{pages} {} {} 0 0 0 0\n", c.resident, c.file + c.shmem).into_bytes()
 }
 
 /// The space a process's memory is read through: the reader's own, else the first live
@@ -886,7 +947,7 @@ pub fn small(
         }
         "statm" => {
             drop(s);
-            statm(p)
+            statm(ctx, p)
         }
         "cmdline" | "environ" => {
             drop(s);

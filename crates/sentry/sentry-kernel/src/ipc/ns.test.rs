@@ -94,30 +94,30 @@ fn the_mode_check_takes_owner_then_group_then_others() {
     let member = user(2000, 100, &[]);
     let supplementary = user(2000, 5, &[101]);
     let other = user(2000, 5, &[]);
-    assert!(p.allows(&owner, READ | WRITE));
-    assert!(p.allows(&creator, WRITE));
-    assert!(p.allows(&member, READ));
-    assert!(!p.allows(&member, WRITE));
-    assert!(p.allows(&supplementary, READ));
-    assert!(!p.allows(&other, READ));
+    assert!(p.allows(&owner, &None, READ | WRITE));
+    assert!(p.allows(&creator, &None, WRITE));
+    assert!(p.allows(&member, &None, READ));
+    assert!(!p.allows(&member, &None, WRITE));
+    assert!(p.allows(&supplementary, &None, READ));
+    assert!(!p.allows(&other, &None, READ));
     // The owner bits apply to the owner even where the group bits would grant more.
     let q = Perm { mode: 0o060, ..p };
-    assert!(!q.allows(&owner, READ));
+    assert!(!q.allows(&owner, &None, READ));
     // CAP_IPC_OWNER passes; root holds it.
     let root = Credentials::root();
-    assert!(p.allows(&root, READ | WRITE));
+    assert!(p.allows(&root, &None, READ | WRITE));
     let mut caps_none = user(0, 0, &[]);
     caps_none.caps = CapSets::default();
-    assert!(!q.allows(&caps_none, READ));
+    assert!(!q.allows(&caps_none, &None, READ));
     assert_ne!(ROOT_CAPS, 0);
 }
 
 #[test]
 fn a_change_needs_the_owner_or_creator_or_sys_admin() {
     let p = perm(1, 0o600);
-    assert!(p.may_change(&user(1000, 1, &[])));
-    assert!(!p.may_change(&user(1001, 1, &[])));
-    assert!(p.may_change(&Credentials::root()));
+    assert!(p.may_change(&user(1000, 1, &[]), &None));
+    assert!(!p.may_change(&user(1001, 1, &[]), &None));
+    assert!(p.may_change(&Credentials::root(), &None));
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn the_permission_record_is_48_bytes_and_ipc_set_takes_owner_group_and_mode() {
         seq: 9,
     };
     let mut out = [0u8; PERM_SIZE];
-    p.encode(&mut out);
+    p.encode(&mut out, &None);
     assert_eq!(get_u32(&out, 0), 0x1234);
     assert_eq!(get_u32(&out, 12), 3);
     assert_eq!(get_u16(&out, 20), 0o1640);
@@ -141,10 +141,10 @@ fn the_permission_record_is_48_bytes_and_ipc_set_takes_owner_group_and_mode() {
     put_u32(&mut rec, 4, 50);
     put_u32(&mut rec, 8, 60);
     put_u16(&mut rec, 20, 0o7777);
-    p.set_from(&rec).unwrap();
+    p.set_from(&rec, &None).unwrap();
     assert_eq!((p.uid, p.gid, p.mode), (50, 60, 0o1777));
     put_u32(&mut rec, 4, u32::MAX);
-    assert_eq!(p.set_from(&rec), Err(Errno::EINVAL));
+    assert_eq!(p.set_from(&rec, &None), Err(Errno::EINVAL));
 }
 
 #[test]
@@ -170,6 +170,7 @@ fn get_answers_in_the_kernels_order() {
         &reg,
         &owner,
         GetRules {
+            owner: &None,
             key: 5,
             flags: 0,
             check: &check(1),
@@ -181,6 +182,7 @@ fn get_answers_in_the_kernels_order() {
         &reg,
         &owner,
         GetRules {
+            owner: &None,
             key: 5,
             flags: IPC_CREAT,
             check: &check(1),
@@ -193,6 +195,7 @@ fn get_answers_in_the_kernels_order() {
         &reg,
         &other,
         GetRules {
+            owner: &None,
             key: 5,
             flags: IPC_CREAT | IPC_EXCL,
             check: &check(99),
@@ -204,6 +207,7 @@ fn get_answers_in_the_kernels_order() {
         &reg,
         &other,
         GetRules {
+            owner: &None,
             key: 5,
             flags: 0o600,
             check: &check(99),
@@ -215,6 +219,7 @@ fn get_answers_in_the_kernels_order() {
         &reg,
         &other,
         GetRules {
+            owner: &None,
             key: 5,
             flags: 0o600,
             check: &check(1),
@@ -226,6 +231,7 @@ fn get_answers_in_the_kernels_order() {
         &reg,
         &owner,
         GetRules {
+            owner: &None,
             key: 5,
             flags: 0o600,
             check: &check(1),
@@ -238,6 +244,7 @@ fn get_answers_in_the_kernels_order() {
         &reg,
         &other,
         GetRules {
+            owner: &None,
             key: IPC_PRIVATE,
             flags: 0,
             check: &check(1),

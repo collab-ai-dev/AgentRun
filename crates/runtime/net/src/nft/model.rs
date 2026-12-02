@@ -1071,7 +1071,8 @@ pub fn parse_elements(payload: &[u8]) -> Option<Vec<DumpedElement>> {
             continue;
         };
         let value = find(&attrs(key.value)?, 1)?;
-        let comment = find(&fields, NFTA_SET_ELEM_USERDATA).and_then(|udata| comment_of(udata.value));
+        let comment =
+            find(&fields, NFTA_SET_ELEM_USERDATA).and_then(|udata| comment_of(udata.value));
         out.push(DumpedElement {
             key: value.value.to_vec(),
             comment,
