@@ -931,6 +931,28 @@ impl Cell {
         )
     }
 
+    /// A call to the control store as an API server makes it.
+    pub fn store_call(
+        &self,
+        method: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<crate::raw::Answer, String> {
+        crate::raw::call(
+            self.store.address,
+            method,
+            path,
+            STORE_API_TOKEN,
+            &[],
+            Some(body),
+        )
+    }
+
+    /// The instance UID of node `index`, as 32 hex digits.
+    pub fn instance_uid(&self, index: usize) -> String {
+        instance_of(index)
+    }
+
     /// The anchor of sandbox `id` as the control store holds it.
     pub fn anchor(&self, id: &str) -> Result<serde_json::Value, String> {
         let answer = crate::raw::call(

@@ -98,8 +98,11 @@ impl ServedRuns {
             playback_budget_pages: PLAYBACK_BUDGET_PAGES,
         })?;
         let node = served.node.clone();
-        self.runs.lock().entry((sandbox, generation.0)).or_default().memory =
-            Some((served.backing, served.node, served.hold));
+        self.runs
+            .lock()
+            .entry((sandbox, generation.0))
+            .or_default()
+            .memory = Some((served.backing, served.node, served.hold));
         Ok(Some(node))
     }
 

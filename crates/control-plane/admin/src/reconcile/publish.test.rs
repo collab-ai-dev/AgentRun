@@ -1,0 +1,322 @@
+use agentrun_internal_api::models::{
+    ArtifactManifest, CoordinatorPlan, Disposition, InternalError, NodeOperationDisposition,
+    NodeOperationPhase, NodePublicationPhase, NodePublicationStatus, NodePublishStartup,
+    NodeTemplatePublishRequest, ObjectCopyRef, OperationKind, OperationStatus,
+    PublishedStartupPlan, RegisteredTemplateRef, RestoreFormat, SealedArtifactDescriptor,
+    StartupSnapshotOf, TemplateTools, ToolsImage,
+};
+
+use super::*;
+use crate::registry::Registry;
+use crate::testkit::{Rig, lease, node_record, operation};
+
+fn sealed() -> SealedArtifactDescriptor {
+    SealedArtifactDescriptor {
+        artifact_id: "ck1".to_owned(),
+        cpu_template: "intel-v1".to_owned(),
+        restore_format: RestoreFormat {
+            family: "fc".to_owned(),
+            revision: 1,
+            virt: None,
+        },
+        ..SealedArtifactDescriptor::default()
+    }
+}
+
+fn published() -> NodeTemplatePublished {
+    NodeTemplatePublished {
+        manifest_digest: "sha256:aa".to_owned(),
+        copies: vec![
+            ObjectCopyRef {
+                name: "sha256:02".to_owned(),
+                copy: "c2".to_owned(),
+                new: Some(true),
+            },
+            ObjectCopyRef {
+                name: "sha256:01".to_owned(),
+                copy: "c1".to_owned(),
+                new: Some(false),
+            },
+        ],
+        durable_location: "origin://o/objects/sha256:02.c2".to_owned(),
+        virtual_size: 1 << 30,
+        startup: Some(sealed()),
+        ..NodeTemplatePublished::default()
+    }
+}
+
+fn disposition(d: Disposition, phase: NodeOperationPhase, done: bool) -> NodeOperationDisposition {
+    NodeOperationDisposition {
+        disposition: d,
+        phase,
+        template_published: done.then(published),
+        ..NodeOperationDisposition::default()
+    }
+}
+
+fn plan() -> TemplatePublishPlan {
+    TemplatePublishPlan {
+        request: NodeTemplatePublishRequest {
+            sandbox_id: "sbx".to_owned(),
+            origin: "o".to_owned(),
+            source: RegisteredTemplateRef {
+                artifact_id: "tpl-v1".to_owned(),
+                ..RegisteredTemplateRef::default()
+            },
+            startup: Some(NodePublishStartup {
+                snapshot_artifact_id: "ck1".to_owned(),
+                version_artifact_id: "tpl-v2".to_owned(),
+                snapshot_of: StartupSnapshotOf::Version,
+                tools: Some(TemplateTools {
+                    release: "2026.11".to_owned(),
+                    image: ToolsImage::default(),
+                    kernel: None,
+                }),
+                ..NodePublishStartup::default()
+            }),
+            ..NodeTemplatePublishRequest::default()
+        },
+        name: "python".to_owned(),
+        artifact_id: "tpl-v2".to_owned(),
+        startup: Some(PublishedStartupPlan {
+            snapshot_artifact_id: "ck1".to_owned(),
+            snapshot_of: StartupSnapshotOf::Version,
+            vcpus: 2,
+            mem_mib: 2048,
+            ..PublishedStartupPlan::default()
+        }),
+        ..TemplatePublishPlan::default()
+    }
+}
+
+fn publish_op(rig: &Rig) -> InternalOperationView {
+    let mut view = operation(OperationKind::TemplatePublish, 5);
+    view.coordinator_plan = Some(CoordinatorPlan {
+        source_node: Some(node_record("n1", 1, true).instance),
+        template_publish: Some(plan()),
+        ..CoordinatorPlan::default()
+    });
+    rig.store.add_operation(view.clone());
+    view
+}
+
+fn published_status() -> NodePublicationStatus {
+    NodePublicationStatus {
+        phase: NodePublicationPhase::Published,
+        manifest: Some(ArtifactManifest::default()),
+        manifest_digest: Some("sha256:00".to_owned()),
+        durable_location: Some("origin://o/roots/x".to_owned()),
+        ..NodePublicationStatus::default()
+    }
+}
+
+#[test]
+fn a_disposition_reads_as_a_publication() {
+    assert_eq!(
+        judge(&disposition(
+            Disposition::Indeterminate,
+            NodeOperationPhase::Checkpointing,
+            false
+        )),
+        Publication::Running
+    );
+    assert!(matches!(
+        judge(&disposition(Disposition::Applied, NodeOperationPhase::Applied, true)),
+        Publication::Applied(_)
+    ));
+    // An applied publication with no startup checkpoint is the node's fault.
+    let mut no_startup = disposition(Disposition::Applied, NodeOperationPhase::Applied, true);
+    if let Some(p) = no_startup.template_published.as_mut() {
+        p.startup = None;
+    }
+    assert!(matches!(judge(&no_startup), Publication::Failed(e) if !e.retryable));
+    let mut failed = disposition(
+        Disposition::NotApplied,
+        NodeOperationPhase::Failed,
+        false,
+    );
+    failed.error = Some(InternalError {
+        code: InternalErrorCode::CapacityUnavailable,
+        retryable: true,
+        ..InternalError::default()
+    });
+    assert!(matches!(
+        judge(&failed),
+        Publication::Failed(e) if e.retryable && e.code == InternalErrorCode::CapacityUnavailable
+    ));
+}
+
+#[test]
+fn the_registration_binds_the_published_images_and_the_startup_checkpoint() {
+    let class = NodeClass {
+        restore_format: sealed().restore_format,
+        cpu_template: "intel-v1".to_owned(),
+    };
+    let r = registration("tenant01", &plan(), &published(), class, 77).unwrap();
+    assert_eq!(r.artifact_id, "tpl-v2");
+    assert_eq!(r.name, "python");
+    assert_eq!(r.owner, "tenant01");
+    assert_eq!(r.durable_location, "origin://o/objects/sha256:02.c2");
+    assert_eq!(r.object_digests, ["sha256:01", "sha256:02"]);
+    assert_eq!(r.copies.as_ref().map(Vec::len), Some(2));
+    assert_eq!(r.virtual_size, 1 << 30);
+    assert_eq!(r.tools_release.as_deref(), Some("2026.11"));
+    let startup = r.startup.unwrap();
+    assert_eq!(startup.artifact_id, "ck1");
+    assert_eq!((startup.vcpus, startup.mem_mib), (2, 2048));
+    assert_eq!(startup.class.cpu_template, "intel-v1");
+    assert_eq!(startup.producer, TemplateStartupProducer::Start);
+    let mut no_startup = plan();
+    no_startup.startup = None;
+    assert!(registration("t", &no_startup, &published(), NodeClass::default(), 0).is_none());
+}
+
+#[tokio::test]
+async fn a_publication_runs_through_seal_publication_and_registration() {
+    let rig = Rig::new();
+    let view = publish_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+
+    // No disposition: the node is asked to publish, once.
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    assert_eq!(rig.nodes.state.lock().publishes.len(), 1);
+    assert_eq!(rig.nodes.state.lock().publishes[0].0, "sbx");
+    let view = rig.store.operation_view(view.operation_id);
+    assert_eq!(view.phase, OperationPhase::Checkpointing);
+
+    // Still running: nothing moves.
+    rig.nodes.state.lock().dispositions.insert(
+        view.operation_id,
+        disposition(
+            Disposition::Indeterminate,
+            NodeOperationPhase::Checkpointing,
+            false,
+        ),
+    );
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    assert!(rig.store.state.lock().seals.is_empty());
+
+    // Applied, and its checkpoint published: sealed, readied, registered, completed.
+    rig.nodes.state.lock().dispositions.insert(
+        view.operation_id,
+        disposition(Disposition::Applied, NodeOperationPhase::Applied, true),
+    );
+    rig.nodes.state.lock().publication = Some(published_status());
+    {
+        let mut s = rig.store.state.lock();
+        s.ready_record.restore_format = Some(sealed().restore_format);
+        s.ready_record.cpu_template = Some("intel-v1".to_owned());
+    }
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let s = rig.store.state.lock();
+    assert_eq!(s.seals[0].0, "ck1");
+    assert_eq!(s.readies[0].0, "ck1");
+    assert_eq!(s.registrations.len(), 1);
+    assert_eq!(s.registrations[0].artifact_id, "tpl-v2");
+    assert_eq!(
+        s.registrations[0].startup.as_ref().unwrap().class.cpu_template,
+        "intel-v1"
+    );
+    assert_eq!(
+        s.operations[&view.operation_id].status,
+        OperationStatus::Completed
+    );
+    assert_eq!(
+        rig.nodes.state.lock().publishes.len(),
+        1,
+        "the publication is never sent twice"
+    );
+}
+
+#[tokio::test]
+async fn a_pass_resumes_from_its_progress_after_the_worker_died() {
+    // Crash point: the checkpoint is sealed and its publication runs when the worker dies.
+    // Another worker resumes from the operation's progress: it seals nothing again, reads the
+    // node's recorded outcome again and registers the version.
+    let rig = Rig::new();
+    let view = publish_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    rig.nodes.state.lock().dispositions.insert(
+        view.operation_id,
+        disposition(Disposition::Applied, NodeOperationPhase::Applied, true),
+    );
+    rig.nodes.state.lock().publication = Some(NodePublicationStatus {
+        phase: NodePublicationPhase::Uploading,
+        ..NodePublicationStatus::default()
+    });
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let view = rig.store.operation_view(view.operation_id);
+    assert_eq!(
+        view.artifact_progress.as_ref().map(|p| p.state),
+        Some(ArtifactProgressState::Publishing)
+    );
+    rig.nodes.state.lock().publication = Some(published_status());
+    {
+        let mut s = rig.store.state.lock();
+        s.ready_record.restore_format = Some(sealed().restore_format);
+        s.ready_record.cpu_template = Some("intel-v1".to_owned());
+    }
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let s = rig.store.state.lock();
+    assert_eq!(s.seals.len(), 1, "the checkpoint is sealed once");
+    assert_eq!(s.registrations.len(), 1);
+    assert_eq!(s.registrations[0].manifest_digest, "sha256:aa");
+    assert_eq!(
+        s.operations[&view.operation_id].status,
+        OperationStatus::Completed
+    );
+}
+
+#[tokio::test]
+async fn a_node_that_forgot_the_publication_is_asked_again() {
+    // Crash point: the node restarted while it published; its disposition is gone.
+    let rig = Rig::new();
+    let view = publish_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let view = rig.store.operation_view(view.operation_id);
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    assert_eq!(rig.nodes.state.lock().publishes.len(), 2);
+}
+
+#[tokio::test]
+async fn a_failed_publication_fails_the_operation_with_its_error() {
+    let rig = Rig::new();
+    let view = publish_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, true)]);
+    let l = lease(&rig, &view).await;
+    let mut failed = disposition(Disposition::NotApplied, NodeOperationPhase::Failed, false);
+    failed.error = Some(InternalError {
+        code: InternalErrorCode::UnsupportedCombination,
+        message: "the guest did not freeze".to_owned(),
+        ..InternalError::default()
+    });
+    rig.nodes
+        .state
+        .lock()
+        .dispositions
+        .insert(view.operation_id, failed);
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let v = rig.store.operation_view(view.operation_id);
+    assert_eq!(v.status, OperationStatus::Failed);
+    assert_eq!(
+        v.error.unwrap().code,
+        InternalErrorCode::UnsupportedCombination
+    );
+    assert!(rig.store.state.lock().registrations.is_empty());
+}
+
+#[tokio::test]
+async fn a_publication_node_that_left_fails_retryable() {
+    let rig = Rig::new();
+    let view = publish_op(&rig);
+    let registry = Registry::from_records(vec![node_record("n1", 1, false)]);
+    let l = lease(&rig, &view).await;
+    pass(&rig.ctx, &registry, &l, view.clone()).await.unwrap();
+    let v = rig.store.operation_view(view.operation_id);
+    assert_eq!(v.status, OperationStatus::Failed);
+    assert!(v.error.unwrap().retryable);
+}

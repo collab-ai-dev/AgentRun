@@ -9,8 +9,16 @@
 //!   checkpoint whose manifest decodes, and recovery ends an adopted VM and seals.
 //! - **The resume** is a boot, not a restore: a new writer over each disk's sealed chain, the
 //!   template's kernel and command line, the size the resume names (or the paused one). The
-//!   checkpoint's boot fingerprint must be the node's boot of its template now.
+//!   checkpoint's boot fingerprint must be the node's boot of its template now. Once the guest
+//!   answers, the boot record is applied again: its environment delivered as the new run's first
+//!   revision, then the template's application launched and its readiness waited for.
+//! - **The boot record** (the row's `boot` section) is what a boot over the disks starts again:
+//!   the sandbox environment and the template's application. A create writes it (the
+//!   environment it delivered, where it knows the guest's whole map); a pause of the disks alone
+//!   reads the guest's map again before it commits `pausing`, so the record holds the map the
+//!   guest ran with.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -18,8 +26,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentrun_domain::{BootShape, Size};
+use agentrun_guest_wire::operations::StartApplicationRequest;
 use agentrun_identity::{ExecutionId, OperationId};
-use agentrun_node_store::{OperationDraft, SandboxEntry};
+use agentrun_node_store::{OperationDraft, SandboxEntry, SandboxRecord};
 use agentrun_vmm_driver::jail::run_dir::RunDir;
 use agentrun_vmm_driver::{
     Capture, CaptureForm, CreateRequest as DriverCreate, Driver, MemoryForm, NetworkAttachment,
@@ -31,11 +40,14 @@ use sha2::{Digest, Sha256};
 
 use crate::engine::{Core, LiveVm, OperationRequest, StartGuard, decode, section};
 use crate::entry::capture::{CaptureFate, Captured, fate, place, prepare_staging};
+use crate::entry::environment::EnvironmentView;
 use crate::entry::pause::{PauseRun, capture_failed, runs_on, seal_failed, seal_pause};
 use crate::error::{EngineError, Result};
 use crate::kp;
 use crate::restore::{RestoreFailure, end_after_failure, guest_failure};
-use crate::subsystems::{CancelFlag, GuestTarget, ResolvedTemplate};
+use crate::subsystems::{
+    CancelFlag, EnvironmentDelivery, EnvironmentMode, GuestTarget, ResolvedTemplate,
+};
 
 /// The memory form of a checkpoint of the disks alone, as the row records it.
 pub(crate) const FILESYSTEM_ONLY: &str = "filesystem_only";
@@ -54,6 +66,68 @@ const FREEZE_BOUND: Duration = Duration::from_secs(30);
 /// The bound of a thaw.
 const THAW_BOUND: Duration = Duration::from_secs(5);
 
+/// The bound of a read of the guest's environment before a pause of its disks.
+const ENVIRONMENT_READ_BOUND: Duration = Duration::from_secs(5);
+
+/// The row's `boot` section: what a boot over the disks starts again. Its environment's values
+/// stay on the node, as the guest's map does.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BootRecord {
+    /// The sandbox environment a boot delivers as its run's first revision; none where the node
+    /// does not know the guest's whole map (a restore that delivered none, a take).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<BTreeMap<String, String>>,
+    /// The template's application, which a boot launches once the environment is delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application: Option<StartApplicationRequest>,
+}
+
+impl BootRecord {
+    /// The row's boot record, where one was written.
+    pub(crate) fn of(record: &SandboxRecord) -> Result<Option<BootRecord>> {
+        record
+            .boot
+            .as_ref()
+            .map(|section| decode(section, "a boot record"))
+            .transpose()
+    }
+
+    /// Writes the record into `record`.
+    pub(crate) fn write(&self, record: &mut SandboxRecord) -> Result<()> {
+        record.boot = section(self)?;
+        Ok(())
+    }
+}
+
+/// Reads the guest's environment into the boot record of `pausing`, before a pause of its disks
+/// commits `pausing`. A guest that does not answer keeps the record as it was.
+pub(crate) fn refresh_boot_record<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    operation: OperationId,
+    pausing: &mut SandboxRecord,
+) -> Result<()> {
+    let mut boot = BootRecord::of(pausing)?.unwrap_or_default();
+    match core.guest.set_environment(
+        target,
+        &format!("{operation}:environment:boot"),
+        &EnvironmentDelivery {
+            mode: EnvironmentMode::Read,
+            entries: BTreeMap::new(),
+            epoch: None,
+            revision: None,
+        },
+        Instant::now() + ENVIRONMENT_READ_BOUND,
+    ) {
+        Ok(held) => boot.environment = Some(held.entries),
+        Err(error) => {
+            tracing::warn!(sandbox = %target.sandbox_id, %error, "the guest's environment was not read before a pause of its disks");
+        }
+    }
+    boot.write(pausing)
+}
+
 /// A checkpoint of the disks alone, as its manifest records it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +140,10 @@ pub(crate) struct DiskCheckpoint {
     pub fingerprint: String,
     /// The VM at the pause, its size included.
     pub description: VmDescription,
+    /// What a boot over the disks starts again, which travels with the checkpoint to whichever
+    /// node boots it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<BootRecord>,
 }
 
 impl DiskCheckpoint {
@@ -260,6 +338,7 @@ fn manifest_of<D: Driver + 'static>(
         template: reference,
         fingerprint: boot_fingerprint(&template)?,
         description: vm_description(core, vm)?,
+        boot: BootRecord::of(&pausing.record)?,
     })
 }
 
@@ -405,19 +484,32 @@ pub(crate) struct ColdBoot<'a> {
     pub deadline: Instant,
 }
 
-/// Boots the row's checkpoint of the disks alone at the row's size and waits for its guest. A
-/// failure carries the handle of a VM that may run.
+/// A cold boot's guest, answered and given its boot record again.
+pub(crate) struct ColdBooted<V> {
+    /// The VM.
+    pub live: LiveVm<V>,
+    /// The environment the boot delivered, which the running commit records.
+    pub environment: Option<EnvironmentView>,
+}
+
+/// Boots the row's checkpoint of the disks alone at the row's size, waits for its guest, and
+/// applies the row's boot record again. A failure carries the handle of a VM that may run.
 #[allow(clippy::result_large_err)]
 pub(crate) fn cold_boot_vm<D: Driver + 'static>(
     core: &Arc<Core<D>>,
     boot: &ColdBoot<'_>,
     guard: StartGuard<'_, D>,
-) -> std::result::Result<LiveVm<D::Vm>, RestoreFailure<D::Vm>> {
+) -> std::result::Result<ColdBooted<D::Vm>, RestoreFailure<D::Vm>> {
     let not_started = RestoreFailure::NotStarted;
     let row = boot.row;
     let sandbox = row.sandbox_id;
     let generation = row.record.execution_generation;
     let template = check_boot(core, boot.checkpoint).map_err(not_started)?;
+    // The row's record, else the one the checkpoint carries (a boot of an archive elsewhere).
+    let record = BootRecord::of(&row.record)
+        .map_err(not_started)?
+        .or_else(|| boot.checkpoint.boot.clone())
+        .unwrap_or_default();
     let mut spec = boot.checkpoint.description.spec().clone();
     spec.size = row.record.size;
     spec.boot = row.record.boot_shape;
@@ -527,7 +619,34 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
         return Err(end_after_failure(core, boot.operation, live, error));
     }
     core.driver.guest_answered(&live.vm);
-    Ok(live)
+    // The boot record again: the environment, then the application.
+    let environment = match record.environment.as_ref() {
+        Some(entries) => {
+            match crate::entry::environment::deliver_start(
+                core,
+                &target,
+                boot.operation,
+                entries,
+                boot.deadline,
+            ) {
+                Ok(delivered) => delivered,
+                Err(error) => return Err(end_after_failure(core, boot.operation, live, error)),
+            }
+        }
+        None => None,
+    };
+    if let Some(application) = record.application.as_ref()
+        && let Err(error) = crate::entry::create::start_application(
+            core,
+            &target,
+            boot.operation,
+            application,
+            boot.deadline,
+        )
+    {
+        return Err(end_after_failure(core, boot.operation, live, error));
+    }
+    Ok(ColdBooted { live, environment })
 }
 
 #[cfg(test)]

@@ -23,8 +23,8 @@ use agentrun_internal_api::models as internal;
 use agentrun_metrics::Registry;
 use agentrun_node::{
     ApplicationRestartRequest, ArchiveOwner, ArchivePlan, ArchivedLease, CancelOutcome,
-    CondemnationMode, CreateOutcome, CreateRequest, Engine, EnvironmentChange, EnvironmentUpdate,
-    FenceOutcome, JobPhase, KillOutcome, LaneKind, Mutation, PatchRequest, PauseRequest,
+    CondemnationMode, CreateOutcome, CreateRequest, DiscardOutcome, Engine, EnvironmentChange,
+    EnvironmentUpdate, FenceOutcome, JobPhase, KillOutcome, LaneKind, Mutation, PatchRequest, PauseRequest,
     PublicationKind, PublicationOrder, PublicationStatus, ResizeRequest, RestoreStatus,
     ResumeRequest, RollbackRequest, SandboxView, StartOptions, StartSource, TakeRequest,
     WarmKillOutcome,
@@ -726,17 +726,49 @@ async fn action_inner<D: Driver + 'static>(
         "restore" => restore(shared, sandbox, body).await,
         "restore-status" => restore_status(shared, sandbox, body).await,
         "fence-restore" => fence_restore(shared, sandbox, body).await,
-        "discard-superseded-run" => {
-            decode::<internal::NodeDiscardRunRequest>(body)?;
-            Err(NodeApiError::unsupported(
-                "a discard of a run whose anchor moved on",
-            ))
-        }
-        _ => {
-            decode::<internal::NodeTemplatePublishRequest>(body)?;
-            Err(NodeApiError::unsupported("a template publication"))
-        }
+        "discard-superseded-run" => discard_superseded_run(shared, sandbox, body).await,
+        _ => publish_template(shared, sandbox, body),
     }
+}
+
+/// A publication of the running sandbox as a template version: started on a thread of its
+/// own and answered `202`; the cell reads its outcome from the operation's disposition.
+fn publish_template<D: Driver + 'static>(
+    shared: &Shared<D>,
+    sandbox: SandboxId,
+    body: &[u8],
+) -> Result<Response> {
+    let request: internal::NodeTemplatePublishRequest = decode(body)?;
+    let Some(publications) = shared.settings.publications.clone() else {
+        return Err(NodeApiError::unsupported("a template publication"));
+    };
+    shared.serving()?;
+    if request.sandbox_id != sandbox.to_string() {
+        return Err(NodeApiError::invalid(
+            "the request names another sandbox than its route",
+        ));
+    }
+    let mutation = mutation_of(&request.mutation, &sandbox, None)?;
+    publications.start(
+        shared.engine.clone(),
+        shared.settings.resolver.clone(),
+        shared.owner.clone(),
+        sandbox,
+        mutation,
+        request,
+    )?;
+    let operation = mutation.operation_id.uuid();
+    Ok(json(
+        StatusCode::ACCEPTED,
+        &internal::NodeOperationAccepted {
+            operation_id: operation,
+            disposition_url: format!(
+                "node://{}/internal/v1/operations/{operation}/disposition",
+                shared.engine.identity().node_id()
+            ),
+            current_phase: internal::NodeOperationPhase::Checkpointing,
+        },
+    ))
 }
 
 async fn kill<D: Driver + 'static>(
@@ -1167,6 +1199,39 @@ async fn fence_restore<D: Driver + 'static>(
     Ok(json(StatusCode::OK, &answer))
 }
 
+async fn discard_superseded_run<D: Driver + 'static>(
+    shared: &Shared<D>,
+    sandbox: SandboxId,
+    body: &[u8],
+) -> Result<Response> {
+    let request: internal::NodeDiscardRunRequest = decode(body)?;
+    let tenancy = tenancy(&request.tenancy)?;
+    let execution = agentrun_identity::ExecutionId::from_uuid(request.execution_id);
+    // A discard names the exact incarnation: another one's run is not this node's.
+    let outcome = if InstanceId::from_uuid(request.instance_uid) != shared.engine.identity().instance()
+    {
+        internal::NodeDiscardRunOutcome::Stale
+    } else {
+        shared
+            .run(LaneKind::Mutations, move |engine| {
+                Ok(
+                    match engine.discard_superseded_run(sandbox, tenancy, execution)? {
+                        DiscardOutcome::Discarded => internal::NodeDiscardRunOutcome::Discarded,
+                        DiscardOutcome::AlreadyEnded => {
+                            internal::NodeDiscardRunOutcome::AlreadyEnded
+                        }
+                        DiscardOutcome::Stale => internal::NodeDiscardRunOutcome::Stale,
+                    },
+                )
+            })
+            .await?
+    };
+    Ok(json(
+        StatusCode::OK,
+        &internal::NodeDiscardRunAnswer { outcome },
+    ))
+}
+
 async fn cancel_create<D: Driver + 'static>(
     shared: &Shared<D>,
     sandbox: SandboxId,
@@ -1426,6 +1491,14 @@ async fn disposition_inner<D: Driver + 'static>(
     operation: &str,
 ) -> Result<Response> {
     let operation = OperationId::from_uuid(parse_uuid("an operation", operation)?);
+    if let Some(answer) = shared
+        .settings
+        .publications
+        .as_ref()
+        .and_then(|publications| publications.disposition(operation.uuid()))
+    {
+        return Ok(json(StatusCode::OK, &answer));
+    }
     let owner = shared.owner.clone();
     let request_id = crate::answer::request_id();
     let answer = shared
@@ -1496,7 +1569,7 @@ async fn disposition_inner<D: Driver + 'static>(
                         .completed_at_ms
                         .or_else(|| view.as_ref().map(|view| view.entry().updated_at_ms))
                         .unwrap_or(0),
-                    template_published: None,
+                    template_published: engine.publication_outcome(&entry),
                 });
             }
             // A create's operation names its row.

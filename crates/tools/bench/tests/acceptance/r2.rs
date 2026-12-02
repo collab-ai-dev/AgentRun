@@ -269,7 +269,11 @@ fn cell_pty() -> Outcome {
     })
 }
 
-async fn pause(client: &Client, id: &SandboxId, body: serde_json::Value) -> Result<String, String> {
+pub(crate) async fn pause(
+    client: &Client,
+    id: &SandboxId,
+    body: serde_json::Value,
+) -> Result<String, String> {
     let request: PauseRequest = model(body)?;
     match client.pause_sandbox(id, &request).await.ctx("pause")? {
         PauseOutcome::Paused(sandbox) => Ok(state(&sandbox)),
@@ -683,8 +687,187 @@ fn replica_loss() -> Outcome {
     })
 }
 
+/// A chain seeded from a small image of `fill`: two fills, two chains.
+pub(crate) fn seeded_chain(
+    artifact: agentrun_identity::ArtifactId,
+    fill: u8,
+) -> Result<agentrun_publication::selected::SelectedResult, String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let image = dir.path().join("memory.bin");
+    let state = dir.path().join("vmstate.bin");
+    std::fs::write(&image, vec![fill; 4 * 4096]).map_err(|e| e.to_string())?;
+    std::fs::write(&state, b"state").map_err(|e| e.to_string())?;
+    let store = agentrun_publication::store::PublicationStore::open(&dir.path().join("store"))
+        .map_err(|e| e.to_string())?;
+    let encoded = agentrun_publication::memory::encode_seed(
+        &store,
+        &agentrun_publication::memory::SeedInput {
+            image: &image,
+            state: &state,
+            regions: &[agentrun_artifact_format::Region {
+                guest_base: 0,
+                len: 4 * 4096,
+            }],
+            vmm: agentrun_artifact_format::VmmIdentity {
+                backend: "simulated".to_owned(),
+                snapshot_format: "simulated-1".to_owned(),
+                cpu_template: "T2".to_owned(),
+            },
+            compression: agentrun_publication::Compression::None,
+            subject: artifact,
+            producer: "agentrun-acceptance 1",
+        },
+        &agentrun_publication::Stop::new(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(agentrun_publication::selected::SelectedResult {
+        document: encoded.document,
+        objects: encoded.objects,
+    })
+}
+
+/// Writes the encode row of `artifact` as a crash at a kill point leaves it: `selected` with
+/// `result`, and where `artifact_installed`, the artifact projection of `result` too.
+pub(crate) fn crashed_state(
+    engine: &agentrun_node::Engine<agentrun_vmm_simulated::SimBackend>,
+    artifact: agentrun_identity::ArtifactId,
+    result: &agentrun_publication::selected::SelectedResult,
+    artifact_installed: bool,
+) -> Result<(), String> {
+    use agentrun_node_store::{BodyCodec, WriterUse};
+    let record = agentrun_node::EncodeRecord {
+        state: "selected".to_owned(),
+        selected: Some(agentrun_node::SelectedRecord::of(result)),
+    };
+    engine
+        .store()
+        .node()
+        .write(WriterUse::StepRecords, |txn| {
+            if let Some(mut row) = txn.memory_encode(&artifact)? {
+                row.body = BodyCodec::json("memory_encodes", &record)?;
+                txn.put_memory_encode(&row)?;
+            }
+            if artifact_installed && let Some(mut stored) = txn.artifact(&artifact)? {
+                let mut checkpoint: agentrun_node::CheckpointRecord =
+                    stored.body.decode("artifacts")?;
+                checkpoint.memory_chain =
+                    Some(json!({ "document": result.identity().to_string() }));
+                stored.body = BodyCodec::json("artifacts", &checkpoint)?;
+                txn.put_artifact(&stored)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// The selected-result protocol across a crash of the control process at each kill point: a
+/// crash before the select (E1) leaves the row pending and the next caller encodes its own
+/// chain; a crash after the select (E2), after the artifact's install (E3) or after the
+/// sandbox's (E4) leaves a selected row the next caller installs from, never encoding again.
+/// Each kill point's durable state is the one the crash leaves; the crash is a `SIGKILL` of the
+/// control process and its restart over the same files.
 fn encode_crash() -> Outcome {
-    Err("harness: the selected-result protocol's kill points (E1 to E4) stand inside the remote process's encode, where no driver call or guest request stands; driving them needs the debugger harness against a node binary".to_owned())
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut node = crate::node::Node::standalone("node-a")?;
+    for point in ["E1", "E2", "E3", "E4"] {
+        let client = node.client()?;
+        let id = node.block_on(async {
+            let created = create_running(&client).await?;
+            let id = id_of(&created)?;
+            let paused = pause(&client, &id, json!({})).await?;
+            ensure!(paused == "paused", "the pause answers `{paused}`");
+            Ok(id)
+        })?;
+        let sandbox =
+            agentrun_identity::SandboxId::parse(&id.to_string()).map_err(|e| e.to_string())?;
+        let engine = node.control()?.engine().clone();
+        let artifact = engine
+            .get(sandbox)
+            .map_err(|e| e.to_string())?
+            .checkpoint()
+            .ok_or("a paused sandbox names its checkpoint")?;
+        engine
+            .owe_memory_encode(artifact, sandbox, agentrun_node_store::EncodeOwner::Pause)
+            .map_err(|e| e.to_string())?;
+        let a = seeded_chain(artifact, 0xa)?;
+        let b = seeded_chain(artifact, 0xb)?;
+        match point {
+            "E1" => {
+                // The encode wrote its objects; the process died before its select.
+                let failed = engine.settle_memory_encode(artifact, || {
+                    Err(agentrun_error::BoxError::new(
+                        agentrun_node::EngineError::Unsupported {
+                            what: "the process died before its select".to_owned(),
+                            location: snafu::location!(),
+                        },
+                    ))
+                });
+                ensure!(
+                    failed.is_err(),
+                    "{point}: an encode that never selects fails"
+                );
+            }
+            "E2" => crashed_state(&engine, artifact, &a, false)?,
+            "E3" => crashed_state(&engine, artifact, &a, true)?,
+            _ => {
+                // Every projection installed; the row not finished yet.
+                engine
+                    .settle_memory_encode(artifact, {
+                        let a = a.clone();
+                        move || Ok(a)
+                    })
+                    .map_err(|e| e.to_string())?;
+                engine
+                    .owe_memory_encode(artifact, sandbox, agentrun_node_store::EncodeOwner::Pause)
+                    .map_err(|e| e.to_string())?;
+                crashed_state(&engine, artifact, &a, true)?;
+            }
+        }
+        drop(engine);
+        node.crash();
+        node.restart()?;
+        let engine = node.control()?.engine().clone();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let encoder = {
+            let (runs, b) = (Arc::clone(&runs), b.clone());
+            move || {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok(b)
+            }
+        };
+        engine
+            .settle_memory_encode(artifact, encoder)
+            .map_err(|e| format!("{point}: {e}"))?;
+        let installed = engine
+            .installed_memory_chain(artifact)
+            .map_err(|e| e.to_string())?;
+        let expected = if point == "E1" {
+            b.identity()
+        } else {
+            a.identity()
+        };
+        ensure!(
+            installed == Some(expected),
+            "{point}: the artifact names {installed:?}, not {expected}"
+        );
+        ensure!(
+            engine.sandbox_memory_chain(sandbox) == Some(expected),
+            "{point}: the sandbox names another chain"
+        );
+        ensure!(
+            runs.load(Ordering::SeqCst) == usize::from(point == "E1"),
+            "{point}: the retry encoded {} times",
+            runs.load(Ordering::SeqCst)
+        );
+        let pending = engine.pending_memory_encodes().map_err(|e| e.to_string())?;
+        ensure!(
+            pending.iter().all(|row| row.artifact_id != artifact),
+            "{point}: the row is not finished"
+        );
+    }
+    Ok(())
 }
 
 fn archived_resume_replay() -> Outcome {

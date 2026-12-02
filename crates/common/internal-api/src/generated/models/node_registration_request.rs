@@ -37,6 +37,8 @@ pub struct NodeRegistrationRequest {
     pub remote_memory: Vec<models::RemoteMemoryBackend>,
     #[serde(rename = "rootfs")]
     pub rootfs: Vec<models::RootfsRealization>,
+    #[serde(rename = "peer", skip_serializing_if = "Option::is_none")]
+    pub peer: Option<models::NodePeerEndpoint>,
 }
 
 impl NodeRegistrationRequest {
@@ -73,6 +75,7 @@ impl NodeRegistrationRequest {
             restore_format,
             remote_memory,
             rootfs,
+            peer: None,
         }
     }
 }

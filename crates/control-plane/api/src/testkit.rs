@@ -336,6 +336,7 @@ pub(crate) fn node_record(
         restore_format: None,
         remote_memory: Vec::new(),
         rootfs: Vec::new(),
+        peer: None,
     }
 }
 

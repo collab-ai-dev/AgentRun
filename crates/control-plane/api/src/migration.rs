@@ -578,12 +578,7 @@ impl ApiService {
                     .peers
                     .holders
                     .iter()
-                    .map(|holder| internal::PeerHolder {
-                        instance: holder.clone(),
-                        // The peers are not stated yet: the holder is named by its node.
-                        endpoint_id: holder.node_id.clone(),
-                        direct_addresses: Vec::new(),
-                    })
+                    .map(|holder| peer_holder(&self.nodes().view(), holder))
                     .collect(),
                 memory_chain: artifact.memory_chain.clone(),
                 rootfs_chain: artifact.rootfs_chain.clone(),
@@ -738,14 +733,33 @@ impl ApiService {
                     }
                     Ok(internal::NodeRestoreState::Restoring) => Ok(Step::Wait),
                     Ok(internal::NodeRestoreState::Failed) => {
-                        self.revert(sandbox, &attempt).await?;
+                        self.revert_on(&target, sandbox, &attempt).await?;
                         Ok(Step::Next)
                     }
                     Ok(internal::NodeRestoreState::Unknown) => {
                         let now = now_ms(self);
                         if attempt.lease_until <= now {
-                            self.revert(sandbox, &attempt).await?;
-                            return Ok(Step::Next);
+                            // A target that knows no restore past its lease is fenced first,
+                            // so a late restore cannot run after the revert; the fence's
+                            // answer decides.
+                            return match self.fence_restore(&target, sandbox, &attempt).await {
+                                Ok(internal::NodeRestoreFenceOutcome::Running) => {
+                                    self.confirm(sandbox, recovery, &attempt).await?;
+                                    Ok(Step::Settled)
+                                }
+                                Ok(internal::NodeRestoreFenceOutcome::Restoring) => Ok(Step::Wait),
+                                Ok(
+                                    internal::NodeRestoreFenceOutcome::Fenced
+                                    | internal::NodeRestoreFenceOutcome::Failed,
+                                ) => {
+                                    self.revert_on(&target, sandbox, &attempt).await?;
+                                    Ok(Step::Next)
+                                }
+                                Err(error) => {
+                                    tracing::info!(%sandbox, error = %error, "a handoff's target did not answer its fence");
+                                    Ok(Step::Wait)
+                                }
+                            };
                         }
                         match self
                             .restore_handoff(&target, sandbox, recovery, &attempt)
@@ -757,7 +771,7 @@ impl ApiService {
                             }
                             Err(error) if refused_for_good(&error) => {
                                 tracing::info!(%sandbox, error = %error, "a handoff's target refused its restore");
-                                self.revert(sandbox, &attempt).await?;
+                                self.revert_on(&target, sandbox, &attempt).await?;
                                 Ok(Step::Next)
                             }
                             Err(error) => {
@@ -978,6 +992,88 @@ impl ApiService {
         Ok(())
     }
 
+    /// Fences the restore of `attempt` on its target: every restore of the sandbox at the
+    /// attempt's tenancy or below is refused there, unless the restore ran.
+    async fn fence_restore(
+        &self,
+        target: &NodeEntry,
+        sandbox: SandboxId,
+        attempt: &internal::HandoffAttempt,
+    ) -> Result<internal::NodeRestoreFenceOutcome> {
+        let body = internal::NodeRestoreFence {
+            tenancy: attempt.tenancy.clone(),
+            operation_id: attempt.operation_id,
+            lease_until: attempt.lease_until,
+        };
+        let reply = self
+            .client()
+            .send(
+                target,
+                Method::POST,
+                &format!("/internal/v1/sandboxes/{sandbox}:fence-restore"),
+                Some(encode("restore fence", &body)?),
+                NODE_CALL,
+            )
+            .await?;
+        if !reply.status.is_success() {
+            return Err(crate::store::refusal_of(target.peer(), &reply));
+        }
+        let answer: internal::NodeRestoreFenceAnswer = serde_json::from_slice(&reply.body)
+            .map_err(|error| ApiError::Encode {
+                what: "restore fence",
+                error,
+                location: snafu::location!(),
+            })?;
+        Ok(answer.outcome)
+    }
+
+    /// Reverts `attempt` on its admitted target, then asks the target to discard the run of
+    /// that attempt where it holds one: the reverted owner is the evidence that the run is
+    /// superseded. The discard is best effort; the target's own fence and the obsolete-run
+    /// check settle a run it misses.
+    async fn revert_on(
+        &self,
+        target: &NodeEntry,
+        sandbox: SandboxId,
+        attempt: &internal::HandoffAttempt,
+    ) -> Result<()> {
+        self.revert(sandbox, attempt).await?;
+        let body = internal::NodeDiscardRunRequest {
+            instance_uid: attempt.owner.instance_uid,
+            tenancy: attempt.tenancy.clone(),
+            execution_id: ExecutionId::resume_execution(OperationId::from_uuid(
+                attempt.operation_id,
+            ))
+            .uuid(),
+        };
+        let discarded = match encode("run discard", &body) {
+            Ok(encoded) => {
+                self.client()
+                    .send(
+                        target,
+                        Method::POST,
+                        &format!("/internal/v1/sandboxes/{sandbox}:discard-superseded-run"),
+                        Some(encoded),
+                        NODE_CALL,
+                    )
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        match discarded {
+            Ok(reply) if reply.status.is_success() => {
+                tracing::debug!(%sandbox, body = %String::from_utf8_lossy(&reply.body), "a reverted target's run discarded");
+            }
+            Ok(reply) => {
+                tracing::info!(%sandbox, status = %reply.status, "a reverted target refused its run's discard");
+            }
+            Err(error) => {
+                tracing::info!(%sandbox, error = %error, "a reverted target's run was not discarded");
+            }
+        }
+        Ok(())
+    }
+
     async fn revert(&self, sandbox: SandboxId, attempt: &internal::HandoffAttempt) -> Result<()> {
         let revert = internal::AnchorCommand::RevertAnchorCommand(internal::RevertAnchorCommand {
             command: internal::revert_anchor_command::Command::Revert,
@@ -1032,12 +1128,7 @@ impl ApiService {
                 peers
                     .holders
                     .iter()
-                    .map(|holder| internal::PeerHolder {
-                        instance: holder.clone(),
-                        // The peers are not stated yet: the holder is named by its node.
-                        endpoint_id: holder.node_id.clone(),
-                        direct_addresses: Vec::new(),
-                    })
+                    .map(|holder| peer_holder(&self.nodes().view(), holder))
                     .collect(),
             );
         }
@@ -1273,6 +1364,29 @@ fn next_tenancy(tenancy: &str) -> String {
     tenancy
         .parse::<u64>()
         .map_or_else(|_| tenancy.to_owned(), |t| t.saturating_add(1).to_string())
+}
+
+/// A holder as a handoff's target dials it: the peer endpoint its incarnation registered. A
+/// holder that states none is named by its node, which no peer read reaches: the target then
+/// reads the closure from the durable origin.
+fn peer_holder(view: &nodes::NodeView, holder: &internal::NodeInstanceKey) -> internal::PeerHolder {
+    let stated = agentrun_identity::NodeId::parse(&holder.node_id)
+        .ok()
+        .and_then(|node| view.get(&node).cloned())
+        .filter(|entry| entry.instance == holder.instance_uid)
+        .and_then(|entry| entry.peer.clone());
+    match stated {
+        Some(peer) => internal::PeerHolder {
+            instance: holder.clone(),
+            endpoint_id: peer.endpoint_id,
+            direct_addresses: peer.direct_addresses,
+        },
+        None => internal::PeerHolder {
+            instance: holder.clone(),
+            endpoint_id: holder.node_id.clone(),
+            direct_addresses: Vec::new(),
+        },
+    }
 }
 
 #[cfg(test)]

@@ -49,10 +49,11 @@ pub use engine::{
     StockView, TimingSection, UnrecordedKill, UnrecordedKills, WarmStock, load_or_create_owner_key,
     random_bytes,
 };
+pub use entry::encode::{EncodeRecord, SelectedObject, SelectedRecord};
 pub use entry::{
     ARTIFACT_PLACEHOLDER, ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage, ArchivedLease,
     CancelOutcome, CarriedFile, Command, CondemnationMode, CreateOutcome, CreateRequest,
-    DiagnosticsAsk, DrainReport, FenceOutcome, ForkOutcome, ForkRequest, GuestKit, HandoffFailure,
+    DiagnosticsAsk, DiscardOutcome, DrainReport, FenceOutcome, ForkOutcome, ForkRequest, GuestKit, HandoffFailure,
     HandoffOutcome, HeldCondemnation, JobPhase, KillOutcome, LifecyclePolicy, Mutation,
     NetworkBinding, PatchRequest, PauseRequest, ProbeReport, PublicationKind, PublicationOrder,
     PublicationStatus, RegisterOutcome, RemoteCheckpoint, RemoteDisk, ReplicaReport, ReplicaStage,
@@ -64,11 +65,12 @@ pub use entry::{
 };
 pub use entry::{
     ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, ConfiguredDrive,
-    EnvironmentChange, EnvironmentUpdate, EnvironmentView, ExportEntry, ExportsView, GuestMetrics,
-    GuestBase, GuestSentry, GuestSentryLauncher, PinnedTools, PoolPin, RegisteredRoot,
-    RegisteredTemplate, ResumeRequest, SnapshotView, StartupCheckpoint,
-    ToolkitImageRef, UsageView, check_environment, read_reference, read_registered, kernel_switcher, node_tenant, read_tools_drive,
-    resume_size, sentry_boot_line, sentry_of, toolkits,
+    EnvironmentChange, EnvironmentUpdate, EnvironmentView, ExportEntry, ExportsView, GuestBase,
+    GuestMetrics, GuestSentry, GuestSentryLauncher, PinnedTools, PoolPin, RegisteredRoot,
+    RegisteredTemplate, ResumeRequest, SnapshotView, StartupCheckpoint, ToolkitImageRef, UsageView,
+    CutDisk, LayerPlan, LayerReport, PUBLICATIONS_AT_ONCE, PublishTools, TemplateOrder,
+    check_environment, kernel_switcher, node_tenant, read_reference, read_registered,
+    read_tools_drive, resume_size, sentry_boot_line, sentry_of, toolkits,
 };
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};

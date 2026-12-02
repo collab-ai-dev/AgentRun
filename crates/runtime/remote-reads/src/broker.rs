@@ -85,11 +85,15 @@ pub struct BrokerSettings {
     pub background_class: RequestClass,
     /// How long past its deadline a read waits for a fetch's reason.
     pub late_grace: Duration,
+    /// The digest every object of the broker's chain is found by among holders (the manifest
+    /// or chain document a restore's seed names); none finds each object by its own digest.
+    pub holder_source: Option<agentrun_identity::ObjectDigest>,
 }
 
 impl Default for BrokerSettings {
     fn default() -> Self {
         BrokerSettings {
+            holder_source: None,
             kind: BrokerKind::Disk,
             first_window_bytes: 256 << 10,
             max_window_bytes: 4 << 20,
@@ -934,8 +938,13 @@ impl BrokerInner {
                 provider: None,
             })
             .collect();
-        let (Some(peers), ObjectName::Content(digest)) = (&self.peers, object.name) else {
+        let Some(peers) = &self.peers else {
             return slots;
+        };
+        let digest = match (self.settings.holder_source, object.name) {
+            (Some(source), _) => source,
+            (None, ObjectName::Content(digest)) => digest,
+            (None, ObjectName::Assigned(_)) => return slots,
         };
         let now = Instant::now();
         let holders = {

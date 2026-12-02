@@ -89,7 +89,8 @@ fn counted(
 fn crash_at(node: &FakeNode, artifact: ArtifactId, point: &'static str, result: SelectedResult) {
     hook::arm(move |at, _| at == Point::Named(point));
     let crashed = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        node.engine().settle_memory_encode(artifact, move || Ok(result))
+        node.engine()
+            .settle_memory_encode(artifact, move || Ok(result))
     }));
     hook::disarm();
     assert!(crashed.is_err(), "the settle reached {point}");
@@ -132,7 +133,14 @@ fn an_encode_selects_then_installs_both_projections_and_removes_its_row() {
         .settle_memory_encode(artifact, counted(&runs, a.clone()))
         .unwrap();
     assert!(
-        matches!(&settled, Settled::Installed { encoded: true, repairs: 0, .. }),
+        matches!(
+            &settled,
+            Settled::Installed {
+                encoded: true,
+                repairs: 0,
+                ..
+            }
+        ),
         "{settled:?}"
     );
     assert_eq!(runs.load(Ordering::SeqCst), 1);
@@ -159,7 +167,10 @@ fn e1_a_crash_before_select_leaves_the_row_pending_and_the_retry_installs_its_ow
     let b = chain(artifact, 0xb);
     crash_at(&node, artifact, "E1", a.clone());
     assert_eq!(row_state(&node, artifact).as_deref(), Some("pending"));
-    assert_eq!(node.engine().installed_memory_chain(artifact).unwrap(), None);
+    assert_eq!(
+        node.engine().installed_memory_chain(artifact).unwrap(),
+        None
+    );
     let runs = Arc::new(AtomicUsize::new(0));
     node.engine()
         .settle_memory_encode(artifact, counted(&runs, b.clone()))
@@ -181,14 +192,21 @@ fn e2_a_crash_after_select_installs_the_selected_result_and_never_encodes_again(
     let a = chain(artifact, 0xa);
     crash_at(&node, artifact, "E2", a.clone());
     assert_eq!(row_state(&node, artifact).as_deref(), Some("selected"));
-    assert_eq!(node.engine().installed_memory_chain(artifact).unwrap(), None);
+    assert_eq!(
+        node.engine().installed_memory_chain(artifact).unwrap(),
+        None
+    );
     let runs = Arc::new(AtomicUsize::new(0));
     let settled = node
         .engine()
         .settle_memory_encode(artifact, counted(&runs, chain(artifact, 0xb)))
         .unwrap();
     assert!(matches!(settled, Settled::Installed { encoded: false, .. }));
-    assert_eq!(runs.load(Ordering::SeqCst), 0, "a selected row never encodes");
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        0,
+        "a selected row never encodes"
+    );
     assert_eq!(
         node.engine().installed_memory_chain(artifact).unwrap(),
         Some(a.identity())
@@ -220,10 +238,21 @@ fn e3_and_e4_resume_from_the_row() {
             .engine()
             .settle_memory_encode(artifact, counted(&runs, chain(artifact, 0xb)))
             .unwrap();
-        assert!(matches!(settled, Settled::Installed { encoded: false, repairs: 0, .. }));
+        assert!(matches!(
+            settled,
+            Settled::Installed {
+                encoded: false,
+                repairs: 0,
+                ..
+            }
+        ));
         assert_eq!(runs.load(Ordering::SeqCst), 0);
         assert_eq!(sandbox_chain(&node, id), Some(a.identity()));
-        assert_eq!(row_state(&node, artifact), None, "{point}: the row is finished");
+        assert_eq!(
+            row_state(&node, artifact),
+            None,
+            "{point}: the row is finished"
+        );
     }
 }
 
@@ -243,7 +272,10 @@ fn e5_a_kill_meanwhile_ends_the_row_and_the_encode_writes_nothing() {
         .unwrap();
     assert_eq!(settled, Settled::Gone);
     assert_eq!(row_state(&node, artifact), None);
-    assert_eq!(node.engine().installed_memory_chain(artifact).unwrap(), None);
+    assert_eq!(
+        node.engine().installed_memory_chain(artifact).unwrap(),
+        None
+    );
     assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
 }
 
@@ -269,7 +301,10 @@ fn a_planted_chain_is_repaired_from_the_selected_result() {
         .engine()
         .settle_memory_encode(artifact, move || Ok(a.clone()))
         .unwrap();
-    assert!(matches!(settled, Settled::Installed { repairs: 1, .. }), "{settled:?}");
+    assert!(
+        matches!(settled, Settled::Installed { repairs: 1, .. }),
+        "{settled:?}"
+    );
     assert_ne!(
         node.engine().installed_memory_chain(artifact).unwrap(),
         Some(c.identity())

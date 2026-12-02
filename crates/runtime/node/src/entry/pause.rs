@@ -146,12 +146,6 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             });
         }
-        if request.filesystem_only && plan.is_some() {
-            return Err(EngineError::Unsupported {
-                what: "an archive of a pause of the disks alone".into(),
-                location: snafu::location!(),
-            });
-        }
         let entry = live_row(core, sandbox)?;
         if entry.state == NodeState::Paused {
             // An archived pause of a paused sandbox starts its archive.
@@ -274,16 +268,26 @@ pub(crate) fn hook_bound<D: Driver + 'static>(
     }
 }
 
+/// A `before_checkpoint` hook's abort.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HookAbort {
+    /// What the guest said.
+    pub reason: String,
+    /// The hook asks, at an expiry, for a pause of the disks alone in place of the kill.
+    pub disks_alone_at_expiry: bool,
+}
+
 /// Runs the guest's `before_checkpoint` hook where the row says the guest holds one: `Err` with
-/// the abort's reason where it aborted.
+/// the abort where it aborted. A capture given no time for its hook (the disk-only pause an
+/// expiry's abort falls back to) runs none.
 pub(crate) fn before_checkpoint<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
     target: &GuestTarget,
     operation: OperationId,
     bound: Duration,
-) -> std::result::Result<(), String> {
-    if !entry.record.before_checkpoint {
+) -> std::result::Result<(), HookAbort> {
+    if !entry.record.before_checkpoint || bound.is_zero() {
         return Ok(());
     }
     let key = format!("{operation}:{}", HookPoint::BeforeCheckpoint.as_str());
@@ -291,7 +295,13 @@ pub(crate) fn before_checkpoint<D: Driver + 'static>(
         .guest
         .run_hook(target, HookPoint::BeforeCheckpoint, &key, bound)
     {
-        Ok(HookOutcome::Aborted { reason }) => Err(reason),
+        Ok(HookOutcome::Aborted {
+            reason,
+            disks_alone_at_expiry,
+        }) => Err(HookAbort {
+            reason,
+            disks_alone_at_expiry,
+        }),
         Ok(_) => Ok(()),
         Err(error) => {
             tracing::warn!(sandbox = %entry.sandbox_id, %error, "before_checkpoint had no answer");
@@ -341,7 +351,11 @@ pub(crate) fn run_pause<D: Driver + 'static>(
         return Err(EngineError::invalid("a running row names no execution"));
     };
     let bound = hook_bound(core, run.hook_timeout_ms, run.own);
-    if let Err(reason) = before_checkpoint(core, entry, &target, operation, bound) {
+    if let Err(HookAbort {
+        reason,
+        disks_alone_at_expiry,
+    }) = before_checkpoint(core, entry, &target, operation, bound)
+    {
         core.live.file(sandbox, live);
         let error = ErrorRecord::new(
             InternalCode::Conflict,
@@ -368,14 +382,28 @@ pub(crate) fn run_pause<D: Driver + 'static>(
         return Err(EngineError::HookAborted {
             sandbox,
             reason,
+            disks_alone_at_expiry,
             location: snafu::location!(),
         });
     }
 
-    // Step 9: `pausing`, the operation checkpointing.
+    // Step 9: `pausing`, the operation checkpointing. A pause of the disks alone records the
+    // guest's environment in the boot record its cold boot applies.
     let mut pausing = entry.to_draft();
     pausing.state = NodeState::Pausing;
     pausing.updated_at_ms = core.now_ms();
+    if run.filesystem_only()
+        && entry.state == NodeState::Running
+        && let Err(error) = crate::entry::disk_pause::refresh_boot_record(
+            core,
+            &target,
+            operation,
+            &mut pausing.record,
+        )
+    {
+        core.live.file(sandbox, live);
+        return Err(error);
+    }
     let checkpointing = advance(&run.operation, OperationPhase::Checkpointing);
     let pausing = match core.commit(
         &operation,

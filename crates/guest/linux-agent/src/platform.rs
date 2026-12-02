@@ -276,6 +276,23 @@ impl GuestPlatform for LinuxGuest {
         Box::pin(async move { answer })
     }
 
+    fn operate_blocking(&self, operation: PlatformOperation) -> Result<AgentResponse, AgentError> {
+        match operation.request {
+            AgentRequest::QuiesceGuest(_) => self
+                .seed
+                .freezer
+                .quiesce()
+                .map(AgentResponse::GuestQuiesced),
+            AgentRequest::ThawGuest(_) => {
+                self.seed.freezer.thaw().map(AgentResponse::GuestThawed)
+            }
+            request => Err(agentrun_agent_core::unsupported(format!(
+                "this guest does not run `{}` yet",
+                request.operation()
+            ))),
+        }
+    }
+
     fn note(&self, line: &str) {
         crate::log::line(line);
     }

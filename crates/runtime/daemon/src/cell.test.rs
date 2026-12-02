@@ -439,3 +439,35 @@ fn an_archive_call_answered_registration_required_registers_the_node_again() {
     );
     assert!(Arc::ptr_eq(client.registration().unwrap(), &registration));
 }
+
+#[test]
+fn the_peer_endpoint_is_read_from_its_record_at_the_advertised_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = dir.path().join("remote.peer-endpoint.json");
+    assert!(super::peer_endpoint(&record, "https://10.1.2.3:8443").is_none());
+    std::fs::write(
+        &record,
+        serde_json::to_vec(&serde_json::json!({
+            "endpoint": "ab".repeat(32),
+            "bound": "0.0.0.0:7443",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stated = super::peer_endpoint(&record, "https://10.1.2.3:8443").unwrap();
+    assert_eq!(stated.endpoint_id, "ab".repeat(32));
+    assert_eq!(stated.direct_addresses, vec!["10.1.2.3:7443".to_owned()]);
+    // An advertised name is no address a peer dials: no endpoint is stated.
+    assert!(super::peer_endpoint(&record, "https://node-a.example:8443").is_none());
+    std::fs::write(
+        &record,
+        serde_json::to_vec(&serde_json::json!({
+            "endpoint": "cd".repeat(32),
+            "bound": "192.168.0.9:7000",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bound = super::peer_endpoint(&record, "").unwrap();
+    assert_eq!(bound.direct_addresses, vec!["192.168.0.9:7000".to_owned()]);
+}

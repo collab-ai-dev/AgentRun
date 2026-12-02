@@ -1,0 +1,415 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use agentrun_artifact_format::{FilesystemProfile, RootRole};
+use agentrun_error::BoxError;
+use agentrun_identity::{ArtifactId, SandboxId};
+use agentrun_image_builder::erofs::write_image;
+use agentrun_image_builder::{
+    ContentStore, EncodeOptions, FileData, ImageRole, Metadata, Node, NodeKind, Recipe,
+    RemoteImage, StagingTree,
+};
+use agentrun_internal_api::models as internal;
+use parking_lot::Mutex;
+use tar::{EntryType, Header};
+
+use super::{GUEST_PENDING, LayerPlan, LayerReport, PublishTools, TemplateOrder};
+use crate::entry::registered::{RegisteredRoot, RegisteredTemplate, decoded_path};
+use crate::error::EngineError;
+use crate::kp::{Crash, Point, hook};
+use crate::testing::{FakeNode, TEMPLATE, mutation};
+
+/// The tools a test runs: the change and direct streams it is given, a disk that reads as a
+/// template's ext4, and an origin in a directory.
+struct Tools {
+    origin: PathBuf,
+    change: Vec<u8>,
+    stored: Mutex<Vec<String>>,
+    plans: Mutex<Vec<LayerPlan>>,
+}
+
+impl Tools {
+    fn new(origin: &Path, change: Vec<u8>) -> Self {
+        fs::create_dir_all(origin.join("objects")).unwrap();
+        Tools {
+            origin: origin.to_path_buf(),
+            change,
+            stored: Mutex::new(Vec::new()),
+            plans: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl PublishTools for Tools {
+    fn encode_layer(
+        &self,
+        plan: &LayerPlan,
+        out: &Path,
+        direct_out: &Path,
+    ) -> Result<LayerReport, BoxError> {
+        // The pinned chain and its base stay readable whatever the sandbox does next.
+        assert!(plan.disk.dir.join(plan.disk.head.as_ref().unwrap()).is_file());
+        assert!(plan.disk.base.exists());
+        self.plans.lock().push(plan.clone());
+        fs::write(out, &self.change).unwrap();
+        fs::write(
+            direct_out,
+            stream(&[
+                ("upper/", EntryType::Directory, b"", 7),
+                ("work/", EntryType::Directory, b"", 0),
+                ("direct/", EntryType::Directory, b"", 0),
+            ]),
+        )
+        .unwrap();
+        Ok(LayerReport::default())
+    }
+
+    fn build_disk(
+        &self,
+        stream: &Path,
+        out: &Path,
+        size: u64,
+        _uuid: &[u8; 16],
+        time: i64,
+    ) -> Result<(), BoxError> {
+        assert!(stream.is_file());
+        assert_eq!(time, 7, "the disk's root takes the guest's `/` time");
+        fake_ext4(out, size);
+        Ok(())
+    }
+
+    fn store(
+        &self,
+        key: &str,
+        path: &Path,
+        _size: u64,
+        _digest: &str,
+        _bound: Duration,
+    ) -> Result<(), BoxError> {
+        fs::copy(path, self.origin.join(key)).unwrap();
+        self.stored.lock().push(key.to_owned());
+        Ok(())
+    }
+}
+
+/// A tar stream of `(path, kind, data, mtime)`.
+fn stream(entries: &[(&str, EntryType, &[u8], u64)]) -> Vec<u8> {
+    let mut out = tar::Builder::new(Vec::new());
+    for (path, kind, data, mtime) in entries {
+        let mut header = Header::new_ustar();
+        header.set_entry_type(*kind);
+        header.set_mode(if *kind == EntryType::Directory {
+            0o755
+        } else {
+            0o644
+        });
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(*mtime);
+        header.set_size(data.len() as u64);
+        if *kind == EntryType::Char {
+            header.set_device_major(0).unwrap();
+            header.set_device_minor(0).unwrap();
+        }
+        out.append_data(&mut header, path, *data).unwrap();
+    }
+    out.into_inner().unwrap()
+}
+
+/// A sparse file of `size` bytes whose superblock reads as a template's writable ext4 disk.
+fn fake_ext4(path: &Path, size: u64) {
+    let file = fs::File::create(path).unwrap();
+    file.set_len(size).unwrap();
+    let mut superblock = vec![0u8; 1024];
+    superblock[0x18..0x1c].copy_from_slice(&2u32.to_le_bytes());
+    superblock[0x38..0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
+    superblock[0x60..0x64].copy_from_slice(&0x42u32.to_le_bytes());
+    std::os::unix::fs::FileExt::write_all_at(&file, &superblock, 1024).unwrap();
+}
+
+/// The version the test template stands for, encoded and its layer decoded on the node: one
+/// layer holding `/etc/conf`, under an upper with no direct subtree.
+fn source(node: &FakeNode) -> RegisteredRoot {
+    let work = node
+        .dir
+        .path()
+        .join(format!("source-{}", agentrun_identity::Uuid::now_v7()));
+    fs::create_dir_all(&work).unwrap();
+    let out = work.join("objects");
+    fs::create_dir_all(&out).unwrap();
+    let mut store = ContentStore::create(&work.join("spill")).unwrap();
+    let mut tree = StagingTree::new(Metadata::with_mode(0o755));
+    let etc = tree
+        .add(Node::new(
+            Metadata::with_mode(0o755),
+            NodeKind::Directory(BTreeMap::new()),
+        ))
+        .unwrap();
+    tree.attach(tree.root(), b"etc", etc).unwrap();
+    let conf = store.store_bytes(b"conf").unwrap();
+    let file = tree
+        .add(Node::new(
+            Metadata::with_mode(0o644),
+            NodeKind::File(FileData::Stored(conf)),
+        ))
+        .unwrap();
+    tree.attach(etc, b"conf", file).unwrap();
+    let layer = work.join("lower.erofs");
+    let options = Recipe::new("sha256:v1", ImageRole::Layer(1), &[]).erofs_options(0, Vec::new());
+    let mut sink = Vec::new();
+    write_image(&tree, &store, &options, &mut sink, &layer).unwrap();
+    fs::write(&layer, sink).unwrap();
+    let artifact = ArtifactId::new_v7(false, crate::testing::tenant());
+    let encoded = RemoteImage::encode(
+        &layer,
+        RootRole::OverlayLower,
+        RemoteImage::profile(&layer).unwrap(),
+        Some(RemoteImage::erofs_metadata(&layer).unwrap()),
+        artifact,
+        &out,
+        &EncodeOptions::default(),
+    )
+    .unwrap();
+    let upper_file = work.join("upper.ext4");
+    fake_ext4(&upper_file, 1 << 30);
+    let upper = RemoteImage::encode(
+        &upper_file,
+        RootRole::OverlayUpper {
+            layers: vec![encoded.manifest.digest()],
+            metadata: None,
+            direct: Vec::new(),
+            runtime: None,
+        },
+        FilesystemProfile::Ext4 {
+            block_size: 4096,
+            incompat_features: 0x42,
+            ro_compat_features: 0,
+        },
+        None,
+        artifact,
+        &out,
+        &EncodeOptions::default(),
+    )
+    .unwrap();
+    // The node holds the layer decoded, as the sandbox's start left it.
+    let decoded = decoded_path(&node.settings.data_dir, encoded.document.document());
+    fs::create_dir_all(decoded.parent().unwrap()).unwrap();
+    fs::copy(&layer, &decoded).unwrap();
+    let mut copies = BTreeMap::new();
+    for image in [&encoded, &upper] {
+        for blob in &image.manifest.document().blobs {
+            copies.insert(blob.digest.to_string(), "0".repeat(32));
+        }
+    }
+    RegisteredRoot {
+        template: RegisteredTemplate {
+            artifact: TEMPLATE.to_owned(),
+            manifest: upper.manifest.digest(),
+            origin: "o".to_owned(),
+            root_key: format!("objects/{}.{}", upper.chain.name, "0".repeat(32)),
+            copies,
+            lower_manifests: vec![serde_json::from_slice(encoded.manifest.bytes()).unwrap()],
+            tools: None,
+            kernel: None,
+        },
+        root: upper.document.bytes().to_vec(),
+        images: vec![encoded.document.bytes().to_vec()],
+    }
+}
+
+fn order(node: &FakeNode, sandbox: SandboxId) -> TemplateOrder {
+    TemplateOrder {
+        sandbox,
+        mutation: mutation(),
+        origin: "o".to_owned(),
+        compression: internal::ObjectCompression::Lz4,
+        version: ArtifactId::new_v7(false, crate::testing::tenant()),
+        source: source(node),
+        deadline: Instant::now() + Duration::from_secs(60),
+    }
+}
+
+fn change() -> Vec<u8> {
+    stream(&[
+        ("new", EntryType::Regular, b"fresh", 1),
+        ("etc/", EntryType::Directory, b"", 1),
+        ("etc/conf", EntryType::Char, b"", 1),
+    ])
+}
+
+fn cut_rows(node: &FakeNode) -> usize {
+    node.engine()
+        .store()
+        .node()
+        .read(|view| view.rootfs_cuts_in(GUEST_PENDING))
+        .unwrap()
+        .len()
+}
+
+fn pins(node: &FakeNode) -> usize {
+    fs::read_dir(node.settings.data_dir.join("deltas").join("pins"))
+        .map(|dir| dir.count())
+        .unwrap_or(0)
+}
+
+#[test]
+fn a_publication_cuts_frozen_and_uploads_the_next_version() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let order = order(&node, id);
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    let published = node.engine().publish_template(&order, &tools).unwrap();
+
+    // The guest froze, its vCPUs paused for the cut alone, then it ran and thawed.
+    assert_eq!(
+        node.guest.script.lock().freezes,
+        vec![(id, true), (id, false)]
+    );
+    let calls = node.host.calls();
+    let at = |name| calls.iter().position(|c| *c == name).unwrap();
+    assert!(at("suspend") < at("cut_root") && at("cut_root") < at("unsuspend"));
+    assert_eq!(cut_rows(&node), 0, "the row is discharged");
+    assert_eq!(pins(&node), 0, "the pin goes with the publication");
+    let plans = tools.plans.lock();
+    assert_eq!(plans[0].layers.len(), 1);
+
+    // The version: the image of metadata, the kept layer, the new layer, the upper.
+    let roles: Vec<_> = published.images.iter().map(|i| i.role).collect();
+    assert_eq!(
+        roles,
+        [
+            internal::PublishedImageRole::Metadata,
+            internal::PublishedImageRole::Lower,
+            internal::PublishedImageRole::Lower,
+            internal::PublishedImageRole::Upper,
+        ]
+    );
+    assert_eq!(published.lower_manifests.len(), 3);
+    assert_eq!(published.virtual_size, 1 << 30);
+    assert!(published.startup.is_none());
+    // The kept layer keeps its copies; every other object is a new copy, uploaded before what
+    // names it, the root's chain document last.
+    let kept: Vec<_> = published
+        .copies
+        .iter()
+        .filter(|c| c.new == Some(false))
+        .collect();
+    assert_eq!(kept.len(), 2, "the kept layer's object and chain document");
+    let stored = tools.stored.lock();
+    assert_eq!(
+        stored.len(),
+        published.copies.iter().filter(|c| c.new == Some(true)).count()
+    );
+    let root = published
+        .durable_location
+        .strip_prefix("origin://o/")
+        .unwrap();
+    assert_eq!(stored.last().map(String::as_str), Some(root));
+    assert!(node.dir.path().join("origin").join(root).is_file());
+    let upper: serde_json::Value =
+        serde_json::to_value(&published.manifest).unwrap();
+    assert_eq!(upper["artifact_id"], order.version.to_string());
+
+    // The outcome is journaled and answered from the journal.
+    node.engine()
+        .record_publication(id, order.mutation, Ok(&published))
+        .unwrap();
+    let entry = node
+        .engine()
+        .store()
+        .shard_for(&id)
+        .journal()
+        .get(&order.mutation.operation_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(node.engine().publication_outcome(&entry), Some(published));
+}
+
+#[test]
+fn a_guest_that_does_not_freeze_refuses_the_publication_untouched() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.guest.script.lock().no_freeze.push(id);
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    let error = node
+        .engine()
+        .publish_template(&order(&node, id), &tools)
+        .unwrap_err();
+    assert!(matches!(error, EngineError::Unsupported { .. }), "{error:?}");
+    assert!(!node.host.calls().contains(&"suspend"));
+    assert!(!node.host.calls().contains(&"cut_root"));
+    assert_eq!(cut_rows(&node), 0);
+    assert!(tools.stored.lock().is_empty());
+}
+
+#[test]
+fn a_publication_of_another_version_or_origin_is_refused() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    let mut other = order(&node, id);
+    other.source.template.artifact = "another".to_owned();
+    assert!(matches!(
+        node.engine().publish_template(&other, &tools),
+        Err(EngineError::InvalidRequest { .. })
+    ));
+    let mut elsewhere = order(&node, id);
+    elsewhere.origin = "elsewhere".to_owned();
+    assert!(matches!(
+        node.engine().publish_template(&elsewhere, &tools),
+        Err(EngineError::InvalidRequest { .. })
+    ));
+    assert!(!node.host.calls().contains(&"cut_root"));
+}
+
+#[test]
+fn a_crash_at_each_point_of_the_frozen_cut_leaves_the_guest_running_and_thawed() {
+    for label in ["TP1", "TP2", "TP3", "TP4"] {
+        let mut node = FakeNode::new();
+        let id = node.create();
+        let order = order(&node, id);
+        let tools = Tools::new(&node.dir.path().join("origin"), change());
+        let operation = order.mutation.operation_id;
+        hook::arm(move |point, at| point == Point::Named(label) && *at == operation);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            node.engine().publish_template(&order, &tools)
+        }));
+        hook::disarm();
+        let payload = outcome.expect_err(label);
+        assert!(payload.downcast_ref::<Crash>().is_some(), "{label}");
+        let owed = label != "TP4";
+        assert_eq!(cut_rows(&node), usize::from(owed), "{label}");
+        node.guest.script.lock().freezes.clear();
+        let before = node.host.calls().len();
+        node.restart();
+        // The start resumed and thawed the guest before it served, and dropped the row.
+        assert_eq!(cut_rows(&node), 0, "{label}");
+        let calls = node.host.calls();
+        assert_eq!(
+            calls[before..].contains(&"unsuspend"),
+            owed,
+            "{label}: {calls:?}"
+        );
+        assert_eq!(
+            node.guest.script.lock().freezes,
+            if owed { vec![(id, false)] } else { Vec::new() },
+            "{label}"
+        );
+        assert_eq!(
+            node.engine().get(id).unwrap().state(),
+            agentrun_node_store::NodeState::Running,
+            "{label}"
+        );
+        // A publication asked again starts from a fresh cut.
+        let again = TemplateOrder {
+            mutation: mutation(),
+            ..self::order(&node, id)
+        };
+        node.engine().publish_template(&again, &tools).unwrap();
+    }
+}

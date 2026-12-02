@@ -86,10 +86,9 @@ impl BackingKeepers {
         // Each backing of a running execution of the node is judged; every other is closed.
         let mut observed = Vec::new();
         for summary in &listed {
-            let (Some(kind), Ok(sandbox)) = (
-                kind_of(summary.kind),
-                SandboxId::parse(&summary.sandbox),
-            ) else {
+            let (Some(kind), Ok(sandbox)) =
+                (kind_of(summary.kind), SandboxId::parse(&summary.sandbox))
+            else {
                 continue;
             };
             let held = engine.get(sandbox).is_ok_and(|view| {

@@ -416,7 +416,10 @@ async fn opens_of_one_set_of_generations_share_a_device_until_the_last_leaves() 
     let second = open(2, 2).unwrap();
     let a = first.device().unwrap().record;
     let b = second.device().unwrap().record;
-    assert_eq!(a.device_id, b.device_id, "the second start joins the first's device");
+    assert_eq!(
+        a.device_id, b.device_id,
+        "the second start joins the first's device"
+    );
     assert_eq!(kernel.devices.lock().len(), 1);
     let standing = driver.shared().standing();
     assert_eq!(standing.len(), 1);
@@ -424,7 +427,10 @@ async fn opens_of_one_set_of_generations_share_a_device_until_the_last_leaves() 
     first.close().unwrap();
     assert_eq!(kernel.devices.lock().len(), 1, "a member remains");
     second.close().unwrap();
-    assert!(kernel.devices.lock().is_empty(), "the last member's leave deletes it");
+    assert!(
+        kernel.devices.lock().is_empty(),
+        "the last member's leave deletes it"
+    );
     assert!(driver.shared().standing().is_empty());
     // Another shape of device is another set: its own device.
     let third = open(3, 3).unwrap();

@@ -21,22 +21,27 @@ impl<D: Driver + 'static> Engine<D> {
     /// of that run ends with `backing_lost`; the keeper takes the VM's handle before the kill,
     /// so its exit is not a death. Answers whether a run ended; a row that moved on, or names
     /// another run, is left as it is.
-    pub fn end_lost_backing(&self, sandbox: SandboxId, execution: u64) -> crate::error::Result<bool> {
+    pub fn end_lost_backing(
+        &self,
+        sandbox: SandboxId,
+        execution: u64,
+    ) -> crate::error::Result<bool> {
         let core = &self.core;
         core.check_alive()?;
         let _lock = core.lock(sandbox, Access::Recovery)?;
         let Some(entry) = core.row(&sandbox) else {
             return Ok(false);
         };
-        if entry.state != NodeState::Running
-            || entry.record.execution_generation.0 != execution
-        {
+        if entry.state != NodeState::Running || entry.record.execution_generation.0 != execution {
             return Ok(false);
         }
         tracing::warn!(%sandbox, execution, "a backing was lost; its run ends");
         let operation = OperationId::new_create();
         end_run(core, &entry, &operation, None, Some(BACKING_LOST), false)?;
-        METRICS.vmm_deaths_total.with(DeathReason::BackingLost).inc();
+        METRICS
+            .vmm_deaths_total
+            .with(DeathReason::BackingLost)
+            .inc();
         Ok(true)
     }
 

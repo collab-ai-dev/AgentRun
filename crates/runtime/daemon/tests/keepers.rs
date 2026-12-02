@@ -68,7 +68,11 @@ fn serve(
     })
 }
 
-fn summary(sandbox: agentrun_identity::SandboxId, execution: u64, ended: bool) -> wire::BackingSummary {
+fn summary(
+    sandbox: agentrun_identity::SandboxId,
+    execution: u64,
+    ended: bool,
+) -> wire::BackingSummary {
     wire::BackingSummary {
         kind: wire::BackingKind::Memory as i32,
         sandbox: sandbox.to_string(),
@@ -125,12 +129,19 @@ fn a_remote_process_that_does_not_serve_has_nothing_judged() {
     let report = keepers.pass(node.engine(), tokio::time::Instant::now());
     assert!(!report.serving);
     assert!(report.ended.is_empty());
-    assert_eq!(node.engine().get(running).unwrap().state(), NodeState::Running);
+    assert_eq!(
+        node.engine().get(running).unwrap().state(),
+        NodeState::Running
+    );
     assert!(closes.lock().is_empty());
     // A remote process that is down is not serving either.
     let mut down = BackingKeepers::new(
         RemoteChannel::new(dir.path().join("none.sock")),
         KeeperSettings::default(),
     );
-    assert!(!down.pass(node.engine(), tokio::time::Instant::now()).serving);
+    assert!(
+        !down
+            .pass(node.engine(), tokio::time::Instant::now())
+            .serving
+    );
 }

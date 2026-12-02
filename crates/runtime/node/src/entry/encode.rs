@@ -98,22 +98,30 @@ fn identity_of(value: &serde_json::Value) -> Option<ChainIdentity> {
 }
 
 fn record_of(result: &SelectedResult) -> SelectedRecord {
-    SelectedRecord {
-        document: String::from_utf8_lossy(result.document.bytes()).into_owned(),
-        objects: result
-            .objects
-            .iter()
-            .map(|object| SelectedObject {
-                name: object.name.to_string(),
-                size: object.size,
-                media_type: object.media_type.clone(),
-            })
-            .collect(),
+    SelectedRecord::of(result)
+}
+
+impl SelectedRecord {
+    /// The record the row keeps of `result`.
+    pub fn of(result: &SelectedResult) -> SelectedRecord {
+        SelectedRecord {
+            document: String::from_utf8_lossy(result.document.bytes()).into_owned(),
+            objects: result
+                .objects
+                .iter()
+                .map(|object| SelectedObject {
+                    name: object.name.to_string(),
+                    size: object.size,
+                    media_type: object.media_type.clone(),
+                })
+                .collect(),
+        }
     }
 }
 
 fn result_of(record: &SelectedRecord) -> std::result::Result<SelectedResult, BoxError> {
-    let document = MemoryChainDocument::decode(record.document.as_bytes()).map_err(BoxError::new)?;
+    let document =
+        MemoryChainDocument::decode(record.document.as_bytes()).map_err(BoxError::new)?;
     let objects = record
         .objects
         .iter()
@@ -489,6 +497,19 @@ impl<D: Driver + 'static> Engine<D> {
     pub fn installed_memory_chain(&self, artifact: ArtifactId) -> Result<Option<ChainIdentity>> {
         let record = load_checkpoint(&self.core, &artifact)?;
         Ok(record.memory_chain.as_ref().and_then(identity_of))
+    }
+
+    /// The memory chain the row of `sandbox` names for its checkpoint, once an encode installed
+    /// it there.
+    pub fn sandbox_memory_chain(&self, sandbox: SandboxId) -> Option<ChainIdentity> {
+        self.core
+            .row(&sandbox)?
+            .record
+            .snapshot
+            .as_ref()?
+            .memory_chain
+            .as_ref()
+            .and_then(|section| identity_of(section.value()))
     }
 
     /// The pending encodes the node owes.

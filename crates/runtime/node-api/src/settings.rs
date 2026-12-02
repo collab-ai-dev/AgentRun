@@ -92,6 +92,41 @@ impl std::fmt::Debug for PeerKey {
     }
 }
 
+/// Where the remote process's peer endpoint is read: its ID and the addresses a peer dials.
+#[derive(Clone, Default)]
+pub struct PeerEndpointSource {
+    read: Option<
+        Arc<dyn Fn() -> Option<agentrun_internal_api::models::NodePeerEndpoint> + Send + Sync>,
+    >,
+}
+
+impl PeerEndpointSource {
+    /// The endpoint `read` reads.
+    pub fn new(
+        read: impl Fn() -> Option<agentrun_internal_api::models::NodePeerEndpoint>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        PeerEndpointSource {
+            read: Some(Arc::new(read)),
+        }
+    }
+
+    /// The endpoint now; none on a node whose remote process serves no peer (yet).
+    pub fn get(&self) -> Option<agentrun_internal_api::models::NodePeerEndpoint> {
+        (self.read.as_ref()?)()
+    }
+}
+
+impl std::fmt::Debug for PeerEndpointSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerEndpointSource")
+            .field("source", &self.read.is_some())
+            .finish()
+    }
+}
+
 /// The interfaces' settings.
 #[derive(Clone, Debug)]
 pub struct NodeApiSettings {
@@ -138,6 +173,8 @@ pub struct NodeApiSettings {
     pub templates: Option<Arc<crate::facts::TemplateHoldings>>,
     /// The remote process's peer endpoint key.
     pub peer_key: PeerKey,
+    /// The remote process's peer endpoint, which the registration states.
+    pub peer_endpoint: PeerEndpointSource,
     /// The node's network policy catalog: a managed node's cell fills it, and on a node with
     /// native networking every start's network is bound in it, named by its effective digest.
     /// With none, a preparation hint is refused `network_unavailable`, and a native start's
@@ -149,6 +186,8 @@ pub struct NodeApiSettings {
     pub policy_sync: Option<Arc<dyn crate::start::PolicySync>>,
     /// The node's toolkit builds; none refuses a build as not offered here.
     pub toolkit_builds: Option<Arc<crate::toolkits::ToolkitBuilds>>,
+    /// The node's template publications; none refuses a publication as not offered here.
+    pub publications: Option<Arc<crate::publish::Publications>>,
 }
 
 impl NodeApiSettings {
@@ -183,9 +222,11 @@ impl Default for NodeApiSettings {
             mount_plane: None,
             templates: None,
             peer_key: PeerKey::default(),
+            peer_endpoint: PeerEndpointSource::default(),
             policies: None,
             policy_sync: None,
             toolkit_builds: None,
+            publications: None,
         }
     }
 }

@@ -19,8 +19,16 @@ fn a_device_key_covers_the_generations_it_presents_and_the_shape() {
     let document = MemoryChainDocument::decode(chain.text.as_bytes()).unwrap();
     let whole = device_key(&document, None, shape());
     assert_eq!(whole.len(), 32);
-    assert!(whole.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-    assert_eq!(whole, device_key(&document, None, shape()), "the key is a function");
+    assert!(
+        whole
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    assert_eq!(
+        whole,
+        device_key(&document, None, shape()),
+        "the key is a function"
+    );
     let part = DevicePart {
         chain: "c".into(),
         first: 1,

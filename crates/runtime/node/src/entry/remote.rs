@@ -191,6 +191,28 @@ fn write_served(
     })
 }
 
+/// Hard-links each object an import verified (`objects`) into the publication store (`store`)
+/// under its name; one the store holds already stays. A link that fails (another filesystem)
+/// costs a read from the origin later, never the restore.
+fn install_imported(objects: &Path, store: &Path) {
+    let Ok(entries) = std::fs::read_dir(objects) else {
+        return;
+    };
+    if let Err(error) = std::fs::create_dir_all(store) {
+        tracing::warn!(store = %store.display(), %error, "the publication store is not there");
+        return;
+    }
+    for entry in entries.flatten() {
+        let to = store.join(entry.file_name());
+        if std::fs::symlink_metadata(&to).is_ok() {
+            continue;
+        }
+        if let Err(error) = std::fs::hard_link(entry.path(), &to) {
+            tracing::debug!(object = %to.display(), %error, "an imported object was not linked");
+        }
+    }
+}
+
 /// A disk of a remote checkpoint the publication stores as a chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteDisk {
@@ -577,6 +599,31 @@ impl<D: Driver + 'static> Engine<D> {
         })();
         let _ = std::fs::remove_dir_all(&fetched);
         laid
+    }
+
+    /// Imports the closure of `import`'s checkpoint from the named peer before a restore reads
+    /// it: the remote process fetches the root, the chain documents and every object from that
+    /// peer alone, and the node hard-links the verified objects into its publication store,
+    /// which every read of the node finds before an origin. Answers how the import ended; a
+    /// failure leaves the restore to read the closure from the durable origin.
+    pub fn import_from_peer(
+        &self,
+        import: &agentrun_node_channel::records::peer::PeerImport,
+    ) -> Result<agentrun_node_channel::records::peer::PeerImported> {
+        let core = &self.core;
+        core.check_alive()?;
+        let imported = core.remote.import_peer(import).map_err(|error| {
+            Core::<D>::subsystem("remote process", "import a closure from a peer", error)
+        })?;
+        if let Some(root) = &core.settings.peer_imports {
+            let objects = root
+                .join("attempts")
+                .join(import.attempt.to_string())
+                .join("objects");
+            let store = core.settings.data_dir.join("published").join("objects");
+            install_imported(&objects, &store);
+        }
+        Ok(imported)
     }
 
     /// The record of a checkpoint the node holds, as its seal wrote it.

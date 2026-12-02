@@ -137,6 +137,35 @@ fn a_transport_error_is_sent_again_after_a_doubling_wait() {
 }
 
 #[test]
+fn a_commit_that_runs_to_its_timeout_waits_from_its_failure() {
+    let node = FakeNode::new();
+    let id = node.create();
+    node.engine().pause(id, archived()).unwrap();
+    // Each commit runs 5 s before its transport fails.
+    *node.archives.slow.lock() = Some((node.clock.clone(), 5_000));
+    node.archives.answers.lock().extend([None, None]);
+    settle(&node);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Archiving);
+    let next = |node: &FakeNode| {
+        node.engine()
+            .store()
+            .node()
+            .read(|view| view.archive(&id))
+            .unwrap()
+            .unwrap()
+            .next_at_ms
+            - node.clock.now_ms()
+    };
+    assert_eq!(next(&node), 2_000, "the wait counts from the failure");
+    let sent = node.archives.commits.lock().len();
+    settle(&node);
+    assert_eq!(node.archives.commits.lock().len(), sent, "sent again at once");
+    node.clock.advance(2_000);
+    settle(&node);
+    assert_eq!(next(&node), 4_000, "the wait doubles from the failure");
+}
+
+#[test]
 fn a_superseded_archive_ends_with_the_sandbox_paused() {
     let node = FakeNode::new();
     let id = node.create();

@@ -110,6 +110,8 @@ impl<D: Driver + 'static> Engine<D> {
         for work in deferred {
             self.run_deferred(work, &mut report);
         }
+        // A guest a frozen cut left paused or frozen answers no settling ask.
+        self.mend_cuts();
         self.rebuild_stock();
         let restated = crate::entry::admit::reconcile_admissions(core);
         if restated > 0 {

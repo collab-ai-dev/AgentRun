@@ -254,7 +254,8 @@ impl OverlayRoot {
         let own_recipe = Recipe::new(build.input.clone(), ImageRole::Layer(2), &direct_paths);
         let own_layer = write_layer(&diff, build.store, &own_recipe, 0, Vec::new(), out)?;
         let layers = vec![base_layer, own_layer];
-        let metadata = write_metadata(&build.input, &direct_paths, &layers, build.store, out)?;
+        let paths: Vec<PathBuf> = layers.iter().map(|layer| layer.path.clone()).collect();
+        let metadata = write_metadata(&build.input, &direct_paths, &paths, build.store, out)?;
         Ok(OverlayOutput {
             layers,
             metadata: Some(metadata),
@@ -263,12 +264,12 @@ impl OverlayRoot {
     }
 }
 
-/// Writes an image of metadata over `layers` (written images, base first) into `out`, and
-/// checks it against them.
+/// Writes an image of metadata over `layers` (the layers' image files, base first) into `out`,
+/// and checks it against them.
 pub(crate) fn write_metadata(
     input: &str,
     direct: &[String],
-    layers: &[LayerImage],
+    layers: &[PathBuf],
     store: &ContentStore,
     out: &Path,
 ) -> Result<LayerImage> {
@@ -276,7 +277,7 @@ pub(crate) fn write_metadata(
     let mut trees = Vec::with_capacity(layers.len());
     let mut devices = Vec::with_capacity(layers.len());
     for (i, layer) in layers.iter().enumerate() {
-        let image = ErofsImage::open(FileSource::open(&layer.path)?)?;
+        let image = ErofsImage::open(FileSource::open(layer)?)?;
         let Ok(device) = u16::try_from(i + 1) else {
             return bad_input("more layers than a device table holds");
         };

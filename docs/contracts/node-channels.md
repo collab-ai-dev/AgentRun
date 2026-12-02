@@ -53,7 +53,8 @@ and releases the stock (a teardown).
 
 **Records** (written by the remote process, read by the control process): a backing's specification, owner, armed receipt, liveness
 progress, device record, removals and read hint; a memory device's record and a part's descriptor; an immutable disk base's source
-metadata, device record and alias; a shared image device's record; a stocked device's mark; the provider inventory, interests, hints and
+metadata, device record and alias; a shared image device's record; a stocked device's mark; the peer endpoint's ID and bound address
+(`remote.peer-endpoint.json`, which the control process states to its cell); the provider inventory, interests, hints and
 members of peer discovery ([artifacts/remote-reads.md](../artifacts/remote-reads.md#peer-discovery)). A backing writes its records
 before it answers ready and removes them at close; no record is synced.
 

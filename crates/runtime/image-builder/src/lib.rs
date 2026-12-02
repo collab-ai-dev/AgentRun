@@ -13,6 +13,9 @@
 //!   tar), its disk chain document and its manifest, into a directory of complete objects.
 //! - [`Ext4Reader`] reads an ext4 disk in user space, with no mount; [`SandboxLayer`] encodes
 //!   what a sandbox wrote over its overlay root as the next version's layer stream.
+//! - [`NextVersion`] builds the read-only images of a template's next version from a sandbox's
+//!   change: the version's layers kept, the change's layer (or the top layer folded with it) and
+//!   an image of metadata over them; [`build_disk_from_stream`] its writable disk.
 //! - [`ToolkitImage`] filters a toolkit's source into one tar stream ([`filter_toolkit`]) and
 //!   builds it as a read-only EROFS image whose bytes the build operation names.
 
@@ -36,6 +39,7 @@ mod testkit;
 mod toolkit;
 mod tree;
 mod upper;
+mod version;
 
 pub use apply::{
     DigestReader, LayerCompression, LayerStats, OPAQUE_MARKER, OVERLAY_OPAQUE,
@@ -65,4 +69,7 @@ pub use tree::{
     NodeId, NodeKind, Place, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG,
     S_IFSOCK, StagingTree, join_path, split_path,
 };
-pub use upper::{UPPER_TREE_DIRS, UpperDisk, mkfs_ext4_command, read_ext4_superblock};
+pub use upper::{
+    UPPER_TREE_DIRS, UpperDisk, build_disk_from_stream, mkfs_ext4_command, read_ext4_superblock,
+};
+pub use version::{MAX_LAYERS, NextImages, NextLayer, NextVersion};

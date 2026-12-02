@@ -97,6 +97,16 @@ kill_points! {
     kp_rp1 => "RP1";
     /// Replica release, before it is sent.
     kp_rp2 => "RP2";
+    /// Template publication, the cut row written, before the guest is frozen.
+    kp_tp1 => "TP1";
+    /// Template publication, the guest frozen and its vCPUs paused, before the cut.
+    kp_tp2 => "TP2";
+    /// Template publication, the cut taken, before the vCPUs resume and the guest thaws.
+    kp_tp3 => "TP3";
+    /// Template publication, the cut row discharged and the chain pinned, before the encode.
+    kp_tp4 => "TP4";
+    /// Template publication, every image uploaded, before the outcome is answered.
+    kp_tp5 => "TP5";
     /// Memory encode, its objects written, before the select transaction.
     kp_e1 => "E1";
     /// Memory encode, after the select committed, before the artifact install.

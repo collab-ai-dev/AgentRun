@@ -103,6 +103,12 @@ fn r4() -> Vec<Scenario> {
 
 fn named() -> Vec<Scenario> {
     vec![
+        Scenario::run(
+            "named.archived-filesystem-pause",
+            "R2",
+            "A filesystem-only pause archived through the cell, and its archived resume a cold boot",
+            archived_filesystem_pause,
+        ),
         Scenario::linux(
             "named.guest-self-check",
             "R1",
@@ -1006,8 +1012,113 @@ fn v10c() -> Outcome {
     Err("harness: a test double that refuses one node database write is a seam of the node store the daemon does not expose; the store runs in the control process".to_owned())
 }
 
+/// V11: chain A selected and its artifact install failed once (the row stays `selected`); the
+/// retry installs A and writes no object of a chain B. Variant 1, a crash before the select:
+/// B is encoded, selected and installed. Variant 2, an artifact row that holds a planted chain
+/// C: C is repaired to A and the repairs rise by one.
 fn v11() -> Outcome {
-    Err("harness: the encode's selected-result steps run in the remote process; failing one artifact install once needs a test double of the store's install inside the cell, which the API servers do not expose".to_owned())
+    use agentrun_publication::selected::Settled;
+
+    let node = Node::standalone("node-a")?;
+    let client = node.client()?;
+    let owing =
+        || -> Result<(agentrun_identity::SandboxId, agentrun_identity::ArtifactId), String> {
+            let id = node.block_on(async {
+                let created = crate::steps::create_running(&client).await?;
+                let id = crate::steps::id_of(&created)?;
+                crate::r2::pause(&client, &id, json!({})).await?;
+                Ok::<_, String>(id)
+            })?;
+            let sandbox =
+                agentrun_identity::SandboxId::parse(&id.to_string()).map_err(|e| e.to_string())?;
+            let engine = node.control()?.engine();
+            let artifact = engine
+                .get(sandbox)
+                .map_err(|e| e.to_string())?
+                .checkpoint()
+                .ok_or("a paused sandbox names its checkpoint")?;
+            engine
+                .owe_memory_encode(artifact, sandbox, agentrun_node_store::EncodeOwner::Pause)
+                .map_err(|e| e.to_string())?;
+            Ok((sandbox, artifact))
+        };
+    let engine = node.control()?.engine().clone();
+
+    // The artifact install failed once: the row stays selected with A.
+    let (sandbox, artifact) = owing()?;
+    let a = crate::r2::seeded_chain(artifact, 0xa)?;
+    let b = crate::r2::seeded_chain(artifact, 0xb)?;
+    crate::r2::crashed_state(&engine, artifact, &a, false)?;
+    let settled = engine
+        .settle_memory_encode(artifact, move || Ok(b))
+        .map_err(|e| e.to_string())?;
+    ensure!(
+        matches!(settled, Settled::Installed { encoded: false, .. }),
+        "the retry encoded: {settled:?}"
+    );
+    ensure!(
+        engine
+            .installed_memory_chain(artifact)
+            .map_err(|e| e.to_string())?
+            == Some(a.identity())
+            && engine.sandbox_memory_chain(sandbox) == Some(a.identity()),
+        "the end state is not artifact A, sandbox A"
+    );
+
+    // Variant 1: a crash before the select leaves the row pending; B is installed.
+    let (sandbox, artifact) = owing()?;
+    let b = crate::r2::seeded_chain(artifact, 0xb)?;
+    let expected = b.identity();
+    engine
+        .settle_memory_encode(artifact, move || Ok(b))
+        .map_err(|e| e.to_string())?;
+    ensure!(
+        engine
+            .installed_memory_chain(artifact)
+            .map_err(|e| e.to_string())?
+            == Some(expected)
+            && engine.sandbox_memory_chain(sandbox) == Some(expected),
+        "variant 1: B is not installed"
+    );
+
+    // Variant 2: a planted chain C is repaired to A.
+    let (_, artifact) = owing()?;
+    let a = crate::r2::seeded_chain(artifact, 0xa)?;
+    let c = crate::r2::seeded_chain(artifact, 0xc)?;
+    crate::r2::crashed_state(&engine, artifact, &c, true)?;
+    let reset = agentrun_node::EncodeRecord::pending();
+    engine
+        .store()
+        .node()
+        .write(agentrun_node_store::WriterUse::StepRecords, |txn| {
+            if let Some(mut row) = txn.memory_encode(&artifact)? {
+                row.body = agentrun_node_store::BodyCodec::json("memory_encodes", &reset)?;
+                txn.put_memory_encode(&row)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
+    let before = agentrun_publication::ENCODE_METRICS.repairs_total.value();
+    let expected = a.identity();
+    let settled = engine
+        .settle_memory_encode(artifact, move || Ok(a))
+        .map_err(|e| e.to_string())?;
+    ensure!(
+        matches!(settled, Settled::Installed { repairs: 1, .. }),
+        "variant 2: {settled:?}"
+    );
+    ensure!(
+        engine
+            .installed_memory_chain(artifact)
+            .map_err(|e| e.to_string())?
+            == Some(expected),
+        "variant 2: C is not repaired to A"
+    );
+    ensure!(
+        agentrun_publication::ENCODE_METRICS.repairs_total.value() == before + 1,
+        "variant 2: the repairs did not rise by one"
+    );
+    Ok(())
 }
 
 fn v12() -> Outcome {
@@ -1318,19 +1429,36 @@ fn node_view(node: &Node) -> Result<(u64, bool), String> {
     Ok((view.committed.sandboxes(), view.exiting.is_zero()))
 }
 
-fn v23() -> Outcome {
-    archive_flow("a lost archive commit reply")
+const COMMIT_PATH: &str = "/internal/v1/archives:commit";
+const ABANDON_PATH: &str = "/internal/v1/archives:abandon";
+
+/// A cell of one node whose links can drop the store's answers.
+fn linked_cell() -> Result<Cell, String> {
+    Cell::new(&CellSetup {
+        nodes: 1,
+        replicas: 1,
+        links: true,
+        ..CellSetup::default()
+    })
 }
 
-fn v24() -> Outcome {
-    archive_flow("a resume while the archive commit is in flight")
+/// The node state of `id` on node 0.
+fn node_state(cell: &Cell, id: &agentrun_sdk::SandboxId) -> String {
+    cell.nodes[0]
+        .control()
+        .ok()
+        .and_then(|control| control.engine().get(*id).ok())
+        .map_or_else(
+            || "none".to_owned(),
+            |view| view.state().short_name().to_owned(),
+        )
 }
 
-/// The archive these vectors interrupt: it must run first.
-fn archive_flow(what: &str) -> Outcome {
-    let cell = cell(1, 1)?;
+/// Creates a sandbox and pauses it archived; answers once the node holds its archive at the
+/// commit (`archiving`), before the next archive pass sends it.
+fn archive_until_committing(cell: &Cell) -> Result<agentrun_sdk::SandboxId, String> {
     let client = cell.client(0)?;
-    cell.block_on(async {
+    let id = cell.block_on(async {
         let id = id_of(&create_running(&client).await?)?;
         client
             .pause_sandbox(
@@ -1339,13 +1467,280 @@ fn archive_flow(what: &str) -> Outcome {
             )
             .await
             .ctx("an archived pause")?;
-        crate::steps::until_archived(&client, &id, SETTLE)
-            .await
-            .map_err(|why| format!("{why}, so {what} cannot be staged"))?;
-        Err(format!(
-            "harness: {what} needs a drop of the store's answer on the node's link"
-        ))
+        Ok::<_, String>(id)
+    })?;
+    let deadline = std::time::Instant::now() + SETTLE;
+    loop {
+        let state = node_state(cell, &id);
+        if state == "archiving" {
+            return Ok(id);
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!(
+                "the archive never reaches its commit (the node holds it `{state}`)"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn v23() -> Outcome {
+    let cell = linked_cell()?;
+    let client = cell.client(0)?;
+    let id = archive_until_committing(&cell)?;
+    // The commit goes out and the store applies it; its answer is lost.
+    let link = &cell.links[0].to_cell;
+    link.drop_answers(true);
+    crate::node::until("the store commits the archive", SETTLE, || {
+        cell.anchor(&id.to_string())
+            .is_ok_and(|anchor| anchor["state"] == json!("archived"))
     })
+    .map_err(|why| format!("{why}: {:?}", cell.anchor(&id.to_string())))?;
+    let anchor = cell.anchor(&id.to_string())?;
+    // The node stays `archiving` and sends the commit again, 2 s and then 4 s apart.
+    crate::node::until("the commit is sent three times", SETTLE, || {
+        link.dropped_requests(COMMIT_PATH).len() >= 3
+    })?;
+    ensure!(
+        node_state(&cell, &id) == "archiving",
+        "the node read a lost answer as one: it holds the sandbox `{}`",
+        node_state(&cell, &id)
+    );
+    let commits = link.dropped_requests(COMMIT_PATH);
+    let gaps: Vec<Duration> = commits
+        .windows(2)
+        .map(|pair| pair[1].0.saturating_duration_since(pair[0].0))
+        .collect();
+    ensure!(
+        gaps.iter().all(|gap| *gap >= Duration::from_millis(1_900)),
+        "the commit was sent again without its backoff: {gaps:?}"
+    );
+    ensure!(
+        gaps.len() < 2 || gaps[1] >= gaps[0],
+        "the backoff does not grow: {gaps:?}"
+    );
+    let first = &commits[0].1;
+    ensure!(
+        commits
+            .iter()
+            .all(|(_, commit)| commit["archive_attempt_id"] == first["archive_attempt_id"]),
+        "a commit sent again names another attempt"
+    );
+    link.drop_answers(false);
+    // The commit sent again is a replay: `committed`, and the anchor is not written again.
+    crate::node::until("the node ends its row", SETTLE, || {
+        node_state(&cell, &id) == "ended"
+    })?;
+    let after = cell.anchor(&id.to_string())?;
+    ensure!(
+        after == anchor,
+        "the replayed commit wrote the anchor again: {anchor} then {after}"
+    );
+    // A stale task's abandon of the committed attempt answers `committed`.
+    let abandon = json!({
+        "caller": {
+            "node_id": cell.nodes[0].setup.name,
+            "instance_uid": cell.instance_uid(0),
+        },
+        "abandon": {
+            "sandbox_id": first["sandbox_id"],
+            "artifact_id": first["artifact"]["artifact_id"],
+            "tenancy": first["tenancy"],
+            "archive_attempt_id": first["archive_attempt_id"],
+            "commit_not_after": first["commit_not_after"],
+        }
+    });
+    let answer = cell.store_call("POST", "/internal/v1/archives/abandonments", &abandon)?;
+    ensure!(
+        answer.status < 300 && answer.body["outcome"] == json!("committed"),
+        "the stale abandon answers {} {}",
+        answer.status,
+        answer.body
+    );
+    ensure!(
+        cell.anchor(&id.to_string())? == anchor,
+        "the stale abandon changed the anchor"
+    );
+    cell.block_on(async {
+        let archived = crate::steps::until_archived(&client, &id, SETTLE).await?;
+        ensure!(
+            state(&archived) == "paused",
+            "the archived sandbox is `{}`",
+            state(&archived)
+        );
+        Ok(())
+    })
+}
+
+fn v24() -> Outcome {
+    v24_committed()?;
+    v24_not_committed()
+}
+
+/// (a) The store committed and its answer was lost: the node's own abandon answers
+/// `committed`, so the node commits locally and the resume takes the archived path.
+fn v24_committed() -> Outcome {
+    let cell = linked_cell()?;
+    let client = cell.client(0)?;
+    let id = archive_until_committing(&cell)?;
+    let link = &cell.links[0].to_cell;
+    link.drop_answers(true);
+    crate::node::until("the store commits the archive", SETTLE, || {
+        cell.anchor(&id.to_string())
+            .is_ok_and(|anchor| anchor["state"] == json!("archived"))
+    })?;
+    // A resume while the answers are lost: the node asks the abandon itself and has no
+    // decoded answer, so it runs nothing.
+    let early = cell.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            client.resume_sandbox(&id, &ResumeRequest::default()),
+        )
+        .await
+    });
+    ensure!(
+        cell.live_vmms() == 0,
+        "the sandbox runs while its archive is committed: {early:?}"
+    );
+    crate::node::until("the node asks the abandon itself", SETTLE, || {
+        !link.dropped_requests(ABANDON_PATH).is_empty()
+    })?;
+    ensure!(
+        cell.live_vmms() == 0,
+        "the sandbox runs beside an archived anchor"
+    );
+    link.drop_answers(false);
+    // The abandon answers `committed`: the node commits locally, and the resume restores it
+    // through the anchor.
+    let resumed = cell.block_on(async {
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        loop {
+            match client.resume_sandbox(&id, &ResumeRequest::default()).await {
+                Ok(resumed) => return Ok(resumed),
+                Err(error) if std::time::Instant::now() < deadline => {
+                    tracing_note(&format!("a resume is answered {}", code_of_error(&error)));
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(error) => return Err(format!("the resume never succeeds: {error}")),
+            }
+        }
+    })?;
+    ensure!(
+        state(&resumed) == "running",
+        "the resume answers `{}`",
+        state(&resumed)
+    );
+    let anchor = cell.anchor(&id.to_string())?;
+    ensure!(
+        anchor["tenancy"] != json!("0"),
+        "the resume did not take the archived path: the anchor is {anchor}"
+    );
+    crate::node::until("one run of the sandbox", SETTLE, || cell.live_vmms() == 1)
+}
+
+/// (b) The store never saw the commit: the node's own abandon answers `abandoned`, and the
+/// node resumes the sandbox locally at the same tenancy.
+fn v24_not_committed() -> Outcome {
+    let cell = linked_cell()?;
+    let client = cell.client(0)?;
+    let id = archive_until_committing(&cell)?;
+    // The commit never reaches the store.
+    cell.links[0].to_cell.cut();
+    std::thread::sleep(Duration::from_secs(2));
+    ensure!(
+        node_state(&cell, &id) == "archiving",
+        "the node left its commit: `{}`",
+        node_state(&cell, &id)
+    );
+    // While the store is out of reach the resume is answered retryably and runs nothing.
+    let early = cell.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            client.resume_sandbox(&id, &ResumeRequest::default()),
+        )
+        .await
+    });
+    ensure!(
+        !matches!(early, Ok(Ok(_))),
+        "the resume ran the sandbox with its commit unsettled"
+    );
+    ensure!(cell.live_vmms() == 0, "the sandbox runs unsettled");
+    cell.links[0].to_cell.restore();
+    let resumed = cell.block_on(async {
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        loop {
+            match client.resume_sandbox(&id, &ResumeRequest::default()).await {
+                Ok(resumed) => return Ok(resumed),
+                Err(error) if std::time::Instant::now() < deadline => {
+                    tracing_note(&format!("a resume is answered {}", code_of_error(&error)));
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(error) => return Err(format!("the resume never succeeds: {error}")),
+            }
+        }
+    })?;
+    ensure!(
+        state(&resumed) == "running",
+        "the resume answers `{}`",
+        state(&resumed)
+    );
+    // The store never committed: no anchor was written, or none that says archived.
+    if let Ok(anchor) = cell.anchor(&id.to_string()) {
+        ensure!(
+            anchor["state"] != json!("archived"),
+            "the local resume runs beside an archived anchor: {anchor}"
+        );
+    }
+    ensure!(
+        node_state(&cell, &id) == "running",
+        "the node holds the sandbox `{}`",
+        node_state(&cell, &id)
+    );
+    crate::node::until("one run of the sandbox", SETTLE, || cell.live_vmms() == 1)
+}
+
+fn archived_filesystem_pause() -> Outcome {
+    let cell = cell(2, 1)?;
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        client
+            .pause_sandbox(
+                &id,
+                &model::<PauseRequest>(json!({"kind": "filesystem_only", "retention": "archived"}))?,
+            )
+            .await
+            .ctx("an archived filesystem-only pause")?;
+        let archived = crate::steps::until_archived(&client, &id, SETTLE).await?;
+        let shape = serde_json::to_value(&archived).ctx("encode the record")?;
+        ensure!(
+            shape["resume_mode"] == json!("cold_boot"),
+            "the archived sandbox resumes by {}",
+            shape["resume_mode"]
+        );
+        let resumed = client
+            .resume_sandbox(&id, &ResumeRequest::default())
+            .await
+            .ctx("the archived resume")?;
+        ensure!(
+            state(&resumed) == "running",
+            "the archived resume answers `{}`",
+            state(&resumed)
+        );
+        let (code, _) = exec(&client, &id, &["/usr/bin/true"]).await?;
+        ensure!(code == 0, "the booted guest's exec answered {code}");
+        Ok(())
+    })
+}
+
+fn code_of_error(error: &agentrun_sdk::Error) -> String {
+    crate::steps::code_of(error)
+}
+
+fn tracing_note(line: &str) {
+    if std::env::var_os("AGENTRUN_ACCEPTANCE_VERBOSE").is_some() {
+        eprintln!("{line}");
+    }
 }
 
 fn template_registration() -> Outcome {

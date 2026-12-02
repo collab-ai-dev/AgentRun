@@ -149,6 +149,8 @@ pub enum EngineError {
     HookAborted {
         sandbox: SandboxId,
         reason: String,
+        /// The hook asks, at an expiry, for a pause of the disks alone in place of the kill.
+        disks_alone_at_expiry: bool,
         #[snafu(implicit)]
         location: Location,
     },

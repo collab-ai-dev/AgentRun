@@ -20,16 +20,17 @@ mod patch;
 pub(crate) mod pause;
 mod probe;
 pub(crate) mod publish;
+pub(crate) mod publish_template;
 pub(crate) mod pull;
 mod reads;
 mod register;
 pub(crate) mod registered;
-mod slots;
 pub(crate) mod remote;
 pub(crate) mod replica;
 mod resize;
 pub(crate) mod resume;
 mod rollback;
+mod slots;
 pub(crate) mod snapshot;
 mod startup;
 mod sweep;
@@ -65,18 +66,21 @@ pub use kill::KillOutcome;
 pub use patch::PatchRequest;
 pub use probe::ProbeReport;
 pub use publish::{JobPhase, PublicationKind, PublicationOrder, PublicationStatus};
+pub use publish_template::{
+    CutDisk, LayerPlan, LayerReport, PUBLICATIONS_AT_ONCE, PublishTools, TemplateOrder,
+};
 pub use pull::{TemplateDisk, TemplatePull};
 pub use reads::{
     BindingPhase, BindingView, ExportEntry, ExportsView, GuestMetrics, GuestSentry,
     GuestSentryLauncher, SnapshotView, UsageView,
 };
-pub use registered::{
-    PinnedTools, PoolPin, RegisteredRoot, RegisteredTemplate, read_reference, read_registered,
-};
 pub use register::{
     ConfiguredDrive, GuestBase, GuestKit, RegisterOutcome, TemplateIdentity, TemplateRegistration,
     check_template_name, configured_registrations, kernel_switcher, read_tools_drive,
     sentry_boot_line, sentry_of,
+};
+pub use registered::{
+    PinnedTools, PoolPin, RegisteredRoot, RegisteredTemplate, read_reference, read_registered,
 };
 pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk};
 pub use replica::{ReplicaReport, ReplicaStage};
@@ -84,7 +88,7 @@ pub use resume::{ResumeRequest, resume_size};
 pub use startup::{StartupCheckpoint, node_tenant};
 pub use sweep::SweepReport;
 pub use toolkits::ToolkitImageRef;
-pub use unarchive::{FenceOutcome, RestoreStatus};
+pub use unarchive::{DiscardOutcome, FenceOutcome, RestoreStatus};
 pub use warm::{
     StockBuild, TakeRequest, WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport,
     WarmProfile,

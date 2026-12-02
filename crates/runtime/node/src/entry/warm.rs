@@ -561,7 +561,7 @@ impl<D: Driver + 'static> Engine<D> {
                 .guest
                 .run_hook(&target, HookPoint::AfterRestore, &key, bound)
             {
-                Ok(HookOutcome::Aborted { reason }) => {
+                Ok(HookOutcome::Aborted { reason, .. }) => {
                     return Err(destroy(EngineError::WarmNotReady {
                         sandbox,
                         reason: format!("its after_restore hook aborted: {reason}"),
@@ -644,6 +644,14 @@ impl<D: Driver + 'static> Engine<D> {
         draft.record.deadline_ms = running_deadline(core, ttl_secs, now);
         draft.record.after_restore_owed = false;
         draft.record.application = None;
+        // The take's environment is the guest's own: a pause of the disks alone reads it.
+        if let Some(mut boot) =
+            crate::entry::disk_pause::BootRecord::of(&draft.record).map_err(TakeFailure::Destroy)?
+        {
+            boot.environment = None;
+            boot.write(&mut draft.record)
+                .map_err(TakeFailure::Destroy)?;
+        }
         draft.record.served_from = Some(ServedFrom::Warm);
         draft.record.network =
             network_section(options.network.as_ref()).map_err(TakeFailure::Destroy)?;

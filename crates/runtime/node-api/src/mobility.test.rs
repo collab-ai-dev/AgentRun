@@ -37,3 +37,64 @@ fn a_plan_is_kept_unchanged_and_read_for_its_mode() {
     assert!(!paused.running);
     assert_eq!(paused.stop_timeout_secs, 0);
 }
+
+#[test]
+fn a_hold_imports_from_each_holder_that_states_a_peer_endpoint() {
+    let held = |holders: serde_json::Value| -> internal::NodeArtifactHoldRequest {
+        serde_json::from_value(json!({
+            "migration_id": "0190f000aaaa7bbb8ccc000000000042",
+            "sandbox_id": "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6",
+            "tenancy": "1",
+            "deadline_at": 2_000_000u64,
+            "held": {
+                "artifact_id": "art1-t0a1b2c3-b5242ef296b58fdea321790a087ae34b",
+                "kind": "snapshot",
+                "manifest_digest": format!("sha256:{}", "11".repeat(32)),
+                "tenant_id": "t0a1b2c3",
+                "compatibility_fingerprint": "f",
+                "cpu_template": "T2",
+                "restore_format": {"family": "firecracker-14", "revision": 1},
+                "agent_wire": "1.0",
+                "boot_fingerprint": "b",
+                "vcpus": 1,
+                "mem_mib": 256,
+                "disk_mib": 64,
+                "root": format!("sha256:{}", "22".repeat(32)),
+                "holders": holders,
+            }
+        }))
+        .unwrap()
+    };
+    let instance = json!({"node_id": "node-a", "instance_uid": "0190f000aaaa7bbb8ccc000000000002"});
+    let request = held(json!([
+        {"instance": instance, "endpoint_id": "node-a", "direct_addresses": []},
+        {"instance": instance, "endpoint_id": "ab".repeat(32), "direct_addresses": ["10.0.0.1:7443"]},
+        {"instance": instance, "endpoint_id": "cd".repeat(32), "direct_addresses": []},
+    ]));
+    let artifact = agentrun_identity::ArtifactId::parse(&request.held.artifact_id).unwrap();
+    let imports = super::imports_of(&request, artifact, 1_000_000);
+    assert_eq!(
+        imports.len(),
+        1,
+        "only a stated endpoint with an address is dialed"
+    );
+    let import = &imports[0];
+    assert_eq!(import.source.endpoint, "ab".repeat(32));
+    assert_eq!(
+        import.source.instance,
+        "node-a/0190f000aaaa7bbb8ccc000000000002"
+    );
+    assert_eq!(import.deadline_unix_millis, 2_000_000);
+    assert!(
+        import.refusal(1_000_000).is_none(),
+        "{:?}",
+        import.refusal(1_000_000)
+    );
+    // No deadline named: 30 minutes at most.
+    let mut open = request.clone();
+    open.deadline_at = 0;
+    assert_eq!(
+        super::imports_of(&open, artifact, 1_000_000)[0].deadline_unix_millis,
+        1_000_000 + super::IMPORT_MOST_MS
+    );
+}

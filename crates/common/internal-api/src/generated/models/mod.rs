@@ -457,6 +457,8 @@ pub mod node_pause_request;
 pub use self::node_pause_request::NodePauseRequest;
 pub mod node_pause_sealed;
 pub use self::node_pause_sealed::NodePauseSealed;
+pub mod node_peer_endpoint;
+pub use self::node_peer_endpoint::NodePeerEndpoint;
 pub mod node_probe;
 pub use self::node_probe::NodeProbe;
 pub mod node_publication_failure;

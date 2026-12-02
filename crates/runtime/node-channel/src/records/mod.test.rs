@@ -39,5 +39,10 @@ fn a_memory_specification_reads_with_unknown_fields_and_defaults() {
 fn a_seed_carries_no_version() {
     let seed = serde_json::json!({"digests": [], "peers": [], "expires_at": 1});
     let decoded: PeerSeed = serde_json::from_value(seed).unwrap();
-    assert!(serde_json::to_value(&decoded).unwrap().get("version").is_none());
+    assert!(
+        serde_json::to_value(&decoded)
+            .unwrap()
+            .get("version")
+            .is_none()
+    );
 }

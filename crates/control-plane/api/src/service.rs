@@ -1716,6 +1716,240 @@ pub fn merge_lifecycle(
     })
 }
 
+/// The most names of an owner a publication reads to find the version its sandbox booted.
+const SOURCE_SEARCH_NAMES: usize = 1_024;
+
+impl ApiService {
+    /// The registered version whose artifact is `artifact`, as `caller` may read it: first among
+    /// the versions of `hint` (the name the publication registers, where its sandbox booted an
+    /// earlier version of it), then among every name of the version's owner.
+    async fn source_version(
+        &self,
+        caller: &TenantCaller,
+        artifact: &str,
+        hint: &str,
+    ) -> Result<internal::StoreTemplateRecord> {
+        let missing = || {
+            ApiError::refused(
+                PublicCode::UnsupportedCombination,
+                "the sandbox booted no registered template the caller may read",
+            )
+        };
+        let owner = agentrun_identity::ArtifactId::parse(artifact)
+            .map_err(|_| missing())?
+            .tenant();
+        let versions_of = async |name: &str| -> Result<Option<internal::StoreTemplateRecord>> {
+            let mut after: Option<String> = None;
+            loop {
+                let mut path = format!(
+                    "/internal/v1/templates/{owner}/{name}/versions?reader={}&limit=256",
+                    caller.tenant
+                );
+                if let Some(after) = &after {
+                    path.push_str(&format!("&after={after}"));
+                }
+                let Some(page) = self
+                    .store
+                    .find::<internal::StoreTemplatePage>(&path)
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                if let Some(found) = page.templates.into_iter().find(|v| v.artifact_id == artifact)
+                {
+                    return Ok(Some(found));
+                }
+                match page.next {
+                    Some(next) => after = Some(next),
+                    None => return Ok(None),
+                }
+            }
+        };
+        if owner == caller.tenant
+            && let Some(found) = versions_of(hint).await?
+        {
+            return Ok(found);
+        }
+        let mut after: Option<String> = None;
+        let mut read = 0usize;
+        loop {
+            let mut path = format!("/internal/v1/templates?owner={owner}&limit=256");
+            if let Some(after) = &after {
+                path.push_str(&format!("&after={after}"));
+            }
+            let Some(page) = self
+                .store
+                .find::<internal::StoreTemplatePage>(&path)
+                .await?
+            else {
+                return Err(missing());
+            };
+            for name in &page.templates {
+                read += 1;
+                if let Some(found) = versions_of(&name.name).await? {
+                    return Ok(found);
+                }
+            }
+            match page.next {
+                Some(next) if read < SOURCE_SEARCH_NAMES => after = Some(next),
+                _ => return Err(missing()),
+            }
+        }
+    }
+
+    /// `POST /v1/sandboxes/{id}:template`: stages a `template_publish` operation whose
+    /// coordinator asks the sandbox's node to publish it as the next version of the caller's
+    /// template `name`, with a startup checkpoint of the version built on that node; `202`.
+    pub async fn publish_template(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        request: public::PublishTemplateRequest,
+        key: &IdempotencyKey,
+    ) -> Result<Reply<public::Operation>> {
+        let invalid = |message: String| ApiError::refused(PublicCode::InvalidRequest, message);
+        agentrun_identity::TemplateName::parse(&format!("{}/{}", caller.tenant, request.name))
+            .map_err(|e| invalid(format!("the template name: {e}")))?;
+        let published = request.published.unwrap_or(false);
+        if published && request.grants.as_ref().is_some_and(|g| !g.is_empty()) {
+            return Err(invalid("a published template takes no grants".to_owned()));
+        }
+        if request.memory == Some(public::publish_template_request::Memory::Source) {
+            return Err(unsupported(
+                "a publication that captures its source's memory is not offered yet",
+            ));
+        }
+        let (operation, mutation) = mutation(
+            caller.tenant,
+            &sandbox,
+            DigestRoute::SandboxesTemplate,
+            &request,
+            key,
+        )?;
+        let (node, record) = self.owner_node(caller, sandbox).await?;
+        if record.execution_id.is_none() {
+            return Err(ApiError::refused(
+                PublicCode::LifecycleConflict,
+                "the sandbox has no running guest",
+            ));
+        }
+        if record.toolkit_mounts.as_ref().is_some_and(|t| !t.is_empty())
+            || record.export_path.is_some()
+        {
+            return Err(unsupported(
+                "a sandbox with a toolkit mount or an export path publishes no template",
+            ));
+        }
+        let source = self
+            .source_version(caller, &record.template_ref, &request.name)
+            .await?;
+        if source.origin != request.origin {
+            return Err(unsupported(
+                "the origin does not hold the source version's objects",
+            ));
+        }
+        let version = agentrun_identity::ArtifactId::of_operation(
+            published,
+            caller.tenant,
+            operation,
+            agentrun_identity::ArtifactPurpose::TemplatePublish,
+        );
+        let checkpoint = agentrun_identity::ArtifactId::of_operation(
+            false,
+            caller.tenant,
+            operation,
+            agentrun_identity::ArtifactPurpose::TemplatePublishStartup,
+        );
+        let start = match &request.start {
+            Some(start) => Some(same_shape("start", start)?),
+            None => source.start.clone(),
+        };
+        let object_compression = match request.object_compression {
+            Some(c) => same_shape("object compression", &c)?,
+            None => internal::ObjectCompression::Lz4,
+        };
+        let node_request = internal::NodeTemplatePublishRequest {
+            mutation,
+            sandbox_id: sandbox.to_string(),
+            object_compression,
+            origin: request.origin.clone(),
+            source: crate::create::registered_ref(&source),
+            startup: Some(internal::NodePublishStartup {
+                snapshot_artifact_id: checkpoint.to_string(),
+                version_artifact_id: version.to_string(),
+                snapshot_of: internal::StartupSnapshotOf::Version,
+                start: start.clone(),
+                memory_compression: request
+                    .memory_compression
+                    .map(|c| same_shape("memory compression", &c))
+                    .transpose()?,
+                tools: source.tools.clone(),
+            }),
+            drop_page_cache: request.drop_page_cache,
+        };
+        let plan = internal::TemplatePublishPlan {
+            request: node_request,
+            backend: source.backend,
+            name: request.name.clone(),
+            artifact_id: version.to_string(),
+            grants: request.grants.clone().unwrap_or_default(),
+            start,
+            startup: Some(internal::PublishedStartupPlan {
+                snapshot_artifact_id: checkpoint.to_string(),
+                snapshot_of: internal::StartupSnapshotOf::Version,
+                vcpus: record.resources.vcpus,
+                mem_mib: record.resources.mem_mib,
+                network: internal::GuestNetworkShape {
+                    egress_mode: record.effective_network.egress_mode,
+                    adapter_profile_version: record.effective_network.adapter_profile_version,
+                },
+            }),
+        };
+        let now = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
+        let (view, created) = self
+            .store
+            .create_operation(&internal::OperationCreateRequest {
+                operation_id: uuid_of(operation),
+                tenant_id: caller.tenant.to_string(),
+                idempotency_key: key.as_str().to_owned(),
+                request_digest: plan.request.mutation.operation_digest.clone(),
+                sandbox_id: Some(sandbox.to_string()),
+                kind: internal::OperationKind::TemplatePublish,
+                requested_completion: internal::RequestedCompletion::TemplateRegistered,
+                coordinator_plan: Some(internal::CoordinatorPlan {
+                    source_node: Some(internal::NodeInstanceKey {
+                        node_id: node.node_id.to_string(),
+                        instance_uid: node.instance,
+                    }),
+                    target_node: None,
+                    fork_source_request: None,
+                    accepted_at: u64::try_from(now).unwrap_or(0),
+                    fork_network_authority: None,
+                    template_prepare_request: None,
+                    template_publish: Some(plan),
+                    migration_on_timeout: None,
+                }),
+                artifact_stage: Some(internal::ArtifactStageRequest {
+                    artifact_id: checkpoint.to_string(),
+                    tenant_id: caller.tenant.to_string(),
+                    created_by: caller.tenant.to_string(),
+                    kind: internal::ArtifactKind::Snapshot,
+                    parent_id: None,
+                    operation_id: uuid_of(operation),
+                    toolkit: None,
+                }),
+                children: Vec::new(),
+                deadline: None,
+            })
+            .await?;
+        Ok(Reply {
+            status: StatusCode::ACCEPTED,
+            body: convert::operation(&view)?,
+            replayed: !created,
+        })
+    }
+}
+
 #[cfg(test)]
 #[path = "service.test.rs"]
 mod tests;

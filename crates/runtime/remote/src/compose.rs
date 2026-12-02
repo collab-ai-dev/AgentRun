@@ -231,6 +231,7 @@ pub async fn compose<P: DevicePlane + 'static>(
             || settings.unit.system_dir.join(IMPORTS_DIR),
             |dir| dir.join(IMPORTS_DIR),
         );
+    let peer_client = Arc::clone(&client);
     let imports = PeerImports::new(
         client,
         imports_root,
@@ -266,6 +267,20 @@ pub async fn compose<P: DevicePlane + 'static>(
                 what: "bind the peer endpoint at",
                 path: PathBuf::from(settings.provider_bind.to_string()),
             })?;
+        // The control process states the endpoint to its cell from this record.
+        if let Ok(bound) = listener.local_addr() {
+            let record = crate::records::peer::PeerEndpointRecord {
+                endpoint: endpoint.clone(),
+                bound,
+            };
+            let path = settings
+                .unit
+                .run_dir
+                .join(crate::records::peer::PEER_ENDPOINT_RECORD);
+            if let Err(error) = crate::records::store(&path, &record) {
+                tracing::warn!(%error, "the peer endpoint's record was not written");
+            }
+        }
         (Some((server, listener)), Some(members), Some(admission))
     } else {
         (None, None, None)
@@ -276,13 +291,10 @@ pub async fn compose<P: DevicePlane + 'static>(
         Some(plane) => {
             let mut complete = composition.hydration_dirs.clone();
             complete.push(store.objects());
-            Arc::new(DeviceDriver::new(
-                plane,
-                fill_sources,
-                complete,
-                settings.driver,
-                runtime,
-            ))
+            Arc::new(
+                DeviceDriver::new(plane, fill_sources, complete, settings.driver, runtime)
+                    .with_peers(Arc::clone(&peer_client)),
+            )
         }
         None => Arc::new(NoDriver),
     };

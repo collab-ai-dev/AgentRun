@@ -12,7 +12,7 @@ use super::{DISK_CHECKPOINT_FILE, DiskCheckpoint, FILESYSTEM_ONLY};
 use crate::error::EngineError;
 use crate::kp::{Crash, Point, hook};
 use crate::testing::{FakeFault, FakeNode, mutation};
-use crate::{PauseRequest, ResumeRequest};
+use crate::{Clock, PauseRequest, ResumeRequest};
 
 /// Where each test writes into a disk, and what.
 const AT: u64 = 1 << 20;
@@ -319,7 +319,7 @@ fn crash_at(node: &mut FakeNode, index: usize, label: &str, command: impl FnOnce
 fn a_crash_at_every_point_of_a_pause_of_the_disks_alone_is_recovered() {
     let points = {
         let node = FakeNode::local();
-        let id = node.create();
+        let id = create_with_env(&node);
         points_of(|| {
             node.engine().pause(id, pause_disks()).unwrap();
         })
@@ -329,7 +329,7 @@ fn a_crash_at_every_point_of_a_pause_of_the_disks_alone_is_recovered() {
     for (index, point) in points.iter().enumerate() {
         let label = format!("crashed at point {index} ({point:?})");
         let mut node = FakeNode::local();
-        let id = node.create();
+        let id = create_with_env(&node);
         guest_writes(&node, id);
         crash_at(&mut node, index, &label, |node| {
             let _ = node.engine().pause(id, pause_disks());
@@ -353,6 +353,7 @@ fn a_crash_at_every_point_of_a_pause_of_the_disks_alone_is_recovered() {
         let resumed = node.engine().resume(id, mutation()).unwrap();
         assert_eq!(resumed.state(), NodeState::Running, "{label}");
         reads_back(&node, id);
+        assert_eq!(guest_env(&node, id).2, env(&[("TOKEN", "a")]), "{label}");
         assert_eq!(node.host.live().len(), 1, "{label}: {:?}", node.host.live());
     }
 }
@@ -361,7 +362,7 @@ fn a_crash_at_every_point_of_a_pause_of_the_disks_alone_is_recovered() {
 fn a_crash_at_every_point_of_a_cold_boot_is_recovered() {
     let points = {
         let node = FakeNode::local();
-        let id = node.create();
+        let id = create_with_env(&node);
         node.engine().pause(id, pause_disks()).unwrap();
         points_of(|| {
             node.engine().resume(id, mutation()).unwrap();
@@ -375,7 +376,7 @@ fn a_crash_at_every_point_of_a_cold_boot_is_recovered() {
     for (index, point) in points.iter().enumerate() {
         let label = format!("crashed at point {index} ({point:?})");
         let mut node = FakeNode::local();
-        let id = node.create();
+        let id = create_with_env(&node);
         guest_writes(&node, id);
         node.engine().pause(id, pause_disks()).unwrap();
         node.engine().run_chores();
@@ -391,6 +392,7 @@ fn a_crash_at_every_point_of_a_cold_boot_is_recovered() {
             NodeState::Running => {
                 assert_eq!(booted, 1, "{label}");
                 reads_back(&node, id);
+                assert_eq!(guest_env(&node, id).2, env(&[("TOKEN", "a")]), "{label}");
             }
             // A boot whose VM started before the crash is never finalized.
             NodeState::Quarantined => assert!(index > resuming_commit, "{label}"),
@@ -399,6 +401,7 @@ fn a_crash_at_every_point_of_a_cold_boot_is_recovered() {
         if row.state() == NodeState::Paused {
             node.engine().resume(id, mutation()).unwrap();
             reads_back(&node, id);
+            assert_eq!(guest_env(&node, id).2, env(&[("TOKEN", "a")]), "{label}");
         }
     }
 }
@@ -420,4 +423,335 @@ fn an_expiry_that_pauses_the_disks_alone_takes_a_cold_boot_checkpoint() {
         row.entry().record.snapshot.as_ref().unwrap().memory_form,
         FILESYSTEM_ONLY
     );
+}
+
+/// A local node whose guest holds a `before_checkpoint` hook that aborts, and a sandbox that
+/// pauses at its expiry.
+fn aborting_at_expiry(to_disks_alone: bool) -> (FakeNode, SandboxId) {
+    let node = FakeNode::local_hooked(crate::subsystems::TemplateHooks {
+        before_checkpoint: true,
+        after_restore: false,
+    });
+    let id = crate::testing::sandbox();
+    let mut request = node.boot_request(id);
+    request.lifecycle.on_expiry = agentrun_node_store::ExpiryAction::Pause;
+    request.lifecycle.ttl_secs = Some(1);
+    node.engine().create(request).unwrap();
+    {
+        let mut script = node.guest.script.lock();
+        script.abort_before_checkpoint.push(id);
+        script.abort_to_disks_alone = to_disks_alone;
+    }
+    (node, id)
+}
+
+fn checkpoint_hooks(node: &FakeNode, id: SandboxId) -> usize {
+    node.guest
+        .script
+        .lock()
+        .hooks
+        .iter()
+        .filter(|(s, p, _)| *s == id && *p == crate::subsystems::HookPoint::BeforeCheckpoint)
+        .count()
+}
+
+#[test]
+fn an_expiry_whose_hook_aborts_to_the_disks_alone_pauses_them_with_no_hook() {
+    let (node, id) = aborting_at_expiry(true);
+    node.clock.advance(5_000);
+    node.engine().sweep();
+    let row = node.engine().get(id).unwrap();
+    assert_eq!(row.state(), NodeState::Paused);
+    assert_eq!(
+        row.entry().record.snapshot.as_ref().unwrap().memory_form,
+        FILESYSTEM_ONLY
+    );
+    // The memory pause asked the hook once; the disk-only pause asked it nothing.
+    assert_eq!(checkpoint_hooks(&node, id), 1);
+    // It resumes by a cold boot.
+    node.engine().resume(id, mutation()).unwrap();
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+}
+
+#[test]
+fn an_expiry_whose_hook_aborts_to_a_kill_ends_the_sandbox() {
+    let (node, id) = aborting_at_expiry(false);
+    node.clock.advance(5_000);
+    node.engine().sweep();
+    let row = node.engine().get(id).unwrap();
+    assert_eq!(row.state(), NodeState::Ended);
+    assert_eq!(
+        row.entry().record.end_reason.as_deref(),
+        Some("hook_aborted")
+    );
+}
+
+#[test]
+fn an_expiry_whose_disk_only_fallback_fails_is_killed() {
+    let (node, id) = aborting_at_expiry(true);
+    node.host.inject(FakeFault::CaptureFails(
+        agentrun_vmm_driver::Disposition::StillRunning,
+    ));
+    node.clock.advance(5_000);
+    node.engine().sweep();
+    let row = node.engine().get(id).unwrap();
+    assert_eq!(row.state(), NodeState::Ended);
+    assert_eq!(
+        row.entry().record.end_reason.as_deref(),
+        Some("hook_aborted")
+    );
+    assert_eq!(checkpoint_hooks(&node, id), 1);
+}
+
+fn env(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+/// A running sandbox created with an environment.
+fn create_with_env(node: &FakeNode) -> SandboxId {
+    let id = crate::testing::sandbox();
+    node.engine()
+        .create_with_options(
+            node.boot_request(id),
+            crate::StartOptions {
+                environment: env(&[("TOKEN", "a")]),
+                ..crate::StartOptions::default()
+            },
+        )
+        .unwrap();
+    id
+}
+
+/// The map the guest of `id` holds now, with its epoch and revision.
+fn guest_env(
+    node: &FakeNode,
+    id: SandboxId,
+) -> (String, u64, std::collections::BTreeMap<String, String>) {
+    node.guest.script.lock().environments[&id].clone()
+}
+
+/// Rewrites the boot record of the row of `id`.
+fn rewrite_boot(node: &FakeNode, id: SandboxId, change: impl FnOnce(&mut super::BootRecord)) {
+    let core = &node.engine().core;
+    let row = core.row(&id).unwrap();
+    let mut draft = row.to_draft();
+    let mut boot = super::BootRecord::of(&row.record)
+        .unwrap()
+        .unwrap_or_default();
+    change(&mut boot);
+    boot.write(&mut draft.record).unwrap();
+    core.commit(
+        &agentrun_identity::OperationId::new_create(),
+        agentrun_node_store::WriterUse::Step,
+        id,
+        Some(draft),
+        &[],
+        None,
+    )
+    .unwrap();
+}
+
+fn application(argv0: &str) -> agentrun_guest_wire::operations::StartApplicationRequest {
+    serde_json::from_value(serde_json::json!({
+        "command": {"argv": [argv0, "serve"]},
+        "readiness": {"probe": {"kind": "tcp", "port": 8000}, "period_ms": 10, "timeout_ms": 2000}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn a_create_records_its_environment_in_the_boot_record() {
+    let node = FakeNode::local();
+    let id = create_with_env(&node);
+    let row = node.engine().get(id).unwrap();
+    let boot = super::BootRecord::of(&row.entry().record).unwrap().unwrap();
+    assert_eq!(boot.environment, Some(env(&[("TOKEN", "a")])));
+    assert_eq!(boot.application, None);
+}
+
+#[test]
+fn a_cold_boot_delivers_the_environment_the_guest_ran_with() {
+    let node = FakeNode::local();
+    let id = create_with_env(&node);
+    let (epoch, revision, _) = guest_env(&node, id);
+    node.engine()
+        .update_environment(
+            id,
+            crate::EnvironmentUpdate {
+                mutation: mutation(),
+                expected_epoch: epoch.clone(),
+                expected_revision: revision,
+                change: crate::EnvironmentChange::Patch,
+                entries: env(&[("MODE", "b")]),
+                remove: Vec::new(),
+            },
+        )
+        .unwrap();
+    let paused = node.engine().pause(id, pause_disks()).unwrap();
+    let boot = super::BootRecord::of(&paused.entry().record)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        boot.environment,
+        Some(env(&[("MODE", "b"), ("TOKEN", "a")]))
+    );
+    node.engine().run_chores();
+    let resumed = node.engine().resume(id, mutation()).unwrap();
+    assert_eq!(resumed.state(), NodeState::Running);
+    // The booted guest holds the map under its new run's epoch, at its first revision.
+    let (booted_epoch, booted_revision, map) = guest_env(&node, id);
+    assert_ne!(booted_epoch, epoch);
+    assert_eq!(booted_revision, 1);
+    assert_eq!(map, env(&[("MODE", "b"), ("TOKEN", "a")]));
+    let view = crate::entry::environment::environment_of(resumed.entry())
+        .unwrap()
+        .unwrap();
+    assert_eq!(view.epoch, booted_epoch);
+    assert_eq!(view.names, vec!["MODE".to_owned(), "TOKEN".to_owned()]);
+}
+
+#[test]
+fn a_cold_boot_launches_the_application_of_its_boot_record() {
+    let node = FakeNode::local();
+    let id = create_with_env(&node);
+    node.engine().pause(id, pause_disks()).unwrap();
+    rewrite_boot(&node, id, |boot| {
+        boot.application = Some(application("server"))
+    });
+    node.engine().run_chores();
+    node.engine().resume(id, mutation()).unwrap();
+    let script = node.guest.script.lock();
+    assert_eq!(
+        script.launched,
+        vec![(id, vec!["server".to_owned(), "serve".to_owned()])]
+    );
+    assert!(script.probes >= 1);
+}
+
+#[test]
+fn a_cold_boot_whose_application_is_never_ready_stays_paused() {
+    let node = FakeNode::local();
+    let id = create_with_env(&node);
+    node.engine().pause(id, pause_disks()).unwrap();
+    rewrite_boot(&node, id, |boot| {
+        boot.application = Some(application("stuck"))
+    });
+    node.guest
+        .script
+        .lock()
+        .never_ready
+        .push("stuck".to_owned());
+    node.engine().run_chores();
+    let error = node.engine().resume(id, mutation()).unwrap_err();
+    assert!(matches!(error, EngineError::StartFailed { .. }), "{error}");
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Paused);
+    assert!(node.host.live().is_empty(), "{:?}", node.host.live());
+    // It boots once the application comes up.
+    node.guest.script.lock().never_ready.clear();
+    node.engine().resume(id, mutation()).unwrap();
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+}
+
+#[test]
+fn a_cold_boot_asked_to_restart_an_application_it_does_not_declare_is_invalid() {
+    let node = FakeNode::local();
+    let id = create_with_env(&node);
+    node.engine().pause(id, pause_disks()).unwrap();
+    node.engine().run_chores();
+    let error = node
+        .engine()
+        .resume_with(
+            id,
+            ResumeRequest {
+                restart_application: true,
+                ..ResumeRequest::plain(mutation())
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(error, EngineError::InvalidRequest { .. }),
+        "{error}"
+    );
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Paused);
+    // With a declared start the boot launches it, once.
+    rewrite_boot(&node, id, |boot| {
+        boot.application = Some(application("server"))
+    });
+    node.engine()
+        .resume_with(
+            id,
+            ResumeRequest {
+                restart_application: true,
+                ..ResumeRequest::plain(mutation())
+            },
+        )
+        .unwrap();
+    let script = node.guest.script.lock();
+    assert_eq!(script.launched.len(), 1);
+    assert!(script.restarts.is_empty(), "{:?}", script.restarts);
+}
+
+#[test]
+fn a_pause_of_the_disks_alone_is_archived_and_its_archived_resume_boots_it() {
+    let node = FakeNode::local();
+    let id = create_with_env(&node);
+    guest_writes(&node, id);
+    let paused = node
+        .engine()
+        .pause(
+            id,
+            PauseRequest {
+                archived: true,
+                ..pause_disks()
+            },
+        )
+        .unwrap();
+    let artifact = paused.checkpoint().unwrap();
+    // The checkpoint carries its boot record, for whichever node boots it.
+    let manifest = DiskCheckpoint::read(&checkpoint_dir(&node, id)).unwrap();
+    assert_eq!(
+        manifest.boot.as_ref().unwrap().environment,
+        Some(env(&[("TOKEN", "a")]))
+    );
+    for _ in 0..6 {
+        node.clock.advance(1_000);
+        node.engine().run_chores();
+        node.engine().run_archives();
+        for status in node.engine().owed_publications().unwrap() {
+            node.engine().turn_publication(status.artifact_id).unwrap();
+        }
+    }
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+    assert_eq!(node.archives.commits.lock().len(), 1);
+    // The archived resume boots the disks and applies the boot record the checkpoint carries.
+    let mut request = node.boot_request(id);
+    request.source = crate::StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    request.digest = agentrun_identity::SemanticDigest::of_bytes(b"archived resume");
+    let restored = node
+        .engine()
+        .restore_archived(
+            request,
+            crate::ArchivedLease {
+                tenancy: agentrun_identity::Tenancy(1),
+                lease_until_ms: node.clock.now_ms() + 900_000,
+                execution: None,
+            },
+            None,
+            crate::StartOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(restored.sandbox.state(), NodeState::Running);
+    let calls = node.host.calls();
+    assert!(!calls.contains(&"restore"), "{calls:?}");
+    reads_back(&node, id);
+    assert_eq!(guest_env(&node, id).2, env(&[("TOKEN", "a")]));
+    let boot = super::BootRecord::of(&restored.sandbox.entry().record)
+        .unwrap()
+        .unwrap();
+    assert_eq!(boot.environment, Some(env(&[("TOKEN", "a")])));
 }

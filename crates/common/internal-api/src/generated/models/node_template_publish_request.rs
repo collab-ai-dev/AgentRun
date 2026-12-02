@@ -14,6 +14,8 @@ pub struct NodeTemplatePublishRequest {
     pub object_compression: models::ObjectCompression,
     #[serde(rename = "origin")]
     pub origin: String,
+    #[serde(rename = "source")]
+    pub source: models::RegisteredTemplateRef,
     #[serde(rename = "startup", skip_serializing_if = "Option::is_none")]
     pub startup: Option<models::NodePublishStartup>,
     #[serde(rename = "drop_page_cache", skip_serializing_if = "Option::is_none")]
@@ -26,12 +28,14 @@ impl NodeTemplatePublishRequest {
         sandbox_id: String,
         object_compression: models::ObjectCompression,
         origin: String,
+        source: models::RegisteredTemplateRef,
     ) -> NodeTemplatePublishRequest {
         NodeTemplatePublishRequest {
             mutation,
             sandbox_id,
             object_compression,
             origin,
+            source,
             startup: None,
             drop_page_cache: None,
         }

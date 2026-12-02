@@ -77,6 +77,19 @@ pub trait RemoteStore: Send + Sync {
         deadline_unix_ms: u64,
         reader: Option<TenantId>,
     ) -> Result<u64, BoxError>;
+
+    /// Imports a closure from one named peer, before its deadline; answers how it ended.
+    fn import_peer(
+        &self,
+        _import: &agentrun_node_channel::records::peer::PeerImport,
+    ) -> Result<agentrun_node_channel::records::peer::PeerImported, BoxError> {
+        Err(BoxError::new(EngineError::RemoteRefused {
+            what: "a peer import".to_owned(),
+            reason: "this node dials no peer".to_owned(),
+            retryable: false,
+            location: snafu::location!(),
+        }))
+    }
 }
 
 /// A node with no remote process: it holds every checkpoint it restores.
@@ -453,8 +466,13 @@ fn decode_record<T: serde::de::DeserializeOwned>(
     what: &str,
     record: &wire::Record,
 ) -> Result<T, EngineError> {
-    serde_json::from_slice(&record.json)
-        .map_err(|error| refused(what, format!("a record that does not decode: {error}"), false))
+    serde_json::from_slice(&record.json).map_err(|error| {
+        refused(
+            what,
+            format!("a record that does not decode: {error}"),
+            false,
+        )
+    })
 }
 
 fn encode_record<T: serde::Serialize>(what: &str, value: &T) -> Result<Vec<u8>, EngineError> {
@@ -475,7 +493,11 @@ impl RemoteChannel {
             ANSWER_BOUND,
         )? {
             wire::answer::Answer::Listed(listed) => Ok(listed.backings),
-            other => Err(refused("a list of backings", format!("answered {other:?}"), false)),
+            other => Err(refused(
+                "a list of backings",
+                format!("answered {other:?}"),
+                false,
+            )),
         }
     }
 
@@ -688,7 +710,11 @@ impl RemoteChannel {
             wire::answer::Answer::PeerImported(record) => {
                 decode_record("a peer import's outcome", &record)
             }
-            other => Err(refused("a peer import", format!("answered {other:?}"), false)),
+            other => Err(refused(
+                "a peer import",
+                format!("answered {other:?}"),
+                false,
+            )),
         }
     }
 
@@ -797,9 +823,13 @@ impl RemoteChannel {
         stream
             .set_write_timeout(Some(ANSWER_BOUND))
             .map_err(|error| refused("a watch", error.to_string(), true))?;
-        stream
-            .write_all(&frame)
-            .map_err(|error| refused("a watch", format!("the request was not sent: {error}"), true))?;
+        stream.write_all(&frame).map_err(|error| {
+            refused(
+                "a watch",
+                format!("the request was not sent: {error}"),
+                true,
+            )
+        })?;
         Ok(RemoteWatch { stream })
     }
 }
@@ -844,6 +874,13 @@ impl RemoteStore for RemoteChannel {
             .collect();
         self.fetch_files(files, deadline_unix_ms, reader)
             .map_err(BoxError::new)
+    }
+
+    fn import_peer(
+        &self,
+        import: &agentrun_node_channel::records::peer::PeerImport,
+    ) -> Result<agentrun_node_channel::records::peer::PeerImported, BoxError> {
+        RemoteChannel::import_peer(self, import).map_err(BoxError::new)
     }
 }
 

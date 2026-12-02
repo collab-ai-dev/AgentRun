@@ -3,6 +3,7 @@
 //! ```text
 //! agentrun-sim --workload scheduling --seed 7 --load-secs 600 --nodes 64 --replicas 5
 //! agentrun-sim --workload all --seeds 1..20 --json
+//! agentrun-sim --workload mobility-workload --seed 7 --sandboxes 64
 //! ```
 //!
 //! The run is deterministic: the same flags print the same digest. The exit status is 0 when
@@ -14,6 +15,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use agentrun_allocator as _;
+use agentrun_cp_sim::mobility::{MOBILITY_SANDBOXES, MOBILITY_WORKLOAD};
 use agentrun_cp_sim::{Report, SimConfig, Simulation, Workload};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
@@ -27,9 +29,12 @@ use clap::Parser;
 )]
 struct Flags {
     /// The workload: deadline-workload, node-workload, quota-dst, store-workload, scheduling,
-    /// warm-workload, or all.
+    /// warm-workload, mobility-workload, or all.
     #[arg(long, default_value = "all")]
     workload: String,
+    /// Sandboxes the mobility workload lives (32 where none is named).
+    #[arg(long)]
+    sandboxes: Option<usize>,
     /// The seed of one run.
     #[arg(long, default_value_t = 1)]
     seed: u64,
@@ -77,15 +82,47 @@ fn seeds(flags: &Flags) -> Result<Vec<u64>> {
     Ok((first..last).collect())
 }
 
-fn workloads(flags: &Flags) -> Result<Vec<Workload>> {
+/// One workload the command line names: a simulation, or the mobility workload over the
+/// production store's transactions.
+#[derive(Clone, Copy, Debug)]
+enum Choice {
+    Simulated(Workload),
+    Mobility,
+}
+
+fn workloads(flags: &Flags) -> Result<Vec<Choice>> {
     if flags.workload == "all" {
-        return Ok(Workload::ALL.to_vec());
+        let mut all: Vec<Choice> = Workload::ALL.into_iter().map(Choice::Simulated).collect();
+        all.push(Choice::Mobility);
+        return Ok(all);
     }
     flags
         .workload
         .split(',')
-        .map(|name| name.trim().parse::<Workload>().map_err(anyhow::Error::from))
+        .map(|name| match name.trim() {
+            MOBILITY_WORKLOAD => Ok(Choice::Mobility),
+            name => name
+                .parse::<Workload>()
+                .map(Choice::Simulated)
+                .map_err(anyhow::Error::from),
+        })
         .collect()
+}
+
+/// Runs the mobility workload under `seed` and prints its report: whether it passed.
+fn run_mobility(flags: &Flags, seed: u64) -> Result<bool> {
+    let sandboxes = flags.sandboxes.unwrap_or(MOBILITY_SANDBOXES);
+    let report = agentrun_cp_sim::mobility::run(seed, sandboxes)
+        .with_context(|| format!("run {MOBILITY_WORKLOAD} with seed {seed}"))?;
+    if flags.json {
+        println!(
+            "{}",
+            serde_json::to_string(&report).context("encode the report")?
+        );
+    } else {
+        print!("{report}");
+    }
+    Ok(report.passed())
 }
 
 fn config(flags: &Flags, workload: Workload, seed: u64) -> SimConfig {
@@ -125,7 +162,16 @@ fn main() -> ExitCode {
     let flags = Flags::parse();
     let result = (|| -> Result<bool> {
         let mut passed = true;
-        for workload in workloads(&flags)? {
+        for choice in workloads(&flags)? {
+            let workload = match choice {
+                Choice::Simulated(workload) => workload,
+                Choice::Mobility => {
+                    for seed in seeds(&flags)? {
+                        passed &= run_mobility(&flags, seed)?;
+                    }
+                    continue;
+                }
+            };
             for seed in seeds(&flags)? {
                 let mut sim = Simulation::new(config(&flags, workload, seed))
                     .with_context(|| format!("set up {workload} with seed {seed}"))?;

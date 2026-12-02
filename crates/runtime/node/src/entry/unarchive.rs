@@ -6,11 +6,13 @@
 //! the lease, clears the terminal row an archive's commit left, and writes the `restoring` row at
 //! the given tenancy. The checkpoint is the kept copy of the archive where this node holds it,
 //! else the publication fetched from the origin. A fence records a refusal of every restore of
-//! the sandbox at its tenancy or below until the latest lease the node admits.
+//! the sandbox at its tenancy or below until the latest lease the node admits. A discard ends a
+//! run whose anchor moved on, where the node still holds exactly that run: it refuses the run's
+//! tenancy as a fence does, then kills it under an internal kill of that run.
 
 use std::time::Duration;
 
-use agentrun_identity::{SandboxId, Tenancy};
+use agentrun_identity::{ExecutionId, InternalKill, OperationId, SandboxId, Tenancy};
 use agentrun_launch::{Refusal, RefusalCode};
 use agentrun_node_store::{NodeState, RestoreRefusal, WriterUse};
 use agentrun_vmm_driver::Driver;
@@ -38,6 +40,17 @@ pub enum RestoreStatus {
     Failed,
     /// The node knows no restore of the sandbox at the tenancy.
     Unknown,
+}
+
+/// What a discard of a superseded run answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DiscardOutcome {
+    /// The run was ended, and its tenancy is refused.
+    Discarded,
+    /// The node holds no live run of the sandbox.
+    AlreadyEnded,
+    /// The node's run is not the one named, or a handoff of it decides its end.
+    Stale,
 }
 
 /// What a fence of an archived restore answered.
@@ -145,16 +158,28 @@ impl<D: Driver + 'static> Engine<D> {
     pub fn fence_restore(&self, sandbox: SandboxId, tenancy: Tenancy) -> Result<FenceOutcome> {
         let core = &self.core;
         core.check_alive()?;
+        // A paused handoff's target keeps its restored run paused.
         if let Some(row) = core.row(&sandbox)
-            && row.state == NodeState::Running
+            && matches!(
+                row.state,
+                NodeState::Running | NodeState::Paused | NodeState::Archiving
+            )
             && row.record.tenancy >= tenancy
         {
             return Ok(FenceOutcome::Restored);
         }
+        core.check_alive()?;
+        self.refuse_restores(sandbox, tenancy)?;
+        Ok(FenceOutcome::Fenced)
+    }
+
+    /// Records a refusal of every restore of `sandbox` at `tenancy` or below until the latest
+    /// lease the node admits.
+    fn refuse_restores(&self, sandbox: SandboxId, tenancy: Tenancy) -> Result<()> {
+        let core = &self.core;
         let keep_until = core
             .now_ms()
             .saturating_add(i64::try_from(LONGEST_LEASE.as_millis()).unwrap_or(i64::MAX));
-        core.check_alive()?;
         core.store
             .shard_for(&sandbox)
             .write(WriterUse::Refusal, |txn| {
@@ -168,8 +193,69 @@ impl<D: Driver + 'static> Engine<D> {
                     keep_until_ms: keep_until,
                 })
             })
-            .context(StoreSnafu)?;
-        Ok(FenceOutcome::Fenced)
+            .context(StoreSnafu)
+    }
+
+    /// Discards the run of `sandbox` at `tenancy` and `execution`, whose anchor moved on: a
+    /// running restore of exactly that run is cancelled; a run the node holds that is not that
+    /// one, or whose handoff decides its end, is `stale`; otherwise its tenancy is refused and
+    /// the run killed under the internal kill of that run, which a repeat finds again.
+    pub fn discard_superseded_run(
+        &self,
+        sandbox: SandboxId,
+        tenancy: Tenancy,
+        execution: ExecutionId,
+    ) -> Result<DiscardOutcome> {
+        let core = &self.core;
+        core.check_alive()?;
+        let the_run = |row: &agentrun_node_store::SandboxEntry| {
+            row.record.tenancy == tenancy && row.record.execution_id == Some(execution)
+        };
+        if let Some(row) = core.row_any(&sandbox)?
+            && row.state == NodeState::Restoring
+            && the_run(&row)
+        {
+            core.attempts.cancel(&sandbox);
+        }
+        let kill = InternalKill::DiscardSupersededRun {
+            tenancy: tenancy.0,
+            execution,
+        };
+        let operation = OperationId::internal_kill(&kill, sandbox);
+        let Some(row) = core.row_any(&sandbox)? else {
+            return Ok(DiscardOutcome::AlreadyEnded);
+        };
+        if row.state == NodeState::Ended {
+            // A repeat of a discard that ended the run answers as the first did.
+            return Ok(if core.operation(&sandbox, &operation)?.is_some() {
+                DiscardOutcome::Discarded
+            } else {
+                DiscardOutcome::AlreadyEnded
+            });
+        }
+        if !the_run(&row) {
+            return Ok(DiscardOutcome::Stale);
+        }
+        if self
+            .archive_stage(&sandbox)?
+            .is_some_and(|(_, handoff)| handoff.is_some())
+        {
+            return Ok(DiscardOutcome::Stale);
+        }
+        self.refuse_restores(sandbox, tenancy)?;
+        let mutation = crate::entry::Mutation {
+            operation_id: operation,
+            digest: kill.request_digest(sandbox),
+            run: Some(execution),
+        };
+        match self.kill(sandbox, mutation) {
+            Ok(_) => Ok(DiscardOutcome::Discarded),
+            Err(EngineError::StaleRun { .. }) => Ok(DiscardOutcome::Stale),
+            Err(EngineError::NotHeld { .. } | EngineError::NotFound { .. }) => {
+                Ok(DiscardOutcome::AlreadyEnded)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// The status of an archived restore of `sandbox` at `tenancy`, from the row alone.

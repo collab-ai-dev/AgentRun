@@ -46,8 +46,14 @@ const TENANT: &str = "tenant01";
 /// The clock a run starts at.
 const START_MS: u64 = 1_800_000_000_000;
 
+/// The name the command line gives the mobility workload.
+pub const MOBILITY_WORKLOAD: &str = "mobility-workload";
+
+/// The sandboxes a run of the command line lives where it names none.
+pub const MOBILITY_SANDBOXES: usize = 32;
+
 /// What a run did, and every invariant it found broken.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct MobilityReport {
     /// The seed.
     pub seed: u64,
@@ -71,6 +77,38 @@ pub struct MobilityReport {
     pub recoveries: u64,
     /// The invariants found broken.
     pub violations: Vec<String>,
+}
+
+impl MobilityReport {
+    /// Whether every invariant held.
+    pub fn passed(&self) -> bool {
+        self.violations.is_empty()
+    }
+}
+
+impl std::fmt::Display for MobilityReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(
+            f,
+            "{MOBILITY_WORKLOAD} seed {}: {}",
+            self.seed,
+            if self.passed() { "passed" } else { "FAILED" }
+        )?;
+        writeln!(
+            f,
+            "  handoffs: {} committed, {} abandoned, {} reverted, {} confirmed, {} exhausted",
+            self.committed, self.abandoned, self.reverted, self.confirmed, self.exhausted
+        )?;
+        writeln!(
+            f,
+            "  replicas: {} committed, {} stale; host loss: {} refused while silent, {} recovered",
+            self.replicas, self.stale, self.silent_refusals, self.recoveries
+        )?;
+        for violation in &self.violations {
+            writeln!(f, "  violation: {violation}")?;
+        }
+        Ok(())
+    }
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {

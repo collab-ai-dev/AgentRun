@@ -189,3 +189,80 @@ fn a_live_row_is_a_conflict() {
     );
     assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
 }
+
+#[test]
+fn a_discard_ends_exactly_the_superseded_run_and_refuses_its_tenancy() {
+    let node = FakeNode::new();
+    let (id, artifact) = archived(&node);
+    let restored = node
+        .engine()
+        .restore_archived(
+            restore_request(&node, id, artifact),
+            lease(&node, 1),
+            None,
+            StartOptions::default(),
+        )
+        .unwrap();
+    let execution = restored.sandbox.execution_id().unwrap();
+    // Another run's discard is stale and ends nothing.
+    assert_eq!(
+        node.engine()
+            .discard_superseded_run(id, Tenancy(1), agentrun_identity::ExecutionId::new_v7())
+            .unwrap(),
+        crate::DiscardOutcome::Stale
+    );
+    assert_eq!(
+        node.engine()
+            .discard_superseded_run(id, Tenancy(2), execution)
+            .unwrap(),
+        crate::DiscardOutcome::Stale
+    );
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+    // The exact run is ended, and its tenancy refused.
+    assert_eq!(
+        node.engine()
+            .discard_superseded_run(id, Tenancy(1), execution)
+            .unwrap(),
+        crate::DiscardOutcome::Discarded
+    );
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+    assert!(node.host.live().is_empty());
+    // A repeat answers as the first did.
+    assert_eq!(
+        node.engine()
+            .discard_superseded_run(id, Tenancy(1), execution)
+            .unwrap(),
+        crate::DiscardOutcome::Discarded
+    );
+    let error = node
+        .engine()
+        .restore_archived(
+            restore_request(&node, id, artifact),
+            lease(&node, 1),
+            None,
+            StartOptions::default(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.refusal().unwrap().code(),
+        RefusalCode::StaleGeneration
+    );
+}
+
+#[test]
+fn a_discard_of_a_sandbox_the_node_does_not_run_has_ended_already() {
+    let node = FakeNode::new();
+    let (id, _) = archived(&node);
+    assert_eq!(
+        node.engine()
+            .discard_superseded_run(id, Tenancy(1), agentrun_identity::ExecutionId::new_v7())
+            .unwrap(),
+        crate::DiscardOutcome::AlreadyEnded
+    );
+    assert_eq!(
+        node.engine()
+            .discard_superseded_run(sandbox(), Tenancy(1), agentrun_identity::ExecutionId::new_v7())
+            .unwrap(),
+        crate::DiscardOutcome::AlreadyEnded
+    );
+}

@@ -16,11 +16,11 @@ use agentrun_artifact_format::{
     ChainedFile, Closure, CopyEntry, DiskChainDocument, MemoryChainDocument, ObjectName,
     PublicationRoot,
 };
-use agentrun_node_channel::records::backing::Grant;
-use agentrun_node_channel::records::peer::{PeerSeed, SeedPeer};
 use agentrun_domain::{BootShape, Size};
 use agentrun_error::BoxError;
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, SandboxId, TenantId};
+use agentrun_node_channel::records::backing::Grant;
+use agentrun_node_channel::records::peer::{PeerSeed, SeedPeer};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 
@@ -325,28 +325,29 @@ impl PublishedReader {
             .map(|(object, bytes)| (object.name, bytes))
             .collect();
         // A chain document: carried by the root, else fetched; checked against its digest.
-        let document_of = |digest: ObjectDigest, what: &'static str| -> Result<Vec<u8>, EngineError> {
-            let name = ObjectName::Content(digest);
-            let document = match carried.get(&name) {
-                Some(bytes) => bytes.to_vec(),
-                None => self
-                    .reads
-                    .fetch_document(&object_key(root, name), asked.deadline_unix_ms)
-                    .map_err(|error| EngineError::Subsystem {
-                        subsystem: "remote process",
-                        what,
-                        error,
-                        location: snafu::location!(),
-                    })?,
+        let document_of =
+            |digest: ObjectDigest, what: &'static str| -> Result<Vec<u8>, EngineError> {
+                let name = ObjectName::Content(digest);
+                let document = match carried.get(&name) {
+                    Some(bytes) => bytes.to_vec(),
+                    None => self
+                        .reads
+                        .fetch_document(&object_key(root, name), asked.deadline_unix_ms)
+                        .map_err(|error| EngineError::Subsystem {
+                            subsystem: "remote process",
+                            what,
+                            error,
+                            location: snafu::location!(),
+                        })?,
+                };
+                if ObjectDigest::of_bytes(&document) != digest {
+                    return Err(unavailable(format!(
+                        "a chain document of {} is not {digest}",
+                        asked.artifact
+                    )));
+                }
+                Ok(document)
             };
-            if ObjectDigest::of_bytes(&document) != digest {
-                return Err(unavailable(format!(
-                    "a chain document of {} is not {digest}",
-                    asked.artifact
-                )));
-            }
-            Ok(document)
-        };
 
         // The memory a publication stores as a chain is served by the remote process: the
         // closure's memory file is a hole of its size.

@@ -135,10 +135,9 @@ fn serve_root(socket: PathBuf, device: PathBuf) -> JoinHandle<Option<wire::Expec
         let mut reader = FrameReader::new();
         let frame = reader.read_frame(&stream).unwrap().unwrap();
         let message = wire::BackingMessage::decode(frame.as_slice()).unwrap();
-        match message.message {
-            Some(wire::backing_message::Message::ExpectedVmm(vmm)) => Some(vmm),
-            None => None,
-        }
+        message
+            .message
+            .map(|wire::backing_message::Message::ExpectedVmm(vmm)| vmm)
     })
 }
 

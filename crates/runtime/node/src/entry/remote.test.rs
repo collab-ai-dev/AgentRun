@@ -331,9 +331,7 @@ fn a_served_closure_restores_over_the_remote_process_devices() {
     // Only the closure's own files were fetched: no layer of the disk, no memory.
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
     assert!(
-        node.host
-            .calls()
-            .contains(&"restore over a memory device"),
+        node.host.calls().contains(&"restore over a memory device"),
         "{:?}",
         node.host.calls()
     );
@@ -371,7 +369,8 @@ fn a_served_closure_restores_over_the_remote_process_devices() {
     // The run's writer stands on the device's descriptor.
     let view = node.engine().get(id).unwrap();
     let run = node.local.as_ref().unwrap().run_dir(id, view.generation());
-    let descriptor = std::fs::read(run.join(agentrun_chains::device_descriptor_name(drive))).unwrap();
+    let descriptor =
+        std::fs::read(run.join(agentrun_chains::device_descriptor_name(drive))).unwrap();
     let descriptor = agentrun_cow::DeviceDescriptor::decode(&descriptor).unwrap();
     assert_eq!(descriptor.name, agentrun_chains::device_alias(drive));
     assert_eq!(descriptor.disk_sequence, 7);
@@ -386,8 +385,16 @@ fn a_served_closure_restores_over_the_remote_process_devices() {
     node.engine().kill(id, crate::testing::mutation()).unwrap();
     node.engine().run_chores();
     let closed = node.backings.closed.lock().clone();
-    assert!(closed.iter().any(|(kind, _, _)| *kind == BackingKind::Memory));
-    assert!(closed.iter().any(|(kind, _, _)| *kind == BackingKind::Rootfs));
+    assert!(
+        closed
+            .iter()
+            .any(|(kind, _, _)| *kind == BackingKind::Memory)
+    );
+    assert!(
+        closed
+            .iter()
+            .any(|(kind, _, _)| *kind == BackingKind::Rootfs)
+    );
 
     // A second restore of the held closure opens backings of its own and fetches nothing.
     let again = sandbox();
@@ -430,7 +437,11 @@ fn a_node_that_serves_no_memory_refuses_a_chained_memory() {
     let (remote, disk, _) = published_served(&node);
     let error = node
         .engine()
-        .create_from_published(remote_request(&node, sandbox(), &remote), remote, vec![disk])
+        .create_from_published(
+            remote_request(&node, sandbox(), &remote),
+            remote,
+            vec![disk],
+        )
         .unwrap_err();
     assert!(matches!(error, EngineError::Unsupported { .. }), "{error}");
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);

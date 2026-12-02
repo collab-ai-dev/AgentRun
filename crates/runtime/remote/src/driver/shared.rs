@@ -38,7 +38,11 @@ pub fn device_key(
     shape: DeviceShape,
 ) -> String {
     let mut hash = Sha256::new();
-    hash.update(if part.is_some() { b"part" as &[u8] } else { b"whole" });
+    hash.update(if part.is_some() {
+        b"part" as &[u8]
+    } else {
+        b"whole"
+    });
     let regions: Vec<String> = document
         .regions
         .iter()
@@ -69,7 +73,11 @@ pub fn device_key(
         match &generation.data {
             GenerationData::Empty => {}
             GenerationData::Raw { object: data } => object(data),
-            GenerationData::Zfile { object: data, index, .. } => {
+            GenerationData::Zfile {
+                object: data,
+                index,
+                ..
+            } => {
                 object(data);
                 object(index);
             }
@@ -219,7 +227,9 @@ impl SharedDevices {
             members: Mutex::new(members),
             device: Mutex::new(Some(device)),
         });
-        self.by_key.lock().insert(key.to_owned(), Arc::clone(&shared));
+        self.by_key
+            .lock()
+            .insert(key.to_owned(), Arc::clone(&shared));
         Ok(Box::new(Membership {
             devices: Arc::clone(self),
             shared,

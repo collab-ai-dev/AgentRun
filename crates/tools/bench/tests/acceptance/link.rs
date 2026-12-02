@@ -22,6 +22,8 @@ pub struct Link {
     held_until: Arc<Mutex<Option<tokio::time::Instant>>>,
     /// Requests are relayed and their answers dropped, as `tc` drops a path's way back.
     drop_answers: Arc<AtomicBool>,
+    /// What each connection relayed while answers were dropped, with when it began.
+    dropped: Arc<Mutex<Vec<(std::time::Instant, Vec<u8>)>>>,
 }
 
 impl Link {
@@ -38,6 +40,7 @@ impl Link {
             carried: Arc::new(Mutex::new(Vec::new())),
             held_until: Arc::new(Mutex::new(None)),
             drop_answers: Arc::new(AtomicBool::new(false)),
+            dropped: Arc::new(Mutex::new(Vec::new())),
         };
         let serving = link.clone();
         runtime.spawn(async move {
@@ -49,6 +52,7 @@ impl Link {
                 let target = *serving.target.lock();
                 let held_until = *serving.held_until.lock();
                 let drop_answers = serving.drop_answers.load(Ordering::SeqCst);
+                let dropped = Arc::clone(&serving.dropped);
                 let relay = tokio::spawn(async move {
                     if let Some(until) = held_until {
                         tokio::time::sleep_until(until).await;
@@ -60,7 +64,25 @@ impl Link {
                             let sink = tokio::spawn(async move {
                                 let _ = tokio::io::copy(&mut answers, &mut tokio::io::sink()).await;
                             });
-                            let _ = tokio::io::copy(&mut from, &mut to).await;
+                            let index = {
+                                let mut dropped = dropped.lock();
+                                dropped.push((std::time::Instant::now(), Vec::new()));
+                                dropped.len() - 1
+                            };
+                            let mut buffer = vec![0u8; 16 * 1024];
+                            loop {
+                                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                let read = match from.read(&mut buffer).await {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(read) => read,
+                                };
+                                if let Some((_, kept)) = dropped.lock().get_mut(index) {
+                                    kept.extend_from_slice(&buffer[..read]);
+                                }
+                                if to.write_all(&buffer[..read]).await.is_err() {
+                                    break;
+                                }
+                            }
                             sink.abort();
                         }
                         return;
@@ -106,6 +128,35 @@ impl Link {
         for handle in self.carried.lock().drain(..) {
             handle.abort();
         }
+    }
+
+    /// The JSON bodies of the requests to `path` relayed while answers were dropped, each with
+    /// when its connection began.
+    pub fn dropped_requests(&self, path: &str) -> Vec<(std::time::Instant, serde_json::Value)> {
+        let line = format!(" {path} HTTP/1.1\r\n");
+        let mut found = Vec::new();
+        for (at, bytes) in self.dropped.lock().iter() {
+            let text = String::from_utf8_lossy(bytes);
+            let mut rest: &str = &text;
+            while let Some(start) = rest.find(&line) {
+                rest = &rest[start..];
+                let Some(end) = rest.find("\r\n\r\n") else {
+                    break;
+                };
+                let head = rest[..end].to_ascii_lowercase();
+                let length = head
+                    .lines()
+                    .find_map(|header| header.strip_prefix("content-length:"))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let body = rest.get(end + 4..end + 4 + length).unwrap_or("");
+                if let Ok(value) = serde_json::from_str(body) {
+                    found.push((*at, value));
+                }
+                rest = &rest[end..];
+            }
+        }
+        found
     }
 
     /// Restores the link.

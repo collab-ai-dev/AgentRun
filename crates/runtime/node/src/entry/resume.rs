@@ -19,7 +19,7 @@ use agentrun_vmm_driver::Driver;
 
 use crate::engine::{
     Access, Core, Engine, ErrorRecord, Intent, LiveVm, OperationRequest, StartGuard, advance,
-    applied, begin, failed, next_generation, replay,
+    applied, begin, failed, next_generation, replay, section,
 };
 use crate::entry::{
     Command, Mutation, NO_DEADLINE, SandboxView, check_accepts, check_run, live_row,
@@ -139,9 +139,31 @@ impl<D: Driver + 'static> Engine<D> {
                 resume_size(&entry, request.vcpus, request.mem_mib)?;
             }
         }
+        // A cold boot launches the application its boot record holds: a restart asked of one
+        // that holds none is refused before anything is written, and one that holds it is
+        // the boot's own launch.
+        let cold = if request.restart_application {
+            let entry = live_row(core, sandbox)?;
+            let cold = crate::entry::disk_pause::is_cold(&entry);
+            if cold
+                && core
+                    .operation(&sandbox, &request.mutation.operation_id)?
+                    .is_none()
+                && crate::entry::disk_pause::BootRecord::of(&entry.record)?
+                    .and_then(|boot| boot.application)
+                    .is_none()
+            {
+                return Err(EngineError::invalid(
+                    "a cold boot restarts no application: its template declares no start",
+                ));
+            }
+            cold
+        } else {
+            false
+        };
         let resumed =
             self.resume_sized(sandbox, request.mutation, request.vcpus, request.mem_mib)?;
-        if !request.restart_application || resumed.state() != NodeState::Running {
+        if !request.restart_application || cold || resumed.state() != NodeState::Running {
             return Ok(resumed);
         }
         let entry = live_row(core, sandbox)?;
@@ -410,8 +432,8 @@ pub(crate) fn restore_own<D: Driver + 'static>(
             execution: restore.execution,
             deadline: restore.deadline,
         };
-        let live = match crate::entry::disk_pause::cold_boot_vm(core, &boot, guard) {
-            Ok(live) => live,
+        let booted = match crate::entry::disk_pause::cold_boot_vm(core, &boot, guard) {
+            Ok(booted) => booted,
             Err(failure) => {
                 return Err(settle_failed_restore(
                     core,
@@ -421,7 +443,14 @@ pub(crate) fn restore_own<D: Driver + 'static>(
                 )?);
             }
         };
-        return commit_restored(core, row, restore.operation, restore.execution, live);
+        return commit_running(
+            core,
+            row,
+            restore.operation,
+            restore.execution,
+            booted.live,
+            booted.environment,
+        );
     }
     let cancel = CancelFlag::new();
     let input = RestoreInput {
@@ -459,6 +488,19 @@ pub(crate) fn commit_restored<D: Driver + 'static>(
     execution: ExecutionId,
     live: LiveVm<D::Vm>,
 ) -> Result<Arc<SandboxEntry>> {
+    commit_running(core, row, operation, execution, live, None)
+}
+
+/// The `running` commit of a run restored or booted over the row's checkpoint, with its new
+/// execution and the environment a boot delivered, and the handle filed.
+fn commit_running<D: Driver + 'static>(
+    core: &Core<D>,
+    row: &Arc<SandboxEntry>,
+    operation: &OperationDraft,
+    execution: ExecutionId,
+    live: LiveVm<D::Vm>,
+    environment: Option<crate::entry::environment::EnvironmentView>,
+) -> Result<Arc<SandboxEntry>> {
     let sandbox = row.sandbox_id;
     let now = core.now_ms();
     let mut running = row.to_draft();
@@ -470,8 +512,11 @@ pub(crate) fn commit_restored<D: Driver + 'static>(
     running.record.deadline_ms = running_deadline(core, row.record.lifecycle.ttl_secs, now);
     running.record.end_reason = None;
     // A restored guest holds its environment under its own epoch, which a reseed renews: the
-    // next read asks the guest.
-    running.record.environment = None;
+    // next read asks the guest. A boot holds the revision it was delivered.
+    running.record.environment = match environment {
+        Some(view) => section(&view)?,
+        None => None,
+    };
     let backend = live.backend_id;
     if let Err(error) =
         crate::entry::admit::reopen_admission(core, &operation.operation_id, row, live.generation.0)

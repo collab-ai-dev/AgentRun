@@ -798,6 +798,12 @@ impl<B: Backend> ControlProcess<B> {
         // own guest base.
         settings.guest_base = Some(guest_base(&configuration, B::KIND)?);
         settings.artifact_root = configuration.artifact_storage.root.clone();
+        // The remote process keeps its named-peer imports beside its first hydration directory.
+        let remote = crate::remote::settings(&configuration);
+        settings.peer_imports = crate::remote::hydration_dirs(&configuration, &remote)
+            .first()
+            .and_then(|dir| dir.parent())
+            .map(|dir| dir.join(agentrun_remote::compose::IMPORTS_DIR));
 
         progress.enter("raise the open-descriptor limit");
         match raise_descriptor_limit(descriptor_need(&configuration, &settings)) {
@@ -1041,6 +1047,7 @@ impl<B: Backend> ControlProcess<B> {
             ..NodeApiSettings::default()
         };
         crate::cell::fill_settings(&mut api_settings, &configuration, &mounts, policies.clone());
+        let peer_endpoint = api_settings.peer_endpoint.clone();
         if let (Some(catalog), Some(client)) = (&policies, &cell)
             && let Some(registration) = client.registration().cloned()
         {
@@ -1060,6 +1067,15 @@ impl<B: Backend> ControlProcess<B> {
                 .filter(|path| path.is_absolute()),
         ) {
             let toolkits = root.join("toolkits");
+            api_settings.publications = Some(agentrun_node_api::publish::Publications::new(
+                Arc::new(crate::publish_tools::DaemonPublishTools {
+                    child: crate::toolkit_builds::ChildCommand {
+                        program: program.clone(),
+                        confinement: vec!["--heap-mib".to_owned(), "1024".to_owned()],
+                    },
+                    remote: Some(RemoteChannel::new(node.run_dir.join("remote.sock"))),
+                }),
+            ));
             api_settings.toolkit_builds = Some(agentrun_node_api::toolkits::ToolkitBuilds::new(
                 Arc::new(crate::toolkit_builds::DaemonToolkitBuilder {
                     fetch: Arc::new(crate::toolkit_builds::HttpSourceFetch),
@@ -1144,6 +1160,15 @@ impl<B: Backend> ControlProcess<B> {
         .map_err(|error| DaemonError::io("start the link to", &node.run_dir, error))?;
 
         progress.enter("start the control-plane client and the placement owners");
+        // A managed node keeps its remote process's view of the cell's range members.
+        if let Some(client) = &cell {
+            tokio::spawn(crate::cell::keep_members(
+                client.clone(),
+                peer_endpoint.clone(),
+                node.run_dir.join("remote.range-members.json"),
+                draining.clone(),
+            ));
+        }
         crate::cell::start_link(&configuration, &api, control, facts, &draining, cell)?;
         // A standalone node keeps what its starts bind; a managed node's policy loop does.
         if let (false, Some(catalog)) = (configuration.node.managed, policies) {

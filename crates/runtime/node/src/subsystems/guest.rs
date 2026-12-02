@@ -97,6 +97,9 @@ pub enum HookOutcome {
     Aborted {
         /// What the guest said.
         reason: String,
+        /// The hook's declaration asks, at an expiry, for a pause of the disks alone in place
+        /// of the kill (`on_expiry_abort: filesystem_only`).
+        disks_alone_at_expiry: bool,
     },
     /// No answer within the bound: recorded as a failure, and the operation goes on.
     Unanswered,

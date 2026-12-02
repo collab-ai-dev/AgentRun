@@ -221,6 +221,66 @@ impl FakeHost {
     }
 }
 
+/// A cut of a fake VM's root: its chain under `fake-deltas/<backend id>/` of the system
+/// directory, over a sparse base of 1 GiB, made at its first cut; the writer is sealed as a
+/// VMM's engine seals it and the guest moves to a new writer.
+pub fn fake_cut(
+    system_dir: &Path,
+    backend: BackendId,
+    op: OperationId,
+) -> std::result::Result<agentrun_vmm_driver::RootCut, String> {
+    struct Seal(PathBuf);
+    impl agentrun_chains::DriveUpdater for Seal {
+        fn update(
+            &mut self,
+            update: &agentrun_cow::DriveUpdate,
+        ) -> std::result::Result<(), agentrun_error::BoxError> {
+            if matches!(update, agentrun_cow::DriveUpdate::Switch { .. }) {
+                agentrun_chains::writer::seal(&self.0)
+                    .map(drop)
+                    .map_err(agentrun_error::BoxError::new)?;
+            }
+            Ok(())
+        }
+    }
+    let text = |error: agentrun_chains::ChainError| error.to_string();
+    let dir = system_dir.join("fake-deltas").join(backend.to_string());
+    fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let drive = agentrun_chains::Drive::new(
+        agentrun_chains::VmDir::at(&dir),
+        0,
+        &dir.join("drive-0.link"),
+    );
+    if fs::symlink_metadata(drive.link()).is_err() {
+        let base = dir.join("base.img");
+        fs::File::create(&base)
+            .and_then(|file| file.set_len(1 << 30))
+            .map_err(|error| error.to_string())?;
+        drive
+            .create(
+                agentrun_chains::BaseSource::File(&base),
+                1 << 30,
+                agentrun_chains::WriterOptions::default(),
+            )
+            .map_err(text)?;
+    }
+    let writer = dir.join(drive.writer_name().map_err(text)?);
+    let cut = agentrun_chains::Cut::run(
+        &drive,
+        &agentrun_chains::names::sealed_name(&format!("cut-{op}"), 0, None),
+        false,
+        &mut Seal(writer),
+    )
+    .map_err(text)?;
+    let path = |name: &str| {
+        agentrun_vmm_ir::HostPath::from_path(&dir.join(name)).map_err(|e| e.to_string())
+    };
+    Ok(agentrun_vmm_driver::RootCut {
+        sealed: path(&cut.sealed)?,
+        writer: path(&cut.child)?,
+    })
+}
+
 /// A fake VM handle.
 #[derive(Debug)]
 pub struct FakeVm {
@@ -459,7 +519,10 @@ impl Driver for FakeDriver {
         request: RestoreRequest<'_>,
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("restore");
-        if matches!(request.memory, agentrun_vmm_driver::MemorySource::Device { .. }) {
+        if matches!(
+            request.memory,
+            agentrun_vmm_driver::MemorySource::Device { .. }
+        ) {
             self.call("restore over a memory device");
         }
         let Some(saved) = FakeDriver::read_checkpoint(request.checkpoint) else {
@@ -501,11 +564,26 @@ impl Driver for FakeDriver {
     }
 
     fn suspend(&self, _op: OperationId, vm: &FakeVm) -> agentrun_vmm_driver::Result<()> {
+        self.call("suspend");
         self.live(vm, "suspend")
     }
 
     fn unsuspend(&self, _op: OperationId, vm: &FakeVm) -> agentrun_vmm_driver::Result<()> {
+        self.call("unsuspend");
         self.live(vm, "unsuspend")
+    }
+
+    fn cut_root(
+        &self,
+        op: OperationId,
+        vm: &FakeVm,
+    ) -> agentrun_vmm_driver::Result<agentrun_vmm_driver::RootCut> {
+        self.call("cut_root");
+        self.live(vm, "cut_root")?;
+        fake_cut(&self.system_dir, vm.backend_id, op)
+            .map_err(|error| {
+                agentrun_vmm_driver::DriverError::failed("cut_root", Disposition::NotApplied, error)
+            })
     }
 
     fn end(&self, _op: OperationId, vm: &FakeVm) -> agentrun_vmm_driver::Result<()> {
@@ -861,6 +939,8 @@ impl Driver for FakeDriver {
 pub struct Script {
     /// Sandboxes whose `before_checkpoint` hook aborts.
     pub abort_before_checkpoint: Vec<SandboxId>,
+    /// An abort of `before_checkpoint` asks for a pause of the disks alone at an expiry.
+    pub abort_to_disks_alone: bool,
     /// Every hook the guest ran.
     pub hooks: Vec<(SandboxId, HookPoint, String)>,
     /// Every size the guest was asked to online.
@@ -993,6 +1073,7 @@ impl GuestAgent for FakeGuest {
         {
             return Ok(HookOutcome::Aborted {
                 reason: "the script aborts".into(),
+                disks_alone_at_expiry: script.abort_to_disks_alone,
             });
         }
         Ok(HookOutcome::Ran)
@@ -1895,6 +1976,11 @@ impl FakeNode {
         FakeNode::build_with(TemplateHooks::default(), |_| {}, true, None, true)
     }
 
+    /// [`FakeNode::local`] whose template's guest holds `hooks`.
+    pub fn local_hooked(hooks: TemplateHooks) -> FakeNode {
+        FakeNode::build(hooks, |_| {}, true, None)
+    }
+
     /// [`FakeNode::local`] with its settings changed by `tune`.
     pub fn local_with(tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
         FakeNode::build(TemplateHooks::default(), tune, true, None)
@@ -2479,6 +2565,9 @@ pub struct FakeArchives {
     pub replica_answers: Mutex<Vec<Option<crate::subsystems::ReplicaAnswer>>>,
     /// Every release sent.
     pub releases: Mutex<Vec<(SandboxId, u64)>>,
+    /// Each commit takes this long by this clock before it answers, as a call that runs to its
+    /// timeout does.
+    pub slow: Mutex<Option<(ManualClock, i64)>>,
 }
 
 impl FakeArchives {
@@ -2508,6 +2597,9 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
         attempt: &crate::subsystems::ArchiveAttempt,
     ) -> Result<crate::subsystems::ArchiveAnswer, BoxError> {
         self.commits.lock().push(attempt.clone());
+        if let Some((clock, ms)) = self.slow.lock().as_ref() {
+            clock.advance(*ms);
+        }
         self.answer()
     }
 

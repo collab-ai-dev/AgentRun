@@ -46,9 +46,24 @@ fn sandbox() -> SandboxId {
 }
 
 fn node_file(root: &Path) -> String {
+    node_file_of(root, "node1", true)
+}
+
+/// A node file over `root` for node `node`, its peer endpoint on loopback, with a filesystem
+/// origin where `origin`.
+fn node_file_of(root: &Path, node: &str, origin: bool) -> String {
+    let origin = if origin {
+        format!(
+            "\n[artifact_storage.origin]\nkind = \"filesystem\"\nid = \"drill\"\nroot = \"{}/origin\"\n",
+            root.display()
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"
 [node]
+node_id = "{node}"
 system_dir = "{root}/system"
 run_dir = "{root}/run"
 stop_drain_secs = 1
@@ -68,14 +83,12 @@ ticket_keys = [{{ kid = "k1", public_key_file = "{root}/ticket-k1.pub" }}]
 listen = "127.0.0.1:0"
 forwarded_metadata_key_file = "{root}/forwarding.key"
 
+[remote_block.range_provider]
+bind_addr = "127.0.0.1:0"
+
 [artifact_storage]
 root = "{root}/artifacts"
-
-[artifact_storage.origin]
-kind = "filesystem"
-id = "drill"
-root = "{root}/origin"
-"#,
+{origin}"#,
         root = root.display()
     )
 }
@@ -264,16 +277,29 @@ fn start<P: agentrun_remote::driver::DevicePlane + 'static>(
     root: &Path,
     plane: Option<P>,
 ) -> Running {
+    start_as(root, plane, &node_file(root))
+}
+
+fn start_as<P: agentrun_remote::driver::DevicePlane + 'static>(
+    root: &Path,
+    plane: Option<P>,
+    file: &str,
+) -> Running {
     for dir in ["system", "run", "artifacts", "origin"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
-    let configuration = NodeConfiguration::parse(&node_file(root)).unwrap();
+    let configuration = NodeConfiguration::parse(file).unwrap();
     let settings = agentrun_daemon::remote::settings(&configuration);
     let uid = rustix::process::getuid().as_raw();
     let pid = i32::try_from(std::process::id()).unwrap();
-    let composition =
-        agentrun_daemon::remote::composition(&configuration, &settings, pid, 1, PeerCheck::only(uid))
-            .unwrap();
+    let composition = agentrun_daemon::remote::composition(
+        &configuration,
+        &settings,
+        pid,
+        1,
+        PeerCheck::only(uid),
+    )
+    .unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -324,7 +350,12 @@ fn the_node_stores_fills_and_flattens_through_the_remote_process() {
     let digest = ObjectDigest::of_bytes(&note).to_string();
     let key = format!("objects/{digest}.{}", CopyId::from_uuid(Uuid::now_v7()));
     let stored = channel
-        .store_bytes(&key, note.clone(), &digest, std::time::Duration::from_secs(30))
+        .store_bytes(
+            &key,
+            note.clone(),
+            &digest,
+            std::time::Duration::from_secs(30),
+        )
         .unwrap();
     assert_eq!(stored.objects, 1);
     assert_eq!(channel.fetch_document(&key, deadline()).unwrap(), note);
@@ -435,7 +466,10 @@ fn ublk_plane(root: &Path) -> Option<agentrun_remote::driver::ublk::UblkPlane> {
         cachestat: false,
     };
     std::fs::create_dir_all(root.join("marks")).unwrap();
-    Some(agentrun_remote::driver::ublk::UblkPlane::start(2, None, caps, &root.join("marks")).unwrap())
+    Some(
+        agentrun_remote::driver::ublk::UblkPlane::start(2, None, caps, &root.join("marks"))
+            .unwrap(),
+    )
 }
 
 /// A cold restore's backings over real ublk devices: the root reads as the published disk,
@@ -525,7 +559,10 @@ fn a_cold_restore_stands_on_the_remote_process_devices() {
     .unwrap();
     let mut through = vec![0u8; DISK as usize];
     engine.read(0, &mut through).unwrap();
-    assert!(through == published.disk, "the writer reads the device below it");
+    assert!(
+        through == published.disk,
+        "the writer reads the device below it"
+    );
     engine.write(0, &[0x77u8; 4096]).unwrap();
     let mut first = vec![0u8; 4096];
     engine.read(0, &mut first).unwrap();
@@ -533,41 +570,71 @@ fn a_cold_restore_stands_on_the_remote_process_devices() {
     drop(engine);
 
     // The memory: the device reads as the guest's image.
-    let memory = backings
-        .open_memory(MemoryBackingSpec {
-            version: RecordVersion::CURRENT,
-            read_admission: None,
-            sandbox: sandbox(),
-            execution: 1,
-            incarnation: String::new(),
-            manifest: String::from_utf8(published.memory.document.bytes().to_vec()).unwrap(),
-            source,
-            tenant_id: tenant(),
-            grants: published.grants.clone(),
-            listener_path: PathBuf::new(),
-            state_dir: PathBuf::new(),
-            prefetch_pages: 0,
-            fault_deadline_ms: 30_000,
-            take_over: None,
-            device: Some(MemoryDeviceSpec {
-                queues: 2,
-                queue_depth: 64,
-                max_io_bytes: 256 << 10,
-                resume: None,
-                part: None,
-                base: None,
-            }),
-            playback: Playback::Off,
-            playback_install: None,
-            playback_budget_pages: 0,
-        })
-        .unwrap();
+    let memory_spec = MemoryBackingSpec {
+        version: RecordVersion::CURRENT,
+        read_admission: None,
+        sandbox: sandbox(),
+        execution: 1,
+        incarnation: String::new(),
+        manifest: String::from_utf8(published.memory.document.bytes().to_vec()).unwrap(),
+        source,
+        tenant_id: tenant(),
+        grants: published.grants.clone(),
+        listener_path: PathBuf::new(),
+        state_dir: PathBuf::new(),
+        prefetch_pages: 0,
+        fault_deadline_ms: 30_000,
+        take_over: None,
+        device: Some(MemoryDeviceSpec {
+            queues: 2,
+            queue_depth: 64,
+            max_io_bytes: 256 << 10,
+            resume: None,
+            part: None,
+            base: None,
+        }),
+        playback: Playback::Off,
+        playback_install: None,
+        playback_budget_pages: 0,
+    };
+    let memory = backings.open_memory(memory_spec.clone()).unwrap();
     let mut pages = Vec::new();
     std::fs::File::open(&memory.node)
         .unwrap()
         .read_to_end(&mut pages)
         .unwrap();
-    assert!(pages == published.image, "the memory device reads as the image");
+    assert!(
+        pages == published.image,
+        "the memory device reads as the image"
+    );
+    // A second restore of the same generations joins the device: one device, two members.
+    let second = backings
+        .open_memory(MemoryBackingSpec {
+            sandbox: SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-a1b2c3d4").unwrap(),
+            ..memory_spec.clone()
+        })
+        .unwrap();
+    assert_eq!(
+        second.node, memory.node,
+        "the second start joins the first's device"
+    );
+    backings
+        .close(
+            agentrun_node::subsystems::BackingKind::Memory,
+            SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-a1b2c3d4").unwrap(),
+            1,
+            Some(second.backing),
+        )
+        .unwrap();
+    let mut again = Vec::new();
+    std::fs::File::open(&memory.node)
+        .unwrap()
+        .read_to_end(&mut again)
+        .unwrap();
+    assert!(
+        again == published.image,
+        "the founder's device serves on after a member leaves"
+    );
     let listed = running.channel.list().unwrap();
     assert_eq!(listed.len(), 2);
     assert!(listed.iter().all(|backing| !backing.ended));
@@ -592,4 +659,140 @@ fn a_cold_restore_stands_on_the_remote_process_devices() {
         .unwrap();
     assert!(running.channel.list().unwrap().is_empty());
     assert!(served.hold.ended() && memory.hold.ended());
+}
+
+/// A third node restores memory it does not hold, naming the node that holds it: it reads every
+/// page from that holder from its first read, with no origin at all.
+/// Linux: ublk; root: the ublk control device.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_restore_reads_its_memory_from_the_holder_it_was_told() {
+    use std::io::Read;
+    use std::path::PathBuf;
+
+    use agentrun_node::subsystems::{PeerSeed, RemoteBackings, SeedPeer, ServedBackings};
+    use agentrun_node_channel::records::RecordVersion;
+    use agentrun_node_channel::records::backing::{MemoryBackingSpec, MemoryDeviceSpec, Playback};
+    use agentrun_node_channel::records::peer::{PEER_ENDPOINT_RECORD, PeerEndpointRecord};
+
+    let dir = short_dir();
+    let (a_root, b_root) = (dir.path().join("a"), dir.path().join("b"));
+    let Some(plane) = ublk_plane(&b_root) else {
+        return;
+    };
+    // Node A holds the chain's objects whole in its hydration store.
+    let published = publish(&a_root);
+    let hydrated = a_root.join("system").join("hydrated");
+    std::fs::create_dir_all(&hydrated).unwrap();
+    for object in published
+        .memory
+        .objects
+        .iter()
+        .chain(std::iter::once(&published.memory.document_object))
+    {
+        let copy = published.grant(&object.name);
+        std::fs::copy(
+            a_root
+                .join("origin")
+                .join("objects")
+                .join(format!("{}.{copy}", object.name)),
+            hydrated.join(object.name.to_string()),
+        )
+        .unwrap();
+    }
+    let a = start_as::<NoPlane>(&a_root, None, &node_file_of(&a_root, "node-a", false));
+    let b = start_as(
+        &b_root,
+        Some(plane),
+        &node_file_of(&b_root, "node-b", false),
+    );
+    let record = |root: &Path| -> PeerEndpointRecord {
+        serde_json::from_slice(&std::fs::read(root.join("run").join(PEER_ENDPOINT_RECORD)).unwrap())
+            .unwrap()
+    };
+    let instance = |root: &Path, node: &str| {
+        let kept = agentrun_daemon::control::host_boot(&root.join("run"), None).unwrap();
+        format!("{node}/{}", kept.instance)
+    };
+    let (a_peer, b_peer) = (record(&a_root), record(&b_root));
+    // A admits B as a member of the cluster, as the cell's members say.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::write(
+        a_root.join("run").join("remote.range-members.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "members": [{
+                "endpoint": b_peer.endpoint,
+                "node_instance": instance(&b_root, "node-b"),
+                "expires_at": now + 120,
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+
+    // B is told A holds the checkpoint, then opens its memory: no origin, no grant.
+    let manifest = agentrun_identity::ContentDigest::of_bytes(b"the checkpoint's manifest");
+    b.channel
+        .seed_peers(&PeerSeed {
+            digests: vec![ObjectDigest::from_bytes(*manifest.as_bytes())],
+            peers: vec![SeedPeer {
+                endpoint: a_peer.endpoint.clone(),
+                node_instance: instance(&a_root, "node-a"),
+                direct_addresses: vec![a_peer.bound],
+            }],
+            expires_at: now + 100,
+        })
+        .unwrap();
+    let backings = RemoteBackings::new(b.channel.clone(), &b_root.join("system"), "control-b");
+    let memory = backings
+        .open_memory(MemoryBackingSpec {
+            version: RecordVersion::CURRENT,
+            read_admission: None,
+            sandbox: sandbox(),
+            execution: 1,
+            incarnation: String::new(),
+            manifest: String::from_utf8(published.memory.document.bytes().to_vec()).unwrap(),
+            source: manifest.to_string(),
+            tenant_id: tenant(),
+            grants: Vec::new(),
+            listener_path: PathBuf::new(),
+            state_dir: PathBuf::new(),
+            prefetch_pages: 0,
+            fault_deadline_ms: 30_000,
+            take_over: None,
+            device: Some(MemoryDeviceSpec {
+                queues: 1,
+                queue_depth: 64,
+                max_io_bytes: 256 << 10,
+                resume: None,
+                part: None,
+                base: None,
+            }),
+            playback: Playback::Off,
+            playback_install: None,
+            playback_budget_pages: 0,
+        })
+        .unwrap();
+    let mut pages = Vec::new();
+    std::fs::File::open(&memory.node)
+        .unwrap()
+        .read_to_end(&mut pages)
+        .unwrap();
+    assert!(
+        pages == published.image,
+        "the memory reads as the holder's image"
+    );
+    backings
+        .close(
+            agentrun_node::subsystems::BackingKind::Memory,
+            sandbox(),
+            1,
+            Some(memory.backing),
+        )
+        .unwrap();
+    drop(a);
 }

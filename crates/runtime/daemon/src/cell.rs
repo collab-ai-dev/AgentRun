@@ -649,6 +649,105 @@ pub fn fact_streams(consumer_replicas: u64) -> usize {
     usize::try_from(2 * (consumer_replicas + 2 * surge) + 4).unwrap_or(usize::MAX)
 }
 
+/// The remote process's peer endpoint, as its record states it: its ID, and the address a peer
+/// dials. A listener bound to every address of the host is reached at the node's advertised
+/// data-plane host where that is an IP address; none where the record is absent.
+pub fn peer_endpoint(
+    record: &std::path::Path,
+    advertised: &str,
+) -> Option<internal::NodePeerEndpoint> {
+    let bytes = std::fs::read(record).ok()?;
+    let record: agentrun_node_channel::records::peer::PeerEndpointRecord =
+        serde_json::from_slice(&bytes).ok()?;
+    let address = if record.bound.ip().is_unspecified() {
+        let host = advertised
+            .split_once("://")
+            .map_or(advertised, |(_, rest)| rest);
+        let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
+        let ip: std::net::IpAddr = host.trim_matches(['[', ']']).parse().ok()?;
+        if ip.is_unspecified() {
+            return None;
+        }
+        std::net::SocketAddr::new(ip, record.bound.port())
+    } else {
+        record.bound
+    };
+    Some(internal::NodePeerEndpoint {
+        endpoint_id: record.endpoint,
+        direct_addresses: vec![address.to_string()],
+    })
+}
+
+/// How often a managed node reads its cell's range members.
+pub const MEMBERS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Keeps the remote process's view of the cluster's range members: every minute a managed node
+/// asks its cell (`artifacts/ranges:discover`) for every page of members and writes them where
+/// the remote process reloads them (`remote.range-members.json`), so a peer of the cell reads
+/// what this node holds. A node with no peer endpoint yet asks nothing.
+pub async fn keep_members(
+    client: CellClient,
+    endpoint: agentrun_node_api::PeerEndpointSource,
+    members: std::path::PathBuf,
+    stop: CancellationToken,
+) {
+    let mut tick = tokio::time::interval(MEMBERS_EVERY);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = stop.cancelled() => return,
+        }
+        let Some(own) = endpoint.get() else { continue };
+        let mut cursor: Option<String> = None;
+        let mut entries = Vec::new();
+        let complete = loop {
+            let request = serde_json::json!({
+                "consumer_endpoint": own.endpoint_id,
+                "member_cursor": cursor,
+                "interests": [],
+            });
+            let answer = client
+                .post("/internal/v1/artifacts/ranges:discover", &request)
+                .await;
+            let page: internal::RangeDiscoveryResponse = match answer {
+                Ok((status, body)) if status.is_success() => match serde_json::from_slice(&body) {
+                    Ok(page) => page,
+                    Err(error) => {
+                        tracing::warn!(%error, "the range members do not decode");
+                        break false;
+                    }
+                },
+                Ok((status, _)) => {
+                    tracing::debug!(%status, "the cell answered no range members");
+                    break false;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "the range members were not read");
+                    break false;
+                }
+            };
+            entries.extend(page.members.into_iter().map(|member| {
+                serde_json::json!({
+                    "endpoint": member.identity.endpoint_id,
+                    "node_instance": member.identity.node_instance_key,
+                    "expires_at": member.expires_at_unix_seconds,
+                })
+            }));
+            match page.next_member_cursor {
+                Some(next) => cursor = Some(next),
+                None => break true,
+            }
+        };
+        if complete {
+            let record = serde_json::json!({ "members": entries });
+            if let Err(error) = agentrun_remote::records::store(&members, &record) {
+                tracing::warn!(%error, "the range members were not written");
+            }
+        }
+    }
+}
+
 /// Fills what the node's interfaces state of the node beside the engine: the durable origin the
 /// node file names, the root realizations its starts serve, the mount plane's live providers,
 /// the template holdings under the system directory, the remote process's peer key (read where
@@ -684,6 +783,12 @@ pub fn fill_settings(
             .ok()
             .map(|identity| identity.public_key())
     });
+    let record = node
+        .run_dir
+        .join(agentrun_node_channel::records::peer::PEER_ENDPOINT_RECORD);
+    let advertised = crate::control::data_plane_address(configuration);
+    settings.peer_endpoint =
+        agentrun_node_api::PeerEndpointSource::new(move || peer_endpoint(&record, &advertised));
     settings.fact_streams = fact_streams(node.consumer_replicas);
     settings.policies = policies;
 }

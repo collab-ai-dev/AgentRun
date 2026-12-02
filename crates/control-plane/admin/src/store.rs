@@ -12,13 +12,13 @@ use agentrun_internal_api::models::{
     NodeRegistrySnapshot, OperationEventBatch, OperationFailureRequest, OperationLease,
     OperationLeaseRequest, OperationUpdateRequest, PushedToolkits, ReapLease, ReapLeaseClaim,
     SandboxAnchor, SandboxAnchorSnapshot, StoreArtifactIndex, StoreDistributedTemplates,
-    StoreTemplateRecord, StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord,
+    StoreTemplateRecord, StoreTemplateRegistration, StoreTemplateStartupRecord, StoreToolkit, StoreWarmFailureRecord,
     StoreWarmProfile, TenantPolicySnapshot, ToolkitFailRequest, ToolkitReadyRequest, ToolsReleases,
 };
 use http::Method;
 use http::header::IF_NONE_MATCH;
 
-use crate::error::CallResult;
+use crate::error::{CallError, CallResult};
 use crate::http::{Call, HttpClient, decode, encode, escape};
 
 /// The header beside a policy snapshot that carries the template generation.
@@ -199,6 +199,23 @@ pub trait StoreApi: Send + Sync + 'static {
         &self,
         record: &StoreTemplateStartupRecord,
     ) -> impl Future<Output = CallResult<StoreTemplateRecord>> + Send;
+
+    /// Registers a template's next version, or answers the version that holds the same
+    /// content; a store client that registers none refuses it.
+    fn register_template(
+        &self,
+        registration: &StoreTemplateRegistration,
+    ) -> impl Future<Output = CallResult<StoreTemplateRecord>> + Send {
+        let _ = registration;
+        async {
+            Err(CallError::refused(
+                "register a template",
+                501,
+                agentrun_internal_api::models::InternalErrorCode::UnsupportedCombination,
+                "this store client registers no template",
+            ))
+        }
+    }
 
     /// The pushed toolkits.
     fn pushed_toolkits(&self) -> impl Future<Output = CallResult<PushedToolkits>> + Send;
@@ -531,6 +548,19 @@ impl StoreApi for HttpStore {
         let path = "/internal/v1/templates/distributed".to_owned();
         self.json("read the distributed templates", Method::GET, path, NO_BODY)
             .await
+    }
+
+    async fn register_template(
+        &self,
+        registration: &StoreTemplateRegistration,
+    ) -> CallResult<StoreTemplateRecord> {
+        self.json(
+            "register a template",
+            Method::POST,
+            "/internal/v1/templates".to_owned(),
+            Some(registration),
+        )
+        .await
     }
 
     async fn record_startup(

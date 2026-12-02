@@ -170,6 +170,70 @@ impl UpperDisk {
     }
 }
 
+/// Builds a writable disk of `size` bytes at `out` (a new file) from `stream`, a tar stream of
+/// the disk's tree (`upper/`, `work/` and `direct/`, as a layer from a sandbox writes it, each
+/// entry's owner taken from its header), with `mkfs.ext4 -d`, which reads a tar stream since
+/// e2fsprogs 1.47.1; reads its superblock back and checks it is a template's writable disk.
+#[cfg(target_os = "linux")]
+pub fn build_disk_from_stream(
+    stream: &Path,
+    out: &Path,
+    size: u64,
+    uuid: &[u8; 16],
+    time: i64,
+) -> Result<Ext4Superblock> {
+    if !size.is_multiple_of(4096) || size < MIN_DISK_BYTES {
+        return bad_input(format!(
+            "a disk size of {size} bytes: whole 4,096-byte blocks and at least 16 MiB"
+        ));
+    }
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out)
+        .context(IoSnafu {
+            action: "create the writable disk",
+            path: out,
+        })?;
+    file.set_len(size).context(IoSnafu {
+        action: "size the writable disk",
+        path: out,
+    })?;
+    drop(file);
+    let output = mkfs_ext4_command(stream, out, uuid, time)
+        .output()
+        .context(IoSnafu {
+            action: "run mkfs.ext4 for",
+            path: out,
+        })?;
+    if !output.status.success() {
+        return crate::error::CommandSnafu {
+            program: "mkfs.ext4",
+            status: output.status.to_string(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+        .fail();
+    }
+    let superblock = read_ext4_superblock(out)?;
+    superblock.check_template()?;
+    Ok(superblock)
+}
+
+/// Building a writable disk runs `mkfs.ext4`, which this builder drives only on Linux.
+#[cfg(not(target_os = "linux"))]
+pub fn build_disk_from_stream(
+    _stream: &Path,
+    _out: &Path,
+    _size: u64,
+    _uuid: &[u8; 16],
+    _time: i64,
+) -> Result<Ext4Superblock> {
+    crate::error::UnsupportedSnafu {
+        what: "building a writable disk with mkfs.ext4",
+    }
+    .fail()
+}
+
 /// Reads the ext4 superblock of the image at `path`.
 pub fn read_ext4_superblock(path: &Path) -> Result<Ext4Superblock> {
     use std::os::unix::fs::FileExt;

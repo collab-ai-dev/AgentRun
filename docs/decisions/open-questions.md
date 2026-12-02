@@ -1300,23 +1300,33 @@ guest agent of this round answers `quiesce_guest` yet (the Linux agent answers `
 refused, an expiry's included, which retries without end. **Reading taken**, for availability: the node asks for the freeze; where the
 agent does not freeze, it thaws (in case part froze), asks the guest to sync (the reclaim's `sync` step, as a memory pause's shed does),
 logs it, and takes the disks as a power cut after the sync leaves them. A freeze that succeeds is thawed only where the VM runs on (a
-failed end); a VM that ends frozen needs no thaw.
+failed end); a VM that ends frozen needs no thaw. **Since**: the Linux agent answers `quiesce_guest` and `thaw_guest` (each writable
+block filesystem once per device, outermost first; a failed freeze thaws what it took and answers an error; a failed thaw stays
+tracked; a restore's seed thaws what a capture froze, so it answers `thaws_at_reseed: true`), checked on an aarch64 Firecracker guest:
+a write to the frozen root's disk waits until the thaw. The sync fallback stays for an agent that does not freeze.
 
 ### What a cold boot restarts
 
 The local resume of a checkpoint of the disks alone "starts the application from the row's boot record", and the agent's environment page
 has "a disk-only boot applies the boot record again", but the row's `boot` section is written by nothing and the row keeps the
-environment's names, never its values. **Meanwhile**: a cold boot boots the template's kernel and command line over a new writer on each
-disk's sealed chain, waits for the agent, and commits `running` with no environment record (the guest's own map, as after a restore). It
-delivers no environment and launches no template start command yet: both wait for the boot record, which the create of a registered
-template's start would write. The resume answers `application_start: started`.
+environment's names, never its values. **Reading taken**: the boot record holds the environment's values (they stay on the node, as the
+guest's map does) and the template's application start. A create writes it: the map it delivered where it knows the guest's whole map
+(a boot's, or what a restore replaced its map with; none for a restore that delivered none or a take), and the start a boot launches. A
+pause of the disks alone reads the guest's map again before it commits `pausing` (a guest that does not answer keeps the record), and
+the checkpoint's `disk-checkpoint.json` carries the record, so a cold boot elsewhere applies it. A cold boot, once the agent answers,
+delivers the map as its run's first revision under the new epoch (committed with `running`), then launches the application and waits
+for its readiness; a failure ends the VM and the row stays paused. A cold boot asked to restart an application is `invalid` where the
+record holds none, and is the boot's own launch otherwise.
 
 ### The limits of a cold boot that names vCPUs
 
 [lifecycle/resize.md](../lifecycle/resize.md#a-resume-that-names-a-size) has a cold boot's vCPU change "need limits (400), which replace the
 row's"; the row keeps no limits and the node's resume carries none. **Reading taken**: the cold boot keeps the limits of the VM the
 checkpoint recorded; the API server's re-derived limits reach the VM by the ordinary resize after, which finds the size already reached.
-An archive of a pause of the disks alone is refused `unsupported` for now (its publication would carry no memory and no VMM manifest).
+An archive of a pause of the disks alone publishes the checkpoint as it lies (its node manifest, `disk-checkpoint.json`, is the
+closure's manifest; the disks go as a memory pause's do) and commits `resume_mode: cold_boot`; its archived resume, on any node, boots it
+where the node resolves the template with the same boot fingerprint (else `artifact_unavailable`, not applied), applying the boot record
+the manifest carries.
 
 ### The run plan's given-back pages and a chain over a part
 
@@ -1327,7 +1337,8 @@ engine reads no part device. **Meanwhile**: the plan classifies each page as the
 gap with no base data merge for nothing), and fills the writer's spans through the engine (a read through the chain, a write; a discard
 for each covered zero) before the writer is sealed; a chain that stands on a remote or filled part is sealed as the VMM wrote it. The
 table counts a layer's zero pages between its data in the layer's run, and zero runs apart only by holes of the base as one, as the
-derivation's rules say; the node seeks the base's data at each seal (no cache yet).
+derivation's rules say. The base's data is sought once per base file (keyed by its device, inode, length and change time, at most
+256 kept) and reused by every later seal over it.
 
 ### Where a running guest's memory fold waits
 
@@ -1454,3 +1465,86 @@ and CRC; a Unix archiver's mode, directories and symbolic links are kept, anothe
 of 0755; zip64, encryption, another method, a device node, an absolute, empty-component or `..` name, and more than four times the source
 bound unpacked are refused. The tar stream then passes the child's filter as any other. **Meanwhile**: a `directory` source (an S3 prefix)
 is still refused.
+
+## Found while building remote reads (M6)
+
+### Who writes a served disk's device descriptor
+
+[node/disks/roots.md](../node/disks/roots.md#served-bases) has the owner record name "the device and its descriptor", and
+[node/disks/format.md](../node/disks/format.md#device-descriptor) makes the descriptor's inode the device's lease, linked into each VM's
+chain directory. The remote process's owner record names the block device in both places. **Reading taken**: the control process writes
+the descriptor itself in the run's chain directory, from the identity of the descriptor the open handed over (number, size and disk
+sequence read with the block ioctls), with an alias that links the device node and the chain document's digest as its content; the
+writer stands on it. The descriptor the run holds is the node's lease of that incarnation. **Meanwhile**: the remote process keeps no
+count of descriptor links; a root device retires when its backing closes.
+
+### A memory device's members and the founder's grants
+
+[node/memory/layers.md](../node/memory/layers.md#the-memory-device-as-a-source) keys a memory device by its generations and shape so
+that every restore of the same generations shares one device. **Reading taken**: the key hashes each presented generation's object
+names (a content name's digest text, an assigned name's text) and sizes, the regions as the geometry and the device's shape; a member
+joins only a `presented` device, a failed one tells every member (each backing ends, so its keeper ends the VM with `backing_lost`),
+leaves the key, and stops on a thread of its own. The process's one-second probe checks every shared device for a failed queue.
+A replacement process's reopen joins the device another member already took back by its device ID.
+
+### How a restore's reads find the holders it was told
+
+[artifacts/remote-reads.md](../artifacts/remote-reads.md#holders-a-restore-is-told) seeds the manifest's digest and each chain
+document's, while discovery answers holders by the digest of the object read. **Reading taken**: a backing's broker finds holders by its
+specification's `source` (the checkpoint's manifest digest, which the seed names) for every object of its chain, and reads them through
+the peer client after its local sources and origins; a broker of no backing finds each object by its own digest. Fills and the closure's
+file fetches still read no peer.
+
+### Served memory beside a published disk the node does not serve
+
+The table of [node/disks/roots.md](../node/disks/roots.md#laying-out-a-published-disk) decides a published disk by the realizations a
+start allows, which the authorized descriptor does not name yet. **Reading taken**: a node whose remote process serves devices (its
+`Hello` names a device recovery and it serves) serves every published disk chain and every memory chain of a closure it does not hold
+(`served.json` in the closure, holes for the files the chains stand for); a node that serves none lays disks out as before and refuses a
+chained memory as unsupported. The keepers run in the control process with the judgment of the remote crate; they read no kernel count
+of requests in flight yet, so a hung backing is ended only when the remote process records it ended.
+
+### The selected result outside a handoff
+
+[artifacts/encode.md](../artifacts/encode.md#the-selected-result) owes a pending encode only for a Diff capture, which no plan makes
+while the pager is off except a handoff's held capture. **Reading taken**: the node keeps the `memory_encodes` rows, settles them from
+the row by the selected-result protocol under one singleflight per artifact (kill points E1 to E4), installs the artifact projection in
+the checkpoint's record (`memory_chain`) and the sandbox projection in the paused row's snapshot, and a kill of the paused sandbox ends
+its row. The encoder is the caller's: no capture of this build writes a pending row yet.
+
+### A node's peer endpoint and the cell's range members
+
+[control-plane/facts.md](../control-plane/facts.md#peer-discovery) builds members from each node's provider inventory in its facts.
+**Reading taken**: a node states its peer endpoint (ID and the address its provider is bound at, the advertised data-plane host where
+it is bound to every address) in its registration, as the remote process records it in `remote.peer-endpoint.json`; the API servers
+answer `ranges:discover` with members drawn from the admitted incarnations that stated one (128 a page, valid 120 s) and no hints; a
+managed node reads every page each minute into `remote.range-members.json`. A handoff's holder is named by the endpoint its incarnation
+registered, and the target's hold imports the closure from it into the publication store, falling back to the origin where no holder
+states one or every import fails. **Meanwhile**: an endpoint bound after the node registered is stated at its next registration.
+
+## Found while finishing the disks-alone pause, the archive commit and the reverted handoff
+
+### The fallback of an expiry whose hook aborts
+
+[lifecycle/pause-resume.md](../lifecycle/pause-resume.md#a-nodes-own-pause) has `on_expiry_abort: filesystem_only` take a disk-only pause
+that runs no hook, and the row records no hook declaration. **Reading taken**: the guest's `run_hook` answer carries the hook's
+`on_expiry_abort`, so the node reads it from the abort itself; the fallback is the own pause `expiry-disk-pause` at the same anchor, with
+a hook bound of zero (a capture given no time for its hook runs none), carrying the row's archive as the expiry's pause would; a fallback
+that fails kills the sandbox with `end_reason: hook_aborted`.
+
+### When an archive call is sent again
+
+[lifecycle/archive.md](../lifecycle/archive.md#archive-stages-on-the-node) sends a commit again after 2 s, doubling. A call whose answer is
+dropped runs to the cell client's timeout, so counted from the call's start the wait had passed and the commit went out again at the
+next pass. **Reading taken**: the wait counts from the failure.
+
+### A reverted handoff target
+
+[lifecycle/migration.md](../lifecycle/migration.md) reverts a target that fails after the commit, and
+[lifecycle/archive.md](../lifecycle/archive.md#settling-a-pending-restore) fences a target that knows no restore. **Reading taken**: the
+`advance` fences a target that knows no restore past its lease and acts on the fence's answer (`running` confirms; `fenced` or `failed`
+reverts), and after reverting an admitted target asks it to discard the attempt's run (`discard-superseded-run` with the exact instance,
+tenancy and execution), best effort: the reverted owner on the anchor is the positive evidence. A node's fence counts a paused row at
+the tenancy (a paused handoff's target) as restored. The node's discard follows the six steps of the obsolete-run check; a repeat of a
+discard that ended the run answers `discarded` from its internal kill's record.
+

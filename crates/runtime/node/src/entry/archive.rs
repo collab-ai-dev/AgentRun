@@ -462,7 +462,9 @@ impl<D: Driver + 'static> Engine<D> {
                     Ok(answer) => self.settle_answer(&entry, archive, answer, report)?,
                     Err(error) => {
                         tracing::info!(sandbox = %archive.sandbox, %error, "an archive call is sent again");
-                        backoff(core, &mut archive, now);
+                        // The wait counts from the failure: a call that ran to its timeout
+                        // is not sent again at once.
+                        backoff(core, &mut archive, core.now_ms());
                         write_archive(core, &archive)?;
                         report.retried += 1;
                     }

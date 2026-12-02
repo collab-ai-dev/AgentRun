@@ -44,7 +44,7 @@ pub fn internal_router() -> Router<State> {
         .route("/internal/v1/replicas:release", post(replica_release))
         .route(
             "/internal/v1/artifacts/ranges:discover",
-            post(node_not_offered),
+            post(ranges_discover),
         )
         .route("/internal/v1/artifacts/{segment}", post(artifact_verb))
         .route(
@@ -211,6 +211,7 @@ async fn register(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Resp
                 restore_format: request.restore_format,
                 remote_memory: request.remote_memory,
                 rootfs: request.rootfs,
+                peer: request.peer,
             };
             s.store.register_node(&record).await?;
             let (_, decided): (_, internal::CondemnationList) = s
@@ -579,6 +580,63 @@ async fn policy_content(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -
         }
         .await,
     )
+}
+
+/// How long a range member's entry holds.
+pub const MEMBER_VALID_SECS: u64 = 120;
+/// The most nodes one page of members names.
+pub const MEMBERS_PER_PAGE: usize = 128;
+
+/// `artifacts/ranges:discover`: one page of the cluster's range members, each an admitted node
+/// incarnation that registered its peer endpoint, valid 120 s. The caller must be a member: its
+/// consumer endpoint is the one its incarnation registered. Hints for the caller's interests
+/// are not answered: a read finds holders by the seeds a restore is told and by the origin.
+async fn ranges_discover(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+    internal_respond((|| {
+        let node = s.auth.node(&headers)?;
+        let request: internal::RangeDiscoveryRequest = decode_internal("range discovery", &body)?;
+        let view = s.nodes.view();
+        let caller = view.get(&node).and_then(|entry| entry.peer.clone());
+        if caller.map(|peer| peer.endpoint_id) != Some(request.consumer_endpoint.clone()) {
+            return Err(ApiError::refused(
+                PublicCode::Forbidden,
+                "the consumer endpoint is not the one this node registered",
+            ));
+        }
+        let mut entries: Vec<_> = view
+            .nodes()
+            .filter_map(|entry| entry.peer.as_ref().map(|peer| (entry, peer)))
+            .map(|(entry, peer)| {
+                (
+                    format!("{}/{}", entry.node_id, entry.instance),
+                    peer.endpoint_id.clone(),
+                )
+            })
+            .collect();
+        entries.sort();
+        let start = request.member_cursor.as_deref().map_or(0, |cursor| {
+            entries.partition_point(|(key, _)| key.as_str() <= cursor)
+        });
+        let page: Vec<_> = entries.iter().skip(start).take(MEMBERS_PER_PAGE).collect();
+        let next = (start + page.len() < entries.len())
+            .then(|| page.last().map(|(key, _)| key.clone()))
+            .flatten();
+        let expires = s.service.clock().unix_ms() / 1000 + MEMBER_VALID_SECS;
+        Answer::ok(&internal::RangeDiscoveryResponse {
+            members: page
+                .into_iter()
+                .map(|(key, endpoint)| internal::RangePeerMember {
+                    identity: internal::ArtifactProviderIdentity {
+                        node_instance_key: key.clone(),
+                        endpoint_id: endpoint.clone(),
+                    },
+                    expires_at_unix_seconds: expires,
+                })
+                .collect(),
+            next_member_cursor: next,
+            interests: Vec::new(),
+        })
+    })())
 }
 
 async fn node_not_offered(Axum(s): Axum<State>, headers: HeaderMap) -> Response {

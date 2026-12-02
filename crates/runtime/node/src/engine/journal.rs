@@ -209,6 +209,8 @@ pub enum OperationRequest {
         /// The application's generation it reached.
         generation: u64,
     },
+    /// A template publication, recorded only once it ended.
+    TemplatePublish,
 }
 
 impl OperationRequest {
@@ -225,6 +227,7 @@ impl OperationRequest {
             OperationRequest::Patch => OperationKind::Patch,
             OperationRequest::Environment { .. } => OperationKind::Environment,
             OperationRequest::Application { .. } => OperationKind::Application,
+            OperationRequest::TemplatePublish => OperationKind::TemplatePublish,
         }
     }
 

@@ -185,6 +185,19 @@ pub struct SeedPeer {
     pub direct_addresses: Vec<SocketAddr>,
 }
 
+/// The record of the remote process's peer endpoint, in the node's run directory: written once
+/// its provider's listener is bound, so the control process states the endpoint to its cell.
+pub const PEER_ENDPOINT_RECORD: &str = "remote.peer-endpoint.json";
+
+/// `remote.peer-endpoint.json`: the endpoint's ID and the address its listener is bound at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerEndpointRecord {
+    /// The endpoint's ID: its Ed25519 public key in lowercase hex.
+    pub endpoint: String,
+    /// The bound address; an unspecified IP serves every address of the host.
+    pub bound: SocketAddr,
+}
+
 /// `seed_peers`: the nodes that hold what a restore is about to read.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerSeed {

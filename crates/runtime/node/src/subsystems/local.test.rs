@@ -807,3 +807,34 @@ fn a_seal_that_died_after_its_plan_was_written_plans_and_seals_the_same_again() 
     assert_eq!(runs, vec![(10, 4), (40, 1)]);
     assert_eq!(read_memory(&hold, &head, &base, PAGES), expected);
 }
+
+#[test]
+fn a_bases_data_is_sought_once_and_again_for_another_base() {
+    const PAGES: u64 = 64;
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    layered_guest(&fixture, &spec, PAGES);
+    let vm = root_writer(&spec).parent().unwrap().to_path_buf();
+    let writer = vm.join(super::MEMORY_WRITER);
+    let sought = || {
+        fixture
+            .assembly
+            .base_data
+            .sought
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let first = fixture.assembly.memory_base_data(&vm, &writer).unwrap();
+    let again = fixture.assembly.memory_base_data(&vm, &writer).unwrap();
+    assert_eq!(first, again);
+    assert_eq!(sought(), 1, "the same base is sought once");
+    // Another base in its place (a new file) is sought anew.
+    let base = vm.join(super::MEMORY_BASE);
+    let real = fs::canonicalize(&base).unwrap();
+    let copy = vm.join("base-copy");
+    fs::copy(&real, &copy).unwrap();
+    fs::remove_file(&base).unwrap();
+    fs::rename(&copy, &base).unwrap();
+    fixture.assembly.memory_base_data(&vm, &writer).unwrap();
+    assert_eq!(sought(), 2, "another base is sought");
+}

@@ -39,6 +39,7 @@ pub mod remote;
 pub mod setup;
 pub mod start;
 pub mod systemd;
+pub mod publish_tools;
 pub mod toolkit_builds;
 pub mod toolkit_zip;
 pub mod topology;

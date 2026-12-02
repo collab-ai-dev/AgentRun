@@ -46,6 +46,9 @@ pub struct EngineSettings {
     pub run_dir: PathBuf,
     /// The first data directory: `snapshots/` holds the checkpoints.
     pub data_dir: PathBuf,
+    /// Where the remote process keeps its named-peer imports (`attempts/<attempt>/`); none on a
+    /// node that imports nothing from a peer.
+    pub peer_imports: Option<PathBuf>,
     /// `node.managed`.
     pub managed: bool,
     /// `node.max_sandboxes`.
@@ -211,6 +214,7 @@ impl EngineSettings {
             system_dir: system_dir.into(),
             run_dir: run_dir.into(),
             data_dir: data_dir.into(),
+            peer_imports: None,
             managed: false,
             max_sandboxes: 4_096,
             max_concurrent_restores: 1_024,

@@ -5622,6 +5622,16 @@ components:
         start: {$ref: "#/components/schemas/TemplateStart"}
         memory_compression: {$ref: "#/components/schemas/MemoryCompression"}
         tools: {$ref: "#/components/schemas/TemplateTools"}
+    NodePeerEndpoint:
+      type: object
+      additionalProperties: false
+      required: [endpoint_id, direct_addresses]
+      properties:
+        endpoint_id: {type: string, pattern: "^[0-9a-f]{64}$"}
+        direct_addresses:
+          type: array
+          maxItems: 32
+          items: {type: string, minLength: 1, maxLength: 256}
     NodeRecord:
       type: object
       additionalProperties: false
@@ -5658,6 +5668,9 @@ components:
             - {type: "null"}
         remote_memory: {$ref: "#/components/schemas/QualifiedRemoteMemoryBackends"}
         rootfs: {$ref: "#/components/schemas/QualifiedRootfsRealizations"}
+        peer:
+          description: The remote process's peer endpoint, where it serves its peers; left out where it serves none. A handoff's target imports the closure from the source by it, and the cell's range members name it.
+          $ref: "#/components/schemas/NodePeerEndpoint"
     NodeRegistrationAccepted:
       type: object
       additionalProperties: false
@@ -5702,6 +5715,9 @@ components:
             - {type: "null"}
         remote_memory: {$ref: "#/components/schemas/QualifiedRemoteMemoryBackends"}
         rootfs: {$ref: "#/components/schemas/QualifiedRootfsRealizations"}
+        peer:
+          description: The remote process's peer endpoint, where it serves its peers; left out where it serves none. A handoff's target imports the closure from the source by it, and the cell's range members name it.
+          $ref: "#/components/schemas/NodePeerEndpoint"
     NodeRegistrySnapshot:
       type: object
       additionalProperties: false
@@ -6147,18 +6163,19 @@ components:
     NodeTemplatePublishRequest:
       type: object
       additionalProperties: false
-      required: [mutation, sandbox_id, object_compression, origin]
+      required: [mutation, sandbox_id, object_compression, origin, source]
       properties:
         mutation: {$ref: "#/components/schemas/NodeMutationRequest"}
         sandbox_id: {$ref: "#/components/schemas/SandboxId"}
         object_compression: {$ref: "#/components/schemas/ObjectCompression"}
         origin: {type: string, minLength: 1, maxLength: 128}
+        source: {$ref: "#/components/schemas/RegisteredTemplateRef"}
         startup: {$ref: "#/components/schemas/NodePublishStartup"}
         drop_page_cache: {type: boolean, default: false}
     NodeTemplatePublished:
       type: object
       additionalProperties: false
-      required: [manifest_digest, manifest, lower_manifests, images]
+      required: [manifest_digest, manifest, lower_manifests, images, copies, durable_location, virtual_size]
       properties:
         manifest_digest: {$ref: "#/components/schemas/ManifestDigest"}
         manifest: {type: object, additionalProperties: true}
@@ -6172,6 +6189,14 @@ components:
           maxItems: 6
           items: {$ref: "#/components/schemas/PublishedImage"}
         tools_drive_digest: {type: string, pattern: "^sha256:[0-9a-f]{64}$"}
+        copies:
+          type: array
+          maxItems: 4096
+          description: The copy of each object the manifests name at the publication's origin; `new` where the publication stored it, else the source version's copy it keeps.
+          items: {$ref: "#/components/schemas/ObjectCopyRef"}
+        durable_location: {type: string, minLength: 1, description: "The root's durable location, `origin://<origin>/objects/<name>.<copy>`: the copy of its disk chain document."}
+        virtual_size: {type: integer, format: int64, minimum: 0, description: The root disk's bytes.}
+        startup: {$ref: "#/components/schemas/SealedArtifactDescriptor"}
     NodeToolkitBuild:
       type: object
       additionalProperties: false

@@ -75,6 +75,17 @@ impl<D: Driver + 'static> Engine<D> {
         self.snapshot_as(sandbox, request, None, true)
     }
 
+    /// An online capture sealed as `artifact`, running no hook of the guest: a published
+    /// version's startup checkpoint, captured from its build sandbox.
+    pub fn snapshot_named(
+        &self,
+        sandbox: SandboxId,
+        request: SnapshotRequest,
+        artifact: ArtifactId,
+    ) -> Result<SnapshotOutcome> {
+        self.snapshot_as(sandbox, request, Some(artifact), false)
+    }
+
     /// An online capture named `artifact` where one is given (a replica round's recovery
     /// checkpoint), running the guest's hooks only where `hooks` says.
     pub(crate) fn snapshot_as(
@@ -119,13 +130,14 @@ impl<D: Driver + 'static> Engine<D> {
             .ok_or_else(|| EngineError::invalid("a running row names no execution"))?;
         let bound = hook_bound(core, request.hook_timeout_ms, false);
         if hooks
-            && let Err(reason) =
+            && let Err(abort) =
                 before_checkpoint(core, &entry, &target, mutation.operation_id, bound)
         {
             source_resumed(core, &entry, &target, mutation.operation_id);
             return Err(EngineError::HookAborted {
                 sandbox,
-                reason,
+                reason: abort.reason,
+                disks_alone_at_expiry: false,
                 location: snafu::location!(),
             });
         }

@@ -10,7 +10,8 @@ use agentrun_internal_api::models::{
     NodeCancelCreateRequest, NodeForkSourceRequest, NodeMaterializeRequest, NodeMaterializeResult,
     NodeOperationAccepted, NodeOperationDisposition, NodePublicationRequest, NodePublicationStatus,
     NodeRecord, NodeRestoreAttempt, NodeRestoreFence, NodeRestoreFenceAnswer, NodeRestoreStatus,
-    NodeTemplatePrepareRequest, NodeToolkitBuild, TemplateTargetAck, TemplateTargetPush,
+    NodeTemplatePrepareRequest, NodeTemplatePublishRequest, NodeToolkitBuild, TemplateTargetAck,
+    TemplateTargetPush,
 };
 use http::Method;
 
@@ -102,6 +103,25 @@ pub trait NodeApi: Send + Sync + 'static {
         node: &NodeTarget,
         operation_id: agentrun_identity::Uuid,
     ) -> impl Future<Output = CallResult<NodeOperationDisposition>> + Send;
+
+    /// Publishes a running sandbox as a template version's images, with its startup
+    /// checkpoint; a node that publishes none refuses it.
+    fn publish_template(
+        &self,
+        node: &NodeTarget,
+        sandbox_id: &str,
+        request: &NodeTemplatePublishRequest,
+    ) -> impl Future<Output = CallResult<NodeOperationAccepted>> + Send {
+        let _ = (node, sandbox_id, request);
+        async {
+            Err(CallError::refused(
+                "publish a template",
+                501,
+                agentrun_internal_api::models::InternalErrorCode::UnsupportedCombination,
+                "this node client publishes no template",
+            ))
+        }
+    }
 
     /// Starts a fork child; waits on its VM start.
     fn materialize(
@@ -354,6 +374,30 @@ impl NodeApi for HttpNodes {
         let url = self.url(node, "/internal/v1/templates:prepare-startup");
         self.json(
             "prepare a startup checkpoint",
+            Method::POST,
+            node,
+            url,
+            Some(request),
+            self.call_timeout,
+        )
+        .await
+    }
+
+    async fn publish_template(
+        &self,
+        node: &NodeTarget,
+        sandbox_id: &str,
+        request: &NodeTemplatePublishRequest,
+    ) -> CallResult<NodeOperationAccepted> {
+        let url = self.url(
+            node,
+            &format!(
+                "/internal/v1/sandboxes/{}:publish-template",
+                escape(sandbox_id)
+            ),
+        );
+        self.json(
+            "publish a template",
             Method::POST,
             node,
             url,

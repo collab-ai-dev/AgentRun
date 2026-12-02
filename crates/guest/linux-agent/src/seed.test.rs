@@ -35,6 +35,7 @@ fn taking_a_seed_releases_the_hold_writes_the_id_and_keeps_the_age() {
         reclaim_hold: Arc::clone(&hold),
         sets_clock: false,
         reclaim_min_age_ms: parking_lot::Mutex::new(None),
+        freezer: Arc::new(crate::freeze::Freezer::of_system()),
     };
     taker
         .take(&SeedPlan {
@@ -59,6 +60,7 @@ fn a_machine_id_that_cannot_be_written_fails_the_seed() {
         reclaim_hold: Arc::new(AtomicBool::new(false)),
         sets_clock: false,
         reclaim_min_age_ms: parking_lot::Mutex::new(None),
+        freezer: Arc::new(crate::freeze::Freezer::of_system()),
     };
     let plan = SeedPlan {
         restore: "id".to_string(),
@@ -73,4 +75,51 @@ fn a_machine_id_that_cannot_be_written_fails_the_seed() {
 #[test]
 fn the_clock_is_not_set_off_linux() {
     assert!(set_clock(0).is_err());
+}
+
+/// A system with one disk filesystem, which counts its thaws.
+struct OneDisk(Arc<std::sync::atomic::AtomicUsize>);
+
+impl crate::freeze::FreezeSystem for OneDisk {
+    fn mount_table(&self) -> std::io::Result<String> {
+        Ok("22 1 254:0 / / rw - ext4 /dev/vda rw\n".to_owned())
+    }
+
+    fn freeze(&self, _point: &str) -> std::io::Result<std::os::fd::OwnedFd> {
+        Ok(std::fs::File::open("/dev/null")?.into())
+    }
+
+    fn thaw(&self, _held: &std::os::fd::OwnedFd) -> std::io::Result<()> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_seed_thaws_what_a_capture_froze() {
+    let dir = tempfile::tempdir().unwrap();
+    let thaws = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let freezer = Arc::new(crate::freeze::Freezer::new(Box::new(OneDisk(Arc::clone(
+        &thaws,
+    )))));
+    let taker = SeedTaker {
+        machine_id_file: dir.path().join("machine-id"),
+        reclaim_hold: Arc::new(AtomicBool::new(false)),
+        sets_clock: false,
+        reclaim_min_age_ms: parking_lot::Mutex::new(None),
+        freezer: Arc::clone(&freezer),
+    };
+    freezer.quiesce().unwrap();
+    let plan = SeedPlan {
+        restore: "id".to_string(),
+        write_machine_id: None,
+        set_clock_unix_nanos: None,
+        reclaim_min_age_ms: None,
+    };
+    taker.take(&plan).unwrap();
+    assert!(!freezer.holds());
+    assert_eq!(thaws.load(Ordering::SeqCst), 1);
+    // A seed taken again (a hello retried) finds nothing frozen.
+    taker.take(&plan).unwrap();
+    assert_eq!(thaws.load(Ordering::SeqCst), 1);
 }

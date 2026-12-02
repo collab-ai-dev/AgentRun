@@ -65,6 +65,17 @@ pub struct NodeEntry {
     pub data_plane_address: String,
     /// Its fact (and placement) address.
     pub fact_address: Option<String>,
+    /// Its remote process's peer endpoint, where it serves one.
+    pub peer: Option<StatedPeer>,
+}
+
+/// A node's peer endpoint as its registration stated it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatedPeer {
+    /// The endpoint's ID.
+    pub endpoint_id: String,
+    /// The addresses a peer dials.
+    pub direct_addresses: Vec<String>,
 }
 
 impl NodeEntry {
@@ -77,6 +88,10 @@ impl NodeEntry {
             control_origin: origin_of(&record.control_address),
             data_plane_address: record.data_plane_address.clone(),
             fact_address: record.fact_address.clone(),
+            peer: record.peer.as_ref().map(|peer| StatedPeer {
+                endpoint_id: peer.endpoint_id.clone(),
+                direct_addresses: peer.direct_addresses.clone(),
+            }),
         })
     }
 

@@ -276,6 +276,7 @@ pub fn validate(name: &str, value: &Value) -> Option<Result<(), Violation>> {
         "NodeOperationPhase" => check_node_operation_phase,
         "NodePauseRequest" => check_node_pause_request,
         "NodePauseSealed" => check_node_pause_sealed,
+        "NodePeerEndpoint" => check_node_peer_endpoint,
         "NodeProbe" => check_node_probe,
         "NodePublicationFailure" => check_node_publication_failure,
         "NodePublicationFailureClass" => check_node_publication_failure_class,
@@ -783,6 +784,7 @@ pub const NAMES: &[&str] = &[
     "NodeOperationPhase",
     "NodePauseRequest",
     "NodePauseSealed",
+    "NodePeerEndpoint",
     "NodeProbe",
     "NodePublicationFailure",
     "NodePublicationFailureClass",
@@ -3280,6 +3282,14 @@ impl Validated for models::NodePauseSealed {
 
     fn validate(value: &Value) -> Result<(), Violation> {
         check_node_pause_sealed(value, &At::Root)
+    }
+}
+
+impl Validated for models::NodePeerEndpoint {
+    const NAME: &'static str = "NodePeerEndpoint";
+
+    fn validate(value: &Value) -> Result<(), Violation> {
+        check_node_peer_endpoint(value, &At::Root)
     }
 }
 
@@ -13988,26 +13998,59 @@ fn check_node_pause_sealed(v: &Value, at: &At<'_>) -> R {
     Ok(())
 }
 
+fn check_node_peer_endpoint(v: &Value, at: &At<'_>) -> R {
+    refuse(!(v.is_object()), at, "not object")?;
+    refuse(missing(v, "endpoint_id"), at, "missing field endpoint_id")?;
+    refuse(
+        missing(v, "direct_addresses"),
+        at,
+        "missing field direct_addresses",
+    )?;
+    for (k649, x650) in v.as_object().into_iter().flatten() {
+        let at651 = &At::Key(at, k649);
+        match k649.as_str() {
+            "endpoint_id" => {
+                refuse(!(x650.is_string()), at651, "not string")?;
+                refuse(!fits(&RE_1, x650), at651, "does not match ^[0-9a-f]{64}$")?;
+            }
+            "direct_addresses" => {
+                refuse(!(x650.is_array()), at651, "not array")?;
+                refuse(items_above(x650, 32), at651, "more than 32 items")?;
+                for (i, x652) in x650.as_array().into_iter().flatten().enumerate() {
+                    let at653 = &At::Index(at651, i);
+                    refuse(!(x652.is_string()), at653, "not string")?;
+                    refuse(chars_below(x652, 1), at653, "shorter than 1 characters")?;
+                    refuse(chars_above(x652, 256), at653, "longer than 256 characters")?;
+                }
+            }
+            _ => {
+                return at651.fail("unknown field");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_node_probe(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "probed_at"), at, "missing field probed_at")?;
     refuse(missing(v, "outcome"), at, "missing field outcome")?;
-    for (k649, x650) in v.as_object().into_iter().flatten() {
-        let at651 = &At::Key(at, k649);
-        match k649.as_str() {
+    for (k654, x655) in v.as_object().into_iter().flatten() {
+        let at656 = &At::Key(at, k654);
+        match k654.as_str() {
             "probed_at" => {
-                refuse(!(is_integer(x650)), at651, "not integer")?;
+                refuse(!(is_integer(x655)), at656, "not integer")?;
             }
             "outcome" => {
-                refuse(!(x650.is_string()), at651, "not string")?;
+                refuse(!(x655.is_string()), at656, "not string")?;
                 refuse(
-                    !(matches!(x650.as_str(), Some("unreachable"))),
-                    at651,
+                    !(matches!(x655.as_str(), Some("unreachable"))),
+                    at656,
                     "not a value of the enumeration",
                 )?;
             }
             _ => {
-                return at651.fail("unknown field");
+                return at656.fail("unknown field");
             }
         }
     }
@@ -14018,17 +14061,17 @@ fn check_node_publication_failure(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "class"), at, "missing field class")?;
     refuse(missing(v, "reason"), at, "missing field reason")?;
-    for (k652, x653) in v.as_object().into_iter().flatten() {
-        let at654 = &At::Key(at, k652);
-        match k652.as_str() {
+    for (k657, x658) in v.as_object().into_iter().flatten() {
+        let at659 = &At::Key(at, k657);
+        match k657.as_str() {
             "class" => {
-                check_node_publication_failure_class(x653, at654)?;
+                check_node_publication_failure_class(x658, at659)?;
             }
             "reason" => {
-                refuse(!(x653.is_string()), at654, "not string")?;
+                refuse(!(x658.is_string()), at659, "not string")?;
             }
             _ => {
-                return at654.fail("unknown field");
+                return at659.fail("unknown field");
             }
         }
     }
@@ -14070,18 +14113,18 @@ fn check_node_publication_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "operation_id"), at, "missing field operation_id")?;
     refuse(missing(v, "fence"), at, "missing field fence")?;
-    for (k655, x656) in v.as_object().into_iter().flatten() {
-        let at657 = &At::Key(at, k655);
-        match k655.as_str() {
+    for (k660, x661) in v.as_object().into_iter().flatten() {
+        let at662 = &At::Key(at, k660);
+        match k660.as_str() {
             "operation_id" => {
-                check_operation_id(x656, at657)?;
+                check_operation_id(x661, at662)?;
             }
             "fence" => {
-                refuse(!(is_integer(x656)), at657, "not integer")?;
-                refuse(below(x656, 0), at657, "below 0")?;
+                refuse(!(is_integer(x661)), at662, "not integer")?;
+                refuse(below(x661, 0), at662, "below 0")?;
             }
             _ => {
-                return at657.fail("unknown field");
+                return at662.fail("unknown field");
             }
         }
     }
@@ -14116,119 +14159,119 @@ fn check_node_publication_status(v: &Value, at: &At<'_>) -> R {
         "missing field object_digests",
     )?;
     refuse(missing(v, "failure"), at, "missing field failure")?;
-    for (k658, x659) in v.as_object().into_iter().flatten() {
-        let at660 = &At::Key(at, k658);
-        match k658.as_str() {
+    for (k663, x664) in v.as_object().into_iter().flatten() {
+        let at665 = &At::Key(at, k663);
+        match k663.as_str() {
             "artifact_id" => {
-                check_artifact_id(x659, at660)?;
+                check_artifact_id(x664, at665)?;
             }
             "operation_id" => {
-                check_operation_id(x659, at660)?;
+                check_operation_id(x664, at665)?;
             }
             "manifest" => {
-                let matched = usize::from(check_artifact_manifest(x659, at660).is_ok())
-                    + usize::from(x659.is_null());
+                let matched = usize::from(check_artifact_manifest(x664, at665).is_ok())
+                    + usize::from(x664.is_null());
                 refuse(
                     matched != 1,
-                    at660,
+                    at665,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "manifest_digest" => {
-                let matched = usize::from(check_manifest_digest(x659, at660).is_ok())
-                    + usize::from(x659.is_null());
+                let matched = usize::from(check_manifest_digest(x664, at665).is_ok())
+                    + usize::from(x664.is_null());
                 refuse(
                     matched != 1,
-                    at660,
+                    at665,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "fence" => {
-                refuse(!(is_integer(x659)), at660, "not integer")?;
-                refuse(below(x659, 0), at660, "below 0")?;
+                refuse(!(is_integer(x664)), at665, "not integer")?;
+                refuse(below(x664, 0), at665, "below 0")?;
             }
             "phase" => {
-                check_node_publication_phase(x659, at660)?;
+                check_node_publication_phase(x664, at665)?;
             }
             "vcpus" => {
                 refuse(
-                    !(is_integer(x659) || x659.is_null()),
-                    at660,
+                    !(is_integer(x664) || x664.is_null()),
+                    at665,
                     "not integer or null",
                 )?;
-                refuse(below(x659, 1), at660, "below 1")?;
+                refuse(below(x664, 1), at665, "below 1")?;
             }
             "mem_mib" => {
                 refuse(
-                    !(is_integer(x659) || x659.is_null()),
-                    at660,
+                    !(is_integer(x664) || x664.is_null()),
+                    at665,
                     "not integer or null",
                 )?;
-                refuse(below(x659, 1), at660, "below 1")?;
+                refuse(below(x664, 1), at665, "below 1")?;
             }
             "disk_mib" => {
                 refuse(
-                    !(is_integer(x659) || x659.is_null()),
-                    at660,
+                    !(is_integer(x664) || x664.is_null()),
+                    at665,
                     "not integer or null",
                 )?;
-                refuse(below(x659, 1), at660, "below 1")?;
+                refuse(below(x664, 1), at665, "below 1")?;
             }
             "durable_location" => {
                 refuse(
-                    !(x659.is_string() || x659.is_null()),
-                    at660,
+                    !(x664.is_string() || x664.is_null()),
+                    at665,
                     "not string or null",
                 )?;
             }
             "memory_chain" => {
-                let matched = usize::from(check_memory_chain_ref(x659, at660).is_ok())
-                    + usize::from(x659.is_null());
+                let matched = usize::from(check_memory_chain_ref(x664, at665).is_ok())
+                    + usize::from(x664.is_null());
                 refuse(
                     matched != 1,
-                    at660,
+                    at665,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "rootfs_chain" => {
-                let matched = usize::from(check_rootfs_chain_ref(x659, at660).is_ok())
-                    + usize::from(x659.is_null());
+                let matched = usize::from(check_rootfs_chain_ref(x664, at665).is_ok())
+                    + usize::from(x664.is_null());
                 refuse(
                     matched != 1,
-                    at660,
+                    at665,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "copies" => {
-                refuse(!(x659.is_array()), at660, "not array")?;
-                refuse(items_above(x659, 4096), at660, "more than 4096 items")?;
-                for (i, x661) in x659.as_array().into_iter().flatten().enumerate() {
-                    let at662 = &At::Index(at660, i);
-                    check_object_copy_ref(x661, at662)?;
+                refuse(!(x664.is_array()), at665, "not array")?;
+                refuse(items_above(x664, 4096), at665, "more than 4096 items")?;
+                for (i, x666) in x664.as_array().into_iter().flatten().enumerate() {
+                    let at667 = &At::Index(at665, i);
+                    check_object_copy_ref(x666, at667)?;
                 }
             }
             "object_digests" => {
-                refuse(!(x659.is_array()), at660, "not array")?;
-                refuse(!unique(x659), at660, "items repeat")?;
-                for (i, x663) in x659.as_array().into_iter().flatten().enumerate() {
-                    let at664 = &At::Index(at660, i);
-                    check_origin_object_name(x663, at664)?;
+                refuse(!(x664.is_array()), at665, "not array")?;
+                refuse(!unique(x664), at665, "items repeat")?;
+                for (i, x668) in x664.as_array().into_iter().flatten().enumerate() {
+                    let at669 = &At::Index(at665, i);
+                    check_origin_object_name(x668, at669)?;
                 }
             }
             "failure" => {
-                let matched = usize::from(check_node_publication_failure(x659, at660).is_ok())
-                    + usize::from(x659.is_null());
+                let matched = usize::from(check_node_publication_failure(x664, at665).is_ok())
+                    + usize::from(x664.is_null());
                 refuse(
                     matched != 1,
-                    at660,
+                    at665,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "holder" => {
-                check_peer_holder(x659, at660)?;
+                check_peer_holder(x664, at665)?;
             }
             _ => {
-                return at660.fail("unknown field");
+                return at665.fail("unknown field");
             }
         }
     }
@@ -14248,29 +14291,29 @@ fn check_node_publish_startup(v: &Value, at: &At<'_>) -> R {
         "missing field version_artifact_id",
     )?;
     refuse(missing(v, "snapshot_of"), at, "missing field snapshot_of")?;
-    for (k665, x666) in v.as_object().into_iter().flatten() {
-        let at667 = &At::Key(at, k665);
-        match k665.as_str() {
+    for (k670, x671) in v.as_object().into_iter().flatten() {
+        let at672 = &At::Key(at, k670);
+        match k670.as_str() {
             "snapshot_artifact_id" => {
-                check_artifact_id(x666, at667)?;
+                check_artifact_id(x671, at672)?;
             }
             "version_artifact_id" => {
-                check_artifact_id(x666, at667)?;
+                check_artifact_id(x671, at672)?;
             }
             "snapshot_of" => {
-                check_startup_snapshot_of(x666, at667)?;
+                check_startup_snapshot_of(x671, at672)?;
             }
             "start" => {
-                check_template_start(x666, at667)?;
+                check_template_start(x671, at672)?;
             }
             "memory_compression" => {
-                check_memory_compression(x666, at667)?;
+                check_memory_compression(x671, at672)?;
             }
             "tools" => {
-                check_template_tools(x666, at667)?;
+                check_template_tools(x671, at672)?;
             }
             _ => {
-                return at667.fail("unknown field");
+                return at672.fail("unknown field");
             }
         }
     }
@@ -14325,81 +14368,84 @@ fn check_node_record(v: &Value, at: &At<'_>) -> R {
         "missing field remote_memory",
     )?;
     refuse(missing(v, "rootfs"), at, "missing field rootfs")?;
-    for (k668, x669) in v.as_object().into_iter().flatten() {
-        let at670 = &At::Key(at, k668);
-        match k668.as_str() {
+    for (k673, x674) in v.as_object().into_iter().flatten() {
+        let at675 = &At::Key(at, k673);
+        match k673.as_str() {
             "instance" => {
-                check_node_instance_key(x669, at670)?;
+                check_node_instance_key(x674, at675)?;
             }
             "node_tag" => {
-                check_node_tag(x669, at670)?;
+                check_node_tag(x674, at675)?;
             }
             "control_address" => {
-                refuse(!(x669.is_string()), at670, "not string")?;
+                refuse(!(x674.is_string()), at675, "not string")?;
             }
             "data_plane_address" => {
-                refuse(!(x669.is_string()), at670, "not string")?;
+                refuse(!(x674.is_string()), at675, "not string")?;
             }
             "fact_address" => {
-                let matched = usize::from(check_node_record_m1(x669, at670).is_ok())
-                    + usize::from(x669.is_null());
+                let matched = usize::from(check_node_record_m1(x674, at675).is_ok())
+                    + usize::from(x674.is_null());
                 refuse(
                     matched != 1,
-                    at670,
+                    at675,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "admitted" => {
-                refuse(!(x669.is_boolean()), at670, "not boolean")?;
+                refuse(!(x674.is_boolean()), at675, "not boolean")?;
             }
             "beat_interval_secs" => {
-                refuse(!(is_integer(x669)), at670, "not integer")?;
-                refuse(below(x669, 1), at670, "below 1")?;
-                refuse(above(x669, 300), at670, "above 300")?;
+                refuse(!(is_integer(x674)), at675, "not integer")?;
+                refuse(below(x674, 1), at675, "below 1")?;
+                refuse(above(x674, 300), at675, "above 300")?;
             }
             "last_contact_at" => {
-                refuse(!(is_integer(x669)), at670, "not integer")?;
+                refuse(!(is_integer(x674)), at675, "not integer")?;
             }
             "updated_at" => {
-                refuse(!(is_integer(x669)), at670, "not integer")?;
+                refuse(!(is_integer(x674)), at675, "not integer")?;
             }
             "catalog" => {
-                check_node_resource_catalog(x669, at670)?;
+                check_node_resource_catalog(x674, at675)?;
             }
             "capabilities" => {
-                refuse(!(x669.is_array()), at670, "not array")?;
-                refuse(!unique(x669), at670, "items repeat")?;
-                for (i, x671) in x669.as_array().into_iter().flatten().enumerate() {
-                    let at672 = &At::Index(at670, i);
-                    refuse(!(x671.is_string()), at672, "not string")?;
+                refuse(!(x674.is_array()), at675, "not array")?;
+                refuse(!unique(x674), at675, "items repeat")?;
+                for (i, x676) in x674.as_array().into_iter().flatten().enumerate() {
+                    let at677 = &At::Index(at675, i);
+                    refuse(!(x676.is_string()), at677, "not string")?;
                 }
             }
             "allocatable" => {
-                check_node_resource_amounts(x669, at670)?;
+                check_node_resource_amounts(x674, at675)?;
             }
             "network" => {
-                check_network_capability(x669, at670)?;
+                check_network_capability(x674, at675)?;
             }
             "cpu" => {
-                check_node_cpu_label(x669, at670)?;
+                check_node_cpu_label(x674, at675)?;
             }
             "restore_format" => {
-                let matched = usize::from(check_restore_format(x669, at670).is_ok())
-                    + usize::from(x669.is_null());
+                let matched = usize::from(check_restore_format(x674, at675).is_ok())
+                    + usize::from(x674.is_null());
                 refuse(
                     matched != 1,
-                    at670,
+                    at675,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "remote_memory" => {
-                check_qualified_remote_memory_backends(x669, at670)?;
+                check_qualified_remote_memory_backends(x674, at675)?;
             }
             "rootfs" => {
-                check_qualified_rootfs_realizations(x669, at670)?;
+                check_qualified_rootfs_realizations(x674, at675)?;
+            }
+            "peer" => {
+                check_node_peer_endpoint(x674, at675)?;
             }
             _ => {
-                return at670.fail("unknown field");
+                return at675.fail("unknown field");
             }
         }
     }
@@ -14414,22 +14460,22 @@ fn check_node_registration_accepted(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field condemnations",
     )?;
-    for (k673, x674) in v.as_object().into_iter().flatten() {
-        let at675 = &At::Key(at, k673);
-        match k673.as_str() {
+    for (k678, x679) in v.as_object().into_iter().flatten() {
+        let at680 = &At::Key(at, k678);
+        match k678.as_str() {
             "view_epoch" => {
-                refuse(!(is_integer(x674)), at675, "not integer")?;
-                refuse(below(x674, 0), at675, "below 0")?;
+                refuse(!(is_integer(x679)), at680, "not integer")?;
+                refuse(below(x679, 0), at680, "below 0")?;
             }
             "condemnations" => {
-                refuse(!(x674.is_array()), at675, "not array")?;
-                for (i, x676) in x674.as_array().into_iter().flatten().enumerate() {
-                    let at677 = &At::Index(at675, i);
-                    check_condemnation(x676, at677)?;
+                refuse(!(x679.is_array()), at680, "not array")?;
+                for (i, x681) in x679.as_array().into_iter().flatten().enumerate() {
+                    let at682 = &At::Index(at680, i);
+                    check_condemnation(x681, at682)?;
                 }
             }
             _ => {
-                return at675.fail("unknown field");
+                return at680.fail("unknown field");
             }
         }
     }
@@ -14478,75 +14524,78 @@ fn check_node_registration_request(v: &Value, at: &At<'_>) -> R {
         "missing field remote_memory",
     )?;
     refuse(missing(v, "rootfs"), at, "missing field rootfs")?;
-    for (k678, x679) in v.as_object().into_iter().flatten() {
-        let at680 = &At::Key(at, k678);
-        match k678.as_str() {
+    for (k683, x684) in v.as_object().into_iter().flatten() {
+        let at685 = &At::Key(at, k683);
+        match k683.as_str() {
             "instance" => {
-                check_node_instance_key(x679, at680)?;
+                check_node_instance_key(x684, at685)?;
             }
             "node_tag" => {
-                check_node_tag(x679, at680)?;
+                check_node_tag(x684, at685)?;
             }
             "control_address" => {
-                refuse(!(x679.is_string()), at680, "not string")?;
+                refuse(!(x684.is_string()), at685, "not string")?;
             }
             "data_plane_address" => {
-                refuse(!(x679.is_string()), at680, "not string")?;
+                refuse(!(x684.is_string()), at685, "not string")?;
             }
             "fact_address" => {
-                let matched = usize::from(check_node_registration_request_m1(x679, at680).is_ok())
-                    + usize::from(x679.is_null());
+                let matched = usize::from(check_node_registration_request_m1(x684, at685).is_ok())
+                    + usize::from(x684.is_null());
                 refuse(
                     matched != 1,
-                    at680,
+                    at685,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "beat_interval_secs" => {
-                refuse(!(is_integer(x679)), at680, "not integer")?;
-                refuse(below(x679, 1), at680, "below 1")?;
-                refuse(above(x679, 300), at680, "above 300")?;
+                refuse(!(is_integer(x684)), at685, "not integer")?;
+                refuse(below(x684, 1), at685, "below 1")?;
+                refuse(above(x684, 300), at685, "above 300")?;
             }
             "sent_at" => {
-                refuse(!(is_integer(x679)), at680, "not integer")?;
+                refuse(!(is_integer(x684)), at685, "not integer")?;
             }
             "catalog" => {
-                check_node_resource_catalog(x679, at680)?;
+                check_node_resource_catalog(x684, at685)?;
             }
             "capabilities" => {
-                refuse(!(x679.is_array()), at680, "not array")?;
-                refuse(!unique(x679), at680, "items repeat")?;
-                for (i, x681) in x679.as_array().into_iter().flatten().enumerate() {
-                    let at682 = &At::Index(at680, i);
-                    refuse(!(x681.is_string()), at682, "not string")?;
+                refuse(!(x684.is_array()), at685, "not array")?;
+                refuse(!unique(x684), at685, "items repeat")?;
+                for (i, x686) in x684.as_array().into_iter().flatten().enumerate() {
+                    let at687 = &At::Index(at685, i);
+                    refuse(!(x686.is_string()), at687, "not string")?;
                 }
             }
             "allocatable" => {
-                check_node_resource_amounts(x679, at680)?;
+                check_node_resource_amounts(x684, at685)?;
             }
             "network" => {
-                check_network_capability(x679, at680)?;
+                check_network_capability(x684, at685)?;
             }
             "cpu" => {
-                check_node_cpu_label(x679, at680)?;
+                check_node_cpu_label(x684, at685)?;
             }
             "restore_format" => {
-                let matched = usize::from(check_restore_format(x679, at680).is_ok())
-                    + usize::from(x679.is_null());
+                let matched = usize::from(check_restore_format(x684, at685).is_ok())
+                    + usize::from(x684.is_null());
                 refuse(
                     matched != 1,
-                    at680,
+                    at685,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "remote_memory" => {
-                check_qualified_remote_memory_backends(x679, at680)?;
+                check_qualified_remote_memory_backends(x684, at685)?;
             }
             "rootfs" => {
-                check_qualified_rootfs_realizations(x679, at680)?;
+                check_qualified_rootfs_realizations(x684, at685)?;
+            }
+            "peer" => {
+                check_node_peer_endpoint(x684, at685)?;
             }
             _ => {
-                return at680.fail("unknown field");
+                return at685.fail("unknown field");
             }
         }
     }
@@ -14557,22 +14606,22 @@ fn check_node_registry_snapshot(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "revision"), at, "missing field revision")?;
     refuse(missing(v, "nodes"), at, "missing field nodes")?;
-    for (k683, x684) in v.as_object().into_iter().flatten() {
-        let at685 = &At::Key(at, k683);
-        match k683.as_str() {
+    for (k688, x689) in v.as_object().into_iter().flatten() {
+        let at690 = &At::Key(at, k688);
+        match k688.as_str() {
             "revision" => {
-                refuse(!(is_integer(x684)), at685, "not integer")?;
-                refuse(below(x684, 0), at685, "below 0")?;
+                refuse(!(is_integer(x689)), at690, "not integer")?;
+                refuse(below(x689, 0), at690, "below 0")?;
             }
             "nodes" => {
-                refuse(!(x684.is_array()), at685, "not array")?;
-                for (i, x686) in x684.as_array().into_iter().flatten().enumerate() {
-                    let at687 = &At::Index(at685, i);
-                    check_node_record(x686, at687)?;
+                refuse(!(x689.is_array()), at690, "not array")?;
+                for (i, x691) in x689.as_array().into_iter().flatten().enumerate() {
+                    let at692 = &At::Index(at690, i);
+                    check_node_record(x691, at692)?;
                 }
             }
             _ => {
-                return at685.fail("unknown field");
+                return at690.fail("unknown field");
             }
         }
     }
@@ -14584,30 +14633,30 @@ fn check_node_resize_request(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "mutation"), at, "missing field mutation")?;
     refuse(missing(v, "budget_ms"), at, "missing field budget_ms")?;
     refuse(missing(v, "limits"), at, "missing field limits")?;
-    for (k688, x689) in v.as_object().into_iter().flatten() {
-        let at690 = &At::Key(at, k688);
-        match k688.as_str() {
+    for (k693, x694) in v.as_object().into_iter().flatten() {
+        let at695 = &At::Key(at, k693);
+        match k693.as_str() {
             "mutation" => {
-                check_node_mutation_request(x689, at690)?;
+                check_node_mutation_request(x694, at695)?;
             }
             "budget_ms" => {
-                refuse(!(is_integer(x689)), at690, "not integer")?;
-                refuse(below(x689, 1), at690, "below 1")?;
+                refuse(!(is_integer(x694)), at695, "not integer")?;
+                refuse(below(x694, 1), at695, "below 1")?;
             }
             "vcpus" => {
-                refuse(!(is_integer(x689)), at690, "not integer")?;
-                refuse(below(x689, 1), at690, "below 1")?;
-                refuse(above(x689, 32), at690, "above 32")?;
+                refuse(!(is_integer(x694)), at695, "not integer")?;
+                refuse(below(x694, 1), at695, "below 1")?;
+                refuse(above(x694, 32), at695, "above 32")?;
             }
             "mem_mib" => {
-                refuse(!(is_integer(x689)), at690, "not integer")?;
-                refuse(below(x689, 1), at690, "below 1")?;
+                refuse(!(is_integer(x694)), at695, "not integer")?;
+                refuse(below(x694, 1), at695, "below 1")?;
             }
             "limits" => {
-                check_sandbox_limits(x689, at690)?;
+                check_sandbox_limits(x694, at695)?;
             }
             _ => {
-                return at690.fail("unknown field");
+                return at695.fail("unknown field");
             }
         }
     }
@@ -14616,10 +14665,10 @@ fn check_node_resize_request(v: &Value, at: &At<'_>) -> R {
 
 fn check_node_resource_amounts(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
-    for (k691, x692) in v.as_object().into_iter().flatten() {
-        let at693 = &At::Key(at, k691);
-        refuse(!(is_integer(x692)), at693, "not integer")?;
-        refuse(below(x692, 0), at693, "below 0")?;
+    for (k696, x697) in v.as_object().into_iter().flatten() {
+        let at698 = &At::Key(at, k696);
+        refuse(!(is_integer(x697)), at698, "not integer")?;
+        refuse(below(x697, 0), at698, "below 0")?;
     }
     Ok(())
 }
@@ -14628,22 +14677,22 @@ fn check_node_resource_catalog(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "revision"), at, "missing field revision")?;
     refuse(missing(v, "descriptors"), at, "missing field descriptors")?;
-    for (k694, x695) in v.as_object().into_iter().flatten() {
-        let at696 = &At::Key(at, k694);
-        match k694.as_str() {
+    for (k699, x700) in v.as_object().into_iter().flatten() {
+        let at701 = &At::Key(at, k699);
+        match k699.as_str() {
             "revision" => {
-                refuse(!(is_integer(x695)), at696, "not integer")?;
-                refuse(below(x695, 1), at696, "below 1")?;
+                refuse(!(is_integer(x700)), at701, "not integer")?;
+                refuse(below(x700, 1), at701, "below 1")?;
             }
             "descriptors" => {
-                refuse(!(x695.is_array()), at696, "not array")?;
-                for (i, x697) in x695.as_array().into_iter().flatten().enumerate() {
-                    let at698 = &At::Index(at696, i);
-                    refuse(!(x697.is_string()), at698, "not string")?;
+                refuse(!(x700.is_array()), at701, "not array")?;
+                for (i, x702) in x700.as_array().into_iter().flatten().enumerate() {
+                    let at703 = &At::Index(at701, i);
+                    refuse(!(x702.is_string()), at703, "not string")?;
                 }
             }
             _ => {
-                return at696.fail("unknown field");
+                return at701.fail("unknown field");
             }
         }
     }
@@ -14660,23 +14709,23 @@ fn check_node_restart_application_request(v: &Value, at: &At<'_>) -> R {
     )?;
     refuse(missing(v, "run"), at, "missing field run")?;
     refuse(missing(v, "restart"), at, "missing field restart")?;
-    for (k699, x700) in v.as_object().into_iter().flatten() {
-        let at701 = &At::Key(at, k699);
-        match k699.as_str() {
+    for (k704, x705) in v.as_object().into_iter().flatten() {
+        let at706 = &At::Key(at, k704);
+        match k704.as_str() {
             "mutation" => {
-                check_node_mutation_request(x700, at701)?;
+                check_node_mutation_request(x705, at706)?;
             }
             "expected_instance" => {
-                check_node_instance_key(x700, at701)?;
+                check_node_instance_key(x705, at706)?;
             }
             "run" => {
-                check_node_run_fence(x700, at701)?;
+                check_node_run_fence(x705, at706)?;
             }
             "restart" => {
-                check_restart_application_request(x700, at701)?;
+                check_restart_application_request(x705, at706)?;
             }
             _ => {
-                return at701.fail("unknown field");
+                return at706.fail("unknown field");
             }
         }
     }
@@ -14687,17 +14736,17 @@ fn check_node_restore_attempt(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "tenancy"), at, "missing field tenancy")?;
     refuse(missing(v, "operation_id"), at, "missing field operation_id")?;
-    for (k702, x703) in v.as_object().into_iter().flatten() {
-        let at704 = &At::Key(at, k702);
-        match k702.as_str() {
+    for (k707, x708) in v.as_object().into_iter().flatten() {
+        let at709 = &At::Key(at, k707);
+        match k707.as_str() {
             "tenancy" => {
-                check_tenancy(x703, at704)?;
+                check_tenancy(x708, at709)?;
             }
             "operation_id" => {
-                check_operation_id(x703, at704)?;
+                check_operation_id(x708, at709)?;
             }
             _ => {
-                return at704.fail("unknown field");
+                return at709.fail("unknown field");
             }
         }
     }
@@ -14709,20 +14758,20 @@ fn check_node_restore_fence(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "tenancy"), at, "missing field tenancy")?;
     refuse(missing(v, "operation_id"), at, "missing field operation_id")?;
     refuse(missing(v, "lease_until"), at, "missing field lease_until")?;
-    for (k705, x706) in v.as_object().into_iter().flatten() {
-        let at707 = &At::Key(at, k705);
-        match k705.as_str() {
+    for (k710, x711) in v.as_object().into_iter().flatten() {
+        let at712 = &At::Key(at, k710);
+        match k710.as_str() {
             "tenancy" => {
-                check_tenancy(x706, at707)?;
+                check_tenancy(x711, at712)?;
             }
             "operation_id" => {
-                check_operation_id(x706, at707)?;
+                check_operation_id(x711, at712)?;
             }
             "lease_until" => {
-                refuse(!(is_integer(x706)), at707, "not integer")?;
+                refuse(!(is_integer(x711)), at712, "not integer")?;
             }
             _ => {
-                return at707.fail("unknown field");
+                return at712.fail("unknown field");
             }
         }
     }
@@ -14733,23 +14782,23 @@ fn check_node_restore_fence_answer(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "outcome"), at, "missing field outcome")?;
     refuse(missing(v, "ready"), at, "missing field ready")?;
-    for (k708, x709) in v.as_object().into_iter().flatten() {
-        let at710 = &At::Key(at, k708);
-        match k708.as_str() {
+    for (k713, x714) in v.as_object().into_iter().flatten() {
+        let at715 = &At::Key(at, k713);
+        match k713.as_str() {
             "outcome" => {
-                check_node_restore_fence_outcome(x709, at710)?;
+                check_node_restore_fence_outcome(x714, at715)?;
             }
             "ready" => {
-                let matched = usize::from(check_node_resume_ready(x709, at710).is_ok())
-                    + usize::from(x709.is_null());
+                let matched = usize::from(check_node_resume_ready(x714, at715).is_ok())
+                    + usize::from(x714.is_null());
                 refuse(
                     matched != 1,
-                    at710,
+                    at715,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             _ => {
-                return at710.fail("unknown field");
+                return at715.fail("unknown field");
             }
         }
     }
@@ -14807,80 +14856,80 @@ fn check_node_restore_request(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field archive_target",
     )?;
-    for (k711, x712) in v.as_object().into_iter().flatten() {
-        let at713 = &At::Key(at, k711);
-        match k711.as_str() {
+    for (k716, x717) in v.as_object().into_iter().flatten() {
+        let at718 = &At::Key(at, k716);
+        match k716.as_str() {
             "restart_application" => {
-                refuse(!(x712.is_boolean()), at713, "not boolean")?;
+                refuse(!(x717.is_boolean()), at718, "not boolean")?;
             }
             "request_id" => {
-                refuse(!(x712.is_string()), at713, "not string")?;
-                refuse(!fits(&RE_5, x712), at713, "does not match ^[0-9a-f]{32}$")?;
+                refuse(!(x717.is_string()), at718, "not string")?;
+                refuse(!fits(&RE_5, x717), at718, "does not match ^[0-9a-f]{32}$")?;
             }
             "operation_id" => {
-                check_operation_id(x712, at713)?;
+                check_operation_id(x717, at718)?;
             }
             "operation_digest" => {
-                check_manifest_digest(x712, at713)?;
+                check_manifest_digest(x717, at718)?;
             }
             "tenant_id" => {
-                check_tenant_id(x712, at713)?;
+                check_tenant_id(x717, at718)?;
             }
             "tenancy" => {
-                check_tenancy(x712, at713)?;
+                check_tenancy(x717, at718)?;
             }
             "instance_uid" => {
-                refuse(!(x712.is_string()), at713, "not string")?;
-                refuse(!fits(&RE_5, x712), at713, "does not match ^[0-9a-f]{32}$")?;
+                refuse(!(x717.is_string()), at718, "not string")?;
+                refuse(!fits(&RE_5, x717), at718, "does not match ^[0-9a-f]{32}$")?;
             }
             "execution_id" => {
-                check_execution_id(x712, at713)?;
+                check_execution_id(x717, at718)?;
             }
             "resume_mode" => {
-                check_resume_mode(x712, at713)?;
+                check_resume_mode(x717, at718)?;
             }
             "source" => {
-                check_authorized_artifact_descriptor(x712, at713)?;
+                check_authorized_artifact_descriptor(x717, at718)?;
             }
             "restore_spec" => {
-                check_sandbox_restore_spec(x712, at713)?;
+                check_sandbox_restore_spec(x717, at718)?;
             }
             "remote_memory" => {
-                check_remote_memory_backends(x712, at713)?;
+                check_remote_memory_backends(x717, at718)?;
             }
             "rootfs" => {
-                check_rootfs_realizations(x712, at713)?;
+                check_rootfs_realizations(x717, at718)?;
             }
             "lease_expires_at" => {
-                refuse(!(is_integer(x712)), at713, "not integer")?;
+                refuse(!(is_integer(x717)), at718, "not integer")?;
             }
             "expires_at" => {
-                refuse(!(is_integer(x712)), at713, "not integer")?;
+                refuse(!(is_integer(x717)), at718, "not integer")?;
             }
             "archive_after_secs" => {
-                refuse(!(is_integer(x712)), at713, "not integer")?;
-                refuse(below(x712, 1), at713, "below 1")?;
+                refuse(!(is_integer(x717)), at718, "not integer")?;
+                refuse(below(x717, 1), at718, "below 1")?;
             }
             "network_authority" => {
-                check_node_network_authority(x712, at713)?;
+                check_node_network_authority(x717, at718)?;
             }
             "archive_target" => {
-                check_archive_target(x712, at713)?;
+                check_archive_target(x717, at718)?;
             }
             "replica_period_secs" => {
-                check_replica_period_secs(x712, at713)?;
+                check_replica_period_secs(x717, at718)?;
             }
             "diagnostics" => {
-                check_sandbox_diagnostics_request(x712, at713)?;
+                check_sandbox_diagnostics_request(x717, at718)?;
             }
             "expiry" => {
-                check_restore_expiry(x712, at713)?;
+                check_restore_expiry(x717, at718)?;
             }
             "activation" => {
-                check_restore_activation(x712, at713)?;
+                check_restore_activation(x717, at718)?;
             }
             _ => {
-                return at713.fail("unknown field");
+                return at718.fail("unknown field");
             }
         }
     }
@@ -14892,71 +14941,27 @@ fn check_node_restore_snapshot_configured(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "kind"), at, "missing field kind")?;
     refuse(missing(v, "template_ref"), at, "missing field template_ref")?;
     refuse(missing(v, "source"), at, "missing field source")?;
-    for (k714, x715) in v.as_object().into_iter().flatten() {
-        let at716 = &At::Key(at, k714);
-        match k714.as_str() {
-            "kind" => {
-                refuse(!(x715.is_string()), at716, "not string")?;
-                refuse(
-                    !(matches!(x715.as_str(), Some("restore_snapshot_configured"))),
-                    at716,
-                    "not a value of the enumeration",
-                )?;
-            }
-            "template_ref" => {
-                refuse(!(x715.is_string()), at716, "not string")?;
-                refuse(chars_below(x715, 1), at716, "shorter than 1 characters")?;
-                refuse(chars_above(x715, 256), at716, "longer than 256 characters")?;
-            }
-            "application" => {
-                check_template_start(x715, at716)?;
-            }
-            "source" => {
-                check_authorized_artifact_descriptor(x715, at716)?;
-            }
-            "mounts" => {
-                refuse(!(x715.is_array()), at716, "not array")?;
-                refuse(items_above(x715, 64), at716, "more than 64 items")?;
-                for (i, x717) in x715.as_array().into_iter().flatten().enumerate() {
-                    let at718 = &At::Index(at716, i);
-                    check_node_mount_declaration(x717, at718)?;
-                }
-            }
-            "live_fs" => {
-                check_node_live_fs(x715, at716)?;
-            }
-            _ => {
-                return at716.fail("unknown field");
-            }
-        }
-    }
-    Ok(())
-}
-
-fn check_node_restore_snapshot_registered(v: &Value, at: &At<'_>) -> R {
-    refuse(!(v.is_object()), at, "not object")?;
-    refuse(missing(v, "kind"), at, "missing field kind")?;
-    refuse(missing(v, "registered"), at, "missing field registered")?;
-    refuse(missing(v, "source"), at, "missing field source")?;
     for (k719, x720) in v.as_object().into_iter().flatten() {
         let at721 = &At::Key(at, k719);
         match k719.as_str() {
             "kind" => {
                 refuse(!(x720.is_string()), at721, "not string")?;
                 refuse(
-                    !(matches!(x720.as_str(), Some("restore_snapshot_registered"))),
+                    !(matches!(x720.as_str(), Some("restore_snapshot_configured"))),
                     at721,
                     "not a value of the enumeration",
                 )?;
             }
-            "registered" => {
-                check_registered_template_ref(x720, at721)?;
-            }
-            "source" => {
-                check_authorized_artifact_descriptor(x720, at721)?;
+            "template_ref" => {
+                refuse(!(x720.is_string()), at721, "not string")?;
+                refuse(chars_below(x720, 1), at721, "shorter than 1 characters")?;
+                refuse(chars_above(x720, 256), at721, "longer than 256 characters")?;
             }
             "application" => {
                 check_template_start(x720, at721)?;
+            }
+            "source" => {
+                check_authorized_artifact_descriptor(x720, at721)?;
             }
             "mounts" => {
                 refuse(!(x720.is_array()), at721, "not array")?;
@@ -14977,31 +14982,30 @@ fn check_node_restore_snapshot_registered(v: &Value, at: &At<'_>) -> R {
     Ok(())
 }
 
-fn check_node_restore_startup_local(v: &Value, at: &At<'_>) -> R {
+fn check_node_restore_snapshot_registered(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "kind"), at, "missing field kind")?;
-    refuse(missing(v, "template_ref"), at, "missing field template_ref")?;
+    refuse(missing(v, "registered"), at, "missing field registered")?;
+    refuse(missing(v, "source"), at, "missing field source")?;
     for (k724, x725) in v.as_object().into_iter().flatten() {
         let at726 = &At::Key(at, k724);
         match k724.as_str() {
             "kind" => {
                 refuse(!(x725.is_string()), at726, "not string")?;
                 refuse(
-                    !(matches!(x725.as_str(), Some("restore_startup_local"))),
+                    !(matches!(x725.as_str(), Some("restore_snapshot_registered"))),
                     at726,
                     "not a value of the enumeration",
                 )?;
             }
-            "template_ref" => {
-                refuse(!(x725.is_string()), at726, "not string")?;
-                refuse(chars_below(x725, 1), at726, "shorter than 1 characters")?;
-                refuse(chars_above(x725, 256), at726, "longer than 256 characters")?;
+            "registered" => {
+                check_registered_template_ref(x725, at726)?;
+            }
+            "source" => {
+                check_authorized_artifact_descriptor(x725, at726)?;
             }
             "application" => {
                 check_template_start(x725, at726)?;
-            }
-            "warm" => {
-                check_node_warm_spec(x725, at726)?;
             }
             "mounts" => {
                 refuse(!(x725.is_array()), at726, "not array")?;
@@ -15014,25 +15018,70 @@ fn check_node_restore_startup_local(v: &Value, at: &At<'_>) -> R {
             "live_fs" => {
                 check_node_live_fs(x725, at726)?;
             }
+            _ => {
+                return at726.fail("unknown field");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_node_restore_startup_local(v: &Value, at: &At<'_>) -> R {
+    refuse(!(v.is_object()), at, "not object")?;
+    refuse(missing(v, "kind"), at, "missing field kind")?;
+    refuse(missing(v, "template_ref"), at, "missing field template_ref")?;
+    for (k729, x730) in v.as_object().into_iter().flatten() {
+        let at731 = &At::Key(at, k729);
+        match k729.as_str() {
+            "kind" => {
+                refuse(!(x730.is_string()), at731, "not string")?;
+                refuse(
+                    !(matches!(x730.as_str(), Some("restore_startup_local"))),
+                    at731,
+                    "not a value of the enumeration",
+                )?;
+            }
+            "template_ref" => {
+                refuse(!(x730.is_string()), at731, "not string")?;
+                refuse(chars_below(x730, 1), at731, "shorter than 1 characters")?;
+                refuse(chars_above(x730, 256), at731, "longer than 256 characters")?;
+            }
+            "application" => {
+                check_template_start(x730, at731)?;
+            }
+            "warm" => {
+                check_node_warm_spec(x730, at731)?;
+            }
+            "mounts" => {
+                refuse(!(x730.is_array()), at731, "not array")?;
+                refuse(items_above(x730, 64), at731, "more than 64 items")?;
+                for (i, x732) in x730.as_array().into_iter().flatten().enumerate() {
+                    let at733 = &At::Index(at731, i);
+                    check_node_mount_declaration(x732, at733)?;
+                }
+            }
+            "live_fs" => {
+                check_node_live_fs(x730, at731)?;
+            }
             "toolkit_mounts" => {
-                refuse(!(x725.is_array()), at726, "not array")?;
-                refuse(items_above(x725, 8), at726, "more than 8 items")?;
-                for (i, x729) in x725.as_array().into_iter().flatten().enumerate() {
-                    let at730 = &At::Index(at726, i);
-                    check_node_toolkit_mount(x729, at730)?;
+                refuse(!(x730.is_array()), at731, "not array")?;
+                refuse(items_above(x730, 8), at731, "more than 8 items")?;
+                for (i, x734) in x730.as_array().into_iter().flatten().enumerate() {
+                    let at735 = &At::Index(at731, i);
+                    check_node_toolkit_mount(x734, at735)?;
                 }
             }
             "export_path" => {
-                refuse(!(x725.is_string()), at726, "not string")?;
-                refuse(chars_below(x725, 2), at726, "shorter than 2 characters")?;
+                refuse(!(x730.is_string()), at731, "not string")?;
+                refuse(chars_below(x730, 2), at731, "shorter than 2 characters")?;
                 refuse(
-                    chars_above(x725, 4096),
-                    at726,
+                    chars_above(x730, 4096),
+                    at731,
                     "longer than 4096 characters",
                 )?;
             }
             _ => {
-                return at726.fail("unknown field");
+                return at731.fail("unknown field");
             }
         }
     }
@@ -15044,59 +15093,59 @@ fn check_node_restore_startup_registered(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "kind"), at, "missing field kind")?;
     refuse(missing(v, "registered"), at, "missing field registered")?;
     refuse(missing(v, "source"), at, "missing field source")?;
-    for (k731, x732) in v.as_object().into_iter().flatten() {
-        let at733 = &At::Key(at, k731);
-        match k731.as_str() {
+    for (k736, x737) in v.as_object().into_iter().flatten() {
+        let at738 = &At::Key(at, k736);
+        match k736.as_str() {
             "kind" => {
-                refuse(!(x732.is_string()), at733, "not string")?;
+                refuse(!(x737.is_string()), at738, "not string")?;
                 refuse(
-                    !(matches!(x732.as_str(), Some("restore_startup_registered"))),
-                    at733,
+                    !(matches!(x737.as_str(), Some("restore_startup_registered"))),
+                    at738,
                     "not a value of the enumeration",
                 )?;
             }
             "registered" => {
-                check_registered_template_ref(x732, at733)?;
+                check_registered_template_ref(x737, at738)?;
             }
             "source" => {
-                check_authorized_artifact_descriptor(x732, at733)?;
+                check_authorized_artifact_descriptor(x737, at738)?;
             }
             "warm" => {
-                check_node_warm_spec(x732, at733)?;
+                check_node_warm_spec(x737, at738)?;
             }
             "application" => {
-                check_template_start(x732, at733)?;
+                check_template_start(x737, at738)?;
             }
             "mounts" => {
-                refuse(!(x732.is_array()), at733, "not array")?;
-                refuse(items_above(x732, 64), at733, "more than 64 items")?;
-                for (i, x734) in x732.as_array().into_iter().flatten().enumerate() {
-                    let at735 = &At::Index(at733, i);
-                    check_node_mount_declaration(x734, at735)?;
+                refuse(!(x737.is_array()), at738, "not array")?;
+                refuse(items_above(x737, 64), at738, "more than 64 items")?;
+                for (i, x739) in x737.as_array().into_iter().flatten().enumerate() {
+                    let at740 = &At::Index(at738, i);
+                    check_node_mount_declaration(x739, at740)?;
                 }
             }
             "live_fs" => {
-                check_node_live_fs(x732, at733)?;
+                check_node_live_fs(x737, at738)?;
             }
             "toolkit_mounts" => {
-                refuse(!(x732.is_array()), at733, "not array")?;
-                refuse(items_above(x732, 8), at733, "more than 8 items")?;
-                for (i, x736) in x732.as_array().into_iter().flatten().enumerate() {
-                    let at737 = &At::Index(at733, i);
-                    check_node_toolkit_mount(x736, at737)?;
+                refuse(!(x737.is_array()), at738, "not array")?;
+                refuse(items_above(x737, 8), at738, "more than 8 items")?;
+                for (i, x741) in x737.as_array().into_iter().flatten().enumerate() {
+                    let at742 = &At::Index(at738, i);
+                    check_node_toolkit_mount(x741, at742)?;
                 }
             }
             "export_path" => {
-                refuse(!(x732.is_string()), at733, "not string")?;
-                refuse(chars_below(x732, 2), at733, "shorter than 2 characters")?;
+                refuse(!(x737.is_string()), at738, "not string")?;
+                refuse(chars_below(x737, 2), at738, "shorter than 2 characters")?;
                 refuse(
-                    chars_above(x732, 4096),
-                    at733,
+                    chars_above(x737, 4096),
+                    at738,
                     "longer than 4096 characters",
                 )?;
             }
             _ => {
-                return at733.fail("unknown field");
+                return at738.fail("unknown field");
             }
         }
     }
@@ -15120,23 +15169,23 @@ fn check_node_restore_status(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "state"), at, "missing field state")?;
     refuse(missing(v, "ready"), at, "missing field ready")?;
-    for (k738, x739) in v.as_object().into_iter().flatten() {
-        let at740 = &At::Key(at, k738);
-        match k738.as_str() {
+    for (k743, x744) in v.as_object().into_iter().flatten() {
+        let at745 = &At::Key(at, k743);
+        match k743.as_str() {
             "state" => {
-                check_node_restore_state(x739, at740)?;
+                check_node_restore_state(x744, at745)?;
             }
             "ready" => {
-                let matched = usize::from(check_node_resume_ready(x739, at740).is_ok())
-                    + usize::from(x739.is_null());
+                let matched = usize::from(check_node_resume_ready(x744, at745).is_ok())
+                    + usize::from(x744.is_null());
                 refuse(
                     matched != 1,
-                    at740,
+                    at745,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             _ => {
-                return at740.fail("unknown field");
+                return at745.fail("unknown field");
             }
         }
     }
@@ -15167,44 +15216,44 @@ fn check_node_resume_ready(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field application_start",
     )?;
-    for (k741, x742) in v.as_object().into_iter().flatten() {
-        let at743 = &At::Key(at, k741);
-        match k741.as_str() {
+    for (k746, x747) in v.as_object().into_iter().flatten() {
+        let at748 = &At::Key(at, k746);
+        match k746.as_str() {
             "sandbox_id" => {
-                check_sandbox_id(x742, at743)?;
+                check_sandbox_id(x747, at748)?;
             }
             "execution_id" => {
-                check_execution_id(x742, at743)?;
+                check_execution_id(x747, at748)?;
             }
             "tenancy" => {
-                check_tenancy(x742, at743)?;
+                check_tenancy(x747, at748)?;
             }
             "seq" => {
-                check_node_sequence(x742, at743)?;
+                check_node_sequence(x747, at748)?;
             }
             "resume_mode" => {
-                check_resume_mode(x742, at743)?;
+                check_resume_mode(x747, at748)?;
             }
             "effective_lifecycle" => {
-                check_lifecycle_policy(x742, at743)?;
+                check_lifecycle_policy(x747, at748)?;
             }
             "effective_network" => {
-                check_node_effective_network(x742, at743)?;
+                check_node_effective_network(x747, at748)?;
             }
             "data_plane" => {
-                check_data_plane_endpoint(x742, at743)?;
+                check_data_plane_endpoint(x747, at748)?;
             }
             "expires_at" => {
-                refuse(!(is_integer(x742)), at743, "not integer")?;
+                refuse(!(is_integer(x747)), at748, "not integer")?;
             }
             "application_start" => {
-                check_application_start(x742, at743)?;
+                check_application_start(x747, at748)?;
             }
             "resources" => {
-                check_resource_request(x742, at743)?;
+                check_resource_request(x747, at748)?;
             }
             _ => {
-                return at743.fail("unknown field");
+                return at748.fail("unknown field");
             }
         }
     }
@@ -15232,48 +15281,48 @@ fn check_node_resume_request(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field network_authority",
     )?;
-    for (k744, x745) in v.as_object().into_iter().flatten() {
-        let at746 = &At::Key(at, k744);
-        match k744.as_str() {
+    for (k749, x750) in v.as_object().into_iter().flatten() {
+        let at751 = &At::Key(at, k749);
+        match k749.as_str() {
             "restart_application" => {
-                refuse(!(x745.is_boolean()), at746, "not boolean")?;
+                refuse(!(x750.is_boolean()), at751, "not boolean")?;
             }
             "request_id" => {
-                refuse(!(x745.is_string()), at746, "not string")?;
-                refuse(!fits(&RE_5, x745), at746, "does not match ^[0-9a-f]{32}$")?;
+                refuse(!(x750.is_string()), at751, "not string")?;
+                refuse(!fits(&RE_5, x750), at751, "does not match ^[0-9a-f]{32}$")?;
             }
             "operation_id" => {
-                check_operation_id(x745, at746)?;
+                check_operation_id(x750, at751)?;
             }
             "operation_digest" => {
-                check_manifest_digest(x745, at746)?;
+                check_manifest_digest(x750, at751)?;
             }
             "tenant_id" => {
-                check_tenant_id(x745, at746)?;
+                check_tenant_id(x750, at751)?;
             }
             "remote_memory" => {
-                check_remote_memory_backends(x745, at746)?;
+                check_remote_memory_backends(x750, at751)?;
             }
             "rootfs" => {
-                check_rootfs_realizations(x745, at746)?;
+                check_rootfs_realizations(x750, at751)?;
             }
             "network_authority" => {
-                check_node_network_authority(x745, at746)?;
+                check_node_network_authority(x750, at751)?;
             }
             "vcpus" => {
-                refuse(!(is_integer(x745)), at746, "not integer")?;
-                refuse(below(x745, 1), at746, "below 1")?;
-                refuse(above(x745, 32), at746, "above 32")?;
+                refuse(!(is_integer(x750)), at751, "not integer")?;
+                refuse(below(x750, 1), at751, "below 1")?;
+                refuse(above(x750, 32), at751, "above 32")?;
             }
             "mem_mib" => {
-                refuse(!(is_integer(x745)), at746, "not integer")?;
-                refuse(below(x745, 1), at746, "below 1")?;
+                refuse(!(is_integer(x750)), at751, "not integer")?;
+                refuse(below(x750, 1), at751, "below 1")?;
             }
             "limits" => {
-                check_sandbox_limits(x745, at746)?;
+                check_sandbox_limits(x750, at751)?;
             }
             _ => {
-                return at746.fail("unknown field");
+                return at751.fail("unknown field");
             }
         }
     }
@@ -15291,26 +15340,26 @@ fn check_node_rollback_request(v: &Value, at: &At<'_>) -> R {
         "missing field remote_memory",
     )?;
     refuse(missing(v, "rootfs"), at, "missing field rootfs")?;
-    for (k747, x748) in v.as_object().into_iter().flatten() {
-        let at749 = &At::Key(at, k747);
-        match k747.as_str() {
+    for (k752, x753) in v.as_object().into_iter().flatten() {
+        let at754 = &At::Key(at, k752);
+        match k752.as_str() {
             "mutation" => {
-                check_node_mutation_request(x748, at749)?;
+                check_node_mutation_request(x753, at754)?;
             }
             "execution_id" => {
-                check_execution_id(x748, at749)?;
+                check_execution_id(x753, at754)?;
             }
             "remote_memory" => {
-                check_remote_memory_backends(x748, at749)?;
+                check_remote_memory_backends(x753, at754)?;
             }
             "rootfs" => {
-                check_rootfs_realizations(x748, at749)?;
+                check_rootfs_realizations(x753, at754)?;
             }
             "source" => {
-                check_authorized_artifact_descriptor(x748, at749)?;
+                check_authorized_artifact_descriptor(x753, at754)?;
             }
             _ => {
-                return at749.fail("unknown field");
+                return at754.fail("unknown field");
             }
         }
     }
@@ -15326,22 +15375,22 @@ fn check_node_rootfs_checkpoint_accepted(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field installs_revision",
     )?;
-    for (k750, x751) in v.as_object().into_iter().flatten() {
-        let at752 = &At::Key(at, k750);
-        match k750.as_str() {
+    for (k755, x756) in v.as_object().into_iter().flatten() {
+        let at757 = &At::Key(at, k755);
+        match k755.as_str() {
             "operation_id" => {
-                check_operation_id(x751, at752)?;
+                check_operation_id(x756, at757)?;
             }
             "blocks" => {
-                refuse(!(is_integer(x751)), at752, "not integer")?;
-                refuse(below(x751, 0), at752, "below 0")?;
+                refuse(!(is_integer(x756)), at757, "not integer")?;
+                refuse(below(x756, 0), at757, "below 0")?;
             }
             "installs_revision" => {
-                refuse(!(is_integer(x751)), at752, "not integer")?;
-                refuse(below(x751, 1), at752, "below 1")?;
+                refuse(!(is_integer(x756)), at757, "not integer")?;
+                refuse(below(x756, 1), at757, "below 1")?;
             }
             _ => {
-                return at752.fail("unknown field");
+                return at757.fail("unknown field");
             }
         }
     }
@@ -15351,14 +15400,14 @@ fn check_node_rootfs_checkpoint_accepted(v: &Value, at: &At<'_>) -> R {
 fn check_node_rootfs_checkpoint_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "mutation"), at, "missing field mutation")?;
-    for (k753, x754) in v.as_object().into_iter().flatten() {
-        let at755 = &At::Key(at, k753);
-        match k753.as_str() {
+    for (k758, x759) in v.as_object().into_iter().flatten() {
+        let at760 = &At::Key(at, k758);
+        match k758.as_str() {
             "mutation" => {
-                check_node_mutation_request(x754, at755)?;
+                check_node_mutation_request(x759, at760)?;
             }
             _ => {
-                return at755.fail("unknown field");
+                return at760.fail("unknown field");
             }
         }
     }
@@ -15369,17 +15418,17 @@ fn check_node_run_fence(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "tenancy"), at, "missing field tenancy")?;
     refuse(missing(v, "execution_id"), at, "missing field execution_id")?;
-    for (k756, x757) in v.as_object().into_iter().flatten() {
-        let at758 = &At::Key(at, k756);
-        match k756.as_str() {
+    for (k761, x762) in v.as_object().into_iter().flatten() {
+        let at763 = &At::Key(at, k761);
+        match k761.as_str() {
             "tenancy" => {
-                check_tenancy(x757, at758)?;
+                check_tenancy(x762, at763)?;
             }
             "execution_id" => {
-                check_execution_id(x757, at758)?;
+                check_execution_id(x762, at763)?;
             }
             _ => {
-                return at758.fail("unknown field");
+                return at763.fail("unknown field");
             }
         }
     }
@@ -15389,28 +15438,28 @@ fn check_node_run_fence(v: &Value, at: &At<'_>) -> R {
 fn check_node_sandbox_exports(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "exports"), at, "missing field exports")?;
-    for (k759, x760) in v.as_object().into_iter().flatten() {
-        let at761 = &At::Key(at, k759);
-        match k759.as_str() {
+    for (k764, x765) in v.as_object().into_iter().flatten() {
+        let at766 = &At::Key(at, k764);
+        match k764.as_str() {
             "export_path" => {
-                refuse(!(x760.is_string()), at761, "not string")?;
-                refuse(chars_below(x760, 2), at761, "shorter than 2 characters")?;
+                refuse(!(x765.is_string()), at766, "not string")?;
+                refuse(chars_below(x765, 2), at766, "shorter than 2 characters")?;
                 refuse(
-                    chars_above(x760, 4096),
-                    at761,
+                    chars_above(x765, 4096),
+                    at766,
                     "longer than 4096 characters",
                 )?;
             }
             "exports" => {
-                refuse(!(x760.is_array()), at761, "not array")?;
-                refuse(items_above(x760, 16), at761, "more than 16 items")?;
-                for (i, x762) in x760.as_array().into_iter().flatten().enumerate() {
-                    let at763 = &At::Index(at761, i);
-                    check_node_export(x762, at763)?;
+                refuse(!(x765.is_array()), at766, "not array")?;
+                refuse(items_above(x765, 16), at766, "more than 16 items")?;
+                for (i, x767) in x765.as_array().into_iter().flatten().enumerate() {
+                    let at768 = &At::Index(at766, i);
+                    check_node_export(x767, at768)?;
                 }
             }
             _ => {
-                return at761.fail("unknown field");
+                return at766.fail("unknown field");
             }
         }
     }
@@ -15448,24 +15497,24 @@ fn check_node_sandbox_lifecycle(v: &Value, at: &At<'_>) -> R {
 fn check_node_sandbox_patch_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "mutation"), at, "missing field mutation")?;
-    for (k764, x765) in v.as_object().into_iter().flatten() {
-        let at766 = &At::Key(at, k764);
-        match k764.as_str() {
+    for (k769, x770) in v.as_object().into_iter().flatten() {
+        let at771 = &At::Key(at, k769);
+        match k769.as_str() {
             "mutation" => {
-                check_node_mutation_request(x765, at766)?;
+                check_node_mutation_request(x770, at771)?;
             }
             "labels" => {
-                refuse(!(x765.is_object()), at766, "not object")?;
-                for (k767, x768) in x765.as_object().into_iter().flatten() {
-                    let at769 = &At::Key(at766, k767);
-                    refuse(!(x768.is_string()), at769, "not string")?;
+                refuse(!(x770.is_object()), at771, "not object")?;
+                for (k772, x773) in x770.as_object().into_iter().flatten() {
+                    let at774 = &At::Key(at771, k772);
+                    refuse(!(x773.is_string()), at774, "not string")?;
                 }
             }
             "effective_lifecycle" => {
-                check_lifecycle_policy(x765, at766)?;
+                check_lifecycle_policy(x770, at771)?;
             }
             _ => {
-                return at766.fail("unknown field");
+                return at771.fail("unknown field");
             }
         }
     }
@@ -15477,42 +15526,42 @@ fn check_node_sandbox_query_request(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "tenant_id"), at, "missing field tenant_id")?;
     refuse(missing(v, "cursor"), at, "missing field cursor")?;
     refuse(missing(v, "limit"), at, "missing field limit")?;
-    for (k770, x771) in v.as_object().into_iter().flatten() {
-        let at772 = &At::Key(at, k770);
-        match k770.as_str() {
+    for (k775, x776) in v.as_object().into_iter().flatten() {
+        let at777 = &At::Key(at, k775);
+        match k775.as_str() {
             "tenant_id" => {
-                check_tenant_id(x771, at772)?;
+                check_tenant_id(x776, at777)?;
             }
             "cursor" => {
                 refuse(
-                    !(x771.is_string() || x771.is_null()),
-                    at772,
+                    !(x776.is_string() || x776.is_null()),
+                    at777,
                     "not string or null",
                 )?;
             }
             "limit" => {
-                refuse(!(is_integer(x771)), at772, "not integer")?;
-                refuse(below(x771, 1), at772, "below 1")?;
-                refuse(above(x771, 1000), at772, "above 1000")?;
+                refuse(!(is_integer(x776)), at777, "not integer")?;
+                refuse(below(x776, 1), at777, "below 1")?;
+                refuse(above(x776, 1000), at777, "above 1000")?;
             }
             "labels" => {
-                refuse(!(x771.is_object()), at772, "not object")?;
-                refuse(fields_above(x771, 16), at772, "more than 16 fields")?;
-                for (k773, x774) in x771.as_object().into_iter().flatten() {
-                    let at775 = &At::Key(at772, k773);
-                    refuse(!(x774.is_string()), at775, "not string")?;
+                refuse(!(x776.is_object()), at777, "not object")?;
+                refuse(fields_above(x776, 16), at777, "more than 16 fields")?;
+                for (k778, x779) in x776.as_object().into_iter().flatten() {
+                    let at780 = &At::Key(at777, k778);
+                    refuse(!(x779.is_string()), at780, "not string")?;
                 }
             }
             "states" => {
-                refuse(!(x771.is_array()), at772, "not array")?;
-                refuse(items_above(x771, 32), at772, "more than 32 items")?;
-                for (i, x776) in x771.as_array().into_iter().flatten().enumerate() {
-                    let at777 = &At::Index(at772, i);
-                    check_node_sandbox_lifecycle(x776, at777)?;
+                refuse(!(x776.is_array()), at777, "not array")?;
+                refuse(items_above(x776, 32), at777, "more than 32 items")?;
+                for (i, x781) in x776.as_array().into_iter().flatten().enumerate() {
+                    let at782 = &At::Index(at777, i);
+                    check_node_sandbox_lifecycle(x781, at782)?;
                 }
             }
             _ => {
-                return at772.fail("unknown field");
+                return at777.fail("unknown field");
             }
         }
     }
@@ -15523,25 +15572,25 @@ fn check_node_sandbox_query_response(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "sandboxes"), at, "missing field sandboxes")?;
     refuse(missing(v, "next_cursor"), at, "missing field next_cursor")?;
-    for (k778, x779) in v.as_object().into_iter().flatten() {
-        let at780 = &At::Key(at, k778);
-        match k778.as_str() {
+    for (k783, x784) in v.as_object().into_iter().flatten() {
+        let at785 = &At::Key(at, k783);
+        match k783.as_str() {
             "sandboxes" => {
-                refuse(!(x779.is_array()), at780, "not array")?;
-                for (i, x781) in x779.as_array().into_iter().flatten().enumerate() {
-                    let at782 = &At::Index(at780, i);
-                    check_node_sandbox_record(x781, at782)?;
+                refuse(!(x784.is_array()), at785, "not array")?;
+                for (i, x786) in x784.as_array().into_iter().flatten().enumerate() {
+                    let at787 = &At::Index(at785, i);
+                    check_node_sandbox_record(x786, at787)?;
                 }
             }
             "next_cursor" => {
                 refuse(
-                    !(x779.is_string() || x779.is_null()),
-                    at780,
+                    !(x784.is_string() || x784.is_null()),
+                    at785,
                     "not string or null",
                 )?;
             }
             _ => {
-                return at780.fail("unknown field");
+                return at785.fail("unknown field");
             }
         }
     }
@@ -15584,180 +15633,180 @@ fn check_node_sandbox_record(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "created_at"), at, "missing field created_at")?;
     refuse(missing(v, "updated_at"), at, "missing field updated_at")?;
     refuse(missing(v, "expires_at"), at, "missing field expires_at")?;
-    for (k783, x784) in v.as_object().into_iter().flatten() {
-        let at785 = &At::Key(at, k783);
-        match k783.as_str() {
+    for (k788, x789) in v.as_object().into_iter().flatten() {
+        let at790 = &At::Key(at, k788);
+        match k788.as_str() {
             "sandbox_id" => {
-                check_sandbox_id(x784, at785)?;
+                check_sandbox_id(x789, at790)?;
             }
             "execution_id" => {
-                let matched = usize::from(check_execution_id(x784, at785).is_ok())
-                    + usize::from(x784.is_null());
+                let matched = usize::from(check_execution_id(x789, at790).is_ok())
+                    + usize::from(x789.is_null());
                 refuse(
                     matched != 1,
-                    at785,
+                    at790,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "tenant_id" => {
-                check_tenant_id(x784, at785)?;
+                check_tenant_id(x789, at790)?;
             }
             "template_ref" => {
-                refuse(!(x784.is_string()), at785, "not string")?;
+                refuse(!(x789.is_string()), at790, "not string")?;
             }
             "tools_image" => {
-                check_node_image_digest(x784, at785)?;
+                check_node_image_digest(x789, at790)?;
             }
             "backend" => {
-                check_node_backend(x784, at785)?;
+                check_node_backend(x789, at790)?;
             }
             "cpu_template" => {
-                refuse(!(x784.is_string()), at785, "not string")?;
-                refuse(chars_below(x784, 1), at785, "shorter than 1 characters")?;
+                refuse(!(x789.is_string()), at790, "not string")?;
+                refuse(chars_below(x789, 1), at790, "shorter than 1 characters")?;
             }
             "state" => {
-                check_node_sandbox_lifecycle(x784, at785)?;
+                check_node_sandbox_lifecycle(x789, at790)?;
             }
             "tenancy" => {
-                check_tenancy(x784, at785)?;
+                check_tenancy(x789, at790)?;
             }
             "owner" => {
-                check_node_instance_key(x784, at785)?;
+                check_node_instance_key(x789, at790)?;
             }
             "seq" => {
-                check_node_sequence(x784, at785)?;
+                check_node_sequence(x789, at790)?;
             }
             "resources" => {
-                check_resource_request(x784, at785)?;
+                check_resource_request(x789, at790)?;
             }
             "vcpus_max" => {
-                refuse(!(is_integer(x784)), at785, "not integer")?;
-                refuse(below(x784, 1), at785, "below 1")?;
-                refuse(above(x784, 32), at785, "above 32")?;
+                refuse(!(is_integer(x789)), at790, "not integer")?;
+                refuse(below(x789, 1), at790, "below 1")?;
+                refuse(above(x789, 32), at790, "above 32")?;
             }
             "mem_resize" => {
-                check_mem_resize(x784, at785)?;
+                check_mem_resize(x789, at790)?;
             }
             "class" => {
-                check_sandbox_class(x784, at785)?;
+                check_sandbox_class(x789, at790)?;
             }
             "limits" => {
-                check_sandbox_limits(x784, at785)?;
+                check_sandbox_limits(x789, at790)?;
             }
             "diagnostics" => {
-                check_sandbox_diagnostics_request(x784, at785)?;
+                check_sandbox_diagnostics_request(x789, at790)?;
             }
             "memory_guard" => {
-                check_sandbox_memory_guard_request(x784, at785)?;
+                check_sandbox_memory_guard_request(x789, at790)?;
             }
             "labels" => {
-                refuse(!(x784.is_object()), at785, "not object")?;
-                for (k786, x787) in x784.as_object().into_iter().flatten() {
-                    let at788 = &At::Key(at785, k786);
-                    refuse(!(x787.is_string()), at788, "not string")?;
+                refuse(!(x789.is_object()), at790, "not object")?;
+                for (k791, x792) in x789.as_object().into_iter().flatten() {
+                    let at793 = &At::Key(at790, k791);
+                    refuse(!(x792.is_string()), at793, "not string")?;
                 }
             }
             "effective_lifecycle" => {
-                check_lifecycle_policy(x784, at785)?;
+                check_lifecycle_policy(x789, at790)?;
             }
             "effective_network" => {
-                check_node_effective_network(x784, at785)?;
+                check_node_effective_network(x789, at790)?;
             }
             "pause_kind" => {
-                let matched = usize::from(check_pause_kind(x784, at785).is_ok())
-                    + usize::from(x784.is_null());
+                let matched = usize::from(check_pause_kind(x789, at790).is_ok())
+                    + usize::from(x789.is_null());
                 refuse(
                     matched != 1,
-                    at785,
+                    at790,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "resume_mode" => {
-                let matched = usize::from(check_resume_mode(x784, at785).is_ok())
-                    + usize::from(x784.is_null());
+                let matched = usize::from(check_resume_mode(x789, at790).is_ok())
+                    + usize::from(x789.is_null());
                 refuse(
                     matched != 1,
-                    at785,
+                    at790,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "checkpoint_artifact_id" => {
-                let matched = usize::from(check_artifact_id(x784, at785).is_ok())
-                    + usize::from(x784.is_null());
+                let matched = usize::from(check_artifact_id(x789, at790).is_ok())
+                    + usize::from(x789.is_null());
                 refuse(
                     matched != 1,
-                    at785,
+                    at790,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "memory_base" => {
-                check_artifact_id(x784, at785)?;
+                check_artifact_id(x789, at790)?;
             }
             "application_start" => {
-                check_application_start(x784, at785)?;
+                check_application_start(x789, at790)?;
             }
             "warm_key" => {
-                check_warm_key(x784, at785)?;
+                check_warm_key(x789, at790)?;
             }
             "end_reason" => {
-                check_sandbox_end_reason(x784, at785)?;
+                check_sandbox_end_reason(x789, at790)?;
             }
             "ended_here" => {
-                refuse(!(x784.is_boolean()), at785, "not boolean")?;
+                refuse(!(x789.is_boolean()), at790, "not boolean")?;
             }
             "archive_in_flight" => {
-                refuse(!(x784.is_boolean()), at785, "not boolean")?;
+                refuse(!(x789.is_boolean()), at790, "not boolean")?;
             }
             "mounts" => {
-                refuse(!(x784.is_array()), at785, "not array")?;
-                refuse(items_above(x784, 64), at785, "more than 64 items")?;
-                for (i, x789) in x784.as_array().into_iter().flatten().enumerate() {
-                    let at790 = &At::Index(at785, i);
-                    check_node_mount_declaration(x789, at790)?;
+                refuse(!(x789.is_array()), at790, "not array")?;
+                refuse(items_above(x789, 64), at790, "more than 64 items")?;
+                for (i, x794) in x789.as_array().into_iter().flatten().enumerate() {
+                    let at795 = &At::Index(at790, i);
+                    check_node_mount_declaration(x794, at795)?;
                 }
             }
             "live_fs" => {
-                check_node_live_fs(x784, at785)?;
+                check_node_live_fs(x789, at790)?;
             }
             "toolkit_mounts" => {
-                refuse(!(x784.is_array()), at785, "not array")?;
-                refuse(items_above(x784, 8), at785, "more than 8 items")?;
-                for (i, x791) in x784.as_array().into_iter().flatten().enumerate() {
-                    let at792 = &At::Index(at785, i);
-                    check_node_toolkit_mount(x791, at792)?;
+                refuse(!(x789.is_array()), at790, "not array")?;
+                refuse(items_above(x789, 8), at790, "more than 8 items")?;
+                for (i, x796) in x789.as_array().into_iter().flatten().enumerate() {
+                    let at797 = &At::Index(at790, i);
+                    check_node_toolkit_mount(x796, at797)?;
                 }
             }
             "export_path" => {
-                refuse(!(x784.is_string()), at785, "not string")?;
-                refuse(chars_below(x784, 2), at785, "shorter than 2 characters")?;
+                refuse(!(x789.is_string()), at790, "not string")?;
+                refuse(chars_below(x789, 2), at790, "shorter than 2 characters")?;
                 refuse(
-                    chars_above(x784, 4096),
-                    at785,
+                    chars_above(x789, 4096),
+                    at790,
                     "longer than 4096 characters",
                 )?;
             }
             "exports" => {
-                refuse(!(x784.is_array()), at785, "not array")?;
-                refuse(items_above(x784, 16), at785, "more than 16 items")?;
-                for (i, x793) in x784.as_array().into_iter().flatten().enumerate() {
-                    let at794 = &At::Index(at785, i);
-                    check_node_export(x793, at794)?;
+                refuse(!(x789.is_array()), at790, "not array")?;
+                refuse(items_above(x789, 16), at790, "more than 16 items")?;
+                for (i, x798) in x789.as_array().into_iter().flatten().enumerate() {
+                    let at799 = &At::Index(at790, i);
+                    check_node_export(x798, at799)?;
                 }
             }
             "replica_period_secs" => {
-                check_replica_period_secs(x784, at785)?;
+                check_replica_period_secs(x789, at790)?;
             }
             "created_at" => {
-                refuse(!(is_integer(x784)), at785, "not integer")?;
+                refuse(!(is_integer(x789)), at790, "not integer")?;
             }
             "updated_at" => {
-                refuse(!(is_integer(x784)), at785, "not integer")?;
+                refuse(!(is_integer(x789)), at790, "not integer")?;
             }
             "expires_at" => {
-                refuse(!(is_integer(x784)), at785, "not integer")?;
+                refuse(!(is_integer(x789)), at790, "not integer")?;
             }
             _ => {
-                return at785.fail("unknown field");
+                return at790.fail("unknown field");
             }
         }
     }
@@ -15822,109 +15871,109 @@ fn check_node_take_request(v: &Value, at: &At<'_>) -> R {
     )?;
     refuse(missing(v, "network"), at, "missing field network")?;
     refuse(missing(v, "labels"), at, "missing field labels")?;
-    for (k795, x796) in v.as_object().into_iter().flatten() {
-        let at797 = &At::Key(at, k795);
-        match k795.as_str() {
+    for (k800, x801) in v.as_object().into_iter().flatten() {
+        let at802 = &At::Key(at, k800);
+        match k800.as_str() {
             "restart_application" => {
-                refuse(!(x796.is_boolean()), at797, "not boolean")?;
+                refuse(!(x801.is_boolean()), at802, "not boolean")?;
             }
             "env" => {
-                refuse(!(x796.is_object()), at797, "not object")?;
-                refuse(fields_above(x796, 128), at797, "more than 128 fields")?;
-                for (k798, x799) in x796.as_object().into_iter().flatten() {
-                    let at800 = &At::Key(at797, k798);
-                    refuse(!(x799.is_string()), at800, "not string")?;
+                refuse(!(x801.is_object()), at802, "not object")?;
+                refuse(fields_above(x801, 128), at802, "more than 128 fields")?;
+                for (k803, x804) in x801.as_object().into_iter().flatten() {
+                    let at805 = &At::Key(at802, k803);
+                    refuse(!(x804.is_string()), at805, "not string")?;
                     refuse(
-                        chars_above(x799, 32768),
-                        at800,
+                        chars_above(x804, 32768),
+                        at805,
                         "longer than 32768 characters",
                     )?;
                 }
             }
             "budget_ms" => {
-                refuse(!(is_integer(x796)), at797, "not integer")?;
-                refuse(below(x796, 1), at797, "below 1")?;
+                refuse(!(is_integer(x801)), at802, "not integer")?;
+                refuse(below(x801, 1), at802, "below 1")?;
             }
             "request_id" => {
-                refuse(!(x796.is_string()), at797, "not string")?;
-                refuse(!fits(&RE_5, x796), at797, "does not match ^[0-9a-f]{32}$")?;
+                refuse(!(x801.is_string()), at802, "not string")?;
+                refuse(!fits(&RE_5, x801), at802, "does not match ^[0-9a-f]{32}$")?;
             }
             "expected_instance" => {
-                check_node_instance_key(x796, at797)?;
+                check_node_instance_key(x801, at802)?;
             }
             "operation_id" => {
-                check_operation_id(x796, at797)?;
+                check_operation_id(x801, at802)?;
             }
             "tenant_id" => {
-                check_tenant_id(x796, at797)?;
+                check_tenant_id(x801, at802)?;
             }
             "key" => {
-                check_warm_key(x796, at797)?;
+                check_warm_key(x801, at802)?;
             }
             "resources" => {
-                check_resource_request(x796, at797)?;
+                check_resource_request(x801, at802)?;
             }
             "effective_lifecycle" => {
-                check_lifecycle_policy(x796, at797)?;
+                check_lifecycle_policy(x801, at802)?;
             }
             "network" => {
-                check_node_network_input(x796, at797)?;
+                check_node_network_input(x801, at802)?;
             }
             "labels" => {
-                refuse(!(x796.is_object()), at797, "not object")?;
-                for (k801, x802) in x796.as_object().into_iter().flatten() {
-                    let at803 = &At::Key(at797, k801);
-                    refuse(!(x802.is_string()), at803, "not string")?;
+                refuse(!(x801.is_object()), at802, "not object")?;
+                for (k806, x807) in x801.as_object().into_iter().flatten() {
+                    let at808 = &At::Key(at802, k806);
+                    refuse(!(x807.is_string()), at808, "not string")?;
                 }
             }
             "source_policy" => {
-                let matched = usize::from(check_source_policy(x796, at797).is_ok())
-                    + usize::from(x796.is_null());
+                let matched = usize::from(check_source_policy(x801, at802).is_ok())
+                    + usize::from(x801.is_null());
                 refuse(
                     matched != 1,
-                    at797,
+                    at802,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "replica_period_secs" => {
-                check_replica_period_secs(x796, at797)?;
+                check_replica_period_secs(x801, at802)?;
             }
             "diagnostics" => {
-                check_sandbox_diagnostics_request(x796, at797)?;
+                check_sandbox_diagnostics_request(x801, at802)?;
             }
             "memory_guard" => {
-                check_sandbox_memory_guard_request(x796, at797)?;
+                check_sandbox_memory_guard_request(x801, at802)?;
             }
             "mounts" => {
-                refuse(!(x796.is_array()), at797, "not array")?;
-                refuse(items_above(x796, 16), at797, "more than 16 items")?;
-                for (i, x804) in x796.as_array().into_iter().flatten().enumerate() {
-                    let at805 = &At::Index(at797, i);
-                    check_node_mount_declaration(x804, at805)?;
+                refuse(!(x801.is_array()), at802, "not array")?;
+                refuse(items_above(x801, 16), at802, "more than 16 items")?;
+                for (i, x809) in x801.as_array().into_iter().flatten().enumerate() {
+                    let at810 = &At::Index(at802, i);
+                    check_node_mount_declaration(x809, at810)?;
                 }
             }
             "live_fs" => {
-                check_node_live_fs(x796, at797)?;
+                check_node_live_fs(x801, at802)?;
             }
             "toolkit_mounts" => {
-                refuse(!(x796.is_array()), at797, "not array")?;
-                refuse(items_above(x796, 8), at797, "more than 8 items")?;
-                for (i, x806) in x796.as_array().into_iter().flatten().enumerate() {
-                    let at807 = &At::Index(at797, i);
-                    check_node_toolkit_mount(x806, at807)?;
+                refuse(!(x801.is_array()), at802, "not array")?;
+                refuse(items_above(x801, 8), at802, "more than 8 items")?;
+                for (i, x811) in x801.as_array().into_iter().flatten().enumerate() {
+                    let at812 = &At::Index(at802, i);
+                    check_node_toolkit_mount(x811, at812)?;
                 }
             }
             "export_path" => {
-                refuse(!(x796.is_string()), at797, "not string")?;
-                refuse(chars_below(x796, 2), at797, "shorter than 2 characters")?;
+                refuse(!(x801.is_string()), at802, "not string")?;
+                refuse(chars_below(x801, 2), at802, "shorter than 2 characters")?;
                 refuse(
-                    chars_above(x796, 4096),
-                    at797,
+                    chars_above(x801, 4096),
+                    at802,
                     "longer than 4096 characters",
                 )?;
             }
             _ => {
-                return at797.fail("unknown field");
+                return at802.fail("unknown field");
             }
         }
     }
@@ -15936,32 +15985,32 @@ fn check_node_take_response(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "outcome"), at, "missing field outcome")?;
     refuse(missing(v, "sandbox"), at, "missing field sandbox")?;
     refuse(missing(v, "error"), at, "missing field error")?;
-    for (k808, x809) in v.as_object().into_iter().flatten() {
-        let at810 = &At::Key(at, k808);
-        match k808.as_str() {
+    for (k813, x814) in v.as_object().into_iter().flatten() {
+        let at815 = &At::Key(at, k813);
+        match k813.as_str() {
             "outcome" => {
-                check_node_take_outcome(x809, at810)?;
+                check_node_take_outcome(x814, at815)?;
             }
             "sandbox" => {
-                let matched = usize::from(check_node_sandbox_record(x809, at810).is_ok())
-                    + usize::from(x809.is_null());
+                let matched = usize::from(check_node_sandbox_record(x814, at815).is_ok())
+                    + usize::from(x814.is_null());
                 refuse(
                     matched != 1,
-                    at810,
+                    at815,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "error" => {
-                let matched = usize::from(check_internal_error(x809, at810).is_ok())
-                    + usize::from(x809.is_null());
+                let matched = usize::from(check_internal_error(x814, at815).is_ok())
+                    + usize::from(x814.is_null());
                 refuse(
                     matched != 1,
-                    at810,
+                    at815,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             _ => {
-                return at810.fail("unknown field");
+                return at815.fail("unknown field");
             }
         }
     }
@@ -15976,41 +16025,41 @@ fn check_node_template_prepare_request(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "resources"), at, "missing field resources")?;
     refuse(missing(v, "artifact_id"), at, "missing field artifact_id")?;
     refuse(missing(v, "class"), at, "missing field class")?;
-    for (k811, x812) in v.as_object().into_iter().flatten() {
-        let at813 = &At::Key(at, k811);
-        match k811.as_str() {
+    for (k816, x817) in v.as_object().into_iter().flatten() {
+        let at818 = &At::Key(at, k816);
+        match k816.as_str() {
             "mutation" => {
-                check_node_mutation_request(x812, at813)?;
+                check_node_mutation_request(x817, at818)?;
             }
             "sandbox_id" => {
-                check_sandbox_id(x812, at813)?;
+                check_sandbox_id(x817, at818)?;
             }
             "workload" => {
-                check_node_workload(x812, at813)?;
+                check_node_workload(x817, at818)?;
             }
             "resources" => {
-                check_resource_request(x812, at813)?;
+                check_resource_request(x817, at818)?;
             }
             "artifact_id" => {
-                check_artifact_id(x812, at813)?;
+                check_artifact_id(x817, at818)?;
             }
             "class" => {
-                let matched = usize::from(check_node_class(x812, at813).is_ok())
-                    + usize::from(x812.is_null());
+                let matched = usize::from(check_node_class(x817, at818).is_ok())
+                    + usize::from(x817.is_null());
                 refuse(
                     matched != 1,
-                    at813,
+                    at818,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "memory_compression" => {
-                check_memory_compression(x812, at813)?;
+                check_memory_compression(x817, at818)?;
             }
             "hydrate" => {
-                refuse(!(x812.is_boolean()), at813, "not boolean")?;
+                refuse(!(x817.is_boolean()), at818, "not boolean")?;
             }
             _ => {
-                return at813.fail("unknown field");
+                return at818.fail("unknown field");
             }
         }
     }
@@ -16027,31 +16076,35 @@ fn check_node_template_publish_request(v: &Value, at: &At<'_>) -> R {
         "missing field object_compression",
     )?;
     refuse(missing(v, "origin"), at, "missing field origin")?;
-    for (k814, x815) in v.as_object().into_iter().flatten() {
-        let at816 = &At::Key(at, k814);
-        match k814.as_str() {
+    refuse(missing(v, "source"), at, "missing field source")?;
+    for (k819, x820) in v.as_object().into_iter().flatten() {
+        let at821 = &At::Key(at, k819);
+        match k819.as_str() {
             "mutation" => {
-                check_node_mutation_request(x815, at816)?;
+                check_node_mutation_request(x820, at821)?;
             }
             "sandbox_id" => {
-                check_sandbox_id(x815, at816)?;
+                check_sandbox_id(x820, at821)?;
             }
             "object_compression" => {
-                check_object_compression(x815, at816)?;
+                check_object_compression(x820, at821)?;
             }
             "origin" => {
-                refuse(!(x815.is_string()), at816, "not string")?;
-                refuse(chars_below(x815, 1), at816, "shorter than 1 characters")?;
-                refuse(chars_above(x815, 128), at816, "longer than 128 characters")?;
+                refuse(!(x820.is_string()), at821, "not string")?;
+                refuse(chars_below(x820, 1), at821, "shorter than 1 characters")?;
+                refuse(chars_above(x820, 128), at821, "longer than 128 characters")?;
+            }
+            "source" => {
+                check_registered_template_ref(x820, at821)?;
             }
             "startup" => {
-                check_node_publish_startup(x815, at816)?;
+                check_node_publish_startup(x820, at821)?;
             }
             "drop_page_cache" => {
-                refuse(!(x815.is_boolean()), at816, "not boolean")?;
+                refuse(!(x820.is_boolean()), at821, "not boolean")?;
             }
             _ => {
-                return at816.fail("unknown field");
+                return at821.fail("unknown field");
             }
         }
     }
@@ -16072,42 +16125,68 @@ fn check_node_template_published(v: &Value, at: &At<'_>) -> R {
         "missing field lower_manifests",
     )?;
     refuse(missing(v, "images"), at, "missing field images")?;
-    for (k817, x818) in v.as_object().into_iter().flatten() {
-        let at819 = &At::Key(at, k817);
-        match k817.as_str() {
+    refuse(missing(v, "copies"), at, "missing field copies")?;
+    refuse(
+        missing(v, "durable_location"),
+        at,
+        "missing field durable_location",
+    )?;
+    refuse(missing(v, "virtual_size"), at, "missing field virtual_size")?;
+    for (k822, x823) in v.as_object().into_iter().flatten() {
+        let at824 = &At::Key(at, k822);
+        match k822.as_str() {
             "manifest_digest" => {
-                check_manifest_digest(x818, at819)?;
+                check_manifest_digest(x823, at824)?;
             }
             "manifest" => {
-                refuse(!(x818.is_object()), at819, "not object")?;
+                refuse(!(x823.is_object()), at824, "not object")?;
             }
             "lower_manifests" => {
-                refuse(!(x818.is_array()), at819, "not array")?;
-                refuse(items_above(x818, 5), at819, "more than 5 items")?;
-                for (i, x820) in x818.as_array().into_iter().flatten().enumerate() {
-                    let at821 = &At::Index(at819, i);
-                    refuse(!(x820.is_object()), at821, "not object")?;
+                refuse(!(x823.is_array()), at824, "not array")?;
+                refuse(items_above(x823, 5), at824, "more than 5 items")?;
+                for (i, x825) in x823.as_array().into_iter().flatten().enumerate() {
+                    let at826 = &At::Index(at824, i);
+                    refuse(!(x825.is_object()), at826, "not object")?;
                 }
             }
             "images" => {
-                refuse(!(x818.is_array()), at819, "not array")?;
-                refuse(items_below(x818, 1), at819, "fewer than 1 items")?;
-                refuse(items_above(x818, 6), at819, "more than 6 items")?;
-                for (i, x822) in x818.as_array().into_iter().flatten().enumerate() {
-                    let at823 = &At::Index(at819, i);
-                    check_published_image(x822, at823)?;
+                refuse(!(x823.is_array()), at824, "not array")?;
+                refuse(items_below(x823, 1), at824, "fewer than 1 items")?;
+                refuse(items_above(x823, 6), at824, "more than 6 items")?;
+                for (i, x827) in x823.as_array().into_iter().flatten().enumerate() {
+                    let at828 = &At::Index(at824, i);
+                    check_published_image(x827, at828)?;
                 }
             }
             "tools_drive_digest" => {
-                refuse(!(x818.is_string()), at819, "not string")?;
+                refuse(!(x823.is_string()), at824, "not string")?;
                 refuse(
-                    !fits(&RE_3, x818),
-                    at819,
+                    !fits(&RE_3, x823),
+                    at824,
                     "does not match ^sha256:[0-9a-f]{64}$",
                 )?;
             }
+            "copies" => {
+                refuse(!(x823.is_array()), at824, "not array")?;
+                refuse(items_above(x823, 4096), at824, "more than 4096 items")?;
+                for (i, x829) in x823.as_array().into_iter().flatten().enumerate() {
+                    let at830 = &At::Index(at824, i);
+                    check_object_copy_ref(x829, at830)?;
+                }
+            }
+            "durable_location" => {
+                refuse(!(x823.is_string()), at824, "not string")?;
+                refuse(chars_below(x823, 1), at824, "shorter than 1 characters")?;
+            }
+            "virtual_size" => {
+                refuse(!(is_integer(x823)), at824, "not integer")?;
+                refuse(below(x823, 0), at824, "below 0")?;
+            }
+            "startup" => {
+                check_sealed_artifact_descriptor(x823, at824)?;
+            }
             _ => {
-                return at819.fail("unknown field");
+                return at824.fail("unknown field");
             }
         }
     }
@@ -16118,37 +16197,37 @@ fn check_node_toolkit_build(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "operation_id"), at, "missing field operation_id")?;
     refuse(missing(v, "state"), at, "missing field state")?;
-    for (k824, x825) in v.as_object().into_iter().flatten() {
-        let at826 = &At::Key(at, k824);
-        match k824.as_str() {
+    for (k831, x832) in v.as_object().into_iter().flatten() {
+        let at833 = &At::Key(at, k831);
+        match k831.as_str() {
             "operation_id" => {
-                check_operation_id(x825, at826)?;
+                check_operation_id(x832, at833)?;
             }
             "state" => {
-                check_node_toolkit_build_state(x825, at826)?;
+                check_node_toolkit_build_state(x832, at833)?;
             }
             "digest" => {
-                check_node_image_digest(x825, at826)?;
+                check_node_image_digest(x832, at833)?;
             }
             "size_bytes" => {
-                refuse(!(is_integer(x825)), at826, "not integer")?;
-                refuse(below(x825, 1), at826, "below 1")?;
+                refuse(!(is_integer(x832)), at833, "not integer")?;
+                refuse(below(x832, 1), at833, "below 1")?;
             }
             "origin" => {
-                refuse(!(x825.is_string()), at826, "not string")?;
-                refuse(chars_below(x825, 1), at826, "shorter than 1 characters")?;
-                refuse(chars_above(x825, 256), at826, "longer than 256 characters")?;
+                refuse(!(x832.is_string()), at833, "not string")?;
+                refuse(chars_below(x832, 1), at833, "shorter than 1 characters")?;
+                refuse(chars_above(x832, 256), at833, "longer than 256 characters")?;
             }
             "error" => {
-                refuse(!(x825.is_string()), at826, "not string")?;
+                refuse(!(x832.is_string()), at833, "not string")?;
                 refuse(
-                    chars_above(x825, 4096),
-                    at826,
+                    chars_above(x832, 4096),
+                    at833,
                     "longer than 4096 characters",
                 )?;
             }
             _ => {
-                return at826.fail("unknown field");
+                return at833.fail("unknown field");
             }
         }
     }
@@ -16175,50 +16254,50 @@ fn check_node_toolkit_build_request(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field allowed_hosts",
     )?;
-    for (k827, x828) in v.as_object().into_iter().flatten() {
-        let at829 = &At::Key(at, k827);
-        match k827.as_str() {
+    for (k834, x835) in v.as_object().into_iter().flatten() {
+        let at836 = &At::Key(at, k834);
+        match k834.as_str() {
             "operation_id" => {
-                check_operation_id(x828, at829)?;
+                check_operation_id(x835, at836)?;
             }
             "toolkit" => {
-                check_artifact_id(x828, at829)?;
+                check_artifact_id(x835, at836)?;
             }
             "tenant_id" => {
-                check_tenant_id(x828, at829)?;
+                check_tenant_id(x835, at836)?;
             }
             "source" => {
-                check_node_toolkit_source(x828, at829)?;
+                check_node_toolkit_source(x835, at836)?;
             }
             "format" => {
-                check_node_toolkit_format(x828, at829)?;
+                check_node_toolkit_format(x835, at836)?;
             }
             "extract" => {
-                refuse(!(x828.is_boolean()), at829, "not boolean")?;
+                refuse(!(x835.is_boolean()), at836, "not boolean")?;
             }
             "owner" => {
-                check_node_toolkit_owner(x828, at829)?;
+                check_node_toolkit_owner(x835, at836)?;
             }
             "max_image_bytes" => {
-                refuse(!(is_integer(x828)), at829, "not integer")?;
-                refuse(below(x828, 4096), at829, "below 4096")?;
+                refuse(!(is_integer(x835)), at836, "not integer")?;
+                refuse(below(x835, 4096), at836, "below 4096")?;
             }
             "deadline_ms" => {
-                refuse(!(is_integer(x828)), at829, "not integer")?;
-                refuse(below(x828, 0), at829, "below 0")?;
+                refuse(!(is_integer(x835)), at836, "not integer")?;
+                refuse(below(x835, 0), at836, "below 0")?;
             }
             "allowed_hosts" => {
-                refuse(!(x828.is_array()), at829, "not array")?;
-                refuse(items_above(x828, 256), at829, "more than 256 items")?;
-                for (i, x830) in x828.as_array().into_iter().flatten().enumerate() {
-                    let at831 = &At::Index(at829, i);
-                    refuse(!(x830.is_string()), at831, "not string")?;
-                    refuse(chars_below(x830, 1), at831, "shorter than 1 characters")?;
-                    refuse(chars_above(x830, 253), at831, "longer than 253 characters")?;
+                refuse(!(x835.is_array()), at836, "not array")?;
+                refuse(items_above(x835, 256), at836, "more than 256 items")?;
+                for (i, x837) in x835.as_array().into_iter().flatten().enumerate() {
+                    let at838 = &At::Index(at836, i);
+                    refuse(!(x837.is_string()), at838, "not string")?;
+                    refuse(chars_below(x837, 1), at838, "shorter than 1 characters")?;
+                    refuse(chars_above(x837, 253), at838, "longer than 253 characters")?;
                 }
             }
             _ => {
-                return at829.fail("unknown field");
+                return at836.fail("unknown field");
             }
         }
     }
@@ -16256,38 +16335,38 @@ fn check_node_toolkit_mount(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "path"), at, "missing field path")?;
     refuse(missing(v, "mode"), at, "missing field mode")?;
     refuse(missing(v, "index"), at, "missing field index")?;
-    for (k832, x833) in v.as_object().into_iter().flatten() {
-        let at834 = &At::Key(at, k832);
-        match k832.as_str() {
+    for (k839, x840) in v.as_object().into_iter().flatten() {
+        let at841 = &At::Key(at, k839);
+        match k839.as_str() {
             "toolkit" => {
-                check_artifact_id(x833, at834)?;
+                check_artifact_id(x840, at841)?;
             }
             "digest" => {
-                check_node_image_digest(x833, at834)?;
+                check_node_image_digest(x840, at841)?;
             }
             "size_bytes" => {
-                refuse(!(is_integer(x833)), at834, "not integer")?;
-                refuse(below(x833, 1), at834, "below 1")?;
+                refuse(!(is_integer(x840)), at841, "not integer")?;
+                refuse(below(x840, 1), at841, "below 1")?;
             }
             "path" => {
-                refuse(!(x833.is_string()), at834, "not string")?;
-                refuse(chars_below(x833, 2), at834, "shorter than 2 characters")?;
+                refuse(!(x840.is_string()), at841, "not string")?;
+                refuse(chars_below(x840, 2), at841, "shorter than 2 characters")?;
                 refuse(
-                    chars_above(x833, 4096),
-                    at834,
+                    chars_above(x840, 4096),
+                    at841,
                     "longer than 4096 characters",
                 )?;
             }
             "mode" => {
-                check_node_toolkit_mount_mode(x833, at834)?;
+                check_node_toolkit_mount_mode(x840, at841)?;
             }
             "index" => {
-                refuse(!(is_integer(x833)), at834, "not integer")?;
-                refuse(below(x833, 0), at834, "below 0")?;
-                refuse(above(x833, 23), at834, "above 23")?;
+                refuse(!(is_integer(x840)), at841, "not integer")?;
+                refuse(below(x840, 0), at841, "below 0")?;
+                refuse(above(x840, 23), at841, "above 23")?;
             }
             _ => {
-                return at834.fail("unknown field");
+                return at841.fail("unknown field");
             }
         }
     }
@@ -16308,21 +16387,21 @@ fn check_node_toolkit_owner(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "uid"), at, "missing field uid")?;
     refuse(missing(v, "gid"), at, "missing field gid")?;
-    for (k835, x836) in v.as_object().into_iter().flatten() {
-        let at837 = &At::Key(at, k835);
-        match k835.as_str() {
+    for (k842, x843) in v.as_object().into_iter().flatten() {
+        let at844 = &At::Key(at, k842);
+        match k842.as_str() {
             "uid" => {
-                refuse(!(is_integer(x836)), at837, "not integer")?;
-                refuse(below(x836, 0), at837, "below 0")?;
-                refuse(above(x836, 4294967294), at837, "above 4294967294")?;
+                refuse(!(is_integer(x843)), at844, "not integer")?;
+                refuse(below(x843, 0), at844, "below 0")?;
+                refuse(above(x843, 4294967294), at844, "above 4294967294")?;
             }
             "gid" => {
-                refuse(!(is_integer(x836)), at837, "not integer")?;
-                refuse(below(x836, 0), at837, "below 0")?;
-                refuse(above(x836, 4294967294), at837, "above 4294967294")?;
+                refuse(!(is_integer(x843)), at844, "not integer")?;
+                refuse(below(x843, 0), at844, "below 0")?;
+                refuse(above(x843, 4294967294), at844, "above 4294967294")?;
             }
             _ => {
-                return at837.fail("unknown field");
+                return at844.fail("unknown field");
             }
         }
     }
@@ -16332,57 +16411,57 @@ fn check_node_toolkit_owner(v: &Value, at: &At<'_>) -> R {
 fn check_node_toolkit_source(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "url"), at, "missing field url")?;
-    for (k838, x839) in v.as_object().into_iter().flatten() {
-        let at840 = &At::Key(at, k838);
-        match k838.as_str() {
+    for (k845, x846) in v.as_object().into_iter().flatten() {
+        let at847 = &At::Key(at, k845);
+        match k845.as_str() {
             "url" => {
-                refuse(!(x839.is_string()), at840, "not string")?;
-                refuse(chars_below(x839, 8), at840, "shorter than 8 characters")?;
+                refuse(!(x846.is_string()), at847, "not string")?;
+                refuse(chars_below(x846, 8), at847, "shorter than 8 characters")?;
                 refuse(
-                    chars_above(x839, 4096),
-                    at840,
+                    chars_above(x846, 4096),
+                    at847,
                     "longer than 4096 characters",
                 )?;
             }
             "endpoint" => {
-                refuse(!(x839.is_string()), at840, "not string")?;
-                refuse(chars_below(x839, 8), at840, "shorter than 8 characters")?;
+                refuse(!(x846.is_string()), at847, "not string")?;
+                refuse(chars_below(x846, 8), at847, "shorter than 8 characters")?;
                 refuse(
-                    chars_above(x839, 1024),
-                    at840,
+                    chars_above(x846, 1024),
+                    at847,
                     "longer than 1024 characters",
                 )?;
             }
             "region" => {
-                refuse(!(x839.is_string()), at840, "not string")?;
-                refuse(chars_below(x839, 1), at840, "shorter than 1 characters")?;
-                refuse(chars_above(x839, 64), at840, "longer than 64 characters")?;
+                refuse(!(x846.is_string()), at847, "not string")?;
+                refuse(chars_below(x846, 1), at847, "shorter than 1 characters")?;
+                refuse(chars_above(x846, 64), at847, "longer than 64 characters")?;
             }
             "access_key_id" => {
-                refuse(!(x839.is_string()), at840, "not string")?;
-                refuse(chars_below(x839, 1), at840, "shorter than 1 characters")?;
-                refuse(chars_above(x839, 256), at840, "longer than 256 characters")?;
+                refuse(!(x846.is_string()), at847, "not string")?;
+                refuse(chars_below(x846, 1), at847, "shorter than 1 characters")?;
+                refuse(chars_above(x846, 256), at847, "longer than 256 characters")?;
             }
             "secret_access_key" => {
-                refuse(!(x839.is_string()), at840, "not string")?;
-                refuse(chars_below(x839, 1), at840, "shorter than 1 characters")?;
+                refuse(!(x846.is_string()), at847, "not string")?;
+                refuse(chars_below(x846, 1), at847, "shorter than 1 characters")?;
                 refuse(
-                    chars_above(x839, 1024),
-                    at840,
+                    chars_above(x846, 1024),
+                    at847,
                     "longer than 1024 characters",
                 )?;
             }
             "session_token" => {
-                refuse(!(x839.is_string()), at840, "not string")?;
-                refuse(chars_below(x839, 1), at840, "shorter than 1 characters")?;
+                refuse(!(x846.is_string()), at847, "not string")?;
+                refuse(chars_below(x846, 1), at847, "shorter than 1 characters")?;
                 refuse(
-                    chars_above(x839, 4096),
-                    at840,
+                    chars_above(x846, 4096),
+                    at847,
                     "longer than 4096 characters",
                 )?;
             }
             _ => {
-                return at840.fail("unknown field");
+                return at847.fail("unknown field");
             }
         }
     }
@@ -16399,23 +16478,23 @@ fn check_node_update_environment_request(v: &Value, at: &At<'_>) -> R {
     )?;
     refuse(missing(v, "run"), at, "missing field run")?;
     refuse(missing(v, "update"), at, "missing field update")?;
-    for (k841, x842) in v.as_object().into_iter().flatten() {
-        let at843 = &At::Key(at, k841);
-        match k841.as_str() {
+    for (k848, x849) in v.as_object().into_iter().flatten() {
+        let at850 = &At::Key(at, k848);
+        match k848.as_str() {
             "mutation" => {
-                check_node_mutation_request(x842, at843)?;
+                check_node_mutation_request(x849, at850)?;
             }
             "expected_instance" => {
-                check_node_instance_key(x842, at843)?;
+                check_node_instance_key(x849, at850)?;
             }
             "run" => {
-                check_node_run_fence(x842, at843)?;
+                check_node_run_fence(x849, at850)?;
             }
             "update" => {
-                check_update_environment_request(x842, at843)?;
+                check_update_environment_request(x849, at850)?;
             }
             _ => {
-                return at843.fail("unknown field");
+                return at850.fail("unknown field");
             }
         }
     }
@@ -16438,32 +16517,32 @@ fn check_node_update_network_policy_request(v: &Value, at: &At<'_>) -> R {
     )?;
     refuse(missing(v, "network"), at, "missing field network")?;
     refuse(missing(v, "budget_ms"), at, "missing field budget_ms")?;
-    for (k844, x845) in v.as_object().into_iter().flatten() {
-        let at846 = &At::Key(at, k844);
-        match k844.as_str() {
+    for (k851, x852) in v.as_object().into_iter().flatten() {
+        let at853 = &At::Key(at, k851);
+        match k851.as_str() {
             "mutation" => {
-                check_node_mutation_request(x845, at846)?;
+                check_node_mutation_request(x852, at853)?;
             }
             "expected_instance" => {
-                check_node_instance_key(x845, at846)?;
+                check_node_instance_key(x852, at853)?;
             }
             "run" => {
-                check_node_run_fence(x845, at846)?;
+                check_node_run_fence(x852, at853)?;
             }
             "expected_revision" => {
-                refuse(!(is_integer(x845)), at846, "not integer")?;
-                refuse(below(x845, 1), at846, "below 1")?;
+                refuse(!(is_integer(x852)), at853, "not integer")?;
+                refuse(below(x852, 1), at853, "below 1")?;
             }
             "network" => {
-                check_node_network_input(x845, at846)?;
+                check_node_network_input(x852, at853)?;
             }
             "budget_ms" => {
-                refuse(!(is_integer(x845)), at846, "not integer")?;
-                refuse(below(x845, 1), at846, "below 1")?;
-                refuse(above(x845, 30000), at846, "above 30000")?;
+                refuse(!(is_integer(x852)), at853, "not integer")?;
+                refuse(below(x852, 1), at853, "below 1")?;
+                refuse(above(x852, 30000), at853, "above 30000")?;
             }
             _ => {
-                return at846.fail("unknown field");
+                return at853.fail("unknown field");
             }
         }
     }
@@ -16487,17 +16566,17 @@ fn check_node_warm_kill_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "tenant_id"), at, "missing field tenant_id")?;
     refuse(missing(v, "sandbox_id"), at, "missing field sandbox_id")?;
-    for (k847, x848) in v.as_object().into_iter().flatten() {
-        let at849 = &At::Key(at, k847);
-        match k847.as_str() {
+    for (k854, x855) in v.as_object().into_iter().flatten() {
+        let at856 = &At::Key(at, k854);
+        match k854.as_str() {
             "tenant_id" => {
-                check_tenant_id(x848, at849)?;
+                check_tenant_id(x855, at856)?;
             }
             "sandbox_id" => {
-                check_sandbox_id(x848, at849)?;
+                check_sandbox_id(x855, at856)?;
             }
             _ => {
-                return at849.fail("unknown field");
+                return at856.fail("unknown field");
             }
         }
     }
@@ -16508,23 +16587,23 @@ fn check_node_warm_kill_response(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "outcome"), at, "missing field outcome")?;
     refuse(missing(v, "sandbox"), at, "missing field sandbox")?;
-    for (k850, x851) in v.as_object().into_iter().flatten() {
-        let at852 = &At::Key(at, k850);
-        match k850.as_str() {
+    for (k857, x858) in v.as_object().into_iter().flatten() {
+        let at859 = &At::Key(at, k857);
+        match k857.as_str() {
             "outcome" => {
-                check_node_warm_kill_outcome(x851, at852)?;
+                check_node_warm_kill_outcome(x858, at859)?;
             }
             "sandbox" => {
-                let matched = usize::from(check_node_sandbox_record(x851, at852).is_ok())
-                    + usize::from(x851.is_null());
+                let matched = usize::from(check_node_sandbox_record(x858, at859).is_ok())
+                    + usize::from(x858.is_null());
                 refuse(
                     matched != 1,
-                    at852,
+                    at859,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             _ => {
-                return at852.fail("unknown field");
+                return at859.fail("unknown field");
             }
         }
     }
@@ -16535,17 +16614,17 @@ fn check_node_warm_list_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "tenant_id"), at, "missing field tenant_id")?;
     refuse(missing(v, "key"), at, "missing field key")?;
-    for (k853, x854) in v.as_object().into_iter().flatten() {
-        let at855 = &At::Key(at, k853);
-        match k853.as_str() {
+    for (k860, x861) in v.as_object().into_iter().flatten() {
+        let at862 = &At::Key(at, k860);
+        match k860.as_str() {
             "tenant_id" => {
-                check_tenant_id(x854, at855)?;
+                check_tenant_id(x861, at862)?;
             }
             "key" => {
-                check_warm_key(x854, at855)?;
+                check_warm_key(x861, at862)?;
             }
             _ => {
-                return at855.fail("unknown field");
+                return at862.fail("unknown field");
             }
         }
     }
@@ -16556,22 +16635,22 @@ fn check_node_warm_list_response(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "sandboxes"), at, "missing field sandboxes")?;
     refuse(missing(v, "truncated"), at, "missing field truncated")?;
-    for (k856, x857) in v.as_object().into_iter().flatten() {
-        let at858 = &At::Key(at, k856);
-        match k856.as_str() {
+    for (k863, x864) in v.as_object().into_iter().flatten() {
+        let at865 = &At::Key(at, k863);
+        match k863.as_str() {
             "sandboxes" => {
-                refuse(!(x857.is_array()), at858, "not array")?;
-                refuse(items_above(x857, 1024), at858, "more than 1024 items")?;
-                for (i, x859) in x857.as_array().into_iter().flatten().enumerate() {
-                    let at860 = &At::Index(at858, i);
-                    check_node_warm_listed(x859, at860)?;
+                refuse(!(x864.is_array()), at865, "not array")?;
+                refuse(items_above(x864, 1024), at865, "more than 1024 items")?;
+                for (i, x866) in x864.as_array().into_iter().flatten().enumerate() {
+                    let at867 = &At::Index(at865, i);
+                    check_node_warm_listed(x866, at867)?;
                 }
             }
             "truncated" => {
-                refuse(!(x857.is_boolean()), at858, "not boolean")?;
+                refuse(!(x864.is_boolean()), at865, "not boolean")?;
             }
             _ => {
-                return at858.fail("unknown field");
+                return at865.fail("unknown field");
             }
         }
     }
@@ -16591,21 +16670,21 @@ fn check_node_warm_listed(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field held_for_offer",
     )?;
-    for (k861, x862) in v.as_object().into_iter().flatten() {
-        let at863 = &At::Key(at, k861);
-        match k861.as_str() {
+    for (k868, x869) in v.as_object().into_iter().flatten() {
+        let at870 = &At::Key(at, k868);
+        match k868.as_str() {
             "sandbox_id" => {
-                check_sandbox_id(x862, at863)?;
+                check_sandbox_id(x869, at870)?;
             }
             "ready_age_secs" => {
-                refuse(!(is_integer(x862)), at863, "not integer")?;
-                refuse(below(x862, 0), at863, "below 0")?;
+                refuse(!(is_integer(x869)), at870, "not integer")?;
+                refuse(below(x869, 0), at870, "below 0")?;
             }
             "held_for_offer" => {
-                refuse(!(x862.is_boolean()), at863, "not boolean")?;
+                refuse(!(x869.is_boolean()), at870, "not boolean")?;
             }
             _ => {
-                return at863.fail("unknown field");
+                return at870.fail("unknown field");
             }
         }
     }
@@ -16615,20 +16694,20 @@ fn check_node_warm_listed(v: &Value, at: &At<'_>) -> R {
 fn check_node_warm_spec(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "key"), at, "missing field key")?;
-    for (k864, x865) in v.as_object().into_iter().flatten() {
-        let at866 = &At::Key(at, k864);
-        match k864.as_str() {
+    for (k871, x872) in v.as_object().into_iter().flatten() {
+        let at873 = &At::Key(at, k871);
+        match k871.as_str() {
             "key" => {
-                check_warm_key(x865, at866)?;
+                check_warm_key(x872, at873)?;
             }
             "frozen" => {
-                refuse(!(x865.is_boolean()), at866, "not boolean")?;
+                refuse(!(x872.is_boolean()), at873, "not boolean")?;
             }
             "network_open" => {
-                refuse(!(x865.is_boolean()), at866, "not boolean")?;
+                refuse(!(x872.is_boolean()), at873, "not boolean")?;
             }
             _ => {
-                return at866.fail("unknown field");
+                return at873.fail("unknown field");
             }
         }
     }
@@ -16648,26 +16727,26 @@ fn check_node_watch_batch(v: &Value, at: &At<'_>) -> R {
         "missing field current_revision",
     )?;
     refuse(missing(v, "events"), at, "missing field events")?;
-    for (k867, x868) in v.as_object().into_iter().flatten() {
-        let at869 = &At::Key(at, k867);
-        match k867.as_str() {
+    for (k874, x875) in v.as_object().into_iter().flatten() {
+        let at876 = &At::Key(at, k874);
+        match k874.as_str() {
             "requested_after" => {
-                refuse(!(is_integer(x868)), at869, "not integer")?;
-                refuse(below(x868, 0), at869, "below 0")?;
+                refuse(!(is_integer(x875)), at876, "not integer")?;
+                refuse(below(x875, 0), at876, "below 0")?;
             }
             "current_revision" => {
-                refuse(!(is_integer(x868)), at869, "not integer")?;
-                refuse(below(x868, 0), at869, "below 0")?;
+                refuse(!(is_integer(x875)), at876, "not integer")?;
+                refuse(below(x875, 0), at876, "below 0")?;
             }
             "events" => {
-                refuse(!(x868.is_array()), at869, "not array")?;
-                for (i, x870) in x868.as_array().into_iter().flatten().enumerate() {
-                    let at871 = &At::Index(at869, i);
-                    check_node_watch_event(x870, at871)?;
+                refuse(!(x875.is_array()), at876, "not array")?;
+                for (i, x877) in x875.as_array().into_iter().flatten().enumerate() {
+                    let at878 = &At::Index(at876, i);
+                    check_node_watch_event(x877, at878)?;
                 }
             }
             _ => {
-                return at869.fail("unknown field");
+                return at876.fail("unknown field");
             }
         }
     }
@@ -16678,18 +16757,18 @@ fn check_node_watch_event(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "revision"), at, "missing field revision")?;
     refuse(missing(v, "node"), at, "missing field node")?;
-    for (k872, x873) in v.as_object().into_iter().flatten() {
-        let at874 = &At::Key(at, k872);
-        match k872.as_str() {
+    for (k879, x880) in v.as_object().into_iter().flatten() {
+        let at881 = &At::Key(at, k879);
+        match k879.as_str() {
             "revision" => {
-                refuse(!(is_integer(x873)), at874, "not integer")?;
-                refuse(below(x873, 1), at874, "below 1")?;
+                refuse(!(is_integer(x880)), at881, "not integer")?;
+                refuse(below(x880, 1), at881, "below 1")?;
             }
             "node" => {
-                check_node_record(x873, at874)?;
+                check_node_record(x880, at881)?;
             }
             _ => {
-                return at874.fail("unknown field");
+                return at881.fail("unknown field");
             }
         }
     }
@@ -16721,78 +16800,78 @@ fn check_node_workload(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field archive_target",
     )?;
-    for (k875, x876) in v.as_object().into_iter().flatten() {
-        let at877 = &At::Key(at, k875);
-        match k875.as_str() {
+    for (k882, x883) in v.as_object().into_iter().flatten() {
+        let at884 = &At::Key(at, k882);
+        match k882.as_str() {
             "restart_application" => {
-                refuse(!(x876.is_boolean()), at877, "not boolean")?;
+                refuse(!(x883.is_boolean()), at884, "not boolean")?;
             }
             "tenant_id" => {
-                check_tenant_id(x876, at877)?;
+                check_tenant_id(x883, at884)?;
             }
             "start" => {
-                check_node_start(x876, at877)?;
+                check_node_start(x883, at884)?;
             }
             "budget_ms" => {
-                refuse(!(is_integer(x876)), at877, "not integer")?;
-                refuse(below(x876, 1), at877, "below 1")?;
+                refuse(!(is_integer(x883)), at884, "not integer")?;
+                refuse(below(x883, 1), at884, "below 1")?;
             }
             "effective_lifecycle" => {
-                check_lifecycle_policy(x876, at877)?;
+                check_lifecycle_policy(x883, at884)?;
             }
             "network" => {
-                check_node_network_input(x876, at877)?;
+                check_node_network_input(x883, at884)?;
             }
             "labels" => {
-                refuse(!(x876.is_object()), at877, "not object")?;
-                for (k878, x879) in x876.as_object().into_iter().flatten() {
-                    let at880 = &At::Key(at877, k878);
-                    refuse(!(x879.is_string()), at880, "not string")?;
+                refuse(!(x883.is_object()), at884, "not object")?;
+                for (k885, x886) in x883.as_object().into_iter().flatten() {
+                    let at887 = &At::Key(at884, k885);
+                    refuse(!(x886.is_string()), at887, "not string")?;
                 }
             }
             "class" => {
-                check_sandbox_class(x876, at877)?;
+                check_sandbox_class(x883, at884)?;
             }
             "limits" => {
-                check_sandbox_limits(x876, at877)?;
+                check_sandbox_limits(x883, at884)?;
             }
             "diagnostics" => {
-                check_sandbox_diagnostics_request(x876, at877)?;
+                check_sandbox_diagnostics_request(x883, at884)?;
             }
             "memory_guard" => {
-                check_sandbox_memory_guard_request(x876, at877)?;
+                check_sandbox_memory_guard_request(x883, at884)?;
             }
             "remote_memory" => {
-                check_remote_memory_backends(x876, at877)?;
+                check_remote_memory_backends(x883, at884)?;
             }
             "rootfs" => {
-                check_rootfs_realizations(x876, at877)?;
+                check_rootfs_realizations(x883, at884)?;
             }
             "archive_target" => {
-                check_archive_target(x876, at877)?;
+                check_archive_target(x883, at884)?;
             }
             "archive_after_secs" => {
-                refuse(!(is_integer(x876)), at877, "not integer")?;
-                refuse(below(x876, 1), at877, "below 1")?;
+                refuse(!(is_integer(x883)), at884, "not integer")?;
+                refuse(below(x883, 1), at884, "below 1")?;
             }
             "replica_period_secs" => {
-                check_replica_period_secs(x876, at877)?;
+                check_replica_period_secs(x883, at884)?;
             }
             "env" => {
-                refuse(!(x876.is_object()), at877, "not object")?;
-                refuse(fields_above(x876, 128), at877, "more than 128 fields")?;
-                for (k881, x882) in x876.as_object().into_iter().flatten() {
-                    let at883 = &At::Key(at877, k881);
-                    refuse(!(x882.is_string()), at883, "not string")?;
+                refuse(!(x883.is_object()), at884, "not object")?;
+                refuse(fields_above(x883, 128), at884, "more than 128 fields")?;
+                for (k888, x889) in x883.as_object().into_iter().flatten() {
+                    let at890 = &At::Key(at884, k888);
+                    refuse(!(x889.is_string()), at890, "not string")?;
                     refuse(
-                        chars_above(x882, 32768),
-                        at883,
+                        chars_above(x889, 32768),
+                        at890,
                         "longer than 32768 characters",
                     )?;
                 }
             }
             _ => {
-                return at877.fail("unknown field");
+                return at884.fail("unknown field");
             }
         }
     }
@@ -16841,21 +16920,21 @@ fn check_object_copy_ref(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "name"), at, "missing field name")?;
     refuse(missing(v, "copy"), at, "missing field copy")?;
-    for (k884, x885) in v.as_object().into_iter().flatten() {
-        let at886 = &At::Key(at, k884);
-        match k884.as_str() {
+    for (k891, x892) in v.as_object().into_iter().flatten() {
+        let at893 = &At::Key(at, k891);
+        match k891.as_str() {
             "name" => {
-                check_origin_object_name(x885, at886)?;
+                check_origin_object_name(x892, at893)?;
             }
             "copy" => {
-                refuse(!(x885.is_string()), at886, "not string")?;
-                refuse(!fits(&RE_5, x885), at886, "does not match ^[0-9a-f]{32}$")?;
+                refuse(!(x892.is_string()), at893, "not string")?;
+                refuse(!fits(&RE_5, x892), at893, "does not match ^[0-9a-f]{32}$")?;
             }
             "new" => {
-                refuse(!(x885.is_boolean()), at886, "not boolean")?;
+                refuse(!(x892.is_boolean()), at893, "not boolean")?;
             }
             _ => {
-                return at886.fail("unknown field");
+                return at893.fail("unknown field");
             }
         }
     }
@@ -16865,18 +16944,18 @@ fn check_object_copy_ref(v: &Value, at: &At<'_>) -> R {
 fn check_object_reach_answer(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "reached"), at, "missing field reached")?;
-    for (k887, x888) in v.as_object().into_iter().flatten() {
-        let at889 = &At::Key(at, k887);
-        match k887.as_str() {
+    for (k894, x895) in v.as_object().into_iter().flatten() {
+        let at896 = &At::Key(at, k894);
+        match k894.as_str() {
             "reached" => {
-                refuse(!(x888.is_array()), at889, "not array")?;
-                for (i, x890) in x888.as_array().into_iter().flatten().enumerate() {
-                    let at891 = &At::Index(at889, i);
-                    check_origin_object_key(x890, at891)?;
+                refuse(!(x895.is_array()), at896, "not array")?;
+                for (i, x897) in x895.as_array().into_iter().flatten().enumerate() {
+                    let at898 = &At::Index(at896, i);
+                    check_origin_object_key(x897, at898)?;
                 }
             }
             _ => {
-                return at889.fail("unknown field");
+                return at896.fail("unknown field");
             }
         }
     }
@@ -16886,19 +16965,19 @@ fn check_object_reach_answer(v: &Value, at: &At<'_>) -> R {
 fn check_object_reach_query(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "keys"), at, "missing field keys")?;
-    for (k892, x893) in v.as_object().into_iter().flatten() {
-        let at894 = &At::Key(at, k892);
-        match k892.as_str() {
+    for (k899, x900) in v.as_object().into_iter().flatten() {
+        let at901 = &At::Key(at, k899);
+        match k899.as_str() {
             "keys" => {
-                refuse(!(x893.is_array()), at894, "not array")?;
-                refuse(items_above(x893, 1000), at894, "more than 1000 items")?;
-                for (i, x895) in x893.as_array().into_iter().flatten().enumerate() {
-                    let at896 = &At::Index(at894, i);
-                    check_origin_object_key(x895, at896)?;
+                refuse(!(x900.is_array()), at901, "not array")?;
+                refuse(items_above(x900, 1000), at901, "more than 1000 items")?;
+                for (i, x902) in x900.as_array().into_iter().flatten().enumerate() {
+                    let at903 = &At::Index(at901, i);
+                    check_origin_object_key(x902, at903)?;
                 }
             }
             _ => {
-                return at894.fail("unknown field");
+                return at901.fail("unknown field");
             }
         }
     }
@@ -16951,72 +17030,72 @@ fn check_operation_create_request(v: &Value, at: &At<'_>) -> R {
     )?;
     refuse(missing(v, "children"), at, "missing field children")?;
     refuse(missing(v, "deadline"), at, "missing field deadline")?;
-    for (k897, x898) in v.as_object().into_iter().flatten() {
-        let at899 = &At::Key(at, k897);
-        match k897.as_str() {
+    for (k904, x905) in v.as_object().into_iter().flatten() {
+        let at906 = &At::Key(at, k904);
+        match k904.as_str() {
             "operation_id" => {
-                check_operation_id(x898, at899)?;
+                check_operation_id(x905, at906)?;
             }
             "tenant_id" => {
-                check_tenant_id(x898, at899)?;
+                check_tenant_id(x905, at906)?;
             }
             "idempotency_key" => {
-                refuse(!(x898.is_string()), at899, "not string")?;
-                refuse(chars_below(x898, 1), at899, "shorter than 1 characters")?;
-                refuse(chars_above(x898, 256), at899, "longer than 256 characters")?;
+                refuse(!(x905.is_string()), at906, "not string")?;
+                refuse(chars_below(x905, 1), at906, "shorter than 1 characters")?;
+                refuse(chars_above(x905, 256), at906, "longer than 256 characters")?;
             }
             "request_digest" => {
-                check_manifest_digest(x898, at899)?;
+                check_manifest_digest(x905, at906)?;
             }
             "sandbox_id" => {
-                let matched = usize::from(check_sandbox_id(x898, at899).is_ok())
-                    + usize::from(x898.is_null());
+                let matched = usize::from(check_sandbox_id(x905, at906).is_ok())
+                    + usize::from(x905.is_null());
                 refuse(
                     matched != 1,
-                    at899,
+                    at906,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "kind" => {
-                check_operation_kind(x898, at899)?;
+                check_operation_kind(x905, at906)?;
             }
             "requested_completion" => {
-                check_requested_completion(x898, at899)?;
+                check_requested_completion(x905, at906)?;
             }
             "coordinator_plan" => {
-                let matched = usize::from(check_coordinator_plan(x898, at899).is_ok())
-                    + usize::from(x898.is_null());
+                let matched = usize::from(check_coordinator_plan(x905, at906).is_ok())
+                    + usize::from(x905.is_null());
                 refuse(
                     matched != 1,
-                    at899,
+                    at906,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "artifact_stage" => {
-                let matched = usize::from(check_artifact_stage_request(x898, at899).is_ok())
-                    + usize::from(x898.is_null());
+                let matched = usize::from(check_artifact_stage_request(x905, at906).is_ok())
+                    + usize::from(x905.is_null());
                 refuse(
                     matched != 1,
-                    at899,
+                    at906,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "children" => {
-                refuse(!(x898.is_array()), at899, "not array")?;
-                for (i, x900) in x898.as_array().into_iter().flatten().enumerate() {
-                    let at901 = &At::Index(at899, i);
-                    check_internal_operation_child(x900, at901)?;
+                refuse(!(x905.is_array()), at906, "not array")?;
+                for (i, x907) in x905.as_array().into_iter().flatten().enumerate() {
+                    let at908 = &At::Index(at906, i);
+                    check_internal_operation_child(x907, at908)?;
                 }
             }
             "deadline" => {
                 refuse(
-                    !(is_integer(x898) || x898.is_null()),
-                    at899,
+                    !(is_integer(x905) || x905.is_null()),
+                    at906,
                     "not integer or null",
                 )?;
             }
             _ => {
-                return at899.fail("unknown field");
+                return at906.fail("unknown field");
             }
         }
     }
@@ -17031,18 +17110,18 @@ fn check_operation_event(v: &Value, at: &At<'_>) -> R {
         "missing field global_revision",
     )?;
     refuse(missing(v, "operation"), at, "missing field operation")?;
-    for (k902, x903) in v.as_object().into_iter().flatten() {
-        let at904 = &At::Key(at, k902);
-        match k902.as_str() {
+    for (k909, x910) in v.as_object().into_iter().flatten() {
+        let at911 = &At::Key(at, k909);
+        match k909.as_str() {
             "global_revision" => {
-                refuse(!(is_integer(x903)), at904, "not integer")?;
-                refuse(below(x903, 1), at904, "below 1")?;
+                refuse(!(is_integer(x910)), at911, "not integer")?;
+                refuse(below(x910, 1), at911, "below 1")?;
             }
             "operation" => {
-                check_internal_operation_view(x903, at904)?;
+                check_internal_operation_view(x910, at911)?;
             }
             _ => {
-                return at904.fail("unknown field");
+                return at911.fail("unknown field");
             }
         }
     }
@@ -17057,22 +17136,22 @@ fn check_operation_event_batch(v: &Value, at: &At<'_>) -> R {
         "missing field current_revision",
     )?;
     refuse(missing(v, "events"), at, "missing field events")?;
-    for (k905, x906) in v.as_object().into_iter().flatten() {
-        let at907 = &At::Key(at, k905);
-        match k905.as_str() {
+    for (k912, x913) in v.as_object().into_iter().flatten() {
+        let at914 = &At::Key(at, k912);
+        match k912.as_str() {
             "current_revision" => {
-                refuse(!(is_integer(x906)), at907, "not integer")?;
-                refuse(below(x906, 0), at907, "below 0")?;
+                refuse(!(is_integer(x913)), at914, "not integer")?;
+                refuse(below(x913, 0), at914, "below 0")?;
             }
             "events" => {
-                refuse(!(x906.is_array()), at907, "not array")?;
-                for (i, x908) in x906.as_array().into_iter().flatten().enumerate() {
-                    let at909 = &At::Index(at907, i);
-                    check_operation_event(x908, at909)?;
+                refuse(!(x913.is_array()), at914, "not array")?;
+                for (i, x915) in x913.as_array().into_iter().flatten().enumerate() {
+                    let at916 = &At::Index(at914, i);
+                    check_operation_event(x915, at916)?;
                 }
             }
             _ => {
-                return at907.fail("unknown field");
+                return at914.fail("unknown field");
             }
         }
     }
@@ -17082,14 +17161,14 @@ fn check_operation_event_batch(v: &Value, at: &At<'_>) -> R {
 fn check_operation_failure_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "error"), at, "missing field error")?;
-    for (k910, x911) in v.as_object().into_iter().flatten() {
-        let at912 = &At::Key(at, k910);
-        match k910.as_str() {
+    for (k917, x918) in v.as_object().into_iter().flatten() {
+        let at919 = &At::Key(at, k917);
+        match k917.as_str() {
             "error" => {
-                check_internal_error(x911, at912)?;
+                check_internal_error(x918, at919)?;
             }
             _ => {
-                return at912.fail("unknown field");
+                return at919.fail("unknown field");
             }
         }
     }
@@ -17128,24 +17207,24 @@ fn check_operation_lease(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "holder"), at, "missing field holder")?;
     refuse(missing(v, "fence"), at, "missing field fence")?;
     refuse(missing(v, "lease_until"), at, "missing field lease_until")?;
-    for (k913, x914) in v.as_object().into_iter().flatten() {
-        let at915 = &At::Key(at, k913);
-        match k913.as_str() {
+    for (k920, x921) in v.as_object().into_iter().flatten() {
+        let at922 = &At::Key(at, k920);
+        match k920.as_str() {
             "operation_id" => {
-                check_operation_id(x914, at915)?;
+                check_operation_id(x921, at922)?;
             }
             "holder" => {
-                refuse(!(x914.is_string()), at915, "not string")?;
+                refuse(!(x921.is_string()), at922, "not string")?;
             }
             "fence" => {
-                refuse(!(is_integer(x914)), at915, "not integer")?;
-                refuse(below(x914, 1), at915, "below 1")?;
+                refuse(!(is_integer(x921)), at922, "not integer")?;
+                refuse(below(x921, 1), at922, "below 1")?;
             }
             "lease_until" => {
-                refuse(!(is_integer(x914)), at915, "not integer")?;
+                refuse(!(is_integer(x921)), at922, "not integer")?;
             }
             _ => {
-                return at915.fail("unknown field");
+                return at922.fail("unknown field");
             }
         }
     }
@@ -17156,21 +17235,21 @@ fn check_operation_lease_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "holder"), at, "missing field holder")?;
     refuse(missing(v, "ttl_secs"), at, "missing field ttl_secs")?;
-    for (k916, x917) in v.as_object().into_iter().flatten() {
-        let at918 = &At::Key(at, k916);
-        match k916.as_str() {
+    for (k923, x924) in v.as_object().into_iter().flatten() {
+        let at925 = &At::Key(at, k923);
+        match k923.as_str() {
             "holder" => {
-                refuse(!(x917.is_string()), at918, "not string")?;
-                refuse(chars_below(x917, 1), at918, "shorter than 1 characters")?;
-                refuse(chars_above(x917, 256), at918, "longer than 256 characters")?;
+                refuse(!(x924.is_string()), at925, "not string")?;
+                refuse(chars_below(x924, 1), at925, "shorter than 1 characters")?;
+                refuse(chars_above(x924, 256), at925, "longer than 256 characters")?;
             }
             "ttl_secs" => {
-                refuse(!(is_integer(x917)), at918, "not integer")?;
-                refuse(below(x917, 1), at918, "below 1")?;
-                refuse(above(x917, 3600), at918, "above 3600")?;
+                refuse(!(is_integer(x924)), at925, "not integer")?;
+                refuse(below(x924, 1), at925, "below 1")?;
+                refuse(above(x924, 3600), at925, "above 3600")?;
             }
             _ => {
-                return at918.fail("unknown field");
+                return at925.fail("unknown field");
             }
         }
     }
@@ -17227,69 +17306,69 @@ fn check_operation_update_request(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "children"), at, "missing field children")?;
     refuse(missing(v, "result"), at, "missing field result")?;
     refuse(missing(v, "error"), at, "missing field error")?;
-    for (k919, x920) in v.as_object().into_iter().flatten() {
-        let at921 = &At::Key(at, k919);
-        match k919.as_str() {
+    for (k926, x927) in v.as_object().into_iter().flatten() {
+        let at928 = &At::Key(at, k926);
+        match k926.as_str() {
             "expected_revision" => {
-                refuse(!(is_integer(x920)), at921, "not integer")?;
-                refuse(below(x920, 1), at921, "below 1")?;
+                refuse(!(is_integer(x927)), at928, "not integer")?;
+                refuse(below(x927, 1), at928, "below 1")?;
             }
             "holder" => {
-                refuse(!(x920.is_string()), at921, "not string")?;
+                refuse(!(x927.is_string()), at928, "not string")?;
             }
             "lease_fence" => {
-                refuse(!(is_integer(x920)), at921, "not integer")?;
-                refuse(below(x920, 1), at921, "below 1")?;
+                refuse(!(is_integer(x927)), at928, "not integer")?;
+                refuse(below(x927, 1), at928, "below 1")?;
             }
             "status" => {
-                check_operation_status(x920, at921)?;
+                check_operation_status(x927, at928)?;
             }
             "phase" => {
-                check_operation_phase(x920, at921)?;
+                check_operation_phase(x927, at928)?;
             }
             "artifact_progress" => {
-                let matched = usize::from(check_artifact_progress(x920, at921).is_ok())
-                    + usize::from(x920.is_null());
+                let matched = usize::from(check_artifact_progress(x927, at928).is_ok())
+                    + usize::from(x927.is_null());
                 refuse(
                     matched != 1,
-                    at921,
+                    at928,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "sandbox_progress" => {
-                let matched = usize::from(check_sandbox_progress(x920, at921).is_ok())
-                    + usize::from(x920.is_null());
+                let matched = usize::from(check_sandbox_progress(x927, at928).is_ok())
+                    + usize::from(x927.is_null());
                 refuse(
                     matched != 1,
-                    at921,
+                    at928,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "children" => {
-                refuse(!(x920.is_array()), at921, "not array")?;
-                for (i, x922) in x920.as_array().into_iter().flatten().enumerate() {
-                    let at923 = &At::Index(at921, i);
-                    check_internal_operation_child(x922, at923)?;
+                refuse(!(x927.is_array()), at928, "not array")?;
+                for (i, x929) in x927.as_array().into_iter().flatten().enumerate() {
+                    let at930 = &At::Index(at928, i);
+                    check_internal_operation_child(x929, at930)?;
                 }
             }
             "result" => {
                 refuse(
-                    !(x920.is_object() || x920.is_null()),
-                    at921,
+                    !(x927.is_object() || x927.is_null()),
+                    at928,
                     "not object or null",
                 )?;
             }
             "error" => {
-                let matched = usize::from(check_internal_error(x920, at921).is_ok())
-                    + usize::from(x920.is_null());
+                let matched = usize::from(check_internal_error(x927, at928).is_ok())
+                    + usize::from(x927.is_null());
                 refuse(
                     matched != 1,
-                    at921,
+                    at928,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             _ => {
-                return at921.fail("unknown field");
+                return at928.fail("unknown field");
             }
         }
     }
@@ -17299,18 +17378,18 @@ fn check_operation_update_request(v: &Value, at: &At<'_>) -> R {
 fn check_origin_copies_answer(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "copies"), at, "missing field copies")?;
-    for (k924, x925) in v.as_object().into_iter().flatten() {
-        let at926 = &At::Key(at, k924);
-        match k924.as_str() {
+    for (k931, x932) in v.as_object().into_iter().flatten() {
+        let at933 = &At::Key(at, k931);
+        match k931.as_str() {
             "copies" => {
-                refuse(!(x925.is_array()), at926, "not array")?;
-                for (i, x927) in x925.as_array().into_iter().flatten().enumerate() {
-                    let at928 = &At::Index(at926, i);
-                    check_origin_copies_answer_copies_item(x927, at928)?;
+                refuse(!(x932.is_array()), at933, "not array")?;
+                for (i, x934) in x932.as_array().into_iter().flatten().enumerate() {
+                    let at935 = &At::Index(at933, i);
+                    check_origin_copies_answer_copies_item(x934, at935)?;
                 }
             }
             _ => {
-                return at926.fail("unknown field");
+                return at933.fail("unknown field");
             }
         }
     }
@@ -17321,21 +17400,21 @@ fn check_origin_copies_answer_copies_item(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "name"), at, "missing field name")?;
     refuse(missing(v, "copy"), at, "missing field copy")?;
-    for (k929, x930) in v.as_object().into_iter().flatten() {
-        let at931 = &At::Key(at, k929);
-        match k929.as_str() {
+    for (k936, x937) in v.as_object().into_iter().flatten() {
+        let at938 = &At::Key(at, k936);
+        match k936.as_str() {
             "name" => {
-                refuse(!(x930.is_string()), at931, "not string")?;
+                refuse(!(x937.is_string()), at938, "not string")?;
             }
             "copy" => {
                 refuse(
-                    !(x930.is_string() || x930.is_null()),
-                    at931,
+                    !(x937.is_string() || x937.is_null()),
+                    at938,
                     "not string or null",
                 )?;
             }
             _ => {
-                return at931.fail("unknown field");
+                return at938.fail("unknown field");
             }
         }
     }
@@ -17345,22 +17424,22 @@ fn check_origin_copies_answer_copies_item(v: &Value, at: &At<'_>) -> R {
 fn check_origin_copies_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "names"), at, "missing field names")?;
-    for (k932, x933) in v.as_object().into_iter().flatten() {
-        let at934 = &At::Key(at, k932);
-        match k932.as_str() {
+    for (k939, x940) in v.as_object().into_iter().flatten() {
+        let at941 = &At::Key(at, k939);
+        match k939.as_str() {
             "names" => {
-                refuse(!(x933.is_array()), at934, "not array")?;
-                refuse(items_below(x933, 1), at934, "fewer than 1 items")?;
-                refuse(items_above(x933, 4096), at934, "more than 4096 items")?;
-                refuse(!unique(x933), at934, "items repeat")?;
-                for (i, x935) in x933.as_array().into_iter().flatten().enumerate() {
-                    let at936 = &At::Index(at934, i);
-                    refuse(!(x935.is_string()), at936, "not string")?;
-                    refuse(chars_below(x935, 1), at936, "shorter than 1 characters")?;
+                refuse(!(x940.is_array()), at941, "not array")?;
+                refuse(items_below(x940, 1), at941, "fewer than 1 items")?;
+                refuse(items_above(x940, 4096), at941, "more than 4096 items")?;
+                refuse(!unique(x940), at941, "items repeat")?;
+                for (i, x942) in x940.as_array().into_iter().flatten().enumerate() {
+                    let at943 = &At::Index(at941, i);
+                    refuse(!(x942.is_string()), at943, "not string")?;
+                    refuse(chars_below(x942, 1), at943, "shorter than 1 characters")?;
                 }
             }
             _ => {
-                return at934.fail("unknown field");
+                return at941.fail("unknown field");
             }
         }
     }
@@ -17431,24 +17510,24 @@ fn check_peer_held(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "root"), at, "missing field root")?;
     refuse(missing(v, "holders"), at, "missing field holders")?;
-    for (k937, x938) in v.as_object().into_iter().flatten() {
-        let at939 = &At::Key(at, k937);
-        match k937.as_str() {
+    for (k944, x945) in v.as_object().into_iter().flatten() {
+        let at946 = &At::Key(at, k944);
+        match k944.as_str() {
             "root" => {
-                check_blob_digest(x938, at939)?;
+                check_blob_digest(x945, at946)?;
             }
             "holders" => {
-                refuse(!(x938.is_array()), at939, "not array")?;
-                refuse(items_below(x938, 1), at939, "fewer than 1 items")?;
-                refuse(items_above(x938, 16), at939, "more than 16 items")?;
-                refuse(!unique(x938), at939, "items repeat")?;
-                for (i, x940) in x938.as_array().into_iter().flatten().enumerate() {
-                    let at941 = &At::Index(at939, i);
-                    check_node_instance_key(x940, at941)?;
+                refuse(!(x945.is_array()), at946, "not array")?;
+                refuse(items_below(x945, 1), at946, "fewer than 1 items")?;
+                refuse(items_above(x945, 16), at946, "more than 16 items")?;
+                refuse(!unique(x945), at946, "items repeat")?;
+                for (i, x947) in x945.as_array().into_iter().flatten().enumerate() {
+                    let at948 = &At::Index(at946, i);
+                    check_node_instance_key(x947, at948)?;
                 }
             }
             _ => {
-                return at939.fail("unknown field");
+                return at946.fail("unknown field");
             }
         }
     }
@@ -17464,27 +17543,27 @@ fn check_peer_holder(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field direct_addresses",
     )?;
-    for (k942, x943) in v.as_object().into_iter().flatten() {
-        let at944 = &At::Key(at, k942);
-        match k942.as_str() {
+    for (k949, x950) in v.as_object().into_iter().flatten() {
+        let at951 = &At::Key(at, k949);
+        match k949.as_str() {
             "instance" => {
-                check_node_instance_key(x943, at944)?;
+                check_node_instance_key(x950, at951)?;
             }
             "endpoint_id" => {
-                refuse(!(x943.is_string()), at944, "not string")?;
-                refuse(chars_below(x943, 1), at944, "shorter than 1 characters")?;
-                refuse(chars_above(x943, 256), at944, "longer than 256 characters")?;
+                refuse(!(x950.is_string()), at951, "not string")?;
+                refuse(chars_below(x950, 1), at951, "shorter than 1 characters")?;
+                refuse(chars_above(x950, 256), at951, "longer than 256 characters")?;
             }
             "direct_addresses" => {
-                refuse(!(x943.is_array()), at944, "not array")?;
-                refuse(items_above(x943, 32), at944, "more than 32 items")?;
-                for (i, x945) in x943.as_array().into_iter().flatten().enumerate() {
-                    let at946 = &At::Index(at944, i);
-                    refuse(!(x945.is_string()), at946, "not string")?;
+                refuse(!(x950.is_array()), at951, "not array")?;
+                refuse(items_above(x950, 32), at951, "more than 32 items")?;
+                for (i, x952) in x950.as_array().into_iter().flatten().enumerate() {
+                    let at953 = &At::Index(at951, i);
+                    refuse(!(x952.is_string()), at953, "not string")?;
                 }
             }
             _ => {
-                return at944.fail("unknown field");
+                return at951.fail("unknown field");
             }
         }
     }
@@ -17497,28 +17576,28 @@ fn check_pending_anchor_expectation(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "owner"), at, "missing field owner")?;
     refuse(missing(v, "tenancy"), at, "missing field tenancy")?;
     refuse(missing(v, "operation_id"), at, "missing field operation_id")?;
-    for (k947, x948) in v.as_object().into_iter().flatten() {
-        let at949 = &At::Key(at, k947);
-        match k947.as_str() {
+    for (k954, x955) in v.as_object().into_iter().flatten() {
+        let at956 = &At::Key(at, k954);
+        match k954.as_str() {
             "kind" => {
-                refuse(!(x948.is_string()), at949, "not string")?;
+                refuse(!(x955.is_string()), at956, "not string")?;
                 refuse(
-                    !(matches!(x948.as_str(), Some("pending"))),
-                    at949,
+                    !(matches!(x955.as_str(), Some("pending"))),
+                    at956,
                     "not a value of the enumeration",
                 )?;
             }
             "owner" => {
-                check_node_instance_key(x948, at949)?;
+                check_node_instance_key(x955, at956)?;
             }
             "tenancy" => {
-                check_tenancy(x948, at949)?;
+                check_tenancy(x955, at956)?;
             }
             "operation_id" => {
-                check_operation_id(x948, at949)?;
+                check_operation_id(x955, at956)?;
             }
             _ => {
-                return at949.fail("unknown field");
+                return at956.fail("unknown field");
             }
         }
     }
@@ -17538,32 +17617,32 @@ fn check_pending_restore(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "operation_id"), at, "missing field operation_id")?;
     refuse(missing(v, "lease_until"), at, "missing field lease_until")?;
     refuse(missing(v, "assigned_at"), at, "missing field assigned_at")?;
-    for (k950, x951) in v.as_object().into_iter().flatten() {
-        let at952 = &At::Key(at, k950);
-        match k950.as_str() {
+    for (k957, x958) in v.as_object().into_iter().flatten() {
+        let at959 = &At::Key(at, k957);
+        match k957.as_str() {
             "artifact_id" => {
-                check_artifact_id(x951, at952)?;
+                check_artifact_id(x958, at959)?;
             }
             "manifest_digest" => {
-                check_manifest_digest(x951, at952)?;
+                check_manifest_digest(x958, at959)?;
             }
             "source" => {
-                check_node_instance_key(x951, at952)?;
+                check_node_instance_key(x958, at959)?;
             }
             "resume_mode" => {
-                check_resume_mode(x951, at952)?;
+                check_resume_mode(x958, at959)?;
             }
             "operation_id" => {
-                check_operation_id(x951, at952)?;
+                check_operation_id(x958, at959)?;
             }
             "lease_until" => {
-                refuse(!(is_integer(x951)), at952, "not integer")?;
+                refuse(!(is_integer(x958)), at959, "not integer")?;
             }
             "assigned_at" => {
-                refuse(!(is_integer(x951)), at952, "not integer")?;
+                refuse(!(is_integer(x958)), at959, "not integer")?;
             }
             _ => {
-                return at952.fail("unknown field");
+                return at959.fail("unknown field");
             }
         }
     }
@@ -17584,29 +17663,29 @@ fn check_published_image(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field object_compression",
     )?;
-    for (k953, x954) in v.as_object().into_iter().flatten() {
-        let at955 = &At::Key(at, k953);
-        match k953.as_str() {
+    for (k960, x961) in v.as_object().into_iter().flatten() {
+        let at962 = &At::Key(at, k960);
+        match k960.as_str() {
             "role" => {
-                check_published_image_role(x954, at955)?;
+                check_published_image_role(x961, at962)?;
             }
             "manifest_digest" => {
-                check_manifest_digest(x954, at955)?;
+                check_manifest_digest(x961, at962)?;
             }
             "filesystem" => {
-                check_template_filesystem(x954, at955)?;
+                check_template_filesystem(x961, at962)?;
             }
             "object_compression" => {
-                let matched = usize::from(check_object_compression(x954, at955).is_ok())
-                    + usize::from(x954.is_null());
+                let matched = usize::from(check_object_compression(x961, at962).is_ok())
+                    + usize::from(x961.is_null());
                 refuse(
                     matched != 1,
-                    at955,
+                    at962,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             _ => {
-                return at955.fail("unknown field");
+                return at962.fail("unknown field");
             }
         }
     }
@@ -17634,28 +17713,28 @@ fn check_published_startup_plan(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "vcpus"), at, "missing field vcpus")?;
     refuse(missing(v, "mem_mib"), at, "missing field mem_mib")?;
     refuse(missing(v, "network"), at, "missing field network")?;
-    for (k956, x957) in v.as_object().into_iter().flatten() {
-        let at958 = &At::Key(at, k956);
-        match k956.as_str() {
+    for (k963, x964) in v.as_object().into_iter().flatten() {
+        let at965 = &At::Key(at, k963);
+        match k963.as_str() {
             "snapshot_artifact_id" => {
-                check_artifact_id(x957, at958)?;
+                check_artifact_id(x964, at965)?;
             }
             "snapshot_of" => {
-                check_startup_snapshot_of(x957, at958)?;
+                check_startup_snapshot_of(x964, at965)?;
             }
             "vcpus" => {
-                refuse(!(is_integer(x957)), at958, "not integer")?;
-                refuse(below(x957, 1), at958, "below 1")?;
+                refuse(!(is_integer(x964)), at965, "not integer")?;
+                refuse(below(x964, 1), at965, "below 1")?;
             }
             "mem_mib" => {
-                refuse(!(is_integer(x957)), at958, "not integer")?;
-                refuse(below(x957, 128), at958, "below 128")?;
+                refuse(!(is_integer(x964)), at965, "not integer")?;
+                refuse(below(x964, 128), at965, "below 128")?;
             }
             "network" => {
-                check_guest_network_shape(x957, at958)?;
+                check_guest_network_shape(x964, at965)?;
             }
             _ => {
-                return at958.fail("unknown field");
+                return at965.fail("unknown field");
             }
         }
     }
@@ -17666,18 +17745,18 @@ fn check_pushed_toolkit(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "digest"), at, "missing field digest")?;
     refuse(missing(v, "size_bytes"), at, "missing field size_bytes")?;
-    for (k959, x960) in v.as_object().into_iter().flatten() {
-        let at961 = &At::Key(at, k959);
-        match k959.as_str() {
+    for (k966, x967) in v.as_object().into_iter().flatten() {
+        let at968 = &At::Key(at, k966);
+        match k966.as_str() {
             "digest" => {
-                check_node_image_digest(x960, at961)?;
+                check_node_image_digest(x967, at968)?;
             }
             "size_bytes" => {
-                refuse(!(is_integer(x960)), at961, "not integer")?;
-                refuse(below(x960, 1), at961, "below 1")?;
+                refuse(!(is_integer(x967)), at968, "not integer")?;
+                refuse(below(x967, 1), at968, "below 1")?;
             }
             _ => {
-                return at961.fail("unknown field");
+                return at968.fail("unknown field");
             }
         }
     }
@@ -17687,18 +17766,18 @@ fn check_pushed_toolkit(v: &Value, at: &At<'_>) -> R {
 fn check_pushed_toolkits(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "toolkits"), at, "missing field toolkits")?;
-    for (k962, x963) in v.as_object().into_iter().flatten() {
-        let at964 = &At::Key(at, k962);
-        match k962.as_str() {
+    for (k969, x970) in v.as_object().into_iter().flatten() {
+        let at971 = &At::Key(at, k969);
+        match k969.as_str() {
             "toolkits" => {
-                refuse(!(x963.is_array()), at964, "not array")?;
-                for (i, x965) in x963.as_array().into_iter().flatten().enumerate() {
-                    let at966 = &At::Index(at964, i);
-                    check_pushed_toolkit(x965, at966)?;
+                refuse(!(x970.is_array()), at971, "not array")?;
+                for (i, x972) in x970.as_array().into_iter().flatten().enumerate() {
+                    let at973 = &At::Index(at971, i);
+                    check_pushed_toolkit(x972, at973)?;
                 }
             }
             _ => {
-                return at964.fail("unknown field");
+                return at971.fail("unknown field");
             }
         }
     }
@@ -17709,9 +17788,9 @@ fn check_qualified_remote_memory_backends(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_array()), at, "not array")?;
     refuse(items_above(v, 1), at, "more than 1 items")?;
     refuse(!unique(v), at, "items repeat")?;
-    for (i, x967) in v.as_array().into_iter().flatten().enumerate() {
-        let at968 = &At::Index(at, i);
-        check_remote_memory_backend(x967, at968)?;
+    for (i, x974) in v.as_array().into_iter().flatten().enumerate() {
+        let at975 = &At::Index(at, i);
+        check_remote_memory_backend(x974, at975)?;
     }
     Ok(())
 }
@@ -17720,9 +17799,9 @@ fn check_qualified_rootfs_realizations(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_array()), at, "not array")?;
     refuse(items_above(v, 2), at, "more than 2 items")?;
     refuse(!unique(v), at, "items repeat")?;
-    for (i, x969) in v.as_array().into_iter().flatten().enumerate() {
-        let at970 = &At::Index(at, i);
-        check_rootfs_realization(x969, at970)?;
+    for (i, x976) in v.as_array().into_iter().flatten().enumerate() {
+        let at977 = &At::Index(at, i);
+        check_rootfs_realization(x976, at977)?;
     }
     Ok(())
 }
@@ -17756,33 +17835,33 @@ fn check_range_discovery_coverage(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field blob_document",
     )?;
-    for (k971, x972) in v.as_object().into_iter().flatten() {
-        let at973 = &At::Key(at, k971);
-        match k971.as_str() {
+    for (k978, x979) in v.as_object().into_iter().flatten() {
+        let at980 = &At::Key(at, k978);
+        match k978.as_str() {
             "publication_root" => {
-                refuse(!(x972.is_boolean()), at973, "not boolean")?;
+                refuse(!(x979.is_boolean()), at980, "not boolean")?;
             }
             "blob_document" => {
-                refuse(!(x972.is_boolean()), at973, "not boolean")?;
+                refuse(!(x979.is_boolean()), at980, "not boolean")?;
             }
             "manifest_digest" => {
-                refuse(!(x972.is_string()), at973, "not string")?;
-                refuse(!fits(&RE_1, x972), at973, "does not match ^[0-9a-f]{64}$")?;
+                refuse(!(x979.is_string()), at980, "not string")?;
+                refuse(!fits(&RE_1, x979), at980, "does not match ^[0-9a-f]{64}$")?;
             }
             "providers" => {
-                refuse(!(x972.is_array()), at973, "not array")?;
-                refuse(items_above(x972, 8), at973, "more than 8 items")?;
-                for (i, x974) in x972.as_array().into_iter().flatten().enumerate() {
-                    let at975 = &At::Index(at973, i);
-                    check_range_provider_hint(x974, at975)?;
+                refuse(!(x979.is_array()), at980, "not array")?;
+                refuse(items_above(x979, 8), at980, "more than 8 items")?;
+                for (i, x981) in x979.as_array().into_iter().flatten().enumerate() {
+                    let at982 = &At::Index(at980, i);
+                    check_range_provider_hint(x981, at982)?;
                 }
             }
             "partial" => {
-                refuse(!(x972.is_boolean()), at973, "not boolean")?;
-                refuse(!(x972.as_bool() == Some(true)), at973, "not true")?;
+                refuse(!(x979.is_boolean()), at980, "not boolean")?;
+                refuse(!(x979.as_bool() == Some(true)), at980, "not true")?;
             }
             _ => {
-                return at973.fail("unknown field");
+                return at980.fail("unknown field");
             }
         }
     }
@@ -17810,53 +17889,53 @@ fn check_range_discovery_interest(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field blob_document",
     )?;
-    for (k976, x977) in v.as_object().into_iter().flatten() {
-        let at978 = &At::Key(at, k976);
-        match k976.as_str() {
+    for (k983, x984) in v.as_object().into_iter().flatten() {
+        let at985 = &At::Key(at, k983);
+        match k983.as_str() {
             "publication_root" => {
-                refuse(!(x977.is_boolean()), at978, "not boolean")?;
+                refuse(!(x984.is_boolean()), at985, "not boolean")?;
             }
             "blob_document" => {
-                refuse(!(x977.is_boolean()), at978, "not boolean")?;
+                refuse(!(x984.is_boolean()), at985, "not boolean")?;
             }
             "artifact_id" => {
-                let matched = usize::from(check_artifact_id(x977, at978).is_ok())
-                    + usize::from(x977.is_null());
+                let matched = usize::from(check_artifact_id(x984, at985).is_ok())
+                    + usize::from(x984.is_null());
                 refuse(
                     matched != 1,
-                    at978,
+                    at985,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "manifest_digest" => {
-                refuse(!(x977.is_string()), at978, "not string")?;
-                refuse(!fits(&RE_1, x977), at978, "does not match ^[0-9a-f]{64}$")?;
+                refuse(!(x984.is_string()), at985, "not string")?;
+                refuse(!fits(&RE_1, x984), at985, "does not match ^[0-9a-f]{64}$")?;
             }
             "tenant_id" => {
                 let matched =
-                    usize::from(check_tenant_id(x977, at978).is_ok()) + usize::from(x977.is_null());
+                    usize::from(check_tenant_id(x984, at985).is_ok()) + usize::from(x984.is_null());
                 refuse(
                     matched != 1,
-                    at978,
+                    at985,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "blob" => {
-                refuse(!(x977.is_string()), at978, "not string")?;
-                refuse(chars_below(x977, 1), at978, "shorter than 1 characters")?;
-                refuse(chars_above(x977, 240), at978, "longer than 240 characters")?;
+                refuse(!(x984.is_string()), at985, "not string")?;
+                refuse(chars_below(x984, 1), at985, "shorter than 1 characters")?;
+                refuse(chars_above(x984, 240), at985, "longer than 240 characters")?;
             }
             "operation_id" => {
-                let matched = usize::from(check_operation_id(x977, at978).is_ok())
-                    + usize::from(x977.is_null());
+                let matched = usize::from(check_operation_id(x984, at985).is_ok())
+                    + usize::from(x984.is_null());
                 refuse(
                     matched != 1,
-                    at978,
+                    at985,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             _ => {
-                return at978.fail("unknown field");
+                return at985.fail("unknown field");
             }
         }
     }
@@ -17876,32 +17955,32 @@ fn check_range_discovery_request(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field member_cursor",
     )?;
-    for (k979, x980) in v.as_object().into_iter().flatten() {
-        let at981 = &At::Key(at, k979);
-        match k979.as_str() {
+    for (k986, x987) in v.as_object().into_iter().flatten() {
+        let at988 = &At::Key(at, k986);
+        match k986.as_str() {
             "consumer_endpoint" => {
-                refuse(!(x980.is_string()), at981, "not string")?;
-                refuse(chars_below(x980, 1), at981, "shorter than 1 characters")?;
-                refuse(chars_above(x980, 256), at981, "longer than 256 characters")?;
+                refuse(!(x987.is_string()), at988, "not string")?;
+                refuse(chars_below(x987, 1), at988, "shorter than 1 characters")?;
+                refuse(chars_above(x987, 256), at988, "longer than 256 characters")?;
             }
             "member_cursor" => {
                 refuse(
-                    !(x980.is_string() || x980.is_null()),
-                    at981,
+                    !(x987.is_string() || x987.is_null()),
+                    at988,
                     "not string or null",
                 )?;
-                refuse(chars_above(x980, 256), at981, "longer than 256 characters")?;
+                refuse(chars_above(x987, 256), at988, "longer than 256 characters")?;
             }
             "interests" => {
-                refuse(!(x980.is_array()), at981, "not array")?;
-                refuse(items_above(x980, 64), at981, "more than 64 items")?;
-                for (i, x982) in x980.as_array().into_iter().flatten().enumerate() {
-                    let at983 = &At::Index(at981, i);
-                    check_range_discovery_interest(x982, at983)?;
+                refuse(!(x987.is_array()), at988, "not array")?;
+                refuse(items_above(x987, 64), at988, "more than 64 items")?;
+                for (i, x989) in x987.as_array().into_iter().flatten().enumerate() {
+                    let at990 = &At::Index(at988, i);
+                    check_range_discovery_interest(x989, at990)?;
                 }
             }
             _ => {
-                return at981.fail("unknown field");
+                return at988.fail("unknown field");
             }
         }
     }
@@ -17917,35 +17996,35 @@ fn check_range_discovery_response(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field next_member_cursor",
     )?;
-    for (k984, x985) in v.as_object().into_iter().flatten() {
-        let at986 = &At::Key(at, k984);
-        match k984.as_str() {
+    for (k991, x992) in v.as_object().into_iter().flatten() {
+        let at993 = &At::Key(at, k991);
+        match k991.as_str() {
             "members" => {
-                refuse(!(x985.is_array()), at986, "not array")?;
-                refuse(items_above(x985, 256), at986, "more than 256 items")?;
-                for (i, x987) in x985.as_array().into_iter().flatten().enumerate() {
-                    let at988 = &At::Index(at986, i);
-                    check_range_peer_member(x987, at988)?;
+                refuse(!(x992.is_array()), at993, "not array")?;
+                refuse(items_above(x992, 256), at993, "more than 256 items")?;
+                for (i, x994) in x992.as_array().into_iter().flatten().enumerate() {
+                    let at995 = &At::Index(at993, i);
+                    check_range_peer_member(x994, at995)?;
                 }
             }
             "next_member_cursor" => {
                 refuse(
-                    !(x985.is_string() || x985.is_null()),
-                    at986,
+                    !(x992.is_string() || x992.is_null()),
+                    at993,
                     "not string or null",
                 )?;
-                refuse(chars_above(x985, 256), at986, "longer than 256 characters")?;
+                refuse(chars_above(x992, 256), at993, "longer than 256 characters")?;
             }
             "interests" => {
-                refuse(!(x985.is_array()), at986, "not array")?;
-                refuse(items_above(x985, 64), at986, "more than 64 items")?;
-                for (i, x989) in x985.as_array().into_iter().flatten().enumerate() {
-                    let at990 = &At::Index(at986, i);
-                    check_range_discovery_coverage(x989, at990)?;
+                refuse(!(x992.is_array()), at993, "not array")?;
+                refuse(items_above(x992, 64), at993, "more than 64 items")?;
+                for (i, x996) in x992.as_array().into_iter().flatten().enumerate() {
+                    let at997 = &At::Index(at993, i);
+                    check_range_discovery_coverage(x996, at997)?;
                 }
             }
             _ => {
-                return at986.fail("unknown field");
+                return at993.fail("unknown field");
             }
         }
     }
@@ -17960,18 +18039,18 @@ fn check_range_peer_member(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field expires_at_unix_seconds",
     )?;
-    for (k991, x992) in v.as_object().into_iter().flatten() {
-        let at993 = &At::Key(at, k991);
-        match k991.as_str() {
+    for (k998, x999) in v.as_object().into_iter().flatten() {
+        let at1000 = &At::Key(at, k998);
+        match k998.as_str() {
             "identity" => {
-                check_artifact_provider_identity(x992, at993)?;
+                check_artifact_provider_identity(x999, at1000)?;
             }
             "expires_at_unix_seconds" => {
-                refuse(!(is_integer(x992)), at993, "not integer")?;
-                refuse(below(x992, 0), at993, "below 0")?;
+                refuse(!(is_integer(x999)), at1000, "not integer")?;
+                refuse(below(x999, 0), at1000, "below 0")?;
             }
             _ => {
-                return at993.fail("unknown field");
+                return at1000.fail("unknown field");
             }
         }
     }
@@ -18003,50 +18082,50 @@ fn check_range_provider_hint(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field expires_at_unix_seconds",
     )?;
-    for (k994, x995) in v.as_object().into_iter().flatten() {
-        let at996 = &At::Key(at, k994);
-        match k994.as_str() {
+    for (k1001, x1002) in v.as_object().into_iter().flatten() {
+        let at1003 = &At::Key(at, k1001);
+        match k1001.as_str() {
             "identity" => {
-                check_artifact_provider_identity(x995, at996)?;
+                check_artifact_provider_identity(x1002, at1003)?;
             }
             "direct_addresses" => {
-                refuse(!(x995.is_array()), at996, "not array")?;
-                refuse(items_above(x995, 32), at996, "more than 32 items")?;
-                for (i, x997) in x995.as_array().into_iter().flatten().enumerate() {
-                    let at998 = &At::Index(at996, i);
-                    refuse(!(x997.is_string()), at998, "not string")?;
+                refuse(!(x1002.is_array()), at1003, "not array")?;
+                refuse(items_above(x1002, 32), at1003, "more than 32 items")?;
+                for (i, x1004) in x1002.as_array().into_iter().flatten().enumerate() {
+                    let at1005 = &At::Index(at1003, i);
+                    refuse(!(x1004.is_string()), at1005, "not string")?;
                 }
             }
             "generation" => {
-                refuse(!(x995.is_string()), at996, "not string")?;
+                refuse(!(x1002.is_string()), at1003, "not string")?;
                 refuse(
-                    !fits(&RE_18, x995),
-                    at996,
+                    !fits(&RE_18, x1002),
+                    at1003,
                     "does not match ^[1-9][0-9]{0,19}$",
                 )?;
             }
             "sequence" => {
-                refuse(!(x995.is_string()), at996, "not string")?;
+                refuse(!(x1002.is_string()), at1003, "not string")?;
                 refuse(
-                    !fits(&RE_18, x995),
-                    at996,
+                    !fits(&RE_18, x1002),
+                    at1003,
                     "does not match ^[1-9][0-9]{0,19}$",
                 )?;
             }
             "available_read_permits" => {
-                refuse(!(is_integer(x995)), at996, "not integer")?;
-                refuse(below(x995, 0), at996, "below 0")?;
+                refuse(!(is_integer(x1002)), at1003, "not integer")?;
+                refuse(below(x1002, 0), at1003, "below 0")?;
             }
             "available_buffer_bytes" => {
-                refuse(!(is_integer(x995)), at996, "not integer")?;
-                refuse(below(x995, 0), at996, "below 0")?;
+                refuse(!(is_integer(x1002)), at1003, "not integer")?;
+                refuse(below(x1002, 0), at1003, "below 0")?;
             }
             "expires_at_unix_seconds" => {
-                refuse(!(is_integer(x995)), at996, "not integer")?;
-                refuse(below(x995, 0), at996, "below 0")?;
+                refuse(!(is_integer(x1002)), at1003, "not integer")?;
+                refuse(below(x1002, 0), at1003, "below 0")?;
             }
             _ => {
-                return at996.fail("unknown field");
+                return at1003.fail("unknown field");
             }
         }
     }
@@ -18103,108 +18182,108 @@ fn check_ready_artifact_descriptor(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field object_access_expires_at",
     )?;
-    for (k999, x1000) in v.as_object().into_iter().flatten() {
-        let at1001 = &At::Key(at, k999);
-        match k999.as_str() {
+    for (k1006, x1007) in v.as_object().into_iter().flatten() {
+        let at1008 = &At::Key(at, k1006);
+        match k1006.as_str() {
             "artifact_id" => {
-                check_artifact_id(x1000, at1001)?;
+                check_artifact_id(x1007, at1008)?;
             }
             "kind" => {
-                check_artifact_kind(x1000, at1001)?;
+                check_artifact_kind(x1007, at1008)?;
             }
             "manifest_digest" => {
-                check_manifest_digest(x1000, at1001)?;
+                check_manifest_digest(x1007, at1008)?;
             }
             "tenant_id" => {
-                check_tenant_id(x1000, at1001)?;
+                check_tenant_id(x1007, at1008)?;
             }
             "compatibility_fingerprint" => {
-                refuse(!(x1000.is_string()), at1001, "not string")?;
+                refuse(!(x1007.is_string()), at1008, "not string")?;
             }
             "cpu_template" => {
-                refuse(!(x1000.is_string()), at1001, "not string")?;
-                refuse(chars_below(x1000, 1), at1001, "shorter than 1 characters")?;
+                refuse(!(x1007.is_string()), at1008, "not string")?;
+                refuse(chars_below(x1007, 1), at1008, "shorter than 1 characters")?;
             }
             "restore_format" => {
-                check_restore_format(x1000, at1001)?;
+                check_restore_format(x1007, at1008)?;
             }
             "agent_wire" => {
-                check_agent_wire(x1000, at1001)?;
+                check_agent_wire(x1007, at1008)?;
             }
             "memory_base" => {
-                let matched = usize::from(check_artifact_id(x1000, at1001).is_ok())
-                    + usize::from(x1000.is_null());
+                let matched = usize::from(check_artifact_id(x1007, at1008).is_ok())
+                    + usize::from(x1007.is_null());
                 refuse(
                     matched != 1,
-                    at1001,
+                    at1008,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "boot_fingerprint" => {
-                check_boot_fingerprint(x1000, at1001)?;
+                check_boot_fingerprint(x1007, at1008)?;
             }
             "vcpus" => {
                 refuse(
-                    !(is_integer(x1000) || x1000.is_null()),
-                    at1001,
+                    !(is_integer(x1007) || x1007.is_null()),
+                    at1008,
                     "not integer or null",
                 )?;
-                refuse(below(x1000, 1), at1001, "below 1")?;
+                refuse(below(x1007, 1), at1008, "below 1")?;
             }
             "mem_mib" => {
                 refuse(
-                    !(is_integer(x1000) || x1000.is_null()),
-                    at1001,
+                    !(is_integer(x1007) || x1007.is_null()),
+                    at1008,
                     "not integer or null",
                 )?;
-                refuse(below(x1000, 1), at1001, "below 1")?;
+                refuse(below(x1007, 1), at1008, "below 1")?;
             }
             "disk_mib" => {
                 refuse(
-                    !(is_integer(x1000) || x1000.is_null()),
-                    at1001,
+                    !(is_integer(x1007) || x1007.is_null()),
+                    at1008,
                     "not integer or null",
                 )?;
-                refuse(below(x1000, 1), at1001, "below 1")?;
+                refuse(below(x1007, 1), at1008, "below 1")?;
             }
             "ready_revision" => {
-                refuse(!(is_integer(x1000)), at1001, "not integer")?;
-                refuse(below(x1000, 1), at1001, "below 1")?;
+                refuse(!(is_integer(x1007)), at1008, "not integer")?;
+                refuse(below(x1007, 1), at1008, "below 1")?;
             }
             "object_url" => {
-                refuse(!(x1000.is_string()), at1001, "not string")?;
+                refuse(!(x1007.is_string()), at1008, "not string")?;
             }
             "object_access_expires_at" => {
-                refuse(!(is_integer(x1000)), at1001, "not integer")?;
+                refuse(!(is_integer(x1007)), at1008, "not integer")?;
             }
             "memory_chain" => {
-                let matched = usize::from(check_memory_chain_ref(x1000, at1001).is_ok())
-                    + usize::from(x1000.is_null());
+                let matched = usize::from(check_memory_chain_ref(x1007, at1008).is_ok())
+                    + usize::from(x1007.is_null());
                 refuse(
                     matched != 1,
-                    at1001,
+                    at1008,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "rootfs_chain" => {
-                let matched = usize::from(check_rootfs_chain_ref(x1000, at1001).is_ok())
-                    + usize::from(x1000.is_null());
+                let matched = usize::from(check_rootfs_chain_ref(x1007, at1008).is_ok())
+                    + usize::from(x1007.is_null());
                 refuse(
                     matched != 1,
-                    at1001,
+                    at1008,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "holders" => {
-                refuse(!(x1000.is_array()), at1001, "not array")?;
-                refuse(items_above(x1000, 8), at1001, "more than 8 items")?;
-                for (i, x1002) in x1000.as_array().into_iter().flatten().enumerate() {
-                    let at1003 = &At::Index(at1001, i);
-                    check_peer_holder(x1002, at1003)?;
+                refuse(!(x1007.is_array()), at1008, "not array")?;
+                refuse(items_above(x1007, 8), at1008, "more than 8 items")?;
+                for (i, x1009) in x1007.as_array().into_iter().flatten().enumerate() {
+                    let at1010 = &At::Index(at1008, i);
+                    check_peer_holder(x1009, at1010)?;
                 }
             }
             _ => {
-                return at1001.fail("unknown field");
+                return at1008.fail("unknown field");
             }
         }
     }
@@ -18222,27 +18301,27 @@ fn check_reap_lease(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field observer_resumed_at",
     )?;
-    for (k1004, x1005) in v.as_object().into_iter().flatten() {
-        let at1006 = &At::Key(at, k1004);
-        match k1004.as_str() {
+    for (k1011, x1012) in v.as_object().into_iter().flatten() {
+        let at1013 = &At::Key(at, k1011);
+        match k1011.as_str() {
             "cell_id" => {
-                refuse(!(x1005.is_string()), at1006, "not string")?;
+                refuse(!(x1012.is_string()), at1013, "not string")?;
             }
             "holder" => {
-                refuse(!(x1005.is_string()), at1006, "not string")?;
+                refuse(!(x1012.is_string()), at1013, "not string")?;
             }
             "fence" => {
-                refuse(!(is_integer(x1005)), at1006, "not integer")?;
-                refuse(below(x1005, 1), at1006, "below 1")?;
+                refuse(!(is_integer(x1012)), at1013, "not integer")?;
+                refuse(below(x1012, 1), at1013, "below 1")?;
             }
             "lease_until" => {
-                refuse(!(is_integer(x1005)), at1006, "not integer")?;
+                refuse(!(is_integer(x1012)), at1013, "not integer")?;
             }
             "observer_resumed_at" => {
-                refuse(!(is_integer(x1005)), at1006, "not integer")?;
+                refuse(!(is_integer(x1012)), at1013, "not integer")?;
             }
             _ => {
-                return at1006.fail("unknown field");
+                return at1013.fail("unknown field");
             }
         }
     }
@@ -18257,19 +18336,19 @@ fn check_reap_lease_claim(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field lease_ttl_secs",
     )?;
-    for (k1007, x1008) in v.as_object().into_iter().flatten() {
-        let at1009 = &At::Key(at, k1007);
-        match k1007.as_str() {
+    for (k1014, x1015) in v.as_object().into_iter().flatten() {
+        let at1016 = &At::Key(at, k1014);
+        match k1014.as_str() {
             "holder" => {
-                refuse(!(x1008.is_string()), at1009, "not string")?;
+                refuse(!(x1015.is_string()), at1016, "not string")?;
             }
             "lease_ttl_secs" => {
-                refuse(!(is_integer(x1008)), at1009, "not integer")?;
-                refuse(below(x1008, 1), at1009, "below 1")?;
-                refuse(above(x1008, 300), at1009, "above 300")?;
+                refuse(!(is_integer(x1015)), at1016, "not integer")?;
+                refuse(below(x1015, 1), at1016, "below 1")?;
+                refuse(above(x1015, 300), at1016, "above 300")?;
             }
             _ => {
-                return at1009.fail("unknown field");
+                return at1016.fail("unknown field");
             }
         }
     }
@@ -18281,20 +18360,20 @@ fn check_recovery_binding(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "sandbox_id"), at, "missing field sandbox_id")?;
     refuse(missing(v, "tenancy"), at, "missing field tenancy")?;
     refuse(missing(v, "operation_id"), at, "missing field operation_id")?;
-    for (k1010, x1011) in v.as_object().into_iter().flatten() {
-        let at1012 = &At::Key(at, k1010);
-        match k1010.as_str() {
+    for (k1017, x1018) in v.as_object().into_iter().flatten() {
+        let at1019 = &At::Key(at, k1017);
+        match k1017.as_str() {
             "sandbox_id" => {
-                check_sandbox_id(x1011, at1012)?;
+                check_sandbox_id(x1018, at1019)?;
             }
             "tenancy" => {
-                check_tenancy(x1011, at1012)?;
+                check_tenancy(x1018, at1019)?;
             }
             "operation_id" => {
-                check_operation_id(x1011, at1012)?;
+                check_operation_id(x1018, at1019)?;
             }
             _ => {
-                return at1012.fail("unknown field");
+                return at1019.fail("unknown field");
             }
         }
     }
@@ -18345,70 +18424,70 @@ fn check_registered_startup_ref(v: &Value, at: &At<'_>) -> R {
         "missing field ready_revision",
     )?;
     refuse(missing(v, "object_url"), at, "missing field object_url")?;
-    for (k1013, x1014) in v.as_object().into_iter().flatten() {
-        let at1015 = &At::Key(at, k1013);
-        match k1013.as_str() {
+    for (k1020, x1021) in v.as_object().into_iter().flatten() {
+        let at1022 = &At::Key(at, k1020);
+        match k1020.as_str() {
             "artifact_id" => {
-                check_artifact_id(x1014, at1015)?;
+                check_artifact_id(x1021, at1022)?;
             }
             "manifest_digest" => {
-                check_manifest_digest(x1014, at1015)?;
+                check_manifest_digest(x1021, at1022)?;
             }
             "compatibility_fingerprint" => {
-                refuse(!(x1014.is_string()), at1015, "not string")?;
+                refuse(!(x1021.is_string()), at1022, "not string")?;
             }
             "cpu_template" => {
-                refuse(!(x1014.is_string()), at1015, "not string")?;
-                refuse(chars_below(x1014, 1), at1015, "shorter than 1 characters")?;
+                refuse(!(x1021.is_string()), at1022, "not string")?;
+                refuse(chars_below(x1021, 1), at1022, "shorter than 1 characters")?;
             }
             "restore_format" => {
-                check_restore_format(x1014, at1015)?;
+                check_restore_format(x1021, at1022)?;
             }
             "agent_wire" => {
-                check_agent_wire(x1014, at1015)?;
+                check_agent_wire(x1021, at1022)?;
             }
             "boot_fingerprint" => {
-                check_boot_fingerprint(x1014, at1015)?;
+                check_boot_fingerprint(x1021, at1022)?;
             }
             "vcpus" => {
-                refuse(!(is_integer(x1014)), at1015, "not integer")?;
-                refuse(below(x1014, 1), at1015, "below 1")?;
+                refuse(!(is_integer(x1021)), at1022, "not integer")?;
+                refuse(below(x1021, 1), at1022, "below 1")?;
             }
             "mem_mib" => {
-                refuse(!(is_integer(x1014)), at1015, "not integer")?;
-                refuse(below(x1014, 1), at1015, "below 1")?;
+                refuse(!(is_integer(x1021)), at1022, "not integer")?;
+                refuse(below(x1021, 1), at1022, "below 1")?;
             }
             "disk_mib" => {
-                refuse(!(is_integer(x1014)), at1015, "not integer")?;
-                refuse(below(x1014, 1), at1015, "below 1")?;
+                refuse(!(is_integer(x1021)), at1022, "not integer")?;
+                refuse(below(x1021, 1), at1022, "below 1")?;
             }
             "ready_revision" => {
-                refuse(!(is_integer(x1014)), at1015, "not integer")?;
-                refuse(below(x1014, 1), at1015, "below 1")?;
+                refuse(!(is_integer(x1021)), at1022, "not integer")?;
+                refuse(below(x1021, 1), at1022, "below 1")?;
             }
             "object_url" => {
-                refuse(!(x1014.is_string()), at1015, "not string")?;
+                refuse(!(x1021.is_string()), at1022, "not string")?;
             }
             "memory_chain" => {
-                let matched = usize::from(check_memory_chain_ref(x1014, at1015).is_ok())
-                    + usize::from(x1014.is_null());
+                let matched = usize::from(check_memory_chain_ref(x1021, at1022).is_ok())
+                    + usize::from(x1021.is_null());
                 refuse(
                     matched != 1,
-                    at1015,
+                    at1022,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "rootfs_chain" => {
-                let matched = usize::from(check_rootfs_chain_ref(x1014, at1015).is_ok())
-                    + usize::from(x1014.is_null());
+                let matched = usize::from(check_rootfs_chain_ref(x1021, at1022).is_ok())
+                    + usize::from(x1021.is_null());
                 refuse(
                     matched != 1,
-                    at1015,
+                    at1022,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             _ => {
-                return at1015.fail("unknown field");
+                return at1022.fail("unknown field");
             }
         }
     }
@@ -18430,75 +18509,75 @@ fn check_registered_template_ref(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "flat_disk"), at, "missing field flat_disk")?;
     refuse(missing(v, "flat_memory"), at, "missing field flat_memory")?;
     refuse(missing(v, "runtime"), at, "missing field runtime")?;
-    for (k1016, x1017) in v.as_object().into_iter().flatten() {
-        let at1018 = &At::Key(at, k1016);
-        match k1016.as_str() {
+    for (k1023, x1024) in v.as_object().into_iter().flatten() {
+        let at1025 = &At::Key(at, k1023);
+        match k1023.as_str() {
             "runtime" => {
-                refuse(!(x1017.is_object()), at1018, "not object")?;
+                refuse(!(x1024.is_object()), at1025, "not object")?;
             }
             "artifact_id" => {
-                check_artifact_id(x1017, at1018)?;
+                check_artifact_id(x1024, at1025)?;
             }
             "manifest_digest" => {
-                check_manifest_digest(x1017, at1018)?;
+                check_manifest_digest(x1024, at1025)?;
             }
             "origin" => {
-                refuse(!(x1017.is_string()), at1018, "not string")?;
-                refuse(chars_below(x1017, 1), at1018, "shorter than 1 characters")?;
+                refuse(!(x1024.is_string()), at1025, "not string")?;
+                refuse(chars_below(x1024, 1), at1025, "shorter than 1 characters")?;
                 refuse(
-                    chars_above(x1017, 128),
-                    at1018,
+                    chars_above(x1024, 128),
+                    at1025,
                     "longer than 128 characters",
                 )?;
             }
             "durable_location" => {
-                refuse(!(x1017.is_string()), at1018, "not string")?;
-                refuse(chars_below(x1017, 1), at1018, "shorter than 1 characters")?;
+                refuse(!(x1024.is_string()), at1025, "not string")?;
+                refuse(chars_below(x1024, 1), at1025, "shorter than 1 characters")?;
             }
             "copies" => {
-                refuse(!(x1017.is_array()), at1018, "not array")?;
-                refuse(items_above(x1017, 4096), at1018, "more than 4096 items")?;
-                for (i, x1019) in x1017.as_array().into_iter().flatten().enumerate() {
-                    let at1020 = &At::Index(at1018, i);
-                    check_object_copy_ref(x1019, at1020)?;
+                refuse(!(x1024.is_array()), at1025, "not array")?;
+                refuse(items_above(x1024, 4096), at1025, "more than 4096 items")?;
+                for (i, x1026) in x1024.as_array().into_iter().flatten().enumerate() {
+                    let at1027 = &At::Index(at1025, i);
+                    check_object_copy_ref(x1026, at1027)?;
                 }
             }
             "lower_manifests" => {
-                refuse(!(x1017.is_array()), at1018, "not array")?;
-                refuse(items_above(x1017, 5), at1018, "more than 5 items")?;
-                for (i, x1021) in x1017.as_array().into_iter().flatten().enumerate() {
-                    let at1022 = &At::Index(at1018, i);
-                    refuse(!(x1021.is_object()), at1022, "not object")?;
+                refuse(!(x1024.is_array()), at1025, "not array")?;
+                refuse(items_above(x1024, 5), at1025, "more than 5 items")?;
+                for (i, x1028) in x1024.as_array().into_iter().flatten().enumerate() {
+                    let at1029 = &At::Index(at1025, i);
+                    refuse(!(x1028.is_object()), at1029, "not object")?;
                 }
             }
             "backend" => {
-                check_node_backend(x1017, at1018)?;
+                check_node_backend(x1024, at1025)?;
             }
             "startups" => {
-                refuse(!(x1017.is_array()), at1018, "not array")?;
-                refuse(items_above(x1017, 8), at1018, "more than 8 items")?;
-                for (i, x1023) in x1017.as_array().into_iter().flatten().enumerate() {
-                    let at1024 = &At::Index(at1018, i);
-                    check_registered_startup_ref(x1023, at1024)?;
+                refuse(!(x1024.is_array()), at1025, "not array")?;
+                refuse(items_above(x1024, 8), at1025, "more than 8 items")?;
+                for (i, x1030) in x1024.as_array().into_iter().flatten().enumerate() {
+                    let at1031 = &At::Index(at1025, i);
+                    check_registered_startup_ref(x1030, at1031)?;
                 }
             }
             "level" => {
-                check_distribution_level(x1017, at1018)?;
+                check_distribution_level(x1024, at1025)?;
             }
             "flat_disk" => {
-                refuse(!(x1017.is_boolean()), at1018, "not boolean")?;
+                refuse(!(x1024.is_boolean()), at1025, "not boolean")?;
             }
             "flat_memory" => {
-                refuse(!(x1017.is_boolean()), at1018, "not boolean")?;
+                refuse(!(x1024.is_boolean()), at1025, "not boolean")?;
             }
             "tools" => {
-                check_tools_image(x1017, at1018)?;
+                check_tools_image(x1024, at1025)?;
             }
             "kernel" => {
-                check_tools_kernel(x1017, at1018)?;
+                check_tools_kernel(x1024, at1025)?;
             }
             _ => {
-                return at1018.fail("unknown field");
+                return at1025.fail("unknown field");
             }
         }
     }
@@ -18520,9 +18599,9 @@ fn check_remote_memory_backends(v: &Value, at: &At<'_>) -> R {
     refuse(items_below(v, 1), at, "fewer than 1 items")?;
     refuse(items_above(v, 1), at, "more than 1 items")?;
     refuse(!unique(v), at, "items repeat")?;
-    for (i, x1025) in v.as_array().into_iter().flatten().enumerate() {
-        let at1026 = &At::Index(at, i);
-        check_remote_memory_backend(x1025, at1026)?;
+    for (i, x1032) in v.as_array().into_iter().flatten().enumerate() {
+        let at1033 = &At::Index(at, i);
+        check_remote_memory_backend(x1032, at1033)?;
     }
     Ok(())
 }
@@ -18531,28 +18610,28 @@ fn check_remote_source_policy(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "kind"), at, "missing field kind")?;
     refuse(missing(v, "allowed"), at, "missing field allowed")?;
-    for (k1027, x1028) in v.as_object().into_iter().flatten() {
-        let at1029 = &At::Key(at, k1027);
-        match k1027.as_str() {
+    for (k1034, x1035) in v.as_object().into_iter().flatten() {
+        let at1036 = &At::Key(at, k1034);
+        match k1034.as_str() {
             "kind" => {
-                refuse(!(x1028.is_string()), at1029, "not string")?;
+                refuse(!(x1035.is_string()), at1036, "not string")?;
                 refuse(
-                    !(matches!(x1028.as_str(), Some("remote"))),
-                    at1029,
+                    !(matches!(x1035.as_str(), Some("remote"))),
+                    at1036,
                     "not a value of the enumeration",
                 )?;
             }
             "allowed" => {
-                refuse(!(x1028.is_array()), at1029, "not array")?;
-                refuse(items_below(x1028, 1), at1029, "fewer than 1 items")?;
-                refuse(items_above(x1028, 5), at1029, "more than 5 items")?;
-                for (i, x1030) in x1028.as_array().into_iter().flatten().enumerate() {
-                    let at1031 = &At::Index(at1029, i);
-                    check_source_class(x1030, at1031)?;
+                refuse(!(x1035.is_array()), at1036, "not array")?;
+                refuse(items_below(x1035, 1), at1036, "fewer than 1 items")?;
+                refuse(items_above(x1035, 5), at1036, "more than 5 items")?;
+                for (i, x1037) in x1035.as_array().into_iter().flatten().enumerate() {
+                    let at1038 = &At::Index(at1036, i);
+                    check_source_class(x1037, at1038)?;
                 }
             }
             _ => {
-                return at1029.fail("unknown field");
+                return at1036.fail("unknown field");
             }
         }
     }
@@ -18562,14 +18641,14 @@ fn check_remote_source_policy(v: &Value, at: &At<'_>) -> R {
 fn check_replica_commit_answer(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "outcome"), at, "missing field outcome")?;
-    for (k1032, x1033) in v.as_object().into_iter().flatten() {
-        let at1034 = &At::Key(at, k1032);
-        match k1032.as_str() {
+    for (k1039, x1040) in v.as_object().into_iter().flatten() {
+        let at1041 = &At::Key(at, k1039);
+        match k1039.as_str() {
             "outcome" => {
-                check_replica_commit_outcome(x1033, at1034)?;
+                check_replica_commit_outcome(x1040, at1041)?;
             }
             _ => {
-                return at1034.fail("unknown field");
+                return at1041.fail("unknown field");
             }
         }
     }
@@ -18598,36 +18677,36 @@ fn check_replica_commit_request(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "resume_mode"), at, "missing field resume_mode")?;
     refuse(missing(v, "restore_spec"), at, "missing field restore_spec")?;
     refuse(missing(v, "expires_at"), at, "missing field expires_at")?;
-    for (k1035, x1036) in v.as_object().into_iter().flatten() {
-        let at1037 = &At::Key(at, k1035);
-        match k1035.as_str() {
+    for (k1042, x1043) in v.as_object().into_iter().flatten() {
+        let at1044 = &At::Key(at, k1042);
+        match k1042.as_str() {
             "sandbox_id" => {
-                check_sandbox_id(x1036, at1037)?;
+                check_sandbox_id(x1043, at1044)?;
             }
             "tenancy" => {
-                check_tenancy(x1036, at1037)?;
+                check_tenancy(x1043, at1044)?;
             }
             "round" => {
-                refuse(!(is_integer(x1036)), at1037, "not integer")?;
-                refuse(below(x1036, 1), at1037, "below 1")?;
+                refuse(!(is_integer(x1043)), at1044, "not integer")?;
+                refuse(below(x1043, 1), at1044, "below 1")?;
             }
             "network_policy_content" => {
-                check_network_policy_document(x1036, at1037)?;
+                check_network_policy_document(x1043, at1044)?;
             }
             "artifact" => {
-                check_archive_artifact(x1036, at1037)?;
+                check_archive_artifact(x1043, at1044)?;
             }
             "resume_mode" => {
-                check_resume_mode(x1036, at1037)?;
+                check_resume_mode(x1043, at1044)?;
             }
             "restore_spec" => {
-                check_sandbox_restore_spec(x1036, at1037)?;
+                check_sandbox_restore_spec(x1043, at1044)?;
             }
             "expires_at" => {
-                refuse(!(is_integer(x1036)), at1037, "not integer")?;
+                refuse(!(is_integer(x1043)), at1044, "not integer")?;
             }
             _ => {
-                return at1037.fail("unknown field");
+                return at1044.fail("unknown field");
             }
         }
     }
@@ -18643,14 +18722,14 @@ fn check_replica_period_secs(v: &Value, at: &At<'_>) -> R {
 fn check_replica_release_answer(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "outcome"), at, "missing field outcome")?;
-    for (k1038, x1039) in v.as_object().into_iter().flatten() {
-        let at1040 = &At::Key(at, k1038);
-        match k1038.as_str() {
+    for (k1045, x1046) in v.as_object().into_iter().flatten() {
+        let at1047 = &At::Key(at, k1045);
+        match k1045.as_str() {
             "outcome" => {
-                check_replica_release_outcome(x1039, at1040)?;
+                check_replica_release_outcome(x1046, at1047)?;
             }
             _ => {
-                return at1040.fail("unknown field");
+                return at1047.fail("unknown field");
             }
         }
     }
@@ -18671,17 +18750,17 @@ fn check_replica_release_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "sandbox_id"), at, "missing field sandbox_id")?;
     refuse(missing(v, "tenancy"), at, "missing field tenancy")?;
-    for (k1041, x1042) in v.as_object().into_iter().flatten() {
-        let at1043 = &At::Key(at, k1041);
-        match k1041.as_str() {
+    for (k1048, x1049) in v.as_object().into_iter().flatten() {
+        let at1050 = &At::Key(at, k1048);
+        match k1048.as_str() {
             "sandbox_id" => {
-                check_sandbox_id(x1042, at1043)?;
+                check_sandbox_id(x1049, at1050)?;
             }
             "tenancy" => {
-                check_tenancy(x1042, at1043)?;
+                check_tenancy(x1049, at1050)?;
             }
             _ => {
-                return at1043.fail("unknown field");
+                return at1050.fail("unknown field");
             }
         }
     }
@@ -18713,23 +18792,23 @@ fn check_resource_request(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "vcpus"), at, "missing field vcpus")?;
     refuse(missing(v, "mem_mib"), at, "missing field mem_mib")?;
     refuse(missing(v, "disk_mib"), at, "missing field disk_mib")?;
-    for (k1044, x1045) in v.as_object().into_iter().flatten() {
-        let at1046 = &At::Key(at, k1044);
-        match k1044.as_str() {
+    for (k1051, x1052) in v.as_object().into_iter().flatten() {
+        let at1053 = &At::Key(at, k1051);
+        match k1051.as_str() {
             "vcpus" => {
-                refuse(!(is_integer(x1045)), at1046, "not integer")?;
-                refuse(below(x1045, 1), at1046, "below 1")?;
+                refuse(!(is_integer(x1052)), at1053, "not integer")?;
+                refuse(below(x1052, 1), at1053, "below 1")?;
             }
             "mem_mib" => {
-                refuse(!(is_integer(x1045)), at1046, "not integer")?;
-                refuse(below(x1045, 1), at1046, "below 1")?;
+                refuse(!(is_integer(x1052)), at1053, "not integer")?;
+                refuse(below(x1052, 1), at1053, "below 1")?;
             }
             "disk_mib" => {
-                refuse(!(is_integer(x1045)), at1046, "not integer")?;
-                refuse(below(x1045, 1), at1046, "below 1")?;
+                refuse(!(is_integer(x1052)), at1053, "not integer")?;
+                refuse(below(x1052, 1), at1053, "below 1")?;
             }
             _ => {
-                return at1046.fail("unknown field");
+                return at1053.fail("unknown field");
             }
         }
     }
@@ -18754,32 +18833,32 @@ fn check_restart_application_request(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field expected_generation",
     )?;
-    for (k1047, x1048) in v.as_object().into_iter().flatten() {
-        let at1049 = &At::Key(at, k1047);
-        match k1047.as_str() {
+    for (k1054, x1055) in v.as_object().into_iter().flatten() {
+        let at1056 = &At::Key(at, k1054);
+        match k1054.as_str() {
             "operation_id" => {
-                refuse(!(x1048.is_string()), at1049, "not string")?;
-                refuse(!fits(&RE_5, x1048), at1049, "does not match ^[0-9a-f]{32}$")?;
+                refuse(!(x1055.is_string()), at1056, "not string")?;
+                refuse(!fits(&RE_5, x1055), at1056, "does not match ^[0-9a-f]{32}$")?;
             }
             "expected_epoch" => {
-                refuse(!(x1048.is_string()), at1049, "not string")?;
-                refuse(!fits(&RE_5, x1048), at1049, "does not match ^[0-9a-f]{32}$")?;
+                refuse(!(x1055.is_string()), at1056, "not string")?;
+                refuse(!fits(&RE_5, x1055), at1056, "does not match ^[0-9a-f]{32}$")?;
             }
             "expected_revision" => {
-                refuse(!(is_integer(x1048)), at1049, "not integer")?;
-                refuse(below(x1048, 0), at1049, "below 0")?;
+                refuse(!(is_integer(x1055)), at1056, "not integer")?;
+                refuse(below(x1055, 0), at1056, "below 0")?;
             }
             "expected_generation" => {
-                refuse(!(is_integer(x1048)), at1049, "not integer")?;
-                refuse(below(x1048, 0), at1049, "below 0")?;
+                refuse(!(is_integer(x1055)), at1056, "not integer")?;
+                refuse(below(x1055, 0), at1056, "below 0")?;
             }
             "timeout_ms" => {
-                refuse(!(is_integer(x1048)), at1049, "not integer")?;
-                refuse(below(x1048, 100), at1049, "below 100")?;
-                refuse(above(x1048, 1860000), at1049, "above 1860000")?;
+                refuse(!(is_integer(x1055)), at1056, "not integer")?;
+                refuse(below(x1055, 100), at1056, "below 100")?;
+                refuse(above(x1055, 1860000), at1056, "above 1860000")?;
             }
             _ => {
-                return at1049.fail("unknown field");
+                return at1056.fail("unknown field");
             }
         }
     }
@@ -18810,27 +18889,27 @@ fn check_restore_format(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "family"), at, "missing field family")?;
     refuse(missing(v, "revision"), at, "missing field revision")?;
-    for (k1050, x1051) in v.as_object().into_iter().flatten() {
-        let at1052 = &At::Key(at, k1050);
-        match k1050.as_str() {
+    for (k1057, x1058) in v.as_object().into_iter().flatten() {
+        let at1059 = &At::Key(at, k1057);
+        match k1057.as_str() {
             "family" => {
-                refuse(!(x1051.is_string()), at1052, "not string")?;
-                refuse(chars_below(x1051, 1), at1052, "shorter than 1 characters")?;
+                refuse(!(x1058.is_string()), at1059, "not string")?;
+                refuse(chars_below(x1058, 1), at1059, "shorter than 1 characters")?;
                 refuse(
-                    chars_above(x1051, 512),
-                    at1052,
+                    chars_above(x1058, 512),
+                    at1059,
                     "longer than 512 characters",
                 )?;
             }
             "revision" => {
-                refuse(!(is_integer(x1051)), at1052, "not integer")?;
-                refuse(below(x1051, 0), at1052, "below 0")?;
+                refuse(!(is_integer(x1058)), at1059, "not integer")?;
+                refuse(below(x1058, 0), at1059, "below 0")?;
             }
             "virt" => {
-                check_virt(x1051, at1052)?;
+                check_virt(x1058, at1059)?;
             }
             _ => {
-                return at1052.fail("unknown field");
+                return at1059.fail("unknown field");
             }
         }
     }
@@ -18853,37 +18932,37 @@ fn check_resume_anchor_command(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "target"), at, "missing field target")?;
     refuse(missing(v, "operation_id"), at, "missing field operation_id")?;
     refuse(missing(v, "lease_until"), at, "missing field lease_until")?;
-    for (k1053, x1054) in v.as_object().into_iter().flatten() {
-        let at1055 = &At::Key(at, k1053);
-        match k1053.as_str() {
+    for (k1060, x1061) in v.as_object().into_iter().flatten() {
+        let at1062 = &At::Key(at, k1060);
+        match k1060.as_str() {
             "command" => {
-                refuse(!(x1054.is_string()), at1055, "not string")?;
+                refuse(!(x1061.is_string()), at1062, "not string")?;
                 refuse(
-                    !(matches!(x1054.as_str(), Some("resume"))),
-                    at1055,
+                    !(matches!(x1061.as_str(), Some("resume"))),
+                    at1062,
                     "not a value of the enumeration",
                 )?;
             }
             "expect_artifact_id" => {
-                check_artifact_id(x1054, at1055)?;
+                check_artifact_id(x1061, at1062)?;
             }
             "expect_tenancy" => {
-                check_tenancy(x1054, at1055)?;
+                check_tenancy(x1061, at1062)?;
             }
             "target" => {
-                check_node_instance_key(x1054, at1055)?;
+                check_node_instance_key(x1061, at1062)?;
             }
             "operation_id" => {
-                check_operation_id(x1054, at1055)?;
+                check_operation_id(x1061, at1062)?;
             }
             "lease_until" => {
-                refuse(!(is_integer(x1054)), at1055, "not integer")?;
+                refuse(!(is_integer(x1061)), at1062, "not integer")?;
             }
             "replica_of" => {
-                check_node_instance_key(x1054, at1055)?;
+                check_node_instance_key(x1061, at1062)?;
             }
             _ => {
-                return at1055.fail("unknown field");
+                return at1062.fail("unknown field");
             }
         }
     }
@@ -18906,28 +18985,28 @@ fn check_revert_anchor_command(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "owner"), at, "missing field owner")?;
     refuse(missing(v, "tenancy"), at, "missing field tenancy")?;
     refuse(missing(v, "operation_id"), at, "missing field operation_id")?;
-    for (k1056, x1057) in v.as_object().into_iter().flatten() {
-        let at1058 = &At::Key(at, k1056);
-        match k1056.as_str() {
+    for (k1063, x1064) in v.as_object().into_iter().flatten() {
+        let at1065 = &At::Key(at, k1063);
+        match k1063.as_str() {
             "command" => {
-                refuse(!(x1057.is_string()), at1058, "not string")?;
+                refuse(!(x1064.is_string()), at1065, "not string")?;
                 refuse(
-                    !(matches!(x1057.as_str(), Some("revert"))),
-                    at1058,
+                    !(matches!(x1064.as_str(), Some("revert"))),
+                    at1065,
                     "not a value of the enumeration",
                 )?;
             }
             "owner" => {
-                check_node_instance_key(x1057, at1058)?;
+                check_node_instance_key(x1064, at1065)?;
             }
             "tenancy" => {
-                check_tenancy(x1057, at1058)?;
+                check_tenancy(x1064, at1065)?;
             }
             "operation_id" => {
-                check_operation_id(x1057, at1058)?;
+                check_operation_id(x1064, at1065)?;
             }
             _ => {
-                return at1058.fail("unknown field");
+                return at1065.fail("unknown field");
             }
         }
     }
@@ -18939,22 +19018,22 @@ fn check_rootfs_chain_base(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "layers"), at, "missing field layers")?;
     refuse(missing(v, "image"), at, "missing field image")?;
     refuse(missing(v, "image_size"), at, "missing field image_size")?;
-    for (k1059, x1060) in v.as_object().into_iter().flatten() {
-        let at1061 = &At::Key(at, k1059);
-        match k1059.as_str() {
+    for (k1066, x1067) in v.as_object().into_iter().flatten() {
+        let at1068 = &At::Key(at, k1066);
+        match k1066.as_str() {
             "layers" => {
-                refuse(!(is_integer(x1060)), at1061, "not integer")?;
-                refuse(below(x1060, 0), at1061, "below 0")?;
+                refuse(!(is_integer(x1067)), at1068, "not integer")?;
+                refuse(below(x1067, 0), at1068, "below 0")?;
             }
             "image" => {
-                check_blob_digest(x1060, at1061)?;
+                check_blob_digest(x1067, at1068)?;
             }
             "image_size" => {
-                refuse(!(is_integer(x1060)), at1061, "not integer")?;
-                refuse(below(x1060, 1), at1061, "below 1")?;
+                refuse(!(is_integer(x1067)), at1068, "not integer")?;
+                refuse(below(x1067, 1), at1068, "below 1")?;
             }
             _ => {
-                return at1061.fail("unknown field");
+                return at1068.fail("unknown field");
             }
         }
     }
@@ -18968,14 +19047,14 @@ fn check_rootfs_chain_ref(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field document_digest",
     )?;
-    for (k1062, x1063) in v.as_object().into_iter().flatten() {
-        let at1064 = &At::Key(at, k1062);
-        match k1062.as_str() {
+    for (k1069, x1070) in v.as_object().into_iter().flatten() {
+        let at1071 = &At::Key(at, k1069);
+        match k1069.as_str() {
             "document_digest" => {
-                check_manifest_digest(x1063, at1064)?;
+                check_manifest_digest(x1070, at1071)?;
             }
             _ => {
-                return at1064.fail("unknown field");
+                return at1071.fail("unknown field");
             }
         }
     }
@@ -18997,9 +19076,9 @@ fn check_rootfs_realizations(v: &Value, at: &At<'_>) -> R {
     refuse(items_below(v, 1), at, "fewer than 1 items")?;
     refuse(items_above(v, 2), at, "more than 2 items")?;
     refuse(!unique(v), at, "items repeat")?;
-    for (i, x1065) in v.as_array().into_iter().flatten().enumerate() {
-        let at1066 = &At::Index(at, i);
-        check_rootfs_realization(x1065, at1066)?;
+    for (i, x1072) in v.as_array().into_iter().flatten().enumerate() {
+        let at1073 = &At::Index(at, i);
+        check_rootfs_realization(x1072, at1073)?;
     }
     Ok(())
 }
@@ -19019,18 +19098,18 @@ fn check_sandbox_anchor(v: &Value, at: &At<'_>) -> R {
 fn check_sandbox_anchor_snapshot(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "anchors"), at, "missing field anchors")?;
-    for (k1067, x1068) in v.as_object().into_iter().flatten() {
-        let at1069 = &At::Key(at, k1067);
-        match k1067.as_str() {
+    for (k1074, x1075) in v.as_object().into_iter().flatten() {
+        let at1076 = &At::Key(at, k1074);
+        match k1074.as_str() {
             "anchors" => {
-                refuse(!(x1068.is_array()), at1069, "not array")?;
-                for (i, x1070) in x1068.as_array().into_iter().flatten().enumerate() {
-                    let at1071 = &At::Index(at1069, i);
-                    check_sandbox_anchor(x1070, at1071)?;
+                refuse(!(x1075.is_array()), at1076, "not array")?;
+                for (i, x1077) in x1075.as_array().into_iter().flatten().enumerate() {
+                    let at1078 = &At::Index(at1076, i);
+                    check_sandbox_anchor(x1077, at1078)?;
                 }
             }
             _ => {
-                return at1069.fail("unknown field");
+                return at1076.fail("unknown field");
             }
         }
     }
@@ -19052,31 +19131,31 @@ fn check_sandbox_diagnostics(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "sandbox_id"), at, "missing field sandbox_id")?;
     refuse(missing(v, "samples"), at, "missing field samples")?;
     refuse(missing(v, "truncated"), at, "missing field truncated")?;
-    for (k1072, x1073) in v.as_object().into_iter().flatten() {
-        let at1074 = &At::Key(at, k1072);
-        match k1072.as_str() {
+    for (k1079, x1080) in v.as_object().into_iter().flatten() {
+        let at1081 = &At::Key(at, k1079);
+        match k1079.as_str() {
             "sandbox_id" => {
-                check_sandbox_id(x1073, at1074)?;
+                check_sandbox_id(x1080, at1081)?;
             }
             "samples" => {
-                refuse(!(x1073.is_array()), at1074, "not array")?;
-                for (i, x1075) in x1073.as_array().into_iter().flatten().enumerate() {
-                    let at1076 = &At::Index(at1074, i);
-                    check_sandbox_diagnostics_sample(x1075, at1076)?;
+                refuse(!(x1080.is_array()), at1081, "not array")?;
+                for (i, x1082) in x1080.as_array().into_iter().flatten().enumerate() {
+                    let at1083 = &At::Index(at1081, i);
+                    check_sandbox_diagnostics_sample(x1082, at1083)?;
                 }
             }
             "truncated" => {
-                refuse(!(x1073.is_boolean()), at1074, "not boolean")?;
+                refuse(!(x1080.is_boolean()), at1081, "not boolean")?;
             }
             "sentries" => {
-                refuse(!(x1073.is_array()), at1074, "not array")?;
-                for (i, x1077) in x1073.as_array().into_iter().flatten().enumerate() {
-                    let at1078 = &At::Index(at1074, i);
-                    check_sandbox_sentry_report(x1077, at1078)?;
+                refuse(!(x1080.is_array()), at1081, "not array")?;
+                for (i, x1084) in x1080.as_array().into_iter().flatten().enumerate() {
+                    let at1085 = &At::Index(at1081, i);
+                    check_sandbox_sentry_report(x1084, at1085)?;
                 }
             }
             _ => {
-                return at1074.fail("unknown field");
+                return at1081.fail("unknown field");
             }
         }
     }
@@ -19090,29 +19169,29 @@ fn check_sandbox_diagnostics_instance(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "disk_mib"), at, "missing field disk_mib")?;
     refuse(missing(v, "class"), at, "missing field class")?;
     refuse(missing(v, "template_ref"), at, "missing field template_ref")?;
-    for (k1079, x1080) in v.as_object().into_iter().flatten() {
-        let at1081 = &At::Key(at, k1079);
-        match k1079.as_str() {
+    for (k1086, x1087) in v.as_object().into_iter().flatten() {
+        let at1088 = &At::Key(at, k1086);
+        match k1086.as_str() {
             "vcpus" => {
-                refuse(!(is_integer(x1080)), at1081, "not integer")?;
-                refuse(below(x1080, 1), at1081, "below 1")?;
+                refuse(!(is_integer(x1087)), at1088, "not integer")?;
+                refuse(below(x1087, 1), at1088, "below 1")?;
             }
             "mem_mib" => {
-                refuse(!(is_integer(x1080)), at1081, "not integer")?;
-                refuse(below(x1080, 1), at1081, "below 1")?;
+                refuse(!(is_integer(x1087)), at1088, "not integer")?;
+                refuse(below(x1087, 1), at1088, "below 1")?;
             }
             "disk_mib" => {
-                refuse(!(is_integer(x1080)), at1081, "not integer")?;
-                refuse(below(x1080, 1), at1081, "below 1")?;
+                refuse(!(is_integer(x1087)), at1088, "not integer")?;
+                refuse(below(x1087, 1), at1088, "below 1")?;
             }
             "class" => {
-                check_sandbox_class(x1080, at1081)?;
+                check_sandbox_class(x1087, at1088)?;
             }
             "template_ref" => {
-                refuse(!(x1080.is_string()), at1081, "not string")?;
+                refuse(!(x1087.is_string()), at1088, "not string")?;
             }
             _ => {
-                return at1081.fail("unknown field");
+                return at1088.fail("unknown field");
             }
         }
     }
@@ -19122,32 +19201,32 @@ fn check_sandbox_diagnostics_instance(v: &Value, at: &At<'_>) -> R {
 fn check_sandbox_diagnostics_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "enabled"), at, "missing field enabled")?;
-    for (k1082, x1083) in v.as_object().into_iter().flatten() {
-        let at1084 = &At::Key(at, k1082);
-        match k1082.as_str() {
+    for (k1089, x1090) in v.as_object().into_iter().flatten() {
+        let at1091 = &At::Key(at, k1089);
+        match k1089.as_str() {
             "enabled" => {
-                refuse(!(x1083.is_boolean()), at1084, "not boolean")?;
+                refuse(!(x1090.is_boolean()), at1091, "not boolean")?;
             }
             "period_secs" => {
-                refuse(!(is_integer(x1083)), at1084, "not integer")?;
-                refuse(below(x1083, 1), at1084, "below 1")?;
-                refuse(above(x1083, 60), at1084, "above 60")?;
+                refuse(!(is_integer(x1090)), at1091, "not integer")?;
+                refuse(below(x1090, 1), at1091, "below 1")?;
+                refuse(above(x1090, 60), at1091, "above 60")?;
             }
             "top_n" => {
-                refuse(!(is_integer(x1083)), at1084, "not integer")?;
-                refuse(below(x1083, 1), at1084, "below 1")?;
-                refuse(above(x1083, 32), at1084, "above 32")?;
+                refuse(!(is_integer(x1090)), at1091, "not integer")?;
+                refuse(below(x1090, 1), at1091, "below 1")?;
+                refuse(above(x1090, 32), at1091, "above 32")?;
             }
             "watermark_percent" => {
-                refuse(!(is_integer(x1083)), at1084, "not integer")?;
-                refuse(below(x1083, 0), at1084, "below 0")?;
-                refuse(above(x1083, 100), at1084, "above 100")?;
+                refuse(!(is_integer(x1090)), at1091, "not integer")?;
+                refuse(below(x1090, 0), at1091, "below 0")?;
+                refuse(above(x1090, 100), at1091, "above 100")?;
             }
             "include_cmdline" => {
-                refuse(!(x1083.is_boolean()), at1084, "not boolean")?;
+                refuse(!(x1090.is_boolean()), at1091, "not boolean")?;
             }
             _ => {
-                return at1084.fail("unknown field");
+                return at1091.fail("unknown field");
             }
         }
     }
@@ -19160,25 +19239,25 @@ fn check_sandbox_diagnostics_sample(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "stored_at_ms"), at, "missing field stored_at_ms")?;
     refuse(missing(v, "instance"), at, "missing field instance")?;
     refuse(missing(v, "sample"), at, "missing field sample")?;
-    for (k1085, x1086) in v.as_object().into_iter().flatten() {
-        let at1087 = &At::Key(at, k1085);
-        match k1085.as_str() {
+    for (k1092, x1093) in v.as_object().into_iter().flatten() {
+        let at1094 = &At::Key(at, k1092);
+        match k1092.as_str() {
             "execution_id" => {
-                refuse(!(x1086.is_string()), at1087, "not string")?;
-                refuse(!fits(&RE_5, x1086), at1087, "does not match ^[0-9a-f]{32}$")?;
+                refuse(!(x1093.is_string()), at1094, "not string")?;
+                refuse(!fits(&RE_5, x1093), at1094, "does not match ^[0-9a-f]{32}$")?;
             }
             "stored_at_ms" => {
-                refuse(!(is_integer(x1086)), at1087, "not integer")?;
-                refuse(below(x1086, 0), at1087, "below 0")?;
+                refuse(!(is_integer(x1093)), at1094, "not integer")?;
+                refuse(below(x1093, 0), at1094, "below 0")?;
             }
             "instance" => {
-                check_sandbox_diagnostics_instance(x1086, at1087)?;
+                check_sandbox_diagnostics_instance(x1093, at1094)?;
             }
             "sample" => {
-                check_guest_diagnostic_sample(x1086, at1087)?;
+                check_guest_diagnostic_sample(x1093, at1094)?;
             }
             _ => {
-                return at1087.fail("unknown field");
+                return at1094.fail("unknown field");
             }
         }
     }
@@ -19211,39 +19290,39 @@ fn check_sandbox_envd_usage(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "cpu_used_pct"), at, "missing field cpu_used_pct")?;
     refuse(missing(v, "mem_total"), at, "missing field mem_total")?;
     refuse(missing(v, "mem_used"), at, "missing field mem_used")?;
-    for (k1088, x1089) in v.as_object().into_iter().flatten() {
-        let at1090 = &At::Key(at, k1088);
-        match k1088.as_str() {
+    for (k1095, x1096) in v.as_object().into_iter().flatten() {
+        let at1097 = &At::Key(at, k1095);
+        match k1095.as_str() {
             "cpu_count" => {
-                refuse(!(is_integer(x1089)), at1090, "not integer")?;
-                refuse(below(x1089, 0), at1090, "below 0")?;
+                refuse(!(is_integer(x1096)), at1097, "not integer")?;
+                refuse(below(x1096, 0), at1097, "below 0")?;
             }
             "cpu_used_pct" => {
-                refuse(!(x1089.is_number()), at1090, "not number")?;
-                refuse(below(x1089, 0), at1090, "below 0")?;
+                refuse(!(x1096.is_number()), at1097, "not number")?;
+                refuse(below(x1096, 0), at1097, "below 0")?;
             }
             "mem_total" => {
-                refuse(!(is_integer(x1089)), at1090, "not integer")?;
-                refuse(below(x1089, 0), at1090, "below 0")?;
+                refuse(!(is_integer(x1096)), at1097, "not integer")?;
+                refuse(below(x1096, 0), at1097, "below 0")?;
             }
             "mem_used" => {
-                refuse(!(is_integer(x1089)), at1090, "not integer")?;
-                refuse(below(x1089, 0), at1090, "below 0")?;
+                refuse(!(is_integer(x1096)), at1097, "not integer")?;
+                refuse(below(x1096, 0), at1097, "below 0")?;
             }
             "mem_cache" => {
-                refuse(!(is_integer(x1089)), at1090, "not integer")?;
-                refuse(below(x1089, 0), at1090, "below 0")?;
+                refuse(!(is_integer(x1096)), at1097, "not integer")?;
+                refuse(below(x1096, 0), at1097, "below 0")?;
             }
             "disk_used" => {
-                refuse(!(is_integer(x1089)), at1090, "not integer")?;
-                refuse(below(x1089, 0), at1090, "below 0")?;
+                refuse(!(is_integer(x1096)), at1097, "not integer")?;
+                refuse(below(x1096, 0), at1097, "below 0")?;
             }
             "disk_total" => {
-                refuse(!(is_integer(x1089)), at1090, "not integer")?;
-                refuse(below(x1089, 0), at1090, "below 0")?;
+                refuse(!(is_integer(x1096)), at1097, "not integer")?;
+                refuse(below(x1096, 0), at1097, "below 0")?;
             }
             _ => {
-                return at1090.fail("unknown field");
+                return at1097.fail("unknown field");
             }
         }
     }
@@ -19276,59 +19355,59 @@ fn check_sandbox_guest_usage(v: &Value, at: &At<'_>) -> R {
         "missing field recent_oom_kills",
     )?;
     refuse(missing(v, "supervised"), at, "missing field supervised")?;
-    for (k1091, x1092) in v.as_object().into_iter().flatten() {
-        let at1093 = &At::Key(at, k1091);
-        match k1091.as_str() {
+    for (k1098, x1099) in v.as_object().into_iter().flatten() {
+        let at1100 = &At::Key(at, k1098);
+        match k1098.as_str() {
             "uptime_us" => {
-                refuse(!(is_integer(x1092)), at1093, "not integer")?;
-                refuse(below(x1092, 0), at1093, "below 0")?;
+                refuse(!(is_integer(x1099)), at1100, "not integer")?;
+                refuse(below(x1099, 0), at1100, "below 0")?;
             }
             "process_count" => {
-                refuse(!(is_integer(x1092)), at1093, "not integer")?;
-                refuse(below(x1092, 0), at1093, "below 0")?;
+                refuse(!(is_integer(x1099)), at1100, "not integer")?;
+                refuse(below(x1099, 0), at1100, "below 0")?;
             }
             "load1_milli" => {
-                refuse(!(is_integer(x1092)), at1093, "not integer")?;
-                refuse(below(x1092, 0), at1093, "below 0")?;
+                refuse(!(is_integer(x1099)), at1100, "not integer")?;
+                refuse(below(x1099, 0), at1100, "below 0")?;
             }
             "mem_total_bytes" => {
-                refuse(!(is_integer(x1092)), at1093, "not integer")?;
-                refuse(below(x1092, 0), at1093, "below 0")?;
+                refuse(!(is_integer(x1099)), at1100, "not integer")?;
+                refuse(below(x1099, 0), at1100, "below 0")?;
             }
             "mem_available_bytes" => {
-                refuse(!(is_integer(x1092)), at1093, "not integer")?;
-                refuse(below(x1092, 0), at1093, "below 0")?;
+                refuse(!(is_integer(x1099)), at1100, "not integer")?;
+                refuse(below(x1099, 0), at1100, "below 0")?;
             }
             "oom_kills" => {
-                refuse(!(is_integer(x1092)), at1093, "not integer")?;
-                refuse(below(x1092, 0), at1093, "below 0")?;
+                refuse(!(is_integer(x1099)), at1100, "not integer")?;
+                refuse(below(x1099, 0), at1100, "below 0")?;
             }
             "recent_oom_kills" => {
-                refuse(!(x1092.is_array()), at1093, "not array")?;
-                refuse(items_above(x1092, 32), at1093, "more than 32 items")?;
-                for (i, x1094) in x1092.as_array().into_iter().flatten().enumerate() {
-                    let at1095 = &At::Index(at1093, i);
-                    check_guest_oom_kill(x1094, at1095)?;
+                refuse(!(x1099.is_array()), at1100, "not array")?;
+                refuse(items_above(x1099, 32), at1100, "more than 32 items")?;
+                for (i, x1101) in x1099.as_array().into_iter().flatten().enumerate() {
+                    let at1102 = &At::Index(at1100, i);
+                    check_guest_oom_kill(x1101, at1102)?;
                 }
             }
             "supervised" => {
-                refuse(!(x1092.is_array()), at1093, "not array")?;
-                refuse(items_above(x1092, 32), at1093, "more than 32 items")?;
-                for (i, x1096) in x1092.as_array().into_iter().flatten().enumerate() {
-                    let at1097 = &At::Index(at1093, i);
-                    check_guest_supervised_command(x1096, at1097)?;
+                refuse(!(x1099.is_array()), at1100, "not array")?;
+                refuse(items_above(x1099, 32), at1100, "more than 32 items")?;
+                for (i, x1103) in x1099.as_array().into_iter().flatten().enumerate() {
+                    let at1104 = &At::Index(at1100, i);
+                    check_guest_supervised_command(x1103, at1104)?;
                 }
             }
             "hooks" => {
-                refuse(!(x1092.is_array()), at1093, "not array")?;
-                refuse(items_above(x1092, 2), at1093, "more than 2 items")?;
-                for (i, x1098) in x1092.as_array().into_iter().flatten().enumerate() {
-                    let at1099 = &At::Index(at1093, i);
-                    check_guest_hook_run(x1098, at1099)?;
+                refuse(!(x1099.is_array()), at1100, "not array")?;
+                refuse(items_above(x1099, 2), at1100, "more than 2 items")?;
+                for (i, x1105) in x1099.as_array().into_iter().flatten().enumerate() {
+                    let at1106 = &At::Index(at1100, i);
+                    check_guest_hook_run(x1105, at1106)?;
                 }
             }
             _ => {
-                return at1093.fail("unknown field");
+                return at1100.fail("unknown field");
             }
         }
     }
@@ -19339,31 +19418,31 @@ fn check_sandbox_host_usage(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "cpu_usec"), at, "missing field cpu_usec")?;
     refuse(missing(v, "memory_bytes"), at, "missing field memory_bytes")?;
-    for (k1100, x1101) in v.as_object().into_iter().flatten() {
-        let at1102 = &At::Key(at, k1100);
-        match k1100.as_str() {
+    for (k1107, x1108) in v.as_object().into_iter().flatten() {
+        let at1109 = &At::Key(at, k1107);
+        match k1107.as_str() {
             "cpu_usec" => {
-                refuse(!(is_integer(x1101)), at1102, "not integer")?;
-                refuse(below(x1101, 0), at1102, "below 0")?;
+                refuse(!(is_integer(x1108)), at1109, "not integer")?;
+                refuse(below(x1108, 0), at1109, "below 0")?;
             }
             "memory_bytes" => {
-                refuse(!(is_integer(x1101)), at1102, "not integer")?;
-                refuse(below(x1101, 0), at1102, "below 0")?;
+                refuse(!(is_integer(x1108)), at1109, "not integer")?;
+                refuse(below(x1108, 0), at1109, "below 0")?;
             }
             "memory_peak_bytes" => {
-                refuse(!(is_integer(x1101)), at1102, "not integer")?;
-                refuse(below(x1101, 0), at1102, "below 0")?;
+                refuse(!(is_integer(x1108)), at1109, "not integer")?;
+                refuse(below(x1108, 0), at1109, "below 0")?;
             }
             "io_read_bytes" => {
-                refuse(!(is_integer(x1101)), at1102, "not integer")?;
-                refuse(below(x1101, 0), at1102, "below 0")?;
+                refuse(!(is_integer(x1108)), at1109, "not integer")?;
+                refuse(below(x1108, 0), at1109, "below 0")?;
             }
             "io_write_bytes" => {
-                refuse(!(is_integer(x1101)), at1102, "not integer")?;
-                refuse(below(x1101, 0), at1102, "below 0")?;
+                refuse(!(is_integer(x1108)), at1109, "not integer")?;
+                refuse(below(x1108, 0), at1109, "below 0")?;
             }
             _ => {
-                return at1102.fail("unknown field");
+                return at1109.fail("unknown field");
             }
         }
     }
@@ -19382,29 +19461,29 @@ fn check_sandbox_id(v: &Value, at: &At<'_>) -> R {
 
 fn check_sandbox_limits(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
-    for (k1103, x1104) in v.as_object().into_iter().flatten() {
-        let at1105 = &At::Key(at, k1103);
-        match k1103.as_str() {
+    for (k1110, x1111) in v.as_object().into_iter().flatten() {
+        let at1112 = &At::Key(at, k1110);
+        match k1110.as_str() {
             "disk" => {
-                let matched = usize::from(check_token_rate(x1104, at1105).is_ok())
-                    + usize::from(x1104.is_null());
+                let matched = usize::from(check_token_rate(x1111, at1112).is_ok())
+                    + usize::from(x1111.is_null());
                 refuse(
                     matched != 1,
-                    at1105,
+                    at1112,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "egress" => {
-                let matched = usize::from(check_token_rate(x1104, at1105).is_ok())
-                    + usize::from(x1104.is_null());
+                let matched = usize::from(check_token_rate(x1111, at1112).is_ok())
+                    + usize::from(x1111.is_null());
                 refuse(
                     matched != 1,
-                    at1105,
+                    at1112,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             _ => {
-                return at1105.fail("unknown field");
+                return at1112.fail("unknown field");
             }
         }
     }
@@ -19414,14 +19493,14 @@ fn check_sandbox_limits(v: &Value, at: &At<'_>) -> R {
 fn check_sandbox_memory_guard_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "early_kill"), at, "missing field early_kill")?;
-    for (k1106, x1107) in v.as_object().into_iter().flatten() {
-        let at1108 = &At::Key(at, k1106);
-        match k1106.as_str() {
+    for (k1113, x1114) in v.as_object().into_iter().flatten() {
+        let at1115 = &At::Key(at, k1113);
+        match k1113.as_str() {
             "early_kill" => {
-                refuse(!(x1107.is_boolean()), at1108, "not boolean")?;
+                refuse(!(x1114.is_boolean()), at1115, "not boolean")?;
             }
             _ => {
-                return at1108.fail("unknown field");
+                return at1115.fail("unknown field");
             }
         }
     }
@@ -19461,31 +19540,31 @@ fn check_sandbox_network_usage(v: &Value, at: &At<'_>) -> R {
         "missing field from_guest_packets",
     )?;
     refuse(missing(v, "since_ms"), at, "missing field since_ms")?;
-    for (k1109, x1110) in v.as_object().into_iter().flatten() {
-        let at1111 = &At::Key(at, k1109);
-        match k1109.as_str() {
+    for (k1116, x1117) in v.as_object().into_iter().flatten() {
+        let at1118 = &At::Key(at, k1116);
+        match k1116.as_str() {
             "to_guest_bytes" => {
-                refuse(!(is_integer(x1110)), at1111, "not integer")?;
-                refuse(below(x1110, 0), at1111, "below 0")?;
+                refuse(!(is_integer(x1117)), at1118, "not integer")?;
+                refuse(below(x1117, 0), at1118, "below 0")?;
             }
             "to_guest_packets" => {
-                refuse(!(is_integer(x1110)), at1111, "not integer")?;
-                refuse(below(x1110, 0), at1111, "below 0")?;
+                refuse(!(is_integer(x1117)), at1118, "not integer")?;
+                refuse(below(x1117, 0), at1118, "below 0")?;
             }
             "from_guest_bytes" => {
-                refuse(!(is_integer(x1110)), at1111, "not integer")?;
-                refuse(below(x1110, 0), at1111, "below 0")?;
+                refuse(!(is_integer(x1117)), at1118, "not integer")?;
+                refuse(below(x1117, 0), at1118, "below 0")?;
             }
             "from_guest_packets" => {
-                refuse(!(is_integer(x1110)), at1111, "not integer")?;
-                refuse(below(x1110, 0), at1111, "below 0")?;
+                refuse(!(is_integer(x1117)), at1118, "not integer")?;
+                refuse(below(x1117, 0), at1118, "below 0")?;
             }
             "since_ms" => {
-                refuse(!(is_integer(x1110)), at1111, "not integer")?;
-                refuse(below(x1110, 0), at1111, "below 0")?;
+                refuse(!(is_integer(x1117)), at1118, "not integer")?;
+                refuse(below(x1117, 0), at1118, "below 0")?;
             }
             _ => {
-                return at1111.fail("unknown field");
+                return at1118.fail("unknown field");
             }
         }
     }
@@ -19522,127 +19601,127 @@ fn check_sandbox_restore_spec(v: &Value, at: &At<'_>) -> R {
         "missing field effective_network",
     )?;
     refuse(missing(v, "created_at"), at, "missing field created_at")?;
-    for (k1112, x1113) in v.as_object().into_iter().flatten() {
-        let at1114 = &At::Key(at, k1112);
-        match k1112.as_str() {
+    for (k1119, x1120) in v.as_object().into_iter().flatten() {
+        let at1121 = &At::Key(at, k1119);
+        match k1119.as_str() {
             "template_ref" => {
-                refuse(!(x1113.is_string()), at1114, "not string")?;
-                refuse(chars_below(x1113, 1), at1114, "shorter than 1 characters")?;
+                refuse(!(x1120.is_string()), at1121, "not string")?;
+                refuse(chars_below(x1120, 1), at1121, "shorter than 1 characters")?;
                 refuse(
-                    chars_above(x1113, 256),
-                    at1114,
+                    chars_above(x1120, 256),
+                    at1121,
                     "longer than 256 characters",
                 )?;
             }
             "tools_image" => {
-                check_node_image_digest(x1113, at1114)?;
+                check_node_image_digest(x1120, at1121)?;
             }
             "backend" => {
-                check_node_backend(x1113, at1114)?;
+                check_node_backend(x1120, at1121)?;
             }
             "cpu_template" => {
-                refuse(!(x1113.is_string()), at1114, "not string")?;
-                refuse(chars_below(x1113, 1), at1114, "shorter than 1 characters")?;
+                refuse(!(x1120.is_string()), at1121, "not string")?;
+                refuse(chars_below(x1120, 1), at1121, "shorter than 1 characters")?;
             }
             "resources" => {
-                check_resource_request(x1113, at1114)?;
+                check_resource_request(x1120, at1121)?;
             }
             "class" => {
-                check_sandbox_class(x1113, at1114)?;
+                check_sandbox_class(x1120, at1121)?;
             }
             "limits" => {
-                check_sandbox_limits(x1113, at1114)?;
+                check_sandbox_limits(x1120, at1121)?;
             }
             "labels" => {
-                refuse(!(x1113.is_object()), at1114, "not object")?;
-                for (k1115, x1116) in x1113.as_object().into_iter().flatten() {
-                    let at1117 = &At::Key(at1114, k1115);
-                    refuse(!(x1116.is_string()), at1117, "not string")?;
+                refuse(!(x1120.is_object()), at1121, "not object")?;
+                for (k1122, x1123) in x1120.as_object().into_iter().flatten() {
+                    let at1124 = &At::Key(at1121, k1122);
+                    refuse(!(x1123.is_string()), at1124, "not string")?;
                 }
             }
             "effective_lifecycle" => {
-                check_lifecycle_policy(x1113, at1114)?;
+                check_lifecycle_policy(x1120, at1121)?;
             }
             "effective_network" => {
-                check_node_effective_network(x1113, at1114)?;
+                check_node_effective_network(x1120, at1121)?;
             }
             "created_at" => {
-                refuse(!(is_integer(x1113)), at1114, "not integer")?;
+                refuse(!(is_integer(x1120)), at1121, "not integer")?;
             }
             "environment_revision" => {
-                refuse(!(is_integer(x1113)), at1114, "not integer")?;
-                refuse(below(x1113, 0), at1114, "below 0")?;
+                refuse(!(is_integer(x1120)), at1121, "not integer")?;
+                refuse(below(x1120, 0), at1121, "below 0")?;
             }
             "environment_reader_gid" => {
-                refuse(!(is_integer(x1113)), at1114, "not integer")?;
-                refuse(below(x1113, 0), at1114, "below 0")?;
-                refuse(above(x1113, 4294967294), at1114, "above 4294967294")?;
+                refuse(!(is_integer(x1120)), at1121, "not integer")?;
+                refuse(below(x1120, 0), at1121, "below 0")?;
+                refuse(above(x1120, 4294967294), at1121, "above 4294967294")?;
             }
             "application" => {
-                check_template_start(x1113, at1114)?;
+                check_template_start(x1120, at1121)?;
             }
             "env" => {
-                refuse(!(x1113.is_object()), at1114, "not object")?;
-                refuse(fields_above(x1113, 256), at1114, "more than 256 fields")?;
-                for (k1118, x1119) in x1113.as_object().into_iter().flatten() {
-                    let at1120 = &At::Key(at1114, k1118);
-                    refuse(!(x1119.is_string()), at1120, "not string")?;
+                refuse(!(x1120.is_object()), at1121, "not object")?;
+                refuse(fields_above(x1120, 256), at1121, "more than 256 fields")?;
+                for (k1125, x1126) in x1120.as_object().into_iter().flatten() {
+                    let at1127 = &At::Key(at1121, k1125);
+                    refuse(!(x1126.is_string()), at1127, "not string")?;
                     refuse(
-                        chars_above(x1119, 32768),
-                        at1120,
+                        chars_above(x1126, 32768),
+                        at1127,
                         "longer than 32768 characters",
                     )?;
                 }
             }
             "vcpus_max" => {
-                refuse(!(is_integer(x1113)), at1114, "not integer")?;
-                refuse(below(x1113, 1), at1114, "below 1")?;
-                refuse(above(x1113, 32), at1114, "above 32")?;
+                refuse(!(is_integer(x1120)), at1121, "not integer")?;
+                refuse(below(x1120, 1), at1121, "below 1")?;
+                refuse(above(x1120, 32), at1121, "above 32")?;
             }
             "mem_resize" => {
-                check_mem_resize(x1113, at1114)?;
+                check_mem_resize(x1120, at1121)?;
             }
             "mounts" => {
-                refuse(!(x1113.is_array()), at1114, "not array")?;
-                refuse(items_above(x1113, 64), at1114, "more than 64 items")?;
-                for (i, x1121) in x1113.as_array().into_iter().flatten().enumerate() {
-                    let at1122 = &At::Index(at1114, i);
-                    check_node_mount_declaration(x1121, at1122)?;
+                refuse(!(x1120.is_array()), at1121, "not array")?;
+                refuse(items_above(x1120, 64), at1121, "more than 64 items")?;
+                for (i, x1128) in x1120.as_array().into_iter().flatten().enumerate() {
+                    let at1129 = &At::Index(at1121, i);
+                    check_node_mount_declaration(x1128, at1129)?;
                 }
             }
             "live_fs" => {
-                check_node_live_fs(x1113, at1114)?;
+                check_node_live_fs(x1120, at1121)?;
             }
             "toolkit_mounts" => {
-                refuse(!(x1113.is_array()), at1114, "not array")?;
-                refuse(items_above(x1113, 8), at1114, "more than 8 items")?;
-                for (i, x1123) in x1113.as_array().into_iter().flatten().enumerate() {
-                    let at1124 = &At::Index(at1114, i);
-                    check_node_toolkit_mount(x1123, at1124)?;
+                refuse(!(x1120.is_array()), at1121, "not array")?;
+                refuse(items_above(x1120, 8), at1121, "more than 8 items")?;
+                for (i, x1130) in x1120.as_array().into_iter().flatten().enumerate() {
+                    let at1131 = &At::Index(at1121, i);
+                    check_node_toolkit_mount(x1130, at1131)?;
                 }
             }
             "export_path" => {
-                refuse(!(x1113.is_string()), at1114, "not string")?;
-                refuse(chars_below(x1113, 2), at1114, "shorter than 2 characters")?;
+                refuse(!(x1120.is_string()), at1121, "not string")?;
+                refuse(chars_below(x1120, 2), at1121, "shorter than 2 characters")?;
                 refuse(
-                    chars_above(x1113, 4096),
-                    at1114,
+                    chars_above(x1120, 4096),
+                    at1121,
                     "longer than 4096 characters",
                 )?;
             }
             "exports" => {
-                refuse(!(x1113.is_array()), at1114, "not array")?;
-                refuse(items_above(x1113, 16), at1114, "more than 16 items")?;
-                for (i, x1125) in x1113.as_array().into_iter().flatten().enumerate() {
-                    let at1126 = &At::Index(at1114, i);
-                    check_node_export(x1125, at1126)?;
+                refuse(!(x1120.is_array()), at1121, "not array")?;
+                refuse(items_above(x1120, 16), at1121, "more than 16 items")?;
+                for (i, x1132) in x1120.as_array().into_iter().flatten().enumerate() {
+                    let at1133 = &At::Index(at1121, i);
+                    check_node_export(x1132, at1133)?;
                 }
             }
             "diagnostics" => {
-                check_sandbox_diagnostics_request(x1113, at1114)?;
+                check_sandbox_diagnostics_request(x1120, at1121)?;
             }
             _ => {
-                return at1114.fail("unknown field");
+                return at1121.fail("unknown field");
             }
         }
     }
@@ -19654,49 +19733,49 @@ fn check_sandbox_sentry_dump(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "launcher"), at, "missing field launcher")?;
     refuse(missing(v, "log"), at, "missing field log")?;
     refuse(missing(v, "health"), at, "missing field health")?;
-    for (k1127, x1128) in v.as_object().into_iter().flatten() {
-        let at1129 = &At::Key(at, k1127);
-        match k1127.as_str() {
+    for (k1134, x1135) in v.as_object().into_iter().flatten() {
+        let at1136 = &At::Key(at, k1134);
+        match k1134.as_str() {
             "launcher" => {
-                check_sandbox_sentry_launcher(x1128, at1129)?;
+                check_sandbox_sentry_launcher(x1135, at1136)?;
             }
             "container" => {
-                refuse(!(x1128.is_string()), at1129, "not string")?;
+                refuse(!(x1135.is_string()), at1136, "not string")?;
                 refuse(
-                    chars_above(x1128, 1024),
-                    at1129,
+                    chars_above(x1135, 1024),
+                    at1136,
                     "longer than 1024 characters",
                 )?;
             }
             "dump" => {
-                refuse(!(x1128.is_string()), at1129, "not string")?;
+                refuse(!(x1135.is_string()), at1136, "not string")?;
                 refuse(
-                    chars_above(x1128, 1048576),
-                    at1129,
+                    chars_above(x1135, 1048576),
+                    at1136,
                     "longer than 1048576 characters",
                 )?;
             }
             "log" => {
-                refuse(!(x1128.is_string()), at1129, "not string")?;
+                refuse(!(x1135.is_string()), at1136, "not string")?;
                 refuse(
-                    chars_above(x1128, 65536),
-                    at1129,
+                    chars_above(x1135, 65536),
+                    at1136,
                     "longer than 65536 characters",
                 )?;
             }
             "health" => {
-                check_sandbox_sentry_health(x1128, at1129)?;
+                check_sandbox_sentry_health(x1135, at1136)?;
             }
             "error" => {
-                refuse(!(x1128.is_string()), at1129, "not string")?;
+                refuse(!(x1135.is_string()), at1136, "not string")?;
                 refuse(
-                    chars_above(x1128, 1024),
-                    at1129,
+                    chars_above(x1135, 1024),
+                    at1136,
                     "longer than 1024 characters",
                 )?;
             }
             _ => {
-                return at1129.fail("unknown field");
+                return at1136.fail("unknown field");
             }
         }
     }
@@ -19707,22 +19786,22 @@ fn check_sandbox_sentry_dumps(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "sandbox_id"), at, "missing field sandbox_id")?;
     refuse(missing(v, "sentries"), at, "missing field sentries")?;
-    for (k1130, x1131) in v.as_object().into_iter().flatten() {
-        let at1132 = &At::Key(at, k1130);
-        match k1130.as_str() {
+    for (k1137, x1138) in v.as_object().into_iter().flatten() {
+        let at1139 = &At::Key(at, k1137);
+        match k1137.as_str() {
             "sandbox_id" => {
-                check_sandbox_id(x1131, at1132)?;
+                check_sandbox_id(x1138, at1139)?;
             }
             "sentries" => {
-                refuse(!(x1131.is_array()), at1132, "not array")?;
-                refuse(items_above(x1131, 64), at1132, "more than 64 items")?;
-                for (i, x1133) in x1131.as_array().into_iter().flatten().enumerate() {
-                    let at1134 = &At::Index(at1132, i);
-                    check_sandbox_sentry_dump(x1133, at1134)?;
+                refuse(!(x1138.is_array()), at1139, "not array")?;
+                refuse(items_above(x1138, 64), at1139, "more than 64 items")?;
+                for (i, x1140) in x1138.as_array().into_iter().flatten().enumerate() {
+                    let at1141 = &At::Index(at1139, i);
+                    check_sandbox_sentry_dump(x1140, at1141)?;
                 }
             }
             _ => {
-                return at1132.fail("unknown field");
+                return at1139.fail("unknown field");
             }
         }
     }
@@ -19731,24 +19810,24 @@ fn check_sandbox_sentry_dumps(v: &Value, at: &At<'_>) -> R {
 
 fn check_sandbox_sentry_dumps_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
-    for (k1135, x1136) in v.as_object().into_iter().flatten() {
-        let at1137 = &At::Key(at, k1135);
-        match k1135.as_str() {
+    for (k1142, x1143) in v.as_object().into_iter().flatten() {
+        let at1144 = &At::Key(at, k1142);
+        match k1142.as_str() {
             "containers" => {
-                refuse(!(x1136.is_array()), at1137, "not array")?;
-                refuse(items_above(x1136, 64), at1137, "more than 64 items")?;
-                for (i, x1138) in x1136.as_array().into_iter().flatten().enumerate() {
-                    let at1139 = &At::Index(at1137, i);
-                    refuse(!(x1138.is_string()), at1139, "not string")?;
+                refuse(!(x1143.is_array()), at1144, "not array")?;
+                refuse(items_above(x1143, 64), at1144, "more than 64 items")?;
+                for (i, x1145) in x1143.as_array().into_iter().flatten().enumerate() {
+                    let at1146 = &At::Index(at1144, i);
+                    refuse(!(x1145.is_string()), at1146, "not string")?;
                     refuse(
-                        chars_above(x1138, 1024),
-                        at1139,
+                        chars_above(x1145, 1024),
+                        at1146,
                         "longer than 1024 characters",
                     )?;
                 }
             }
             _ => {
-                return at1137.fail("unknown field");
+                return at1144.fail("unknown field");
             }
         }
     }
@@ -19765,30 +19844,30 @@ fn check_sandbox_sentry_health(v: &Value, at: &At<'_>) -> R {
         "missing field async_stuck_ms",
     )?;
     refuse(missing(v, "stuck"), at, "missing field stuck")?;
-    for (k1140, x1141) in v.as_object().into_iter().flatten() {
-        let at1142 = &At::Key(at, k1140);
-        match k1140.as_str() {
+    for (k1147, x1148) in v.as_object().into_iter().flatten() {
+        let at1149 = &At::Key(at, k1147);
+        match k1147.as_str() {
             "timeout_ms" => {
-                refuse(!(is_integer(x1141)), at1142, "not integer")?;
-                refuse(below(x1141, 0), at1142, "below 0")?;
+                refuse(!(is_integer(x1148)), at1149, "not integer")?;
+                refuse(below(x1148, 0), at1149, "below 0")?;
             }
             "table_busy" => {
-                refuse(!(x1141.is_boolean()), at1142, "not boolean")?;
+                refuse(!(x1148.is_boolean()), at1149, "not boolean")?;
             }
             "async_stuck_ms" => {
-                refuse(!(is_integer(x1141)), at1142, "not integer")?;
-                refuse(below(x1141, 0), at1142, "below 0")?;
+                refuse(!(is_integer(x1148)), at1149, "not integer")?;
+                refuse(below(x1148, 0), at1149, "below 0")?;
             }
             "stuck" => {
-                refuse(!(x1141.is_array()), at1142, "not array")?;
-                refuse(items_above(x1141, 1024), at1142, "more than 1024 items")?;
-                for (i, x1143) in x1141.as_array().into_iter().flatten().enumerate() {
-                    let at1144 = &At::Index(at1142, i);
-                    check_sandbox_sentry_stuck(x1143, at1144)?;
+                refuse(!(x1148.is_array()), at1149, "not array")?;
+                refuse(items_above(x1148, 1024), at1149, "more than 1024 items")?;
+                for (i, x1150) in x1148.as_array().into_iter().flatten().enumerate() {
+                    let at1151 = &At::Index(at1149, i);
+                    check_sandbox_sentry_stuck(x1150, at1151)?;
                 }
             }
             _ => {
-                return at1142.fail("unknown field");
+                return at1149.fail("unknown field");
             }
         }
     }
@@ -19811,43 +19890,43 @@ fn check_sandbox_sentry_metric(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "kind"), at, "missing field kind")?;
     refuse(missing(v, "labels"), at, "missing field labels")?;
     refuse(missing(v, "value"), at, "missing field value")?;
-    for (k1145, x1146) in v.as_object().into_iter().flatten() {
-        let at1147 = &At::Key(at, k1145);
-        match k1145.as_str() {
+    for (k1152, x1153) in v.as_object().into_iter().flatten() {
+        let at1154 = &At::Key(at, k1152);
+        match k1152.as_str() {
             "name" => {
-                refuse(!(x1146.is_string()), at1147, "not string")?;
+                refuse(!(x1153.is_string()), at1154, "not string")?;
                 refuse(
-                    chars_above(x1146, 128),
-                    at1147,
+                    chars_above(x1153, 128),
+                    at1154,
                     "longer than 128 characters",
                 )?;
             }
             "kind" => {
-                refuse(!(x1146.is_string()), at1147, "not string")?;
+                refuse(!(x1153.is_string()), at1154, "not string")?;
                 refuse(
-                    !(matches!(x1146.as_str(), Some("counter" | "gauge"))),
-                    at1147,
+                    !(matches!(x1153.as_str(), Some("counter" | "gauge"))),
+                    at1154,
                     "not a value of the enumeration",
                 )?;
             }
             "labels" => {
-                refuse(!(x1146.is_object()), at1147, "not object")?;
-                for (k1148, x1149) in x1146.as_object().into_iter().flatten() {
-                    let at1150 = &At::Key(at1147, k1148);
-                    refuse(!(x1149.is_string()), at1150, "not string")?;
+                refuse(!(x1153.is_object()), at1154, "not object")?;
+                for (k1155, x1156) in x1153.as_object().into_iter().flatten() {
+                    let at1157 = &At::Key(at1154, k1155);
+                    refuse(!(x1156.is_string()), at1157, "not string")?;
                     refuse(
-                        chars_above(x1149, 256),
-                        at1150,
+                        chars_above(x1156, 256),
+                        at1157,
                         "longer than 256 characters",
                     )?;
                 }
             }
             "value" => {
-                refuse(!(is_integer(x1146)), at1147, "not integer")?;
-                refuse(below(x1146, 0), at1147, "below 0")?;
+                refuse(!(is_integer(x1153)), at1154, "not integer")?;
+                refuse(below(x1153, 0), at1154, "below 0")?;
             }
             _ => {
-                return at1147.fail("unknown field");
+                return at1154.fail("unknown field");
             }
         }
     }
@@ -19867,61 +19946,61 @@ fn check_sandbox_sentry_report(v: &Value, at: &At<'_>) -> R {
     )?;
     refuse(missing(v, "metrics"), at, "missing field metrics")?;
     refuse(missing(v, "health"), at, "missing field health")?;
-    for (k1151, x1152) in v.as_object().into_iter().flatten() {
-        let at1153 = &At::Key(at, k1151);
-        match k1151.as_str() {
+    for (k1158, x1159) in v.as_object().into_iter().flatten() {
+        let at1160 = &At::Key(at, k1158);
+        match k1158.as_str() {
             "execution_id" => {
-                refuse(!(x1152.is_string()), at1153, "not string")?;
-                refuse(!fits(&RE_5, x1152), at1153, "does not match ^[0-9a-f]{32}$")?;
+                refuse(!(x1159.is_string()), at1160, "not string")?;
+                refuse(!fits(&RE_5, x1159), at1160, "does not match ^[0-9a-f]{32}$")?;
             }
             "stored_at_ms" => {
-                refuse(!(is_integer(x1152)), at1153, "not integer")?;
-                refuse(below(x1152, 0), at1153, "below 0")?;
+                refuse(!(is_integer(x1159)), at1160, "not integer")?;
+                refuse(below(x1159, 0), at1160, "below 0")?;
             }
             "launcher" => {
-                check_sandbox_sentry_launcher(x1152, at1153)?;
+                check_sandbox_sentry_launcher(x1159, at1160)?;
             }
             "container" => {
-                refuse(!(x1152.is_string()), at1153, "not string")?;
+                refuse(!(x1159.is_string()), at1160, "not string")?;
                 refuse(
-                    chars_above(x1152, 1024),
-                    at1153,
+                    chars_above(x1159, 1024),
+                    at1160,
                     "longer than 1024 characters",
                 )?;
             }
             "log" => {
-                refuse(!(x1152.is_string()), at1153, "not string")?;
+                refuse(!(x1159.is_string()), at1160, "not string")?;
                 refuse(
-                    chars_above(x1152, 65536),
-                    at1153,
+                    chars_above(x1159, 65536),
+                    at1160,
                     "longer than 65536 characters",
                 )?;
             }
             "log_dropped_bytes" => {
-                refuse(!(is_integer(x1152)), at1153, "not integer")?;
-                refuse(below(x1152, 0), at1153, "below 0")?;
+                refuse(!(is_integer(x1159)), at1160, "not integer")?;
+                refuse(below(x1159, 0), at1160, "below 0")?;
             }
             "metrics" => {
-                refuse(!(x1152.is_array()), at1153, "not array")?;
-                refuse(items_above(x1152, 4096), at1153, "more than 4096 items")?;
-                for (i, x1154) in x1152.as_array().into_iter().flatten().enumerate() {
-                    let at1155 = &At::Index(at1153, i);
-                    check_sandbox_sentry_metric(x1154, at1155)?;
+                refuse(!(x1159.is_array()), at1160, "not array")?;
+                refuse(items_above(x1159, 4096), at1160, "more than 4096 items")?;
+                for (i, x1161) in x1159.as_array().into_iter().flatten().enumerate() {
+                    let at1162 = &At::Index(at1160, i);
+                    check_sandbox_sentry_metric(x1161, at1162)?;
                 }
             }
             "health" => {
-                check_sandbox_sentry_health(x1152, at1153)?;
+                check_sandbox_sentry_health(x1159, at1160)?;
             }
             "error" => {
-                refuse(!(x1152.is_string()), at1153, "not string")?;
+                refuse(!(x1159.is_string()), at1160, "not string")?;
                 refuse(
-                    chars_above(x1152, 1024),
-                    at1153,
+                    chars_above(x1159, 1024),
+                    at1160,
                     "longer than 1024 characters",
                 )?;
             }
             _ => {
-                return at1153.fail("unknown field");
+                return at1160.fail("unknown field");
             }
         }
     }
@@ -19931,36 +20010,36 @@ fn check_sandbox_sentry_report(v: &Value, at: &At<'_>) -> R {
 fn check_sandbox_sentry_stuck(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "stuck_ms"), at, "missing field stuck_ms")?;
-    for (k1156, x1157) in v.as_object().into_iter().flatten() {
-        let at1158 = &At::Key(at, k1156);
-        match k1156.as_str() {
+    for (k1163, x1164) in v.as_object().into_iter().flatten() {
+        let at1165 = &At::Key(at, k1163);
+        match k1163.as_str() {
             "stuck_ms" => {
-                refuse(!(is_integer(x1157)), at1158, "not integer")?;
-                refuse(below(x1157, 0), at1158, "below 0")?;
+                refuse(!(is_integer(x1164)), at1165, "not integer")?;
+                refuse(below(x1164, 0), at1165, "below 0")?;
             }
             "pid" => {
-                refuse(!(is_integer(x1157)), at1158, "not integer")?;
+                refuse(!(is_integer(x1164)), at1165, "not integer")?;
             }
             "tid" => {
-                refuse(!(is_integer(x1157)), at1158, "not integer")?;
+                refuse(!(is_integer(x1164)), at1165, "not integer")?;
             }
             "host_tid" => {
-                refuse(!(is_integer(x1157)), at1158, "not integer")?;
+                refuse(!(is_integer(x1164)), at1165, "not integer")?;
             }
             "comm" => {
-                refuse(!(x1157.is_string()), at1158, "not string")?;
-                refuse(chars_above(x1157, 64), at1158, "longer than 64 characters")?;
+                refuse(!(x1164.is_string()), at1165, "not string")?;
+                refuse(chars_above(x1164, 64), at1165, "longer than 64 characters")?;
             }
             "call" => {
-                refuse(!(is_integer(x1157)), at1158, "not integer")?;
-                refuse(below(x1157, 0), at1158, "below 0")?;
+                refuse(!(is_integer(x1164)), at1165, "not integer")?;
+                refuse(below(x1164, 0), at1165, "below 0")?;
             }
             "request" => {
-                refuse(!(x1157.is_string()), at1158, "not string")?;
-                refuse(chars_above(x1157, 64), at1158, "longer than 64 characters")?;
+                refuse(!(x1164.is_string()), at1165, "not string")?;
+                refuse(chars_above(x1164, 64), at1165, "longer than 64 characters")?;
             }
             _ => {
-                return at1158.fail("unknown field");
+                return at1165.fail("unknown field");
             }
         }
     }
@@ -19977,37 +20056,37 @@ fn check_sandbox_usage(v: &Value, at: &At<'_>) -> R {
         "missing field sampled_at_ms",
     )?;
     refuse(missing(v, "host"), at, "missing field host")?;
-    for (k1159, x1160) in v.as_object().into_iter().flatten() {
-        let at1161 = &At::Key(at, k1159);
-        match k1159.as_str() {
+    for (k1166, x1167) in v.as_object().into_iter().flatten() {
+        let at1168 = &At::Key(at, k1166);
+        match k1166.as_str() {
             "sandbox_id" => {
-                check_sandbox_id(x1160, at1161)?;
+                check_sandbox_id(x1167, at1168)?;
             }
             "execution_id" => {
-                check_execution_id(x1160, at1161)?;
+                check_execution_id(x1167, at1168)?;
             }
             "sampled_at_ms" => {
-                refuse(!(is_integer(x1160)), at1161, "not integer")?;
-                refuse(below(x1160, 0), at1161, "below 0")?;
+                refuse(!(is_integer(x1167)), at1168, "not integer")?;
+                refuse(below(x1167, 0), at1168, "below 0")?;
             }
             "host" => {
-                check_sandbox_host_usage(x1160, at1161)?;
+                check_sandbox_host_usage(x1167, at1168)?;
             }
             "network" => {
-                check_sandbox_network_usage(x1160, at1161)?;
+                check_sandbox_network_usage(x1167, at1168)?;
             }
             "guest" => {
-                check_sandbox_guest_usage(x1160, at1161)?;
+                check_sandbox_guest_usage(x1167, at1168)?;
             }
             "envd" => {
-                check_sandbox_envd_usage(x1160, at1161)?;
+                check_sandbox_envd_usage(x1167, at1168)?;
             }
             "agent_unresponsive_since_ms" => {
-                refuse(!(is_integer(x1160)), at1161, "not integer")?;
-                refuse(below(x1160, 0), at1161, "below 0")?;
+                refuse(!(is_integer(x1167)), at1168, "not integer")?;
+                refuse(below(x1167, 0), at1168, "below 0")?;
             }
             _ => {
-                return at1161.fail("unknown field");
+                return at1168.fail("unknown field");
             }
         }
     }
@@ -20037,48 +20116,48 @@ fn check_sealed_artifact_descriptor(v: &Value, at: &At<'_>) -> R {
     )?;
     refuse(missing(v, "origin"), at, "missing field origin")?;
     refuse(missing(v, "operation_id"), at, "missing field operation_id")?;
-    for (k1162, x1163) in v.as_object().into_iter().flatten() {
-        let at1164 = &At::Key(at, k1162);
-        match k1162.as_str() {
+    for (k1169, x1170) in v.as_object().into_iter().flatten() {
+        let at1171 = &At::Key(at, k1169);
+        match k1169.as_str() {
             "artifact_id" => {
-                check_artifact_id(x1163, at1164)?;
+                check_artifact_id(x1170, at1171)?;
             }
             "tenant_id" => {
-                check_tenant_id(x1163, at1164)?;
+                check_tenant_id(x1170, at1171)?;
             }
             "compatibility_fingerprint" => {
-                refuse(!(x1163.is_string()), at1164, "not string")?;
+                refuse(!(x1170.is_string()), at1171, "not string")?;
             }
             "cpu_template" => {
-                refuse(!(x1163.is_string()), at1164, "not string")?;
-                refuse(chars_below(x1163, 1), at1164, "shorter than 1 characters")?;
+                refuse(!(x1170.is_string()), at1171, "not string")?;
+                refuse(chars_below(x1170, 1), at1171, "shorter than 1 characters")?;
             }
             "restore_format" => {
-                check_restore_format(x1163, at1164)?;
+                check_restore_format(x1170, at1171)?;
             }
             "agent_wire" => {
-                check_agent_wire(x1163, at1164)?;
+                check_agent_wire(x1170, at1171)?;
             }
             "memory_base" => {
-                let matched = usize::from(check_artifact_id(x1163, at1164).is_ok())
-                    + usize::from(x1163.is_null());
+                let matched = usize::from(check_artifact_id(x1170, at1171).is_ok())
+                    + usize::from(x1170.is_null());
                 refuse(
                     matched != 1,
-                    at1164,
+                    at1171,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "boot_fingerprint" => {
-                check_boot_fingerprint(x1163, at1164)?;
+                check_boot_fingerprint(x1170, at1171)?;
             }
             "origin" => {
-                check_node_instance_key(x1163, at1164)?;
+                check_node_instance_key(x1170, at1171)?;
             }
             "operation_id" => {
-                check_operation_id(x1163, at1164)?;
+                check_operation_id(x1170, at1171)?;
             }
             _ => {
-                return at1164.fail("unknown field");
+                return at1171.fail("unknown field");
             }
         }
     }
@@ -20143,17 +20222,17 @@ fn check_store_archive_abandon(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "caller"), at, "missing field caller")?;
     refuse(missing(v, "abandon"), at, "missing field abandon")?;
-    for (k1165, x1166) in v.as_object().into_iter().flatten() {
-        let at1167 = &At::Key(at, k1165);
-        match k1165.as_str() {
+    for (k1172, x1173) in v.as_object().into_iter().flatten() {
+        let at1174 = &At::Key(at, k1172);
+        match k1172.as_str() {
             "caller" => {
-                check_node_instance_key(x1166, at1167)?;
+                check_node_instance_key(x1173, at1174)?;
             }
             "abandon" => {
-                check_archive_abandon_request(x1166, at1167)?;
+                check_archive_abandon_request(x1173, at1174)?;
             }
             _ => {
-                return at1167.fail("unknown field");
+                return at1174.fail("unknown field");
             }
         }
     }
@@ -20164,17 +20243,17 @@ fn check_store_archive_commit(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "caller"), at, "missing field caller")?;
     refuse(missing(v, "commit"), at, "missing field commit")?;
-    for (k1168, x1169) in v.as_object().into_iter().flatten() {
-        let at1170 = &At::Key(at, k1168);
-        match k1168.as_str() {
+    for (k1175, x1176) in v.as_object().into_iter().flatten() {
+        let at1177 = &At::Key(at, k1175);
+        match k1175.as_str() {
             "caller" => {
-                check_node_instance_key(x1169, at1170)?;
+                check_node_instance_key(x1176, at1177)?;
             }
             "commit" => {
-                check_archive_commit_request(x1169, at1170)?;
+                check_archive_commit_request(x1176, at1177)?;
             }
             _ => {
-                return at1170.fail("unknown field");
+                return at1177.fail("unknown field");
             }
         }
     }
@@ -20185,17 +20264,17 @@ fn check_store_artifact_index(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "caller"), at, "missing field caller")?;
     refuse(missing(v, "index"), at, "missing field index")?;
-    for (k1171, x1172) in v.as_object().into_iter().flatten() {
-        let at1173 = &At::Key(at, k1171);
-        match k1171.as_str() {
+    for (k1178, x1179) in v.as_object().into_iter().flatten() {
+        let at1180 = &At::Key(at, k1178);
+        match k1178.as_str() {
             "caller" => {
-                check_node_instance_key(x1172, at1173)?;
+                check_node_instance_key(x1179, at1180)?;
             }
             "index" => {
-                check_artifact_index_request(x1172, at1173)?;
+                check_artifact_index_request(x1179, at1180)?;
             }
             _ => {
-                return at1173.fail("unknown field");
+                return at1180.fail("unknown field");
             }
         }
     }
@@ -20205,19 +20284,19 @@ fn check_store_artifact_index(v: &Value, at: &At<'_>) -> R {
 fn check_store_distributed_templates(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "templates"), at, "missing field templates")?;
-    for (k1174, x1175) in v.as_object().into_iter().flatten() {
-        let at1176 = &At::Key(at, k1174);
-        match k1174.as_str() {
+    for (k1181, x1182) in v.as_object().into_iter().flatten() {
+        let at1183 = &At::Key(at, k1181);
+        match k1181.as_str() {
             "templates" => {
-                refuse(!(x1175.is_array()), at1176, "not array")?;
-                refuse(items_above(x1175, 1024), at1176, "more than 1024 items")?;
-                for (i, x1177) in x1175.as_array().into_iter().flatten().enumerate() {
-                    let at1178 = &At::Index(at1176, i);
-                    check_registered_template_ref(x1177, at1178)?;
+                refuse(!(x1182.is_array()), at1183, "not array")?;
+                refuse(items_above(x1182, 1024), at1183, "more than 1024 items")?;
+                for (i, x1184) in x1182.as_array().into_iter().flatten().enumerate() {
+                    let at1185 = &At::Index(at1183, i);
+                    check_registered_template_ref(x1184, at1185)?;
                 }
             }
             _ => {
-                return at1176.fail("unknown field");
+                return at1183.fail("unknown field");
             }
         }
     }
@@ -20228,17 +20307,17 @@ fn check_store_handoff_commit(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "caller"), at, "missing field caller")?;
     refuse(missing(v, "request"), at, "missing field request")?;
-    for (k1179, x1180) in v.as_object().into_iter().flatten() {
-        let at1181 = &At::Key(at, k1179);
-        match k1179.as_str() {
+    for (k1186, x1187) in v.as_object().into_iter().flatten() {
+        let at1188 = &At::Key(at, k1186);
+        match k1186.as_str() {
             "caller" => {
-                check_node_instance_key(x1180, at1181)?;
+                check_node_instance_key(x1187, at1188)?;
             }
             "request" => {
-                check_handoff_commit_request(x1180, at1181)?;
+                check_handoff_commit_request(x1187, at1188)?;
             }
             _ => {
-                return at1181.fail("unknown field");
+                return at1188.fail("unknown field");
             }
         }
     }
@@ -20249,17 +20328,17 @@ fn check_store_replica_commit(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "caller"), at, "missing field caller")?;
     refuse(missing(v, "commit"), at, "missing field commit")?;
-    for (k1182, x1183) in v.as_object().into_iter().flatten() {
-        let at1184 = &At::Key(at, k1182);
-        match k1182.as_str() {
+    for (k1189, x1190) in v.as_object().into_iter().flatten() {
+        let at1191 = &At::Key(at, k1189);
+        match k1189.as_str() {
             "caller" => {
-                check_node_instance_key(x1183, at1184)?;
+                check_node_instance_key(x1190, at1191)?;
             }
             "commit" => {
-                check_replica_commit_request(x1183, at1184)?;
+                check_replica_commit_request(x1190, at1191)?;
             }
             _ => {
-                return at1184.fail("unknown field");
+                return at1191.fail("unknown field");
             }
         }
     }
@@ -20270,17 +20349,17 @@ fn check_store_replica_release(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "caller"), at, "missing field caller")?;
     refuse(missing(v, "release"), at, "missing field release")?;
-    for (k1185, x1186) in v.as_object().into_iter().flatten() {
-        let at1187 = &At::Key(at, k1185);
-        match k1185.as_str() {
+    for (k1192, x1193) in v.as_object().into_iter().flatten() {
+        let at1194 = &At::Key(at, k1192);
+        match k1192.as_str() {
             "caller" => {
-                check_node_instance_key(x1186, at1187)?;
+                check_node_instance_key(x1193, at1194)?;
             }
             "release" => {
-                check_replica_release_request(x1186, at1187)?;
+                check_replica_release_request(x1193, at1194)?;
             }
             _ => {
-                return at1187.fail("unknown field");
+                return at1194.fail("unknown field");
             }
         }
     }
@@ -20293,29 +20372,29 @@ fn check_store_template_distribution(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "distribution"), at, "missing field distribution")?;
     refuse(missing(v, "flat_disk"), at, "missing field flat_disk")?;
     refuse(missing(v, "flat_memory"), at, "missing field flat_memory")?;
-    for (k1188, x1189) in v.as_object().into_iter().flatten() {
-        let at1190 = &At::Key(at, k1188);
-        match k1188.as_str() {
+    for (k1195, x1196) in v.as_object().into_iter().flatten() {
+        let at1197 = &At::Key(at, k1195);
+        match k1195.as_str() {
             "reader" => {
-                check_tenant_id(x1189, at1190)?;
+                check_tenant_id(x1196, at1197)?;
             }
             "distribution" => {
-                let matched = usize::from(check_distribution_level(x1189, at1190).is_ok())
-                    + usize::from(x1189.is_null());
+                let matched = usize::from(check_distribution_level(x1196, at1197).is_ok())
+                    + usize::from(x1196.is_null());
                 refuse(
                     matched != 1,
-                    at1190,
+                    at1197,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "flat_disk" => {
-                refuse(!(x1189.is_boolean()), at1190, "not boolean")?;
+                refuse(!(x1196.is_boolean()), at1197, "not boolean")?;
             }
             "flat_memory" => {
-                refuse(!(x1189.is_boolean()), at1190, "not boolean")?;
+                refuse(!(x1196.is_boolean()), at1197, "not boolean")?;
             }
             _ => {
-                return at1190.fail("unknown field");
+                return at1197.fail("unknown field");
             }
         }
     }
@@ -20331,27 +20410,27 @@ fn check_store_template_page(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "templates"), at, "missing field templates")?;
     refuse(missing(v, "next"), at, "missing field next")?;
-    for (k1191, x1192) in v.as_object().into_iter().flatten() {
-        let at1193 = &At::Key(at, k1191);
-        match k1191.as_str() {
+    for (k1198, x1199) in v.as_object().into_iter().flatten() {
+        let at1200 = &At::Key(at, k1198);
+        match k1198.as_str() {
             "templates" => {
-                refuse(!(x1192.is_array()), at1193, "not array")?;
-                for (i, x1194) in x1192.as_array().into_iter().flatten().enumerate() {
-                    let at1195 = &At::Index(at1193, i);
-                    check_store_template_record(x1194, at1195)?;
+                refuse(!(x1199.is_array()), at1200, "not array")?;
+                for (i, x1201) in x1199.as_array().into_iter().flatten().enumerate() {
+                    let at1202 = &At::Index(at1200, i);
+                    check_store_template_record(x1201, at1202)?;
                 }
             }
             "next" => {
-                let matched = usize::from(check_store_template_page_m1(x1192, at1193).is_ok())
-                    + usize::from(x1192.is_null());
+                let matched = usize::from(check_store_template_page_m1(x1199, at1200).is_ok())
+                    + usize::from(x1199.is_null());
                 refuse(
                     matched != 1,
-                    at1193,
+                    at1200,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             _ => {
-                return at1193.fail("unknown field");
+                return at1200.fail("unknown field");
             }
         }
     }
@@ -20385,123 +20464,123 @@ fn check_store_template_record(v: &Value, at: &At<'_>) -> R {
         "missing field startup_artifacts",
     )?;
     refuse(missing(v, "runtime"), at, "missing field runtime")?;
-    for (k1196, x1197) in v.as_object().into_iter().flatten() {
-        let at1198 = &At::Key(at, k1196);
-        match k1196.as_str() {
+    for (k1203, x1204) in v.as_object().into_iter().flatten() {
+        let at1205 = &At::Key(at, k1203);
+        match k1203.as_str() {
             "runtime" => {
-                refuse(!(x1197.is_object()), at1198, "not object")?;
+                refuse(!(x1204.is_object()), at1205, "not object")?;
             }
             "artifact_id" => {
-                check_artifact_id(x1197, at1198)?;
+                check_artifact_id(x1204, at1205)?;
             }
             "owner" => {
-                check_tenant_id(x1197, at1198)?;
+                check_tenant_id(x1204, at1205)?;
             }
             "name" => {
-                refuse(!(x1197.is_string()), at1198, "not string")?;
+                refuse(!(x1204.is_string()), at1205, "not string")?;
                 refuse(
-                    !fits(&RE_20, x1197),
-                    at1198,
+                    !fits(&RE_20, x1204),
+                    at1205,
                     "does not match ^[a-z0-9][a-z0-9._-]{0,127}$",
                 )?;
             }
             "version" => {
-                refuse(!(is_integer(x1197)), at1198, "not integer")?;
-                refuse(below(x1197, 1), at1198, "below 1")?;
-                refuse(above(x1197, 4294967295), at1198, "above 4294967295")?;
+                refuse(!(is_integer(x1204)), at1205, "not integer")?;
+                refuse(below(x1204, 1), at1205, "below 1")?;
+                refuse(above(x1204, 4294967295), at1205, "above 4294967295")?;
             }
             "backend" => {
-                check_node_backend(x1197, at1198)?;
+                check_node_backend(x1204, at1205)?;
             }
             "manifest_digest" => {
-                check_manifest_digest(x1197, at1198)?;
+                check_manifest_digest(x1204, at1205)?;
             }
             "origin" => {
-                refuse(!(x1197.is_string()), at1198, "not string")?;
+                refuse(!(x1204.is_string()), at1205, "not string")?;
             }
             "durable_location" => {
-                refuse(!(x1197.is_string()), at1198, "not string")?;
-                refuse(chars_below(x1197, 1), at1198, "shorter than 1 characters")?;
+                refuse(!(x1204.is_string()), at1205, "not string")?;
+                refuse(chars_below(x1204, 1), at1205, "shorter than 1 characters")?;
             }
             "copies" => {
-                refuse(!(x1197.is_array()), at1198, "not array")?;
-                refuse(items_above(x1197, 4096), at1198, "more than 4096 items")?;
-                for (i, x1199) in x1197.as_array().into_iter().flatten().enumerate() {
-                    let at1200 = &At::Index(at1198, i);
-                    check_object_copy_ref(x1199, at1200)?;
+                refuse(!(x1204.is_array()), at1205, "not array")?;
+                refuse(items_above(x1204, 4096), at1205, "more than 4096 items")?;
+                for (i, x1206) in x1204.as_array().into_iter().flatten().enumerate() {
+                    let at1207 = &At::Index(at1205, i);
+                    check_object_copy_ref(x1206, at1207)?;
                 }
             }
             "lower_manifests" => {
-                refuse(!(x1197.is_array()), at1198, "not array")?;
-                refuse(items_above(x1197, 5), at1198, "more than 5 items")?;
-                for (i, x1201) in x1197.as_array().into_iter().flatten().enumerate() {
-                    let at1202 = &At::Index(at1198, i);
-                    refuse(!(x1201.is_object()), at1202, "not object")?;
+                refuse(!(x1204.is_array()), at1205, "not array")?;
+                refuse(items_above(x1204, 5), at1205, "more than 5 items")?;
+                for (i, x1208) in x1204.as_array().into_iter().flatten().enumerate() {
+                    let at1209 = &At::Index(at1205, i);
+                    refuse(!(x1208.is_object()), at1209, "not object")?;
                 }
             }
             "virtual_size" => {
-                refuse(!(is_integer(x1197)), at1198, "not integer")?;
-                refuse(below(x1197, 0), at1198, "below 0")?;
+                refuse(!(is_integer(x1204)), at1205, "not integer")?;
+                refuse(below(x1204, 0), at1205, "below 0")?;
             }
             "distribution" => {
-                let matched = usize::from(check_distribution_level(x1197, at1198).is_ok())
-                    + usize::from(x1197.is_null());
+                let matched = usize::from(check_distribution_level(x1204, at1205).is_ok())
+                    + usize::from(x1204.is_null());
                 refuse(
                     matched != 1,
-                    at1198,
+                    at1205,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "flat_disk" => {
-                refuse(!(x1197.is_boolean()), at1198, "not boolean")?;
+                refuse(!(x1204.is_boolean()), at1205, "not boolean")?;
             }
             "flat_memory" => {
-                refuse(!(x1197.is_boolean()), at1198, "not boolean")?;
+                refuse(!(x1204.is_boolean()), at1205, "not boolean")?;
             }
             "created_at" => {
-                refuse(!(is_integer(x1197)), at1198, "not integer")?;
+                refuse(!(is_integer(x1204)), at1205, "not integer")?;
             }
             "created" => {
-                refuse(!(x1197.is_boolean()), at1198, "not boolean")?;
+                refuse(!(x1204.is_boolean()), at1205, "not boolean")?;
             }
             "start" => {
-                let matched = usize::from(check_template_start(x1197, at1198).is_ok())
-                    + usize::from(x1197.is_null());
+                let matched = usize::from(check_template_start(x1204, at1205).is_ok())
+                    + usize::from(x1204.is_null());
                 refuse(
                     matched != 1,
-                    at1198,
+                    at1205,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "startups" => {
-                refuse(!(x1197.is_array()), at1198, "not array")?;
-                refuse(items_above(x1197, 8), at1198, "more than 8 items")?;
-                for (i, x1203) in x1197.as_array().into_iter().flatten().enumerate() {
-                    let at1204 = &At::Index(at1198, i);
-                    check_template_startup(x1203, at1204)?;
+                refuse(!(x1204.is_array()), at1205, "not array")?;
+                refuse(items_above(x1204, 8), at1205, "more than 8 items")?;
+                for (i, x1210) in x1204.as_array().into_iter().flatten().enumerate() {
+                    let at1211 = &At::Index(at1205, i);
+                    check_template_startup(x1210, at1211)?;
                 }
             }
             "startup_artifacts" => {
-                refuse(!(x1197.is_array()), at1198, "not array")?;
-                refuse(items_above(x1197, 8), at1198, "more than 8 items")?;
-                for (i, x1205) in x1197.as_array().into_iter().flatten().enumerate() {
-                    let at1206 = &At::Index(at1198, i);
-                    check_internal_artifact_record(x1205, at1206)?;
+                refuse(!(x1204.is_array()), at1205, "not array")?;
+                refuse(items_above(x1204, 8), at1205, "more than 8 items")?;
+                for (i, x1212) in x1204.as_array().into_iter().flatten().enumerate() {
+                    let at1213 = &At::Index(at1205, i);
+                    check_internal_artifact_record(x1212, at1213)?;
                 }
             }
             "mount_slots" => {
-                refuse(!(x1197.is_array()), at1198, "not array")?;
-                refuse(items_above(x1197, 16), at1198, "more than 16 items")?;
-                for (i, x1207) in x1197.as_array().into_iter().flatten().enumerate() {
-                    let at1208 = &At::Index(at1198, i);
-                    check_template_mount_slot(x1207, at1208)?;
+                refuse(!(x1204.is_array()), at1205, "not array")?;
+                refuse(items_above(x1204, 16), at1205, "more than 16 items")?;
+                for (i, x1214) in x1204.as_array().into_iter().flatten().enumerate() {
+                    let at1215 = &At::Index(at1205, i);
+                    check_template_mount_slot(x1214, at1215)?;
                 }
             }
             "tools" => {
-                check_template_tools(x1197, at1198)?;
+                check_template_tools(x1204, at1205)?;
             }
             _ => {
-                return at1198.fail("unknown field");
+                return at1205.fail("unknown field");
             }
         }
     }
@@ -20533,105 +20612,105 @@ fn check_store_template_registration(v: &Value, at: &At<'_>) -> R {
     )?;
     refuse(missing(v, "virtual_size"), at, "missing field virtual_size")?;
     refuse(missing(v, "runtime"), at, "missing field runtime")?;
-    for (k1209, x1210) in v.as_object().into_iter().flatten() {
-        let at1211 = &At::Key(at, k1209);
-        match k1209.as_str() {
+    for (k1216, x1217) in v.as_object().into_iter().flatten() {
+        let at1218 = &At::Key(at, k1216);
+        match k1216.as_str() {
             "runtime" => {
-                refuse(!(x1210.is_object()), at1211, "not object")?;
+                refuse(!(x1217.is_object()), at1218, "not object")?;
             }
             "artifact_id" => {
-                check_artifact_id(x1210, at1211)?;
+                check_artifact_id(x1217, at1218)?;
             }
             "owner" => {
-                check_tenant_id(x1210, at1211)?;
+                check_tenant_id(x1217, at1218)?;
             }
             "name" => {
-                refuse(!(x1210.is_string()), at1211, "not string")?;
+                refuse(!(x1217.is_string()), at1218, "not string")?;
                 refuse(
-                    !fits(&RE_20, x1210),
-                    at1211,
+                    !fits(&RE_20, x1217),
+                    at1218,
                     "does not match ^[a-z0-9][a-z0-9._-]{0,127}$",
                 )?;
             }
             "created_by" => {
-                refuse(!(x1210.is_string()), at1211, "not string")?;
+                refuse(!(x1217.is_string()), at1218, "not string")?;
             }
             "backend" => {
-                check_node_backend(x1210, at1211)?;
+                check_node_backend(x1217, at1218)?;
             }
             "manifest_digest" => {
-                check_manifest_digest(x1210, at1211)?;
+                check_manifest_digest(x1217, at1218)?;
             }
             "origin" => {
-                refuse(!(x1210.is_string()), at1211, "not string")?;
-                refuse(chars_below(x1210, 1), at1211, "shorter than 1 characters")?;
+                refuse(!(x1217.is_string()), at1218, "not string")?;
+                refuse(chars_below(x1217, 1), at1218, "shorter than 1 characters")?;
                 refuse(
-                    chars_above(x1210, 128),
-                    at1211,
+                    chars_above(x1217, 128),
+                    at1218,
                     "longer than 128 characters",
                 )?;
             }
             "durable_location" => {
-                refuse(!(x1210.is_string()), at1211, "not string")?;
-                refuse(chars_below(x1210, 1), at1211, "shorter than 1 characters")?;
+                refuse(!(x1217.is_string()), at1218, "not string")?;
+                refuse(chars_below(x1217, 1), at1218, "shorter than 1 characters")?;
             }
             "object_digests" => {
-                refuse(!(x1210.is_array()), at1211, "not array")?;
-                refuse(items_above(x1210, 4096), at1211, "more than 4096 items")?;
-                refuse(!unique(x1210), at1211, "items repeat")?;
-                for (i, x1212) in x1210.as_array().into_iter().flatten().enumerate() {
-                    let at1213 = &At::Index(at1211, i);
-                    check_manifest_digest(x1212, at1213)?;
+                refuse(!(x1217.is_array()), at1218, "not array")?;
+                refuse(items_above(x1217, 4096), at1218, "more than 4096 items")?;
+                refuse(!unique(x1217), at1218, "items repeat")?;
+                for (i, x1219) in x1217.as_array().into_iter().flatten().enumerate() {
+                    let at1220 = &At::Index(at1218, i);
+                    check_manifest_digest(x1219, at1220)?;
                 }
             }
             "copies" => {
-                refuse(!(x1210.is_array()), at1211, "not array")?;
-                refuse(items_above(x1210, 4096), at1211, "more than 4096 items")?;
-                for (i, x1214) in x1210.as_array().into_iter().flatten().enumerate() {
-                    let at1215 = &At::Index(at1211, i);
-                    check_object_copy_ref(x1214, at1215)?;
+                refuse(!(x1217.is_array()), at1218, "not array")?;
+                refuse(items_above(x1217, 4096), at1218, "more than 4096 items")?;
+                for (i, x1221) in x1217.as_array().into_iter().flatten().enumerate() {
+                    let at1222 = &At::Index(at1218, i);
+                    check_object_copy_ref(x1221, at1222)?;
                 }
             }
             "lower_manifests" => {
-                refuse(!(x1210.is_array()), at1211, "not array")?;
-                refuse(items_above(x1210, 5), at1211, "more than 5 items")?;
-                for (i, x1216) in x1210.as_array().into_iter().flatten().enumerate() {
-                    let at1217 = &At::Index(at1211, i);
-                    refuse(!(x1216.is_object()), at1217, "not object")?;
+                refuse(!(x1217.is_array()), at1218, "not array")?;
+                refuse(items_above(x1217, 5), at1218, "more than 5 items")?;
+                for (i, x1223) in x1217.as_array().into_iter().flatten().enumerate() {
+                    let at1224 = &At::Index(at1218, i);
+                    refuse(!(x1223.is_object()), at1224, "not object")?;
                 }
             }
             "virtual_size" => {
-                refuse(!(is_integer(x1210)), at1211, "not integer")?;
-                refuse(below(x1210, 0), at1211, "below 0")?;
+                refuse(!(is_integer(x1217)), at1218, "not integer")?;
+                refuse(below(x1217, 0), at1218, "below 0")?;
             }
             "grants" => {
-                refuse(!(x1210.is_array()), at1211, "not array")?;
-                refuse(items_above(x1210, 1024), at1211, "more than 1024 items")?;
-                refuse(!unique(x1210), at1211, "items repeat")?;
-                for (i, x1218) in x1210.as_array().into_iter().flatten().enumerate() {
-                    let at1219 = &At::Index(at1211, i);
-                    check_tenant_id(x1218, at1219)?;
+                refuse(!(x1217.is_array()), at1218, "not array")?;
+                refuse(items_above(x1217, 1024), at1218, "more than 1024 items")?;
+                refuse(!unique(x1217), at1218, "items repeat")?;
+                for (i, x1225) in x1217.as_array().into_iter().flatten().enumerate() {
+                    let at1226 = &At::Index(at1218, i);
+                    check_tenant_id(x1225, at1226)?;
                 }
             }
             "start" => {
-                check_template_start(x1210, at1211)?;
+                check_template_start(x1217, at1218)?;
             }
             "startup" => {
-                check_template_startup(x1210, at1211)?;
+                check_template_startup(x1217, at1218)?;
             }
             "mount_slots" => {
-                refuse(!(x1210.is_array()), at1211, "not array")?;
-                refuse(items_above(x1210, 16), at1211, "more than 16 items")?;
-                for (i, x1220) in x1210.as_array().into_iter().flatten().enumerate() {
-                    let at1221 = &At::Index(at1211, i);
-                    check_template_mount_slot(x1220, at1221)?;
+                refuse(!(x1217.is_array()), at1218, "not array")?;
+                refuse(items_above(x1217, 16), at1218, "more than 16 items")?;
+                for (i, x1227) in x1217.as_array().into_iter().flatten().enumerate() {
+                    let at1228 = &At::Index(at1218, i);
+                    check_template_mount_slot(x1227, at1228)?;
                 }
             }
             "tools_release" => {
-                check_tools_release_name(x1210, at1211)?;
+                check_tools_release_name(x1217, at1218)?;
             }
             _ => {
-                return at1211.fail("unknown field");
+                return at1218.fail("unknown field");
             }
         }
     }
@@ -20643,20 +20722,20 @@ fn check_store_template_startup_record(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "owner"), at, "missing field owner")?;
     refuse(missing(v, "template"), at, "missing field template")?;
     refuse(missing(v, "startup"), at, "missing field startup")?;
-    for (k1222, x1223) in v.as_object().into_iter().flatten() {
-        let at1224 = &At::Key(at, k1222);
-        match k1222.as_str() {
+    for (k1229, x1230) in v.as_object().into_iter().flatten() {
+        let at1231 = &At::Key(at, k1229);
+        match k1229.as_str() {
             "owner" => {
-                check_tenant_id(x1223, at1224)?;
+                check_tenant_id(x1230, at1231)?;
             }
             "template" => {
-                check_artifact_id(x1223, at1224)?;
+                check_artifact_id(x1230, at1231)?;
             }
             "startup" => {
-                check_template_startup(x1223, at1224)?;
+                check_template_startup(x1230, at1231)?;
             }
             _ => {
-                return at1224.fail("unknown field");
+                return at1231.fail("unknown field");
             }
         }
     }
@@ -20671,55 +20750,55 @@ fn check_store_toolkit(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "owner"), at, "missing field owner")?;
     refuse(missing(v, "pushed"), at, "missing field pushed")?;
     refuse(missing(v, "created_at"), at, "missing field created_at")?;
-    for (k1225, x1226) in v.as_object().into_iter().flatten() {
-        let at1227 = &At::Key(at, k1225);
-        match k1225.as_str() {
+    for (k1232, x1233) in v.as_object().into_iter().flatten() {
+        let at1234 = &At::Key(at, k1232);
+        match k1232.as_str() {
             "id" => {
-                check_artifact_id(x1226, at1227)?;
+                check_artifact_id(x1233, at1234)?;
             }
             "tenant_id" => {
-                check_tenant_id(x1226, at1227)?;
+                check_tenant_id(x1233, at1234)?;
             }
             "state" => {
-                check_store_toolkit_state(x1226, at1227)?;
+                check_store_toolkit_state(x1233, at1234)?;
             }
             "description" => {
-                refuse(!(x1226.is_string()), at1227, "not string")?;
+                refuse(!(x1233.is_string()), at1234, "not string")?;
                 refuse(
-                    chars_above(x1226, 1024),
-                    at1227,
+                    chars_above(x1233, 1024),
+                    at1234,
                     "longer than 1024 characters",
                 )?;
             }
             "owner" => {
-                check_node_toolkit_owner(x1226, at1227)?;
+                check_node_toolkit_owner(x1233, at1234)?;
             }
             "pushed" => {
-                refuse(!(x1226.is_boolean()), at1227, "not boolean")?;
+                refuse(!(x1233.is_boolean()), at1234, "not boolean")?;
             }
             "digest" => {
-                check_node_image_digest(x1226, at1227)?;
+                check_node_image_digest(x1233, at1234)?;
             }
             "size_bytes" => {
-                refuse(!(is_integer(x1226)), at1227, "not integer")?;
-                refuse(below(x1226, 1), at1227, "below 1")?;
+                refuse(!(is_integer(x1233)), at1234, "not integer")?;
+                refuse(below(x1233, 1), at1234, "below 1")?;
             }
             "error" => {
-                refuse(!(x1226.is_string()), at1227, "not string")?;
+                refuse(!(x1233.is_string()), at1234, "not string")?;
                 refuse(
-                    chars_above(x1226, 4096),
-                    at1227,
+                    chars_above(x1233, 4096),
+                    at1234,
                     "longer than 4096 characters",
                 )?;
             }
             "operation_id" => {
-                check_operation_id(x1226, at1227)?;
+                check_operation_id(x1233, at1234)?;
             }
             "created_at" => {
-                refuse(!(is_integer(x1226)), at1227, "not integer")?;
+                refuse(!(is_integer(x1233)), at1234, "not integer")?;
             }
             _ => {
-                return at1227.fail("unknown field");
+                return at1234.fail("unknown field");
             }
         }
     }
@@ -20730,49 +20809,49 @@ fn check_store_toolkit_body(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "owner"), at, "missing field owner")?;
     refuse(missing(v, "pushed"), at, "missing field pushed")?;
-    for (k1228, x1229) in v.as_object().into_iter().flatten() {
-        let at1230 = &At::Key(at, k1228);
-        match k1228.as_str() {
+    for (k1235, x1236) in v.as_object().into_iter().flatten() {
+        let at1237 = &At::Key(at, k1235);
+        match k1235.as_str() {
             "description" => {
-                refuse(!(x1229.is_string()), at1230, "not string")?;
+                refuse(!(x1236.is_string()), at1237, "not string")?;
                 refuse(
-                    chars_above(x1229, 1024),
-                    at1230,
+                    chars_above(x1236, 1024),
+                    at1237,
                     "longer than 1024 characters",
                 )?;
             }
             "owner" => {
-                check_node_toolkit_owner(x1229, at1230)?;
+                check_node_toolkit_owner(x1236, at1237)?;
             }
             "pushed" => {
-                refuse(!(x1229.is_boolean()), at1230, "not boolean")?;
+                refuse(!(x1236.is_boolean()), at1237, "not boolean")?;
             }
             "digest" => {
-                check_node_image_digest(x1229, at1230)?;
+                check_node_image_digest(x1236, at1237)?;
             }
             "size_bytes" => {
-                refuse(!(is_integer(x1229)), at1230, "not integer")?;
-                refuse(below(x1229, 1), at1230, "below 1")?;
+                refuse(!(is_integer(x1236)), at1237, "not integer")?;
+                refuse(below(x1236, 1), at1237, "below 1")?;
             }
             "origin" => {
-                refuse(!(x1229.is_string()), at1230, "not string")?;
-                refuse(chars_below(x1229, 1), at1230, "shorter than 1 characters")?;
+                refuse(!(x1236.is_string()), at1237, "not string")?;
+                refuse(chars_below(x1236, 1), at1237, "shorter than 1 characters")?;
                 refuse(
-                    chars_above(x1229, 256),
-                    at1230,
+                    chars_above(x1236, 256),
+                    at1237,
                     "longer than 256 characters",
                 )?;
             }
             "error" => {
-                refuse(!(x1229.is_string()), at1230, "not string")?;
+                refuse(!(x1236.is_string()), at1237, "not string")?;
                 refuse(
-                    chars_above(x1229, 4096),
-                    at1230,
+                    chars_above(x1236, 4096),
+                    at1237,
                     "longer than 4096 characters",
                 )?;
             }
             _ => {
-                return at1230.fail("unknown field");
+                return at1237.fail("unknown field");
             }
         }
     }
@@ -20783,26 +20862,26 @@ fn check_store_toolkit_catalog(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "toolkits"), at, "missing field toolkits")?;
     refuse(missing(v, "hosts"), at, "missing field hosts")?;
-    for (k1231, x1232) in v.as_object().into_iter().flatten() {
-        let at1233 = &At::Key(at, k1231);
-        match k1231.as_str() {
+    for (k1238, x1239) in v.as_object().into_iter().flatten() {
+        let at1240 = &At::Key(at, k1238);
+        match k1238.as_str() {
             "toolkits" => {
-                refuse(!(x1232.is_array()), at1233, "not array")?;
-                for (i, x1234) in x1232.as_array().into_iter().flatten().enumerate() {
-                    let at1235 = &At::Index(at1233, i);
-                    check_store_toolkit(x1234, at1235)?;
+                refuse(!(x1239.is_array()), at1240, "not array")?;
+                for (i, x1241) in x1239.as_array().into_iter().flatten().enumerate() {
+                    let at1242 = &At::Index(at1240, i);
+                    check_store_toolkit(x1241, at1242)?;
                 }
             }
             "hosts" => {
-                refuse(!(x1232.is_array()), at1233, "not array")?;
-                refuse(items_above(x1232, 256), at1233, "more than 256 items")?;
-                for (i, x1236) in x1232.as_array().into_iter().flatten().enumerate() {
-                    let at1237 = &At::Index(at1233, i);
-                    check_toolkit_host(x1236, at1237)?;
+                refuse(!(x1239.is_array()), at1240, "not array")?;
+                refuse(items_above(x1239, 256), at1240, "more than 256 items")?;
+                for (i, x1243) in x1239.as_array().into_iter().flatten().enumerate() {
+                    let at1244 = &At::Index(at1240, i);
+                    check_toolkit_host(x1243, at1244)?;
                 }
             }
             _ => {
-                return at1233.fail("unknown field");
+                return at1240.fail("unknown field");
             }
         }
     }
@@ -20825,20 +20904,20 @@ fn check_store_toolkit_state(v: &Value, at: &At<'_>) -> R {
 fn check_store_warm_failure_record(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "failure"), at, "missing field failure")?;
-    for (k1238, x1239) in v.as_object().into_iter().flatten() {
-        let at1240 = &At::Key(at, k1238);
-        match k1238.as_str() {
+    for (k1245, x1246) in v.as_object().into_iter().flatten() {
+        let at1247 = &At::Key(at, k1245);
+        match k1245.as_str() {
             "failure" => {
-                let matched = usize::from(check_warm_failure(x1239, at1240).is_ok())
-                    + usize::from(x1239.is_null());
+                let matched = usize::from(check_warm_failure(x1246, at1247).is_ok())
+                    + usize::from(x1246.is_null());
                 refuse(
                     matched != 1,
-                    at1240,
+                    at1247,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             _ => {
-                return at1240.fail("unknown field");
+                return at1247.fail("unknown field");
             }
         }
     }
@@ -20854,46 +20933,46 @@ fn check_store_warm_profile(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "last_failure"), at, "missing field last_failure")?;
     refuse(missing(v, "created_at"), at, "missing field created_at")?;
     refuse(missing(v, "updated_at"), at, "missing field updated_at")?;
-    for (k1241, x1242) in v.as_object().into_iter().flatten() {
-        let at1243 = &At::Key(at, k1241);
-        match k1241.as_str() {
+    for (k1248, x1249) in v.as_object().into_iter().flatten() {
+        let at1250 = &At::Key(at, k1248);
+        match k1248.as_str() {
             "tenant_id" => {
-                check_tenant_id(x1242, at1243)?;
+                check_tenant_id(x1249, at1250)?;
             }
             "id" => {
-                check_warm_profile_id(x1242, at1243)?;
+                check_warm_profile_id(x1249, at1250)?;
             }
             "source" => {
-                check_warm_source(x1242, at1243)?;
+                check_warm_source(x1249, at1250)?;
             }
             "count" => {
-                refuse(!(is_integer(x1242)), at1243, "not integer")?;
-                refuse(below(x1242, 1), at1243, "below 1")?;
+                refuse(!(is_integer(x1249)), at1250, "not integer")?;
+                refuse(below(x1249, 1), at1250, "below 1")?;
             }
             "frozen_count" => {
-                refuse(!(is_integer(x1242)), at1243, "not integer")?;
-                refuse(below(x1242, 0), at1243, "below 0")?;
+                refuse(!(is_integer(x1249)), at1250, "not integer")?;
+                refuse(below(x1249, 0), at1250, "below 0")?;
             }
             "network" => {
-                check_network_input(x1242, at1243)?;
+                check_network_input(x1249, at1250)?;
             }
             "last_failure" => {
-                let matched = usize::from(check_warm_failure(x1242, at1243).is_ok())
-                    + usize::from(x1242.is_null());
+                let matched = usize::from(check_warm_failure(x1249, at1250).is_ok())
+                    + usize::from(x1249.is_null());
                 refuse(
                     matched != 1,
-                    at1243,
+                    at1250,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "created_at" => {
-                refuse(!(is_integer(x1242)), at1243, "not integer")?;
+                refuse(!(is_integer(x1249)), at1250, "not integer")?;
             }
             "updated_at" => {
-                refuse(!(is_integer(x1242)), at1243, "not integer")?;
+                refuse(!(is_integer(x1249)), at1250, "not integer")?;
             }
             _ => {
-                return at1243.fail("unknown field");
+                return at1250.fail("unknown field");
             }
         }
     }
@@ -20905,33 +20984,33 @@ fn check_store_warm_profile_set(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "source"), at, "missing field source")?;
     refuse(missing(v, "count"), at, "missing field count")?;
     refuse(missing(v, "budget"), at, "missing field budget")?;
-    for (k1244, x1245) in v.as_object().into_iter().flatten() {
-        let at1246 = &At::Key(at, k1244);
-        match k1244.as_str() {
+    for (k1251, x1252) in v.as_object().into_iter().flatten() {
+        let at1253 = &At::Key(at, k1251);
+        match k1251.as_str() {
             "source" => {
-                check_warm_source(x1245, at1246)?;
+                check_warm_source(x1252, at1253)?;
             }
             "count" => {
-                refuse(!(is_integer(x1245)), at1246, "not integer")?;
-                refuse(below(x1245, 1), at1246, "below 1")?;
+                refuse(!(is_integer(x1252)), at1253, "not integer")?;
+                refuse(below(x1252, 1), at1253, "below 1")?;
             }
             "frozen_count" => {
-                refuse(!(is_integer(x1245)), at1246, "not integer")?;
-                refuse(below(x1245, 0), at1246, "below 0")?;
+                refuse(!(is_integer(x1252)), at1253, "not integer")?;
+                refuse(below(x1252, 0), at1253, "below 0")?;
             }
             "network" => {
-                check_network_input(x1245, at1246)?;
+                check_network_input(x1252, at1253)?;
             }
             "budget" => {
                 refuse(
-                    !(is_integer(x1245) || x1245.is_null()),
-                    at1246,
+                    !(is_integer(x1252) || x1252.is_null()),
+                    at1253,
                     "not integer or null",
                 )?;
-                refuse(below(x1245, 0), at1246, "below 0")?;
+                refuse(below(x1252, 0), at1253, "below 0")?;
             }
             _ => {
-                return at1246.fail("unknown field");
+                return at1253.fail("unknown field");
             }
         }
     }
@@ -20942,24 +21021,24 @@ fn check_tcp_readiness(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "kind"), at, "missing field kind")?;
     refuse(missing(v, "port"), at, "missing field port")?;
-    for (k1247, x1248) in v.as_object().into_iter().flatten() {
-        let at1249 = &At::Key(at, k1247);
-        match k1247.as_str() {
+    for (k1254, x1255) in v.as_object().into_iter().flatten() {
+        let at1256 = &At::Key(at, k1254);
+        match k1254.as_str() {
             "kind" => {
-                refuse(!(x1248.is_string()), at1249, "not string")?;
+                refuse(!(x1255.is_string()), at1256, "not string")?;
                 refuse(
-                    !(matches!(x1248.as_str(), Some("tcp"))),
-                    at1249,
+                    !(matches!(x1255.as_str(), Some("tcp"))),
+                    at1256,
                     "not a value of the enumeration",
                 )?;
             }
             "port" => {
-                refuse(!(is_integer(x1248)), at1249, "not integer")?;
-                refuse(below(x1248, 1), at1249, "below 1")?;
-                refuse(above(x1248, 65535), at1249, "above 65535")?;
+                refuse(!(is_integer(x1255)), at1256, "not integer")?;
+                refuse(below(x1255, 1), at1256, "below 1")?;
+                refuse(above(x1255, 65535), at1256, "above 65535")?;
             }
             _ => {
-                return at1249.fail("unknown field");
+                return at1256.fail("unknown field");
             }
         }
     }
@@ -20971,25 +21050,25 @@ fn check_template_catalog_changes(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "generation"), at, "missing field generation")?;
     refuse(missing(v, "entries"), at, "missing field entries")?;
     refuse(missing(v, "complete"), at, "missing field complete")?;
-    for (k1250, x1251) in v.as_object().into_iter().flatten() {
-        let at1252 = &At::Key(at, k1250);
-        match k1250.as_str() {
+    for (k1257, x1258) in v.as_object().into_iter().flatten() {
+        let at1259 = &At::Key(at, k1257);
+        match k1257.as_str() {
             "generation" => {
-                refuse(!(is_integer(x1251)), at1252, "not integer")?;
-                refuse(below(x1251, 0), at1252, "below 0")?;
+                refuse(!(is_integer(x1258)), at1259, "not integer")?;
+                refuse(below(x1258, 0), at1259, "below 0")?;
             }
             "entries" => {
-                refuse(!(x1251.is_array()), at1252, "not array")?;
-                for (i, x1253) in x1251.as_array().into_iter().flatten().enumerate() {
-                    let at1254 = &At::Index(at1252, i);
-                    check_template_catalog_entry(x1253, at1254)?;
+                refuse(!(x1258.is_array()), at1259, "not array")?;
+                for (i, x1260) in x1258.as_array().into_iter().flatten().enumerate() {
+                    let at1261 = &At::Index(at1259, i);
+                    check_template_catalog_entry(x1260, at1261)?;
                 }
             }
             "complete" => {
-                refuse(!(x1251.is_boolean()), at1252, "not boolean")?;
+                refuse(!(x1258.is_boolean()), at1259, "not boolean")?;
             }
             _ => {
-                return at1252.fail("unknown field");
+                return at1259.fail("unknown field");
             }
         }
     }
@@ -21006,29 +21085,29 @@ fn check_template_catalog_entry(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field ready_snapshot",
     )?;
-    for (k1255, x1256) in v.as_object().into_iter().flatten() {
-        let at1257 = &At::Key(at, k1255);
-        match k1255.as_str() {
+    for (k1262, x1263) in v.as_object().into_iter().flatten() {
+        let at1264 = &At::Key(at, k1262);
+        match k1262.as_str() {
             "owner" => {
-                check_tenant_id(x1256, at1257)?;
+                check_tenant_id(x1263, at1264)?;
             }
             "name" => {
-                refuse(!(x1256.is_string()), at1257, "not string")?;
+                refuse(!(x1263.is_string()), at1264, "not string")?;
             }
             "latest" => {
-                check_template_catalog_version(x1256, at1257)?;
+                check_template_catalog_version(x1263, at1264)?;
             }
             "ready_snapshot" => {
-                let matched = usize::from(check_template_catalog_version(x1256, at1257).is_ok())
-                    + usize::from(x1256.is_null());
+                let matched = usize::from(check_template_catalog_version(x1263, at1264).is_ok())
+                    + usize::from(x1263.is_null());
                 refuse(
                     matched != 1,
-                    at1257,
+                    at1264,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             _ => {
-                return at1257.fail("unknown field");
+                return at1264.fail("unknown field");
             }
         }
     }
@@ -21045,31 +21124,31 @@ fn check_template_catalog_page(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "generation"), at, "missing field generation")?;
     refuse(missing(v, "entries"), at, "missing field entries")?;
     refuse(missing(v, "next"), at, "missing field next")?;
-    for (k1258, x1259) in v.as_object().into_iter().flatten() {
-        let at1260 = &At::Key(at, k1258);
-        match k1258.as_str() {
+    for (k1265, x1266) in v.as_object().into_iter().flatten() {
+        let at1267 = &At::Key(at, k1265);
+        match k1265.as_str() {
             "generation" => {
-                refuse(!(is_integer(x1259)), at1260, "not integer")?;
-                refuse(below(x1259, 0), at1260, "below 0")?;
+                refuse(!(is_integer(x1266)), at1267, "not integer")?;
+                refuse(below(x1266, 0), at1267, "below 0")?;
             }
             "entries" => {
-                refuse(!(x1259.is_array()), at1260, "not array")?;
-                for (i, x1261) in x1259.as_array().into_iter().flatten().enumerate() {
-                    let at1262 = &At::Index(at1260, i);
-                    check_template_catalog_entry(x1261, at1262)?;
+                refuse(!(x1266.is_array()), at1267, "not array")?;
+                for (i, x1268) in x1266.as_array().into_iter().flatten().enumerate() {
+                    let at1269 = &At::Index(at1267, i);
+                    check_template_catalog_entry(x1268, at1269)?;
                 }
             }
             "next" => {
-                let matched = usize::from(check_template_catalog_page_m1(x1259, at1260).is_ok())
-                    + usize::from(x1259.is_null());
+                let matched = usize::from(check_template_catalog_page_m1(x1266, at1267).is_ok())
+                    + usize::from(x1266.is_null());
                 refuse(
                     matched != 1,
-                    at1260,
+                    at1267,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             _ => {
-                return at1260.fail("unknown field");
+                return at1267.fail("unknown field");
             }
         }
     }
@@ -21082,28 +21161,28 @@ fn check_template_catalog_version(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "published"), at, "missing field published")?;
     refuse(missing(v, "grants"), at, "missing field grants")?;
     refuse(missing(v, "ready"), at, "missing field ready")?;
-    for (k1263, x1264) in v.as_object().into_iter().flatten() {
-        let at1265 = &At::Key(at, k1263);
-        match k1263.as_str() {
+    for (k1270, x1271) in v.as_object().into_iter().flatten() {
+        let at1272 = &At::Key(at, k1270);
+        match k1270.as_str() {
             "record" => {
-                check_store_template_record(x1264, at1265)?;
+                check_store_template_record(x1271, at1272)?;
             }
             "published" => {
-                refuse(!(x1264.is_boolean()), at1265, "not boolean")?;
+                refuse(!(x1271.is_boolean()), at1272, "not boolean")?;
             }
             "grants" => {
-                refuse(!(x1264.is_array()), at1265, "not array")?;
-                refuse(items_above(x1264, 1024), at1265, "more than 1024 items")?;
-                for (i, x1266) in x1264.as_array().into_iter().flatten().enumerate() {
-                    let at1267 = &At::Index(at1265, i);
-                    check_tenant_id(x1266, at1267)?;
+                refuse(!(x1271.is_array()), at1272, "not array")?;
+                refuse(items_above(x1271, 1024), at1272, "more than 1024 items")?;
+                for (i, x1273) in x1271.as_array().into_iter().flatten().enumerate() {
+                    let at1274 = &At::Index(at1272, i);
+                    check_tenant_id(x1273, at1274)?;
                 }
             }
             "ready" => {
-                refuse(!(x1264.is_boolean()), at1265, "not boolean")?;
+                refuse(!(x1271.is_boolean()), at1272, "not boolean")?;
             }
             _ => {
-                return at1265.fail("unknown field");
+                return at1272.fail("unknown field");
             }
         }
     }
@@ -21136,28 +21215,28 @@ fn check_template_hook(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "mode"), at, "missing field mode")?;
     refuse(missing(v, "on_failure"), at, "missing field on_failure")?;
     refuse(missing(v, "timeout_ms"), at, "missing field timeout_ms")?;
-    for (k1268, x1269) in v.as_object().into_iter().flatten() {
-        let at1270 = &At::Key(at, k1268);
-        match k1268.as_str() {
+    for (k1275, x1276) in v.as_object().into_iter().flatten() {
+        let at1277 = &At::Key(at, k1275);
+        match k1275.as_str() {
             "action" => {
-                check_template_hook_action(x1269, at1270)?;
+                check_template_hook_action(x1276, at1277)?;
             }
             "mode" => {
-                check_template_hook_mode(x1269, at1270)?;
+                check_template_hook_mode(x1276, at1277)?;
             }
             "on_failure" => {
-                check_template_hook_failure(x1269, at1270)?;
+                check_template_hook_failure(x1276, at1277)?;
             }
             "timeout_ms" => {
-                refuse(!(is_integer(x1269)), at1270, "not integer")?;
-                refuse(below(x1269, 100), at1270, "below 100")?;
-                refuse(above(x1269, 600000), at1270, "above 600000")?;
+                refuse(!(is_integer(x1276)), at1277, "not integer")?;
+                refuse(below(x1276, 100), at1277, "below 100")?;
+                refuse(above(x1276, 600000), at1277, "above 600000")?;
             }
             "on_expiry_abort" => {
-                check_template_expiry_hook_abort(x1269, at1270)?;
+                check_template_expiry_hook_abort(x1276, at1277)?;
             }
             _ => {
-                return at1270.fail("unknown field");
+                return at1277.fail("unknown field");
             }
         }
     }
@@ -21197,17 +21276,17 @@ fn check_template_hook_mode(v: &Value, at: &At<'_>) -> R {
 
 fn check_template_hooks(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
-    for (k1271, x1272) in v.as_object().into_iter().flatten() {
-        let at1273 = &At::Key(at, k1271);
-        match k1271.as_str() {
+    for (k1278, x1279) in v.as_object().into_iter().flatten() {
+        let at1280 = &At::Key(at, k1278);
+        match k1278.as_str() {
             "before_checkpoint" => {
-                check_template_hook(x1272, at1273)?;
+                check_template_hook(x1279, at1280)?;
             }
             "after_restore" => {
-                check_template_hook(x1272, at1273)?;
+                check_template_hook(x1279, at1280)?;
             }
             _ => {
-                return at1273.fail("unknown field");
+                return at1280.fail("unknown field");
             }
         }
     }
@@ -21224,34 +21303,34 @@ fn check_template_liveness(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field failure_threshold",
     )?;
-    for (k1274, x1275) in v.as_object().into_iter().flatten() {
-        let at1276 = &At::Key(at, k1274);
-        match k1274.as_str() {
+    for (k1281, x1282) in v.as_object().into_iter().flatten() {
+        let at1283 = &At::Key(at, k1281);
+        match k1281.as_str() {
             "probe" => {
-                check_template_liveness_probe(x1275, at1276)?;
+                check_template_liveness_probe(x1282, at1283)?;
             }
             "period_ms" => {
-                refuse(!(is_integer(x1275)), at1276, "not integer")?;
-                refuse(below(x1275, 1000), at1276, "below 1000")?;
-                refuse(above(x1275, 600000), at1276, "above 600000")?;
+                refuse(!(is_integer(x1282)), at1283, "not integer")?;
+                refuse(below(x1282, 1000), at1283, "below 1000")?;
+                refuse(above(x1282, 600000), at1283, "above 600000")?;
             }
             "timeout_ms" => {
-                refuse(!(is_integer(x1275)), at1276, "not integer")?;
-                refuse(below(x1275, 100), at1276, "below 100")?;
-                refuse(above(x1275, 60000), at1276, "above 60000")?;
+                refuse(!(is_integer(x1282)), at1283, "not integer")?;
+                refuse(below(x1282, 100), at1283, "below 100")?;
+                refuse(above(x1282, 60000), at1283, "above 60000")?;
             }
             "failure_threshold" => {
-                refuse(!(is_integer(x1275)), at1276, "not integer")?;
-                refuse(below(x1275, 1), at1276, "below 1")?;
-                refuse(above(x1275, 100), at1276, "above 100")?;
+                refuse(!(is_integer(x1282)), at1283, "not integer")?;
+                refuse(below(x1282, 1), at1283, "below 1")?;
+                refuse(above(x1282, 100), at1283, "above 100")?;
             }
             "initial_delay_ms" => {
-                refuse(!(is_integer(x1275)), at1276, "not integer")?;
-                refuse(below(x1275, 0), at1276, "below 0")?;
-                refuse(above(x1275, 3600000), at1276, "above 3600000")?;
+                refuse(!(is_integer(x1282)), at1283, "not integer")?;
+                refuse(below(x1282, 0), at1283, "below 0")?;
+                refuse(above(x1282, 3600000), at1283, "above 3600000")?;
             }
             _ => {
-                return at1276.fail("unknown field");
+                return at1283.fail("unknown field");
             }
         }
     }
@@ -21274,53 +21353,53 @@ fn check_template_mount_slot(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "name"), at, "missing field name")?;
     refuse(missing(v, "provider"), at, "missing field provider")?;
     refuse(missing(v, "access"), at, "missing field access")?;
-    for (k1277, x1278) in v.as_object().into_iter().flatten() {
-        let at1279 = &At::Key(at, k1277);
-        match k1277.as_str() {
+    for (k1284, x1285) in v.as_object().into_iter().flatten() {
+        let at1286 = &At::Key(at, k1284);
+        match k1284.as_str() {
             "name" => {
-                refuse(!(x1278.is_string()), at1279, "not string")?;
-                refuse(chars_above(x1278, 32), at1279, "longer than 32 characters")?;
+                refuse(!(x1285.is_string()), at1286, "not string")?;
+                refuse(chars_above(x1285, 32), at1286, "longer than 32 characters")?;
                 refuse(
-                    !fits(&RE_11, x1278),
-                    at1279,
+                    !fits(&RE_11, x1285),
+                    at1286,
                     "does not match ^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$",
                 )?;
             }
             "guest_path" => {
-                refuse(!(x1278.is_string()), at1279, "not string")?;
-                refuse(chars_below(x1278, 2), at1279, "shorter than 2 characters")?;
+                refuse(!(x1285.is_string()), at1286, "not string")?;
+                refuse(chars_below(x1285, 2), at1286, "shorter than 2 characters")?;
                 refuse(
-                    chars_above(x1278, 4096),
-                    at1279,
+                    chars_above(x1285, 4096),
+                    at1286,
                     "longer than 4096 characters",
                 )?;
             }
             "provider" => {
-                refuse(!(x1278.is_string()), at1279, "not string")?;
-                refuse(chars_above(x1278, 64), at1279, "longer than 64 characters")?;
+                refuse(!(x1285.is_string()), at1286, "not string")?;
+                refuse(chars_above(x1285, 64), at1286, "longer than 64 characters")?;
                 refuse(
-                    !fits(&RE_12, x1278),
-                    at1279,
+                    !fits(&RE_12, x1285),
+                    at1286,
                     "does not match ^[a-z0-9][a-z0-9.-]*$",
                 )?;
             }
             "volume" => {
-                refuse(!(x1278.is_string()), at1279, "not string")?;
-                refuse(chars_below(x1278, 1), at1279, "shorter than 1 characters")?;
+                refuse(!(x1285.is_string()), at1286, "not string")?;
+                refuse(chars_below(x1285, 1), at1286, "shorter than 1 characters")?;
                 refuse(
-                    chars_above(x1278, 256),
-                    at1279,
+                    chars_above(x1285, 256),
+                    at1286,
                     "longer than 256 characters",
                 )?;
             }
             "access" => {
-                check_sandbox_mount_access(x1278, at1279)?;
+                check_sandbox_mount_access(x1285, at1286)?;
             }
             "required" => {
-                refuse(!(x1278.is_boolean()), at1279, "not boolean")?;
+                refuse(!(x1285.is_boolean()), at1286, "not boolean")?;
             }
             _ => {
-                return at1279.fail("unknown field");
+                return at1286.fail("unknown field");
             }
         }
     }
@@ -21334,43 +21413,43 @@ fn check_template_publish_plan(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "artifact_id"), at, "missing field artifact_id")?;
     refuse(missing(v, "grants"), at, "missing field grants")?;
     refuse(missing(v, "backend"), at, "missing field backend")?;
-    for (k1280, x1281) in v.as_object().into_iter().flatten() {
-        let at1282 = &At::Key(at, k1280);
-        match k1280.as_str() {
+    for (k1287, x1288) in v.as_object().into_iter().flatten() {
+        let at1289 = &At::Key(at, k1287);
+        match k1287.as_str() {
             "request" => {
-                check_node_template_publish_request(x1281, at1282)?;
+                check_node_template_publish_request(x1288, at1289)?;
             }
             "backend" => {
-                check_node_backend(x1281, at1282)?;
+                check_node_backend(x1288, at1289)?;
             }
             "name" => {
-                refuse(!(x1281.is_string()), at1282, "not string")?;
+                refuse(!(x1288.is_string()), at1289, "not string")?;
                 refuse(
-                    !fits(&RE_20, x1281),
-                    at1282,
+                    !fits(&RE_20, x1288),
+                    at1289,
                     "does not match ^[a-z0-9][a-z0-9._-]{0,127}$",
                 )?;
             }
             "artifact_id" => {
-                check_artifact_id(x1281, at1282)?;
+                check_artifact_id(x1288, at1289)?;
             }
             "grants" => {
-                refuse(!(x1281.is_array()), at1282, "not array")?;
-                refuse(items_above(x1281, 1024), at1282, "more than 1024 items")?;
-                refuse(!unique(x1281), at1282, "items repeat")?;
-                for (i, x1283) in x1281.as_array().into_iter().flatten().enumerate() {
-                    let at1284 = &At::Index(at1282, i);
-                    check_tenant_id(x1283, at1284)?;
+                refuse(!(x1288.is_array()), at1289, "not array")?;
+                refuse(items_above(x1288, 1024), at1289, "more than 1024 items")?;
+                refuse(!unique(x1288), at1289, "items repeat")?;
+                for (i, x1290) in x1288.as_array().into_iter().flatten().enumerate() {
+                    let at1291 = &At::Index(at1289, i);
+                    check_tenant_id(x1290, at1291)?;
                 }
             }
             "start" => {
-                check_template_start(x1281, at1282)?;
+                check_template_start(x1288, at1289)?;
             }
             "startup" => {
-                check_published_startup_plan(x1281, at1282)?;
+                check_published_startup_plan(x1288, at1289)?;
             }
             _ => {
-                return at1282.fail("unknown field");
+                return at1289.fail("unknown field");
             }
         }
     }
@@ -21382,24 +21461,24 @@ fn check_template_readiness(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "probe"), at, "missing field probe")?;
     refuse(missing(v, "period_ms"), at, "missing field period_ms")?;
     refuse(missing(v, "timeout_secs"), at, "missing field timeout_secs")?;
-    for (k1285, x1286) in v.as_object().into_iter().flatten() {
-        let at1287 = &At::Key(at, k1285);
-        match k1285.as_str() {
+    for (k1292, x1293) in v.as_object().into_iter().flatten() {
+        let at1294 = &At::Key(at, k1292);
+        match k1292.as_str() {
             "probe" => {
-                check_readiness_probe(x1286, at1287)?;
+                check_readiness_probe(x1293, at1294)?;
             }
             "period_ms" => {
-                refuse(!(is_integer(x1286)), at1287, "not integer")?;
-                refuse(below(x1286, 100), at1287, "below 100")?;
-                refuse(above(x1286, 60000), at1287, "above 60000")?;
+                refuse(!(is_integer(x1293)), at1294, "not integer")?;
+                refuse(below(x1293, 100), at1294, "below 100")?;
+                refuse(above(x1293, 60000), at1294, "above 60000")?;
             }
             "timeout_secs" => {
-                refuse(!(is_integer(x1286)), at1287, "not integer")?;
-                refuse(below(x1286, 1), at1287, "below 1")?;
-                refuse(above(x1286, 1800), at1287, "above 1800")?;
+                refuse(!(is_integer(x1293)), at1294, "not integer")?;
+                refuse(below(x1293, 1), at1294, "below 1")?;
+                refuse(above(x1293, 1800), at1294, "above 1800")?;
             }
             _ => {
-                return at1287.fail("unknown field");
+                return at1294.fail("unknown field");
             }
         }
     }
@@ -21418,32 +21497,32 @@ fn check_template_restart(v: &Value, at: &At<'_>) -> R {
 
 fn check_template_sentry_options(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
-    for (k1288, x1289) in v.as_object().into_iter().flatten() {
-        let at1290 = &At::Key(at, k1288);
-        match k1288.as_str() {
+    for (k1295, x1296) in v.as_object().into_iter().flatten() {
+        let at1297 = &At::Key(at, k1295);
+        match k1295.as_str() {
             "cpu_mitigations" => {
-                refuse(!(x1289.is_boolean()), at1290, "not boolean")?;
+                refuse(!(x1296.is_boolean()), at1297, "not boolean")?;
             }
             "indirect_branch_barrier" => {
-                refuse(!(x1289.is_boolean()), at1290, "not boolean")?;
+                refuse(!(x1296.is_boolean()), at1297, "not boolean")?;
             }
             "user_namespace" => {
-                refuse(!(x1289.is_boolean()), at1290, "not boolean")?;
+                refuse(!(x1296.is_boolean()), at1297, "not boolean")?;
             }
             "landlock_file_rules" => {
-                refuse(!(x1289.is_boolean()), at1290, "not boolean")?;
+                refuse(!(x1296.is_boolean()), at1297, "not boolean")?;
             }
             "tenant_root" => {
-                refuse(!(x1289.is_boolean()), at1290, "not boolean")?;
+                refuse(!(x1296.is_boolean()), at1297, "not boolean")?;
             }
             "randomize_kstack_offset" => {
-                refuse(!(x1289.is_boolean()), at1290, "not boolean")?;
+                refuse(!(x1296.is_boolean()), at1297, "not boolean")?;
             }
             "init_on_alloc" => {
-                refuse(!(x1289.is_boolean()), at1290, "not boolean")?;
+                refuse(!(x1296.is_boolean()), at1297, "not boolean")?;
             }
             _ => {
-                return at1290.fail("unknown field");
+                return at1297.fail("unknown field");
             }
         }
     }
@@ -21469,94 +21548,94 @@ fn check_template_start(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "argv"), at, "missing field argv")?;
     refuse(missing(v, "env"), at, "missing field env")?;
     refuse(missing(v, "readiness"), at, "missing field readiness")?;
-    for (k1291, x1292) in v.as_object().into_iter().flatten() {
-        let at1293 = &At::Key(at, k1291);
-        match k1291.as_str() {
+    for (k1298, x1299) in v.as_object().into_iter().flatten() {
+        let at1300 = &At::Key(at, k1298);
+        match k1298.as_str() {
             "stop" => {
-                check_application_stop(x1292, at1293)?;
+                check_application_stop(x1299, at1300)?;
             }
             "environment_reader_gid" => {
-                refuse(!(is_integer(x1292)), at1293, "not integer")?;
-                refuse(below(x1292, 0), at1293, "below 0")?;
-                refuse(above(x1292, 4294967294), at1293, "above 4294967294")?;
+                refuse(!(is_integer(x1299)), at1300, "not integer")?;
+                refuse(below(x1299, 0), at1300, "below 0")?;
+                refuse(above(x1299, 4294967294), at1300, "above 4294967294")?;
             }
             "argv" => {
-                refuse(!(x1292.is_array()), at1293, "not array")?;
-                refuse(items_below(x1292, 1), at1293, "fewer than 1 items")?;
-                refuse(items_above(x1292, 256), at1293, "more than 256 items")?;
-                for (i, x1294) in x1292.as_array().into_iter().flatten().enumerate() {
-                    let at1295 = &At::Index(at1293, i);
-                    refuse(!(x1294.is_string()), at1295, "not string")?;
-                    refuse(chars_below(x1294, 1), at1295, "shorter than 1 characters")?;
+                refuse(!(x1299.is_array()), at1300, "not array")?;
+                refuse(items_below(x1299, 1), at1300, "fewer than 1 items")?;
+                refuse(items_above(x1299, 256), at1300, "more than 256 items")?;
+                for (i, x1301) in x1299.as_array().into_iter().flatten().enumerate() {
+                    let at1302 = &At::Index(at1300, i);
+                    refuse(!(x1301.is_string()), at1302, "not string")?;
+                    refuse(chars_below(x1301, 1), at1302, "shorter than 1 characters")?;
                     refuse(
-                        chars_above(x1294, 4096),
-                        at1295,
+                        chars_above(x1301, 4096),
+                        at1302,
                         "longer than 4096 characters",
                     )?;
                 }
             }
             "env" => {
-                refuse(!(x1292.is_object()), at1293, "not object")?;
-                refuse(fields_above(x1292, 128), at1293, "more than 128 fields")?;
-                for (k1296, x1297) in x1292.as_object().into_iter().flatten() {
-                    let at1298 = &At::Key(at1293, k1296);
-                    refuse(!(x1297.is_string()), at1298, "not string")?;
+                refuse(!(x1299.is_object()), at1300, "not object")?;
+                refuse(fields_above(x1299, 128), at1300, "more than 128 fields")?;
+                for (k1303, x1304) in x1299.as_object().into_iter().flatten() {
+                    let at1305 = &At::Key(at1300, k1303);
+                    refuse(!(x1304.is_string()), at1305, "not string")?;
                     refuse(
-                        chars_above(x1297, 32768),
-                        at1298,
+                        chars_above(x1304, 32768),
+                        at1305,
                         "longer than 32768 characters",
                     )?;
                 }
             }
             "cwd" => {
-                let matched = usize::from(check_template_start_m1(x1292, at1293).is_ok())
-                    + usize::from(x1292.is_null());
+                let matched = usize::from(check_template_start_m1(x1299, at1300).is_ok())
+                    + usize::from(x1299.is_null());
                 refuse(
                     matched != 1,
-                    at1293,
+                    at1300,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "user" => {
-                let matched = usize::from(check_template_start_m2(x1292, at1293).is_ok())
-                    + usize::from(x1292.is_null());
+                let matched = usize::from(check_template_start_m2(x1299, at1300).is_ok())
+                    + usize::from(x1299.is_null());
                 refuse(
                     matched != 1,
-                    at1293,
+                    at1300,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "readiness" => {
-                check_template_readiness(x1292, at1293)?;
+                check_template_readiness(x1299, at1300)?;
             }
             "liveness" => {
-                check_template_liveness(x1292, at1293)?;
+                check_template_liveness(x1299, at1300)?;
             }
             "restart" => {
-                check_template_restart(x1292, at1293)?;
+                check_template_restart(x1299, at1300)?;
             }
             "envd" => {
-                refuse(!(x1292.is_boolean()), at1293, "not boolean")?;
+                refuse(!(x1299.is_boolean()), at1300, "not boolean")?;
             }
             "sentry" => {
-                refuse(!(x1292.is_boolean()), at1293, "not boolean")?;
+                refuse(!(x1299.is_boolean()), at1300, "not boolean")?;
             }
             "sentry_options" => {
-                check_template_sentry_options(x1292, at1293)?;
+                check_template_sentry_options(x1299, at1300)?;
             }
             "disk_atime" => {
-                check_disk_atime(x1292, at1293)?;
+                check_disk_atime(x1299, at1300)?;
             }
             "dev_shm_mib" => {
-                refuse(!(is_integer(x1292)), at1293, "not integer")?;
-                refuse(below(x1292, 1), at1293, "below 1")?;
-                refuse(above(x1292, 1048576), at1293, "above 1048576")?;
+                refuse(!(is_integer(x1299)), at1300, "not integer")?;
+                refuse(below(x1299, 1), at1300, "below 1")?;
+                refuse(above(x1299, 1048576), at1300, "above 1048576")?;
             }
             "hooks" => {
-                check_template_hooks(x1292, at1293)?;
+                check_template_hooks(x1299, at1300)?;
             }
             _ => {
-                return at1293.fail("unknown field");
+                return at1300.fail("unknown field");
             }
         }
     }
@@ -21572,42 +21651,42 @@ fn check_template_startup(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "class"), at, "missing field class")?;
     refuse(missing(v, "built_at"), at, "missing field built_at")?;
     refuse(missing(v, "producer"), at, "missing field producer")?;
-    for (k1299, x1300) in v.as_object().into_iter().flatten() {
-        let at1301 = &At::Key(at, k1299);
-        match k1299.as_str() {
+    for (k1306, x1307) in v.as_object().into_iter().flatten() {
+        let at1308 = &At::Key(at, k1306);
+        match k1306.as_str() {
             "artifact_id" => {
-                check_artifact_id(x1300, at1301)?;
+                check_artifact_id(x1307, at1308)?;
             }
             "vcpus" => {
-                refuse(!(is_integer(x1300)), at1301, "not integer")?;
-                refuse(below(x1300, 1), at1301, "below 1")?;
+                refuse(!(is_integer(x1307)), at1308, "not integer")?;
+                refuse(below(x1307, 1), at1308, "below 1")?;
             }
             "mem_mib" => {
-                refuse(!(is_integer(x1300)), at1301, "not integer")?;
-                refuse(below(x1300, 128), at1301, "below 128")?;
+                refuse(!(is_integer(x1307)), at1308, "not integer")?;
+                refuse(below(x1307, 128), at1308, "below 128")?;
             }
             "network" => {
-                check_guest_network_shape(x1300, at1301)?;
+                check_guest_network_shape(x1307, at1308)?;
             }
             "class" => {
-                check_node_class(x1300, at1301)?;
+                check_node_class(x1307, at1308)?;
             }
             "tools_drive_digest" => {
-                refuse(!(x1300.is_string()), at1301, "not string")?;
+                refuse(!(x1307.is_string()), at1308, "not string")?;
                 refuse(
-                    !fits(&RE_3, x1300),
-                    at1301,
+                    !fits(&RE_3, x1307),
+                    at1308,
                     "does not match ^sha256:[0-9a-f]{64}$",
                 )?;
             }
             "built_at" => {
-                refuse(!(is_integer(x1300)), at1301, "not integer")?;
+                refuse(!(is_integer(x1307)), at1308, "not integer")?;
             }
             "producer" => {
-                check_template_startup_producer(x1300, at1301)?;
+                check_template_startup_producer(x1307, at1308)?;
             }
             _ => {
-                return at1301.fail("unknown field");
+                return at1308.fail("unknown field");
             }
         }
     }
@@ -21637,27 +21716,27 @@ fn check_template_target_ack(v: &Value, at: &At<'_>) -> R {
         "missing field accepted_revision",
     )?;
     refuse(missing(v, "refused"), at, "missing field refused")?;
-    for (k1302, x1303) in v.as_object().into_iter().flatten() {
-        let at1304 = &At::Key(at, k1302);
-        match k1302.as_str() {
+    for (k1309, x1310) in v.as_object().into_iter().flatten() {
+        let at1311 = &At::Key(at, k1309);
+        match k1309.as_str() {
             "accepted_fence" => {
-                refuse(!(is_integer(x1303)), at1304, "not integer")?;
-                refuse(below(x1303, 1), at1304, "below 1")?;
+                refuse(!(is_integer(x1310)), at1311, "not integer")?;
+                refuse(below(x1310, 1), at1311, "below 1")?;
             }
             "accepted_revision" => {
-                refuse(!(is_integer(x1303)), at1304, "not integer")?;
-                refuse(below(x1303, 1), at1304, "below 1")?;
+                refuse(!(is_integer(x1310)), at1311, "not integer")?;
+                refuse(below(x1310, 1), at1311, "below 1")?;
             }
             "refused" => {
-                refuse(!(x1303.is_array()), at1304, "not array")?;
-                refuse(items_above(x1303, 1024), at1304, "more than 1024 items")?;
-                for (i, x1305) in x1303.as_array().into_iter().flatten().enumerate() {
-                    let at1306 = &At::Index(at1304, i);
-                    check_template_target_refusal(x1305, at1306)?;
+                refuse(!(x1310.is_array()), at1311, "not array")?;
+                refuse(items_above(x1310, 1024), at1311, "more than 1024 items")?;
+                for (i, x1312) in x1310.as_array().into_iter().flatten().enumerate() {
+                    let at1313 = &At::Index(at1311, i);
+                    check_template_target_refusal(x1312, at1313)?;
                 }
             }
             _ => {
-                return at1304.fail("unknown field");
+                return at1311.fail("unknown field");
             }
         }
     }
@@ -21669,51 +21748,51 @@ fn check_template_target_push(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "fence"), at, "missing field fence")?;
     refuse(missing(v, "revision"), at, "missing field revision")?;
     refuse(missing(v, "templates"), at, "missing field templates")?;
-    for (k1307, x1308) in v.as_object().into_iter().flatten() {
-        let at1309 = &At::Key(at, k1307);
-        match k1307.as_str() {
+    for (k1314, x1315) in v.as_object().into_iter().flatten() {
+        let at1316 = &At::Key(at, k1314);
+        match k1314.as_str() {
             "fence" => {
-                refuse(!(is_integer(x1308)), at1309, "not integer")?;
-                refuse(below(x1308, 1), at1309, "below 1")?;
+                refuse(!(is_integer(x1315)), at1316, "not integer")?;
+                refuse(below(x1315, 1), at1316, "below 1")?;
             }
             "revision" => {
-                refuse(!(is_integer(x1308)), at1309, "not integer")?;
-                refuse(below(x1308, 1), at1309, "below 1")?;
+                refuse(!(is_integer(x1315)), at1316, "not integer")?;
+                refuse(below(x1315, 1), at1316, "below 1")?;
             }
             "templates" => {
-                refuse(!(x1308.is_array()), at1309, "not array")?;
-                refuse(items_above(x1308, 1024), at1309, "more than 1024 items")?;
-                for (i, x1310) in x1308.as_array().into_iter().flatten().enumerate() {
-                    let at1311 = &At::Index(at1309, i);
-                    check_registered_template_ref(x1310, at1311)?;
+                refuse(!(x1315.is_array()), at1316, "not array")?;
+                refuse(items_above(x1315, 1024), at1316, "more than 1024 items")?;
+                for (i, x1317) in x1315.as_array().into_iter().flatten().enumerate() {
+                    let at1318 = &At::Index(at1316, i);
+                    check_registered_template_ref(x1317, at1318)?;
                 }
             }
             "toolkits" => {
-                refuse(!(x1308.is_array()), at1309, "not array")?;
-                refuse(items_above(x1308, 8192), at1309, "more than 8192 items")?;
-                for (i, x1312) in x1308.as_array().into_iter().flatten().enumerate() {
-                    let at1313 = &At::Index(at1309, i);
-                    check_pushed_toolkit(x1312, at1313)?;
+                refuse(!(x1315.is_array()), at1316, "not array")?;
+                refuse(items_above(x1315, 8192), at1316, "more than 8192 items")?;
+                for (i, x1319) in x1315.as_array().into_iter().flatten().enumerate() {
+                    let at1320 = &At::Index(at1316, i);
+                    check_pushed_toolkit(x1319, at1320)?;
                 }
             }
             "tools" => {
-                refuse(!(x1308.is_array()), at1309, "not array")?;
-                refuse(items_above(x1308, 256), at1309, "more than 256 items")?;
-                for (i, x1314) in x1308.as_array().into_iter().flatten().enumerate() {
-                    let at1315 = &At::Index(at1309, i);
-                    check_tools_image(x1314, at1315)?;
+                refuse(!(x1315.is_array()), at1316, "not array")?;
+                refuse(items_above(x1315, 256), at1316, "more than 256 items")?;
+                for (i, x1321) in x1315.as_array().into_iter().flatten().enumerate() {
+                    let at1322 = &At::Index(at1316, i);
+                    check_tools_image(x1321, at1322)?;
                 }
             }
             "kernels" => {
-                refuse(!(x1308.is_array()), at1309, "not array")?;
-                refuse(items_above(x1308, 256), at1309, "more than 256 items")?;
-                for (i, x1316) in x1308.as_array().into_iter().flatten().enumerate() {
-                    let at1317 = &At::Index(at1309, i);
-                    check_tools_kernel(x1316, at1317)?;
+                refuse(!(x1315.is_array()), at1316, "not array")?;
+                refuse(items_above(x1315, 256), at1316, "more than 256 items")?;
+                for (i, x1323) in x1315.as_array().into_iter().flatten().enumerate() {
+                    let at1324 = &At::Index(at1316, i);
+                    check_tools_kernel(x1323, at1324)?;
                 }
             }
             _ => {
-                return at1309.fail("unknown field");
+                return at1316.fail("unknown field");
             }
         }
     }
@@ -21724,17 +21803,17 @@ fn check_template_target_refusal(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "artifact_id"), at, "missing field artifact_id")?;
     refuse(missing(v, "reason"), at, "missing field reason")?;
-    for (k1318, x1319) in v.as_object().into_iter().flatten() {
-        let at1320 = &At::Key(at, k1318);
-        match k1318.as_str() {
+    for (k1325, x1326) in v.as_object().into_iter().flatten() {
+        let at1327 = &At::Key(at, k1325);
+        match k1325.as_str() {
             "artifact_id" => {
-                check_artifact_id(x1319, at1320)?;
+                check_artifact_id(x1326, at1327)?;
             }
             "reason" => {
-                refuse(!(x1319.is_string()), at1320, "not string")?;
+                refuse(!(x1326.is_string()), at1327, "not string")?;
                 refuse(
                     !(matches!(
-                        x1319.as_str(),
+                        x1326.as_str(),
                         Some(
                             "origin_not_read"
                                 | "backend_not_linked"
@@ -21742,12 +21821,12 @@ fn check_template_target_refusal(v: &Value, at: &At<'_>) -> R {
                                 | "disks_not_served"
                         )
                     )),
-                    at1320,
+                    at1327,
                     "not a value of the enumeration",
                 )?;
             }
             _ => {
-                return at1320.fail("unknown field");
+                return at1327.fail("unknown field");
             }
         }
     }
@@ -21758,20 +21837,20 @@ fn check_template_tools(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "release"), at, "missing field release")?;
     refuse(missing(v, "image"), at, "missing field image")?;
-    for (k1321, x1322) in v.as_object().into_iter().flatten() {
-        let at1323 = &At::Key(at, k1321);
-        match k1321.as_str() {
+    for (k1328, x1329) in v.as_object().into_iter().flatten() {
+        let at1330 = &At::Key(at, k1328);
+        match k1328.as_str() {
             "release" => {
-                check_tools_release_name(x1322, at1323)?;
+                check_tools_release_name(x1329, at1330)?;
             }
             "image" => {
-                check_tools_image(x1322, at1323)?;
+                check_tools_image(x1329, at1330)?;
             }
             "kernel" => {
-                check_tools_kernel(x1322, at1323)?;
+                check_tools_kernel(x1329, at1330)?;
             }
             _ => {
-                return at1323.fail("unknown field");
+                return at1330.fail("unknown field");
             }
         }
     }
@@ -21792,18 +21871,18 @@ fn check_tenant_archived_count(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "tenant_id"), at, "missing field tenant_id")?;
     refuse(missing(v, "archived"), at, "missing field archived")?;
-    for (k1324, x1325) in v.as_object().into_iter().flatten() {
-        let at1326 = &At::Key(at, k1324);
-        match k1324.as_str() {
+    for (k1331, x1332) in v.as_object().into_iter().flatten() {
+        let at1333 = &At::Key(at, k1331);
+        match k1331.as_str() {
             "tenant_id" => {
-                check_tenant_id(x1325, at1326)?;
+                check_tenant_id(x1332, at1333)?;
             }
             "archived" => {
-                refuse(!(is_integer(x1325)), at1326, "not integer")?;
-                refuse(below(x1325, 1), at1326, "below 1")?;
+                refuse(!(is_integer(x1332)), at1333, "not integer")?;
+                refuse(below(x1332, 1), at1333, "below 1")?;
             }
             _ => {
-                return at1326.fail("unknown field");
+                return at1333.fail("unknown field");
             }
         }
     }
@@ -21893,89 +21972,89 @@ fn check_tenant_policy(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "rootfs"), at, "missing field rootfs")?;
     refuse(missing(v, "virt"), at, "missing field virt")?;
     refuse(missing(v, "updated_at"), at, "missing field updated_at")?;
-    for (k1327, x1328) in v.as_object().into_iter().flatten() {
-        let at1329 = &At::Key(at, k1327);
-        match k1327.as_str() {
+    for (k1334, x1335) in v.as_object().into_iter().flatten() {
+        let at1336 = &At::Key(at, k1334);
+        match k1334.as_str() {
             "tenant_id" => {
-                check_tenant_id(x1328, at1329)?;
+                check_tenant_id(x1335, at1336)?;
             }
             "auth_epoch" => {
-                refuse(!(is_integer(x1328)), at1329, "not integer")?;
-                refuse(below(x1328, 0), at1329, "below 0")?;
+                refuse(!(is_integer(x1335)), at1336, "not integer")?;
+                refuse(below(x1335, 0), at1336, "below 0")?;
             }
             "network_ceiling" => {
-                check_network_policy_reference(x1328, at1329)?;
+                check_network_policy_reference(x1335, at1336)?;
             }
             "revoked" => {
-                refuse(!(x1328.is_boolean()), at1329, "not boolean")?;
+                refuse(!(x1335.is_boolean()), at1336, "not boolean")?;
             }
             "quota_mode" => {
-                check_quota_mode(x1328, at1329)?;
+                check_quota_mode(x1335, at1336)?;
             }
             "quota_limit" => {
-                refuse(!(is_integer(x1328)), at1329, "not integer")?;
-                refuse(below(x1328, 0), at1329, "below 0")?;
+                refuse(!(is_integer(x1335)), at1336, "not integer")?;
+                refuse(below(x1335, 0), at1336, "below 0")?;
             }
             "quota_margin" => {
-                refuse(!(is_integer(x1328)), at1329, "not integer")?;
-                refuse(below(x1328, 0), at1329, "below 0")?;
+                refuse(!(is_integer(x1335)), at1336, "not integer")?;
+                refuse(below(x1335, 0), at1336, "below 0")?;
             }
             "redis_degrade" => {
-                check_redis_degrade_mode(x1328, at1329)?;
+                check_redis_degrade_mode(x1335, at1336)?;
             }
             "local_bucket_capacity" => {
-                refuse(!(is_integer(x1328)), at1329, "not integer")?;
-                refuse(below(x1328, 0), at1329, "below 0")?;
+                refuse(!(is_integer(x1335)), at1336, "not integer")?;
+                refuse(below(x1335, 0), at1336, "below 0")?;
             }
             "local_refill_per_second" => {
-                refuse(!(x1328.is_number()), at1329, "not number")?;
-                refuse(below(x1328, 0), at1329, "below 0")?;
+                refuse(!(x1335.is_number()), at1336, "not number")?;
+                refuse(below(x1335, 0), at1336, "below 0")?;
             }
             "archive_target" => {
-                check_archive_target(x1328, at1329)?;
+                check_archive_target(x1335, at1336)?;
             }
             "archive_after_secs" => {
-                refuse(!(is_integer(x1328)), at1329, "not integer")?;
-                refuse(below(x1328, 0), at1329, "below 0")?;
+                refuse(!(is_integer(x1335)), at1336, "not integer")?;
+                refuse(below(x1335, 0), at1336, "below 0")?;
             }
             "artifact_sharing" => {
-                check_artifact_sharing(x1328, at1329)?;
+                check_artifact_sharing(x1335, at1336)?;
             }
             "fork_max" => {
-                refuse(!(is_integer(x1328)), at1329, "not integer")?;
-                refuse(below(x1328, 1), at1329, "below 1")?;
+                refuse(!(is_integer(x1335)), at1336, "not integer")?;
+                refuse(below(x1335, 1), at1336, "below 1")?;
             }
             "sandbox_vcpus_max" => {
-                refuse(!(is_integer(x1328)), at1329, "not integer")?;
-                refuse(below(x1328, 1), at1329, "below 1")?;
+                refuse(!(is_integer(x1335)), at1336, "not integer")?;
+                refuse(below(x1335, 1), at1336, "below 1")?;
             }
             "sandbox_mem_mib_max" => {
-                refuse(!(is_integer(x1328)), at1329, "not integer")?;
-                refuse(below(x1328, 1), at1329, "below 1")?;
+                refuse(!(is_integer(x1335)), at1336, "not integer")?;
+                refuse(below(x1335, 1), at1336, "below 1")?;
             }
             "default_class" => {
-                check_sandbox_class(x1328, at1329)?;
+                check_sandbox_class(x1335, at1336)?;
             }
             "max_class" => {
-                check_sandbox_class(x1328, at1329)?;
+                check_sandbox_class(x1335, at1336)?;
             }
             "remote_memory" => {
-                check_remote_memory_backends(x1328, at1329)?;
+                check_remote_memory_backends(x1335, at1336)?;
             }
             "rootfs" => {
-                check_rootfs_realizations(x1328, at1329)?;
+                check_rootfs_realizations(x1335, at1336)?;
             }
             "virt" => {
-                check_tenant_virt(x1328, at1329)?;
+                check_tenant_virt(x1335, at1336)?;
             }
             "replica_period_secs" => {
-                check_replica_period_secs(x1328, at1329)?;
+                check_replica_period_secs(x1335, at1336)?;
             }
             "updated_at" => {
-                refuse(!(is_integer(x1328)), at1329, "not integer")?;
+                refuse(!(is_integer(x1335)), at1336, "not integer")?;
             }
             _ => {
-                return at1329.fail("unknown field");
+                return at1336.fail("unknown field");
             }
         }
     }
@@ -22001,40 +22080,40 @@ fn check_tenant_policy_snapshot(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field warm_templates",
     )?;
-    for (k1330, x1331) in v.as_object().into_iter().flatten() {
-        let at1332 = &At::Key(at, k1330);
-        match k1330.as_str() {
+    for (k1337, x1338) in v.as_object().into_iter().flatten() {
+        let at1339 = &At::Key(at, k1337);
+        match k1337.as_str() {
             "revision" => {
-                refuse(!(is_integer(x1331)), at1332, "not integer")?;
-                refuse(below(x1331, 0), at1332, "below 0")?;
+                refuse(!(is_integer(x1338)), at1339, "not integer")?;
+                refuse(below(x1338, 0), at1339, "below 0")?;
             }
             "template_generation" => {
-                refuse(!(is_integer(x1331)), at1332, "not integer")?;
-                refuse(below(x1331, 0), at1332, "below 0")?;
+                refuse(!(is_integer(x1338)), at1339, "not integer")?;
+                refuse(below(x1338, 0), at1339, "below 0")?;
             }
             "policies" => {
-                refuse(!(x1331.is_array()), at1332, "not array")?;
-                for (i, x1333) in x1331.as_array().into_iter().flatten().enumerate() {
-                    let at1334 = &At::Index(at1332, i);
-                    check_tenant_policy(x1333, at1334)?;
+                refuse(!(x1338.is_array()), at1339, "not array")?;
+                for (i, x1340) in x1338.as_array().into_iter().flatten().enumerate() {
+                    let at1341 = &At::Index(at1339, i);
+                    check_tenant_policy(x1340, at1341)?;
                 }
             }
             "warm_profiles" => {
-                refuse(!(x1331.is_array()), at1332, "not array")?;
-                for (i, x1335) in x1331.as_array().into_iter().flatten().enumerate() {
-                    let at1336 = &At::Index(at1332, i);
-                    check_store_warm_profile(x1335, at1336)?;
+                refuse(!(x1338.is_array()), at1339, "not array")?;
+                for (i, x1342) in x1338.as_array().into_iter().flatten().enumerate() {
+                    let at1343 = &At::Index(at1339, i);
+                    check_store_warm_profile(x1342, at1343)?;
                 }
             }
             "warm_templates" => {
-                refuse(!(x1331.is_array()), at1332, "not array")?;
-                for (i, x1337) in x1331.as_array().into_iter().flatten().enumerate() {
-                    let at1338 = &At::Index(at1332, i);
-                    check_warm_template_view(x1337, at1338)?;
+                refuse(!(x1338.is_array()), at1339, "not array")?;
+                for (i, x1344) in x1338.as_array().into_iter().flatten().enumerate() {
+                    let at1345 = &At::Index(at1339, i);
+                    check_warm_template_view(x1344, at1345)?;
                 }
             }
             _ => {
-                return at1332.fail("unknown field");
+                return at1339.fail("unknown field");
             }
         }
     }
@@ -22046,20 +22125,20 @@ fn check_tenant_record(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "tenant_id"), at, "missing field tenant_id")?;
     refuse(missing(v, "name"), at, "missing field name")?;
     refuse(missing(v, "created_at"), at, "missing field created_at")?;
-    for (k1339, x1340) in v.as_object().into_iter().flatten() {
-        let at1341 = &At::Key(at, k1339);
-        match k1339.as_str() {
+    for (k1346, x1347) in v.as_object().into_iter().flatten() {
+        let at1348 = &At::Key(at, k1346);
+        match k1346.as_str() {
             "tenant_id" => {
-                check_tenant_id(x1340, at1341)?;
+                check_tenant_id(x1347, at1348)?;
             }
             "name" => {
-                check_tenant_name(x1340, at1341)?;
+                check_tenant_name(x1347, at1348)?;
             }
             "created_at" => {
-                refuse(!(is_integer(x1340)), at1341, "not integer")?;
+                refuse(!(is_integer(x1347)), at1348, "not integer")?;
             }
             _ => {
-                return at1341.fail("unknown field");
+                return at1348.fail("unknown field");
             }
         }
     }
@@ -22069,14 +22148,14 @@ fn check_tenant_record(v: &Value, at: &At<'_>) -> R {
 fn check_tenant_registration(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "name"), at, "missing field name")?;
-    for (k1342, x1343) in v.as_object().into_iter().flatten() {
-        let at1344 = &At::Key(at, k1342);
-        match k1342.as_str() {
+    for (k1349, x1350) in v.as_object().into_iter().flatten() {
+        let at1351 = &At::Key(at, k1349);
+        match k1349.as_str() {
             "name" => {
-                check_tenant_name(x1343, at1344)?;
+                check_tenant_name(x1350, at1351)?;
             }
             _ => {
-                return at1344.fail("unknown field");
+                return at1351.fail("unknown field");
             }
         }
     }
@@ -22096,32 +22175,32 @@ fn check_tenant_virt(v: &Value, at: &At<'_>) -> R {
 fn check_token_rate(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "burst_secs"), at, "missing field burst_secs")?;
-    for (k1345, x1346) in v.as_object().into_iter().flatten() {
-        let at1347 = &At::Key(at, k1345);
-        match k1345.as_str() {
+    for (k1352, x1353) in v.as_object().into_iter().flatten() {
+        let at1354 = &At::Key(at, k1352);
+        match k1352.as_str() {
             "bytes_per_sec" => {
                 refuse(
-                    !(is_integer(x1346) || x1346.is_null()),
-                    at1347,
+                    !(is_integer(x1353) || x1353.is_null()),
+                    at1354,
                     "not integer or null",
                 )?;
-                refuse(below(x1346, 1), at1347, "below 1")?;
+                refuse(below(x1353, 1), at1354, "below 1")?;
             }
             "operations_per_sec" => {
                 refuse(
-                    !(is_integer(x1346) || x1346.is_null()),
-                    at1347,
+                    !(is_integer(x1353) || x1353.is_null()),
+                    at1354,
                     "not integer or null",
                 )?;
-                refuse(below(x1346, 1), at1347, "below 1")?;
+                refuse(below(x1353, 1), at1354, "below 1")?;
             }
             "burst_secs" => {
-                refuse(!(is_integer(x1346)), at1347, "not integer")?;
-                refuse(below(x1346, 1), at1347, "below 1")?;
-                refuse(above(x1346, 3600), at1347, "above 3600")?;
+                refuse(!(is_integer(x1353)), at1354, "not integer")?;
+                refuse(below(x1353, 1), at1354, "below 1")?;
+                refuse(above(x1353, 3600), at1354, "above 3600")?;
             }
             _ => {
-                return at1347.fail("unknown field");
+                return at1354.fail("unknown field");
             }
         }
     }
@@ -22132,22 +22211,22 @@ fn check_toolkit_fail_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "operation_id"), at, "missing field operation_id")?;
     refuse(missing(v, "error"), at, "missing field error")?;
-    for (k1348, x1349) in v.as_object().into_iter().flatten() {
-        let at1350 = &At::Key(at, k1348);
-        match k1348.as_str() {
+    for (k1355, x1356) in v.as_object().into_iter().flatten() {
+        let at1357 = &At::Key(at, k1355);
+        match k1355.as_str() {
             "operation_id" => {
-                check_operation_id(x1349, at1350)?;
+                check_operation_id(x1356, at1357)?;
             }
             "error" => {
-                refuse(!(x1349.is_string()), at1350, "not string")?;
+                refuse(!(x1356.is_string()), at1357, "not string")?;
                 refuse(
-                    chars_above(x1349, 4096),
-                    at1350,
+                    chars_above(x1356, 4096),
+                    at1357,
                     "longer than 4096 characters",
                 )?;
             }
             _ => {
-                return at1350.fail("unknown field");
+                return at1357.fail("unknown field");
             }
         }
     }
@@ -22169,20 +22248,20 @@ fn check_toolkit_host(v: &Value, at: &At<'_>) -> R {
 fn check_toolkit_hosts(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "hosts"), at, "missing field hosts")?;
-    for (k1351, x1352) in v.as_object().into_iter().flatten() {
-        let at1353 = &At::Key(at, k1351);
-        match k1351.as_str() {
+    for (k1358, x1359) in v.as_object().into_iter().flatten() {
+        let at1360 = &At::Key(at, k1358);
+        match k1358.as_str() {
             "hosts" => {
-                refuse(!(x1352.is_array()), at1353, "not array")?;
-                refuse(items_above(x1352, 256), at1353, "more than 256 items")?;
-                refuse(!unique(x1352), at1353, "items repeat")?;
-                for (i, x1354) in x1352.as_array().into_iter().flatten().enumerate() {
-                    let at1355 = &At::Index(at1353, i);
-                    check_toolkit_host(x1354, at1355)?;
+                refuse(!(x1359.is_array()), at1360, "not array")?;
+                refuse(items_above(x1359, 256), at1360, "more than 256 items")?;
+                refuse(!unique(x1359), at1360, "items repeat")?;
+                for (i, x1361) in x1359.as_array().into_iter().flatten().enumerate() {
+                    let at1362 = &At::Index(at1360, i);
+                    check_toolkit_host(x1361, at1362)?;
                 }
             }
             _ => {
-                return at1353.fail("unknown field");
+                return at1360.fail("unknown field");
             }
         }
     }
@@ -22193,17 +22272,17 @@ fn check_toolkit_push_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "tenant_id"), at, "missing field tenant_id")?;
     refuse(missing(v, "pushed"), at, "missing field pushed")?;
-    for (k1356, x1357) in v.as_object().into_iter().flatten() {
-        let at1358 = &At::Key(at, k1356);
-        match k1356.as_str() {
+    for (k1363, x1364) in v.as_object().into_iter().flatten() {
+        let at1365 = &At::Key(at, k1363);
+        match k1363.as_str() {
             "tenant_id" => {
-                check_tenant_id(x1357, at1358)?;
+                check_tenant_id(x1364, at1365)?;
             }
             "pushed" => {
-                refuse(!(x1357.is_boolean()), at1358, "not boolean")?;
+                refuse(!(x1364.is_boolean()), at1365, "not boolean")?;
             }
             _ => {
-                return at1358.fail("unknown field");
+                return at1365.fail("unknown field");
             }
         }
     }
@@ -22216,30 +22295,30 @@ fn check_toolkit_ready_request(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "digest"), at, "missing field digest")?;
     refuse(missing(v, "size_bytes"), at, "missing field size_bytes")?;
     refuse(missing(v, "origin"), at, "missing field origin")?;
-    for (k1359, x1360) in v.as_object().into_iter().flatten() {
-        let at1361 = &At::Key(at, k1359);
-        match k1359.as_str() {
+    for (k1366, x1367) in v.as_object().into_iter().flatten() {
+        let at1368 = &At::Key(at, k1366);
+        match k1366.as_str() {
             "operation_id" => {
-                check_operation_id(x1360, at1361)?;
+                check_operation_id(x1367, at1368)?;
             }
             "digest" => {
-                check_node_image_digest(x1360, at1361)?;
+                check_node_image_digest(x1367, at1368)?;
             }
             "size_bytes" => {
-                refuse(!(is_integer(x1360)), at1361, "not integer")?;
-                refuse(below(x1360, 1), at1361, "below 1")?;
+                refuse(!(is_integer(x1367)), at1368, "not integer")?;
+                refuse(below(x1367, 1), at1368, "below 1")?;
             }
             "origin" => {
-                refuse(!(x1360.is_string()), at1361, "not string")?;
-                refuse(chars_below(x1360, 1), at1361, "shorter than 1 characters")?;
+                refuse(!(x1367.is_string()), at1368, "not string")?;
+                refuse(chars_below(x1367, 1), at1368, "shorter than 1 characters")?;
                 refuse(
-                    chars_above(x1360, 256),
-                    at1361,
+                    chars_above(x1367, 256),
+                    at1368,
                     "longer than 256 characters",
                 )?;
             }
             _ => {
-                return at1361.fail("unknown field");
+                return at1368.fail("unknown field");
             }
         }
     }
@@ -22250,25 +22329,25 @@ fn check_toolkit_stage(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "owner"), at, "missing field owner")?;
     refuse(missing(v, "pushed"), at, "missing field pushed")?;
-    for (k1362, x1363) in v.as_object().into_iter().flatten() {
-        let at1364 = &At::Key(at, k1362);
-        match k1362.as_str() {
+    for (k1369, x1370) in v.as_object().into_iter().flatten() {
+        let at1371 = &At::Key(at, k1369);
+        match k1369.as_str() {
             "description" => {
-                refuse(!(x1363.is_string()), at1364, "not string")?;
+                refuse(!(x1370.is_string()), at1371, "not string")?;
                 refuse(
-                    chars_above(x1363, 1024),
-                    at1364,
+                    chars_above(x1370, 1024),
+                    at1371,
                     "longer than 1024 characters",
                 )?;
             }
             "owner" => {
-                check_node_toolkit_owner(x1363, at1364)?;
+                check_node_toolkit_owner(x1370, at1371)?;
             }
             "pushed" => {
-                refuse(!(x1363.is_boolean()), at1364, "not boolean")?;
+                refuse(!(x1370.is_boolean()), at1371, "not boolean")?;
             }
             _ => {
-                return at1364.fail("unknown field");
+                return at1371.fail("unknown field");
             }
         }
     }
@@ -22284,72 +22363,72 @@ fn check_tools_image(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "size_bytes"), at, "missing field size_bytes")?;
     refuse(missing(v, "format"), at, "missing field format")?;
     refuse(missing(v, "agent_wire"), at, "missing field agent_wire")?;
-    for (k1365, x1366) in v.as_object().into_iter().flatten() {
-        let at1367 = &At::Key(at, k1365);
-        match k1365.as_str() {
+    for (k1372, x1373) in v.as_object().into_iter().flatten() {
+        let at1374 = &At::Key(at, k1372);
+        match k1372.as_str() {
             "system" => {
-                refuse(!(x1366.is_string()), at1367, "not string")?;
+                refuse(!(x1373.is_string()), at1374, "not string")?;
                 refuse(
-                    !(matches!(x1366.as_str(), Some("linux" | "windows" | "macos"))),
-                    at1367,
+                    !(matches!(x1373.as_str(), Some("linux" | "windows" | "macos"))),
+                    at1374,
                     "not a value of the enumeration",
                 )?;
             }
             "architecture" => {
-                refuse(!(x1366.is_string()), at1367, "not string")?;
+                refuse(!(x1373.is_string()), at1374, "not string")?;
                 refuse(
-                    !(matches!(x1366.as_str(), Some("x86_64" | "aarch64"))),
-                    at1367,
+                    !(matches!(x1373.as_str(), Some("x86_64" | "aarch64"))),
+                    at1374,
                     "not a value of the enumeration",
                 )?;
             }
             "flavor" => {
-                refuse(!(x1366.is_string()), at1367, "not string")?;
+                refuse(!(x1373.is_string()), at1374, "not string")?;
                 refuse(
-                    !(matches!(x1366.as_str(), Some("plain" | "envd" | "agent"))),
-                    at1367,
+                    !(matches!(x1373.as_str(), Some("plain" | "envd" | "agent"))),
+                    at1374,
                     "not a value of the enumeration",
                 )?;
             }
             "digest" => {
-                check_node_image_digest(x1366, at1367)?;
+                check_node_image_digest(x1373, at1374)?;
             }
             "size_bytes" => {
-                refuse(!(is_integer(x1366)), at1367, "not integer")?;
-                refuse(below(x1366, 1), at1367, "below 1")?;
+                refuse(!(is_integer(x1373)), at1374, "not integer")?;
+                refuse(below(x1373, 1), at1374, "below 1")?;
             }
             "format" => {
-                refuse(!(x1366.is_string()), at1367, "not string")?;
+                refuse(!(x1373.is_string()), at1374, "not string")?;
                 refuse(
-                    !(matches!(x1366.as_str(), Some("tools-erofs" | "agent-disk-fat32"))),
-                    at1367,
+                    !(matches!(x1373.as_str(), Some("tools-erofs" | "agent-disk-fat32"))),
+                    at1374,
                     "not a value of the enumeration",
                 )?;
             }
             "tools_version" => {
-                refuse(!(x1366.is_string()), at1367, "not string")?;
+                refuse(!(x1373.is_string()), at1374, "not string")?;
                 refuse(
-                    !fits(&RE_4, x1366),
-                    at1367,
+                    !fits(&RE_4, x1373),
+                    at1374,
                     "does not match ^(0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4})$",
                 )?;
             }
             "agent_wire" => {
-                check_agent_wire(x1366, at1367)?;
+                check_agent_wire(x1373, at1374)?;
             }
             "envd_version" => {
-                check_envd_version(x1366, at1367)?;
+                check_envd_version(x1373, at1374)?;
             }
             "sentry_revision" => {
-                refuse(!(is_integer(x1366)), at1367, "not integer")?;
-                refuse(below(x1366, 1), at1367, "below 1")?;
+                refuse(!(is_integer(x1373)), at1374, "not integer")?;
+                refuse(below(x1373, 1), at1374, "below 1")?;
             }
             "copy" => {
-                refuse(!(x1366.is_string()), at1367, "not string")?;
-                refuse(!fits(&RE_5, x1366), at1367, "does not match ^[0-9a-f]{32}$")?;
+                refuse(!(x1373.is_string()), at1374, "not string")?;
+                refuse(!fits(&RE_5, x1373), at1374, "does not match ^[0-9a-f]{32}$")?;
             }
             _ => {
-                return at1367.fail("unknown field");
+                return at1374.fail("unknown field");
             }
         }
     }
@@ -22363,52 +22442,52 @@ fn check_tools_kernel(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "digest"), at, "missing field digest")?;
     refuse(missing(v, "size_bytes"), at, "missing field size_bytes")?;
     refuse(missing(v, "release"), at, "missing field release")?;
-    for (k1368, x1369) in v.as_object().into_iter().flatten() {
-        let at1370 = &At::Key(at, k1368);
-        match k1368.as_str() {
+    for (k1375, x1376) in v.as_object().into_iter().flatten() {
+        let at1377 = &At::Key(at, k1375);
+        match k1375.as_str() {
             "architecture" => {
-                refuse(!(x1369.is_string()), at1370, "not string")?;
+                refuse(!(x1376.is_string()), at1377, "not string")?;
                 refuse(
-                    !(matches!(x1369.as_str(), Some("x86_64" | "aarch64"))),
-                    at1370,
+                    !(matches!(x1376.as_str(), Some("x86_64" | "aarch64"))),
+                    at1377,
                     "not a value of the enumeration",
                 )?;
             }
             "backend" => {
-                refuse(!(x1369.is_string()), at1370, "not string")?;
+                refuse(!(x1376.is_string()), at1377, "not string")?;
                 refuse(
-                    !(matches!(x1369.as_str(), Some("firecracker" | "cloud-hv"))),
-                    at1370,
+                    !(matches!(x1376.as_str(), Some("firecracker" | "cloud-hv"))),
+                    at1377,
                     "not a value of the enumeration",
                 )?;
             }
             "digest" => {
-                check_node_image_digest(x1369, at1370)?;
+                check_node_image_digest(x1376, at1377)?;
             }
             "size_bytes" => {
-                refuse(!(is_integer(x1369)), at1370, "not integer")?;
-                refuse(below(x1369, 1), at1370, "below 1")?;
+                refuse(!(is_integer(x1376)), at1377, "not integer")?;
+                refuse(below(x1376, 1), at1377, "below 1")?;
             }
             "release" => {
-                refuse(!(x1369.is_string()), at1370, "not string")?;
-                refuse(chars_below(x1369, 1), at1370, "shorter than 1 characters")?;
-                refuse(chars_above(x1369, 64), at1370, "longer than 64 characters")?;
+                refuse(!(x1376.is_string()), at1377, "not string")?;
+                refuse(chars_below(x1376, 1), at1377, "shorter than 1 characters")?;
+                refuse(chars_above(x1376, 64), at1377, "longer than 64 characters")?;
                 refuse(
-                    !fits(&RE_23, x1369),
-                    at1370,
+                    !fits(&RE_23, x1376),
+                    at1377,
                     "does not match ^[0-9A-Za-z._+-]+$",
                 )?;
             }
             "switcher_revision" => {
-                refuse(!(is_integer(x1369)), at1370, "not integer")?;
-                refuse(below(x1369, 1), at1370, "below 1")?;
+                refuse(!(is_integer(x1376)), at1377, "not integer")?;
+                refuse(below(x1376, 1), at1377, "below 1")?;
             }
             "copy" => {
-                refuse(!(x1369.is_string()), at1370, "not string")?;
-                refuse(!fits(&RE_5, x1369), at1370, "does not match ^[0-9a-f]{32}$")?;
+                refuse(!(x1376.is_string()), at1377, "not string")?;
+                refuse(!fits(&RE_5, x1376), at1377, "does not match ^[0-9a-f]{32}$")?;
             }
             _ => {
-                return at1370.fail("unknown field");
+                return at1377.fail("unknown field");
             }
         }
     }
@@ -22421,41 +22500,41 @@ fn check_tools_release(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "state"), at, "missing field state")?;
     refuse(missing(v, "images"), at, "missing field images")?;
     refuse(missing(v, "created_at"), at, "missing field created_at")?;
-    for (k1371, x1372) in v.as_object().into_iter().flatten() {
-        let at1373 = &At::Key(at, k1371);
-        match k1371.as_str() {
+    for (k1378, x1379) in v.as_object().into_iter().flatten() {
+        let at1380 = &At::Key(at, k1378);
+        match k1378.as_str() {
             "name" => {
-                check_tools_release_name(x1372, at1373)?;
+                check_tools_release_name(x1379, at1380)?;
             }
             "state" => {
-                check_tools_release_state(x1372, at1373)?;
+                check_tools_release_state(x1379, at1380)?;
             }
             "images" => {
-                refuse(!(x1372.is_array()), at1373, "not array")?;
-                refuse(items_below(x1372, 1), at1373, "fewer than 1 items")?;
-                refuse(items_above(x1372, 16), at1373, "more than 16 items")?;
-                for (i, x1374) in x1372.as_array().into_iter().flatten().enumerate() {
-                    let at1375 = &At::Index(at1373, i);
-                    check_tools_image(x1374, at1375)?;
+                refuse(!(x1379.is_array()), at1380, "not array")?;
+                refuse(items_below(x1379, 1), at1380, "fewer than 1 items")?;
+                refuse(items_above(x1379, 16), at1380, "more than 16 items")?;
+                for (i, x1381) in x1379.as_array().into_iter().flatten().enumerate() {
+                    let at1382 = &At::Index(at1380, i);
+                    check_tools_image(x1381, at1382)?;
                 }
             }
             "kernels" => {
-                refuse(!(x1372.is_array()), at1373, "not array")?;
-                refuse(items_above(x1372, 8), at1373, "more than 8 items")?;
-                for (i, x1376) in x1372.as_array().into_iter().flatten().enumerate() {
-                    let at1377 = &At::Index(at1373, i);
-                    check_tools_kernel(x1376, at1377)?;
+                refuse(!(x1379.is_array()), at1380, "not array")?;
+                refuse(items_above(x1379, 8), at1380, "more than 8 items")?;
+                for (i, x1383) in x1379.as_array().into_iter().flatten().enumerate() {
+                    let at1384 = &At::Index(at1380, i);
+                    check_tools_kernel(x1383, at1384)?;
                 }
             }
             "created_at" => {
-                refuse(!(is_integer(x1372)), at1373, "not integer")?;
+                refuse(!(is_integer(x1379)), at1380, "not integer")?;
             }
             "activated" => {
-                refuse(!(is_integer(x1372)), at1373, "not integer")?;
-                refuse(below(x1372, 1), at1373, "below 1")?;
+                refuse(!(is_integer(x1379)), at1380, "not integer")?;
+                refuse(below(x1379, 1), at1380, "below 1")?;
             }
             _ => {
-                return at1373.fail("unknown field");
+                return at1380.fail("unknown field");
             }
         }
     }
@@ -22475,28 +22554,28 @@ fn check_tools_release_name(v: &Value, at: &At<'_>) -> R {
 fn check_tools_release_stage(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "images"), at, "missing field images")?;
-    for (k1378, x1379) in v.as_object().into_iter().flatten() {
-        let at1380 = &At::Key(at, k1378);
-        match k1378.as_str() {
+    for (k1385, x1386) in v.as_object().into_iter().flatten() {
+        let at1387 = &At::Key(at, k1385);
+        match k1385.as_str() {
             "images" => {
-                refuse(!(x1379.is_array()), at1380, "not array")?;
-                refuse(items_below(x1379, 1), at1380, "fewer than 1 items")?;
-                refuse(items_above(x1379, 16), at1380, "more than 16 items")?;
-                for (i, x1381) in x1379.as_array().into_iter().flatten().enumerate() {
-                    let at1382 = &At::Index(at1380, i);
-                    check_tools_image(x1381, at1382)?;
+                refuse(!(x1386.is_array()), at1387, "not array")?;
+                refuse(items_below(x1386, 1), at1387, "fewer than 1 items")?;
+                refuse(items_above(x1386, 16), at1387, "more than 16 items")?;
+                for (i, x1388) in x1386.as_array().into_iter().flatten().enumerate() {
+                    let at1389 = &At::Index(at1387, i);
+                    check_tools_image(x1388, at1389)?;
                 }
             }
             "kernels" => {
-                refuse(!(x1379.is_array()), at1380, "not array")?;
-                refuse(items_above(x1379, 8), at1380, "more than 8 items")?;
-                for (i, x1383) in x1379.as_array().into_iter().flatten().enumerate() {
-                    let at1384 = &At::Index(at1380, i);
-                    check_tools_kernel(x1383, at1384)?;
+                refuse(!(x1386.is_array()), at1387, "not array")?;
+                refuse(items_above(x1386, 8), at1387, "more than 8 items")?;
+                for (i, x1390) in x1386.as_array().into_iter().flatten().enumerate() {
+                    let at1391 = &At::Index(at1387, i);
+                    check_tools_kernel(x1390, at1391)?;
                 }
             }
             _ => {
-                return at1380.fail("unknown field");
+                return at1387.fail("unknown field");
             }
         }
     }
@@ -22516,19 +22595,19 @@ fn check_tools_release_state(v: &Value, at: &At<'_>) -> R {
 fn check_tools_releases(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "releases"), at, "missing field releases")?;
-    for (k1385, x1386) in v.as_object().into_iter().flatten() {
-        let at1387 = &At::Key(at, k1385);
-        match k1385.as_str() {
+    for (k1392, x1393) in v.as_object().into_iter().flatten() {
+        let at1394 = &At::Key(at, k1392);
+        match k1392.as_str() {
             "releases" => {
-                refuse(!(x1386.is_array()), at1387, "not array")?;
-                refuse(items_above(x1386, 4096), at1387, "more than 4096 items")?;
-                for (i, x1388) in x1386.as_array().into_iter().flatten().enumerate() {
-                    let at1389 = &At::Index(at1387, i);
-                    check_tools_release(x1388, at1389)?;
+                refuse(!(x1393.is_array()), at1394, "not array")?;
+                refuse(items_above(x1393, 4096), at1394, "more than 4096 items")?;
+                for (i, x1395) in x1393.as_array().into_iter().flatten().enumerate() {
+                    let at1396 = &At::Index(at1394, i);
+                    check_tools_release(x1395, at1396)?;
                 }
             }
             _ => {
-                return at1387.fail("unknown field");
+                return at1394.fail("unknown field");
             }
         }
     }
@@ -22551,58 +22630,58 @@ fn check_update_environment_request(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "mode"), at, "missing field mode")?;
     refuse(missing(v, "env"), at, "missing field env")?;
     refuse(missing(v, "remove"), at, "missing field remove")?;
-    for (k1390, x1391) in v.as_object().into_iter().flatten() {
-        let at1392 = &At::Key(at, k1390);
-        match k1390.as_str() {
+    for (k1397, x1398) in v.as_object().into_iter().flatten() {
+        let at1399 = &At::Key(at, k1397);
+        match k1397.as_str() {
             "operation_id" => {
-                refuse(!(x1391.is_string()), at1392, "not string")?;
-                refuse(!fits(&RE_5, x1391), at1392, "does not match ^[0-9a-f]{32}$")?;
+                refuse(!(x1398.is_string()), at1399, "not string")?;
+                refuse(!fits(&RE_5, x1398), at1399, "does not match ^[0-9a-f]{32}$")?;
             }
             "expected_epoch" => {
-                refuse(!(x1391.is_string()), at1392, "not string")?;
-                refuse(!fits(&RE_5, x1391), at1392, "does not match ^[0-9a-f]{32}$")?;
+                refuse(!(x1398.is_string()), at1399, "not string")?;
+                refuse(!fits(&RE_5, x1398), at1399, "does not match ^[0-9a-f]{32}$")?;
             }
             "expected_revision" => {
-                refuse(!(is_integer(x1391)), at1392, "not integer")?;
-                refuse(below(x1391, 0), at1392, "below 0")?;
+                refuse(!(is_integer(x1398)), at1399, "not integer")?;
+                refuse(below(x1398, 0), at1399, "below 0")?;
             }
             "mode" => {
-                check_environment_update_mode(x1391, at1392)?;
+                check_environment_update_mode(x1398, at1399)?;
             }
             "env" => {
-                refuse(!(x1391.is_object()), at1392, "not object")?;
-                refuse(fields_above(x1391, 128), at1392, "more than 128 fields")?;
-                for (k1393, x1394) in x1391.as_object().into_iter().flatten() {
-                    let at1395 = &At::Key(at1392, k1393);
-                    refuse(!(x1394.is_string()), at1395, "not string")?;
+                refuse(!(x1398.is_object()), at1399, "not object")?;
+                refuse(fields_above(x1398, 128), at1399, "more than 128 fields")?;
+                for (k1400, x1401) in x1398.as_object().into_iter().flatten() {
+                    let at1402 = &At::Key(at1399, k1400);
+                    refuse(!(x1401.is_string()), at1402, "not string")?;
                     refuse(
-                        chars_above(x1394, 32768),
-                        at1395,
+                        chars_above(x1401, 32768),
+                        at1402,
                         "longer than 32768 characters",
                     )?;
                 }
             }
             "remove" => {
-                refuse(!(x1391.is_array()), at1392, "not array")?;
-                refuse(items_above(x1391, 128), at1392, "more than 128 items")?;
-                refuse(!unique(x1391), at1392, "items repeat")?;
-                for (i, x1396) in x1391.as_array().into_iter().flatten().enumerate() {
-                    let at1397 = &At::Index(at1392, i);
-                    refuse(!(x1396.is_string()), at1397, "not string")?;
+                refuse(!(x1398.is_array()), at1399, "not array")?;
+                refuse(items_above(x1398, 128), at1399, "more than 128 items")?;
+                refuse(!unique(x1398), at1399, "items repeat")?;
+                for (i, x1403) in x1398.as_array().into_iter().flatten().enumerate() {
+                    let at1404 = &At::Index(at1399, i);
+                    refuse(!(x1403.is_string()), at1404, "not string")?;
                     refuse(
-                        chars_above(x1396, 256),
-                        at1397,
+                        chars_above(x1403, 256),
+                        at1404,
                         "longer than 256 characters",
                     )?;
                 }
             }
             "reader_gid" => {
-                refuse(!(is_integer(x1391)), at1392, "not integer")?;
-                refuse(below(x1391, 0), at1392, "below 0")?;
-                refuse(above(x1391, 4294967294), at1392, "above 4294967294")?;
+                refuse(!(is_integer(x1398)), at1399, "not integer")?;
+                refuse(below(x1398, 0), at1399, "below 0")?;
+                refuse(above(x1398, 4294967294), at1399, "above 4294967294")?;
             }
             _ => {
-                return at1392.fail("unknown field");
+                return at1399.fail("unknown field");
             }
         }
     }
@@ -22612,16 +22691,16 @@ fn check_update_environment_request(v: &Value, at: &At<'_>) -> R {
 fn check_vcpus_resize(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "max_vcpus"), at, "missing field max_vcpus")?;
-    for (k1398, x1399) in v.as_object().into_iter().flatten() {
-        let at1400 = &At::Key(at, k1398);
-        match k1398.as_str() {
+    for (k1405, x1406) in v.as_object().into_iter().flatten() {
+        let at1407 = &At::Key(at, k1405);
+        match k1405.as_str() {
             "max_vcpus" => {
-                refuse(!(is_integer(x1399)), at1400, "not integer")?;
-                refuse(below(x1399, 1), at1400, "below 1")?;
-                refuse(above(x1399, 32), at1400, "above 32")?;
+                refuse(!(is_integer(x1406)), at1407, "not integer")?;
+                refuse(below(x1406, 1), at1407, "below 1")?;
+                refuse(above(x1406, 32), at1407, "above 32")?;
             }
             _ => {
-                return at1400.fail("unknown field");
+                return at1407.fail("unknown field");
             }
         }
     }
@@ -22644,23 +22723,23 @@ fn check_warm_create_request(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "operation_id"), at, "missing field operation_id")?;
     refuse(missing(v, "source"), at, "missing field source")?;
     refuse(missing(v, "key"), at, "missing field key")?;
-    for (k1401, x1402) in v.as_object().into_iter().flatten() {
-        let at1403 = &At::Key(at, k1401);
-        match k1401.as_str() {
+    for (k1408, x1409) in v.as_object().into_iter().flatten() {
+        let at1410 = &At::Key(at, k1408);
+        match k1408.as_str() {
             "tenant_id" => {
-                check_tenant_id(x1402, at1403)?;
+                check_tenant_id(x1409, at1410)?;
             }
             "operation_id" => {
-                check_operation_id(x1402, at1403)?;
+                check_operation_id(x1409, at1410)?;
             }
             "source" => {
-                check_warm_source(x1402, at1403)?;
+                check_warm_source(x1409, at1410)?;
             }
             "key" => {
-                check_warm_key(x1402, at1403)?;
+                check_warm_key(x1409, at1410)?;
             }
             _ => {
-                return at1403.fail("unknown field");
+                return at1410.fail("unknown field");
             }
         }
     }
@@ -22670,14 +22749,14 @@ fn check_warm_create_request(v: &Value, at: &At<'_>) -> R {
 fn check_warm_created(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "sandbox_id"), at, "missing field sandbox_id")?;
-    for (k1404, x1405) in v.as_object().into_iter().flatten() {
-        let at1406 = &At::Key(at, k1404);
-        match k1404.as_str() {
+    for (k1411, x1412) in v.as_object().into_iter().flatten() {
+        let at1413 = &At::Key(at, k1411);
+        match k1411.as_str() {
             "sandbox_id" => {
-                check_sandbox_id(x1405, at1406)?;
+                check_sandbox_id(x1412, at1413)?;
             }
             _ => {
-                return at1406.fail("unknown field");
+                return at1413.fail("unknown field");
             }
         }
     }
@@ -22689,14 +22768,14 @@ fn check_warm_failure(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "reason"), at, "missing field reason")?;
     refuse(missing(v, "message"), at, "missing field message")?;
     refuse(missing(v, "at"), at, "missing field at")?;
-    for (k1407, x1408) in v.as_object().into_iter().flatten() {
-        let at1409 = &At::Key(at, k1407);
-        match k1407.as_str() {
+    for (k1414, x1415) in v.as_object().into_iter().flatten() {
+        let at1416 = &At::Key(at, k1414);
+        match k1414.as_str() {
             "reason" => {
-                refuse(!(x1408.is_string()), at1409, "not string")?;
+                refuse(!(x1415.is_string()), at1416, "not string")?;
                 refuse(
                     !(matches!(
-                        x1408.as_str(),
+                        x1415.as_str(),
                         Some(
                             "snapshot_not_ready"
                                 | "snapshot_not_restorable"
@@ -22707,18 +22786,18 @@ fn check_warm_failure(v: &Value, at: &At<'_>) -> R {
                                 | "create_failed"
                         )
                     )),
-                    at1409,
+                    at1416,
                     "not a value of the enumeration",
                 )?;
             }
             "message" => {
-                refuse(!(x1408.is_string()), at1409, "not string")?;
+                refuse(!(x1415.is_string()), at1416, "not string")?;
             }
             "at" => {
-                refuse(!(is_integer(x1408)), at1409, "not integer")?;
+                refuse(!(is_integer(x1415)), at1416, "not integer")?;
             }
             _ => {
-                return at1409.fail("unknown field");
+                return at1416.fail("unknown field");
             }
         }
     }
@@ -22747,26 +22826,26 @@ fn check_warm_resolution(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "state"), at, "missing field state")?;
     refuse(missing(v, "key"), at, "missing field key")?;
     refuse(missing(v, "message"), at, "missing field message")?;
-    for (k1410, x1411) in v.as_object().into_iter().flatten() {
-        let at1412 = &At::Key(at, k1410);
-        match k1410.as_str() {
+    for (k1417, x1418) in v.as_object().into_iter().flatten() {
+        let at1419 = &At::Key(at, k1417);
+        match k1417.as_str() {
             "state" => {
-                check_warm_resolution_state(x1411, at1412)?;
+                check_warm_resolution_state(x1418, at1419)?;
             }
             "key" => {
-                let matched = usize::from(check_warm_key(x1411, at1412).is_ok())
-                    + usize::from(x1411.is_null());
+                let matched = usize::from(check_warm_key(x1418, at1419).is_ok())
+                    + usize::from(x1418.is_null());
                 refuse(
                     matched != 1,
-                    at1412,
+                    at1419,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             "message" => {
-                refuse(!(x1411.is_string()), at1412, "not string")?;
+                refuse(!(x1418.is_string()), at1419, "not string")?;
             }
             _ => {
-                return at1412.fail("unknown field");
+                return at1419.fail("unknown field");
             }
         }
     }
@@ -22792,17 +22871,17 @@ fn check_warm_resolve_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "tenant_id"), at, "missing field tenant_id")?;
     refuse(missing(v, "source"), at, "missing field source")?;
-    for (k1413, x1414) in v.as_object().into_iter().flatten() {
-        let at1415 = &At::Key(at, k1413);
-        match k1413.as_str() {
+    for (k1420, x1421) in v.as_object().into_iter().flatten() {
+        let at1422 = &At::Key(at, k1420);
+        match k1420.as_str() {
             "tenant_id" => {
-                check_tenant_id(x1414, at1415)?;
+                check_tenant_id(x1421, at1422)?;
             }
             "source" => {
-                check_warm_source(x1414, at1415)?;
+                check_warm_source(x1421, at1422)?;
             }
             _ => {
-                return at1415.fail("unknown field");
+                return at1422.fail("unknown field");
             }
         }
     }
@@ -22813,28 +22892,28 @@ fn check_warm_restore_start(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "kind"), at, "missing field kind")?;
     refuse(missing(v, "template"), at, "missing field template")?;
-    for (k1416, x1417) in v.as_object().into_iter().flatten() {
-        let at1418 = &At::Key(at, k1416);
-        match k1416.as_str() {
+    for (k1423, x1424) in v.as_object().into_iter().flatten() {
+        let at1425 = &At::Key(at, k1423);
+        match k1423.as_str() {
             "kind" => {
-                refuse(!(x1417.is_string()), at1418, "not string")?;
+                refuse(!(x1424.is_string()), at1425, "not string")?;
                 refuse(
-                    !(matches!(x1417.as_str(), Some("restore"))),
-                    at1418,
+                    !(matches!(x1424.as_str(), Some("restore"))),
+                    at1425,
                     "not a value of the enumeration",
                 )?;
             }
             "template" => {
-                refuse(!(x1417.is_string()), at1418, "not string")?;
-                refuse(chars_below(x1417, 1), at1418, "shorter than 1 characters")?;
+                refuse(!(x1424.is_string()), at1425, "not string")?;
+                refuse(chars_below(x1424, 1), at1425, "shorter than 1 characters")?;
                 refuse(
-                    chars_above(x1417, 256),
-                    at1418,
+                    chars_above(x1424, 256),
+                    at1425,
                     "longer than 256 characters",
                 )?;
             }
             _ => {
-                return at1418.fail("unknown field");
+                return at1425.fail("unknown field");
             }
         }
     }
@@ -22869,24 +22948,24 @@ fn check_warm_stock_kill_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "tenant_id"), at, "missing field tenant_id")?;
     refuse(missing(v, "sandbox_ids"), at, "missing field sandbox_ids")?;
-    for (k1419, x1420) in v.as_object().into_iter().flatten() {
-        let at1421 = &At::Key(at, k1419);
-        match k1419.as_str() {
+    for (k1426, x1427) in v.as_object().into_iter().flatten() {
+        let at1428 = &At::Key(at, k1426);
+        match k1426.as_str() {
             "tenant_id" => {
-                check_tenant_id(x1420, at1421)?;
+                check_tenant_id(x1427, at1428)?;
             }
             "sandbox_ids" => {
-                refuse(!(x1420.is_array()), at1421, "not array")?;
-                refuse(items_below(x1420, 1), at1421, "fewer than 1 items")?;
-                refuse(items_above(x1420, 64), at1421, "more than 64 items")?;
-                refuse(!unique(x1420), at1421, "items repeat")?;
-                for (i, x1422) in x1420.as_array().into_iter().flatten().enumerate() {
-                    let at1423 = &At::Index(at1421, i);
-                    check_sandbox_id(x1422, at1423)?;
+                refuse(!(x1427.is_array()), at1428, "not array")?;
+                refuse(items_below(x1427, 1), at1428, "fewer than 1 items")?;
+                refuse(items_above(x1427, 64), at1428, "more than 64 items")?;
+                refuse(!unique(x1427), at1428, "items repeat")?;
+                for (i, x1429) in x1427.as_array().into_iter().flatten().enumerate() {
+                    let at1430 = &At::Index(at1428, i);
+                    check_sandbox_id(x1429, at1430)?;
                 }
             }
             _ => {
-                return at1421.fail("unknown field");
+                return at1428.fail("unknown field");
             }
         }
     }
@@ -22897,17 +22976,17 @@ fn check_warm_stock_kill_result(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "sandbox_id"), at, "missing field sandbox_id")?;
     refuse(missing(v, "outcome"), at, "missing field outcome")?;
-    for (k1424, x1425) in v.as_object().into_iter().flatten() {
-        let at1426 = &At::Key(at, k1424);
-        match k1424.as_str() {
+    for (k1431, x1432) in v.as_object().into_iter().flatten() {
+        let at1433 = &At::Key(at, k1431);
+        match k1431.as_str() {
             "sandbox_id" => {
-                check_sandbox_id(x1425, at1426)?;
+                check_sandbox_id(x1432, at1433)?;
             }
             "outcome" => {
-                check_warm_stock_kill_outcome(x1425, at1426)?;
+                check_warm_stock_kill_outcome(x1432, at1433)?;
             }
             _ => {
-                return at1426.fail("unknown field");
+                return at1433.fail("unknown field");
             }
         }
     }
@@ -22917,18 +22996,18 @@ fn check_warm_stock_kill_result(v: &Value, at: &At<'_>) -> R {
 fn check_warm_stock_killed(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "results"), at, "missing field results")?;
-    for (k1427, x1428) in v.as_object().into_iter().flatten() {
-        let at1429 = &At::Key(at, k1427);
-        match k1427.as_str() {
+    for (k1434, x1435) in v.as_object().into_iter().flatten() {
+        let at1436 = &At::Key(at, k1434);
+        match k1434.as_str() {
             "results" => {
-                refuse(!(x1428.is_array()), at1429, "not array")?;
-                for (i, x1430) in x1428.as_array().into_iter().flatten().enumerate() {
-                    let at1431 = &At::Index(at1429, i);
-                    check_warm_stock_kill_result(x1430, at1431)?;
+                refuse(!(x1435.is_array()), at1436, "not array")?;
+                for (i, x1437) in x1435.as_array().into_iter().flatten().enumerate() {
+                    let at1438 = &At::Index(at1436, i);
+                    check_warm_stock_kill_result(x1437, at1438)?;
                 }
             }
             _ => {
-                return at1429.fail("unknown field");
+                return at1436.fail("unknown field");
             }
         }
     }
@@ -22939,22 +23018,22 @@ fn check_warm_stock_list(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "sandboxes"), at, "missing field sandboxes")?;
     refuse(missing(v, "truncated"), at, "missing field truncated")?;
-    for (k1432, x1433) in v.as_object().into_iter().flatten() {
-        let at1434 = &At::Key(at, k1432);
-        match k1432.as_str() {
+    for (k1439, x1440) in v.as_object().into_iter().flatten() {
+        let at1441 = &At::Key(at, k1439);
+        match k1439.as_str() {
             "sandboxes" => {
-                refuse(!(x1433.is_array()), at1434, "not array")?;
-                refuse(items_above(x1433, 1024), at1434, "more than 1024 items")?;
-                for (i, x1435) in x1433.as_array().into_iter().flatten().enumerate() {
-                    let at1436 = &At::Index(at1434, i);
-                    check_warm_stock_listed(x1435, at1436)?;
+                refuse(!(x1440.is_array()), at1441, "not array")?;
+                refuse(items_above(x1440, 1024), at1441, "more than 1024 items")?;
+                for (i, x1442) in x1440.as_array().into_iter().flatten().enumerate() {
+                    let at1443 = &At::Index(at1441, i);
+                    check_warm_stock_listed(x1442, at1443)?;
                 }
             }
             "truncated" => {
-                refuse(!(x1433.is_boolean()), at1434, "not boolean")?;
+                refuse(!(x1440.is_boolean()), at1441, "not boolean")?;
             }
             _ => {
-                return at1434.fail("unknown field");
+                return at1441.fail("unknown field");
             }
         }
     }
@@ -22965,17 +23044,17 @@ fn check_warm_stock_list_request(v: &Value, at: &At<'_>) -> R {
     refuse(!(v.is_object()), at, "not object")?;
     refuse(missing(v, "tenant_id"), at, "missing field tenant_id")?;
     refuse(missing(v, "key"), at, "missing field key")?;
-    for (k1437, x1438) in v.as_object().into_iter().flatten() {
-        let at1439 = &At::Key(at, k1437);
-        match k1437.as_str() {
+    for (k1444, x1445) in v.as_object().into_iter().flatten() {
+        let at1446 = &At::Key(at, k1444);
+        match k1444.as_str() {
             "tenant_id" => {
-                check_tenant_id(x1438, at1439)?;
+                check_tenant_id(x1445, at1446)?;
             }
             "key" => {
-                check_warm_key(x1438, at1439)?;
+                check_warm_key(x1445, at1446)?;
             }
             _ => {
-                return at1439.fail("unknown field");
+                return at1446.fail("unknown field");
             }
         }
     }
@@ -22996,24 +23075,24 @@ fn check_warm_stock_listed(v: &Value, at: &At<'_>) -> R {
         at,
         "missing field held_for_offer",
     )?;
-    for (k1440, x1441) in v.as_object().into_iter().flatten() {
-        let at1442 = &At::Key(at, k1440);
-        match k1440.as_str() {
+    for (k1447, x1448) in v.as_object().into_iter().flatten() {
+        let at1449 = &At::Key(at, k1447);
+        match k1447.as_str() {
             "sandbox_id" => {
-                check_sandbox_id(x1441, at1442)?;
+                check_sandbox_id(x1448, at1449)?;
             }
             "node" => {
-                check_node_id(x1441, at1442)?;
+                check_node_id(x1448, at1449)?;
             }
             "ready_age_secs" => {
-                refuse(!(is_integer(x1441)), at1442, "not integer")?;
-                refuse(below(x1441, 0), at1442, "below 0")?;
+                refuse(!(is_integer(x1448)), at1449, "not integer")?;
+                refuse(below(x1448, 0), at1449, "below 0")?;
             }
             "held_for_offer" => {
-                refuse(!(x1441.is_boolean()), at1442, "not boolean")?;
+                refuse(!(x1448.is_boolean()), at1449, "not boolean")?;
             }
             _ => {
-                return at1442.fail("unknown field");
+                return at1449.fail("unknown field");
             }
         }
     }
@@ -23036,35 +23115,35 @@ fn check_warm_template_view(v: &Value, at: &At<'_>) -> R {
     refuse(missing(v, "template"), at, "missing field template")?;
     refuse(missing(v, "kind"), at, "missing field kind")?;
     refuse(missing(v, "record"), at, "missing field record")?;
-    for (k1443, x1444) in v.as_object().into_iter().flatten() {
-        let at1445 = &At::Key(at, k1443);
-        match k1443.as_str() {
+    for (k1450, x1451) in v.as_object().into_iter().flatten() {
+        let at1452 = &At::Key(at, k1450);
+        match k1450.as_str() {
             "tenant_id" => {
-                check_tenant_id(x1444, at1445)?;
+                check_tenant_id(x1451, at1452)?;
             }
             "template" => {
-                refuse(!(x1444.is_string()), at1445, "not string")?;
-                refuse(chars_below(x1444, 1), at1445, "shorter than 1 characters")?;
+                refuse(!(x1451.is_string()), at1452, "not string")?;
+                refuse(chars_below(x1451, 1), at1452, "shorter than 1 characters")?;
                 refuse(
-                    chars_above(x1444, 256),
-                    at1445,
+                    chars_above(x1451, 256),
+                    at1452,
                     "longer than 256 characters",
                 )?;
             }
             "kind" => {
-                check_warm_template_kind(x1444, at1445)?;
+                check_warm_template_kind(x1451, at1452)?;
             }
             "record" => {
-                let matched = usize::from(check_store_template_record(x1444, at1445).is_ok())
-                    + usize::from(x1444.is_null());
+                let matched = usize::from(check_store_template_record(x1451, at1452).is_ok())
+                    + usize::from(x1451.is_null());
                 refuse(
                     matched != 1,
-                    at1445,
+                    at1452,
                     "does not match exactly one member of oneOf",
                 )?;
             }
             _ => {
-                return at1445.fail("unknown field");
+                return at1452.fail("unknown field");
             }
         }
     }

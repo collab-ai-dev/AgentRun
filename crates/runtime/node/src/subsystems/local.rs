@@ -192,6 +192,53 @@ pub struct LocalAssembly {
     layered: Mutex<AHashMap<(SandboxId, u64), LayeredMemory>>,
     folds: MemoryFolds,
     served: Option<ServedRuns>,
+    base_data: BaseDataCache,
+}
+
+/// The memory bases' data cached at most: one per base a node's restores stand on.
+const BASE_DATA_CACHED: usize = 256;
+
+/// The data blocks of memory bases, by the base file's identity (device, inode, length and
+/// change time) and the memory's size: a base is never written once placed, so a seal seeks its
+/// data once, not at every seal of every guest over it.
+#[derive(Debug, Default)]
+struct BaseDataCache {
+    known: Mutex<AHashMap<(u64, u64, u64, i64, i64, u64), Arc<Vec<std::ops::Range<u64>>>>>,
+    /// The seeks made: a cache that missed.
+    sought: std::sync::atomic::AtomicU64,
+}
+
+impl BaseDataCache {
+    /// The data blocks of the base file `base` (whose metadata is `meta`) over a memory of
+    /// `size` bytes, sought where not known.
+    fn data(
+        &self,
+        base: &Path,
+        meta: &fs::Metadata,
+        size: u64,
+    ) -> agentrun_chains::Result<Arc<Vec<std::ops::Range<u64>>>> {
+        use std::os::unix::fs::MetadataExt;
+        let key = (
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            size,
+        );
+        if let Some(known) = self.known.lock().get(&key) {
+            return Ok(Arc::clone(known));
+        }
+        self.sought
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let data = Arc::new(agentrun_chains::data_blocks(base, size)?);
+        let mut known = self.known.lock();
+        if known.len() >= BASE_DATA_CACHED {
+            known.clear();
+        }
+        known.insert(key, Arc::clone(&data));
+        Ok(data)
+    }
 }
 
 /// A restore's memory chain holding this many local layers or more is folded while its guest
@@ -550,6 +597,7 @@ impl LocalAssembly {
             layered: Mutex::new(AHashMap::new()),
             folds: MemoryFolds::default(),
             served: None,
+            base_data: BaseDataCache::default(),
         })
     }
 
@@ -764,7 +812,9 @@ impl LocalAssembly {
             vm,
             checkpoint,
             saved,
-            served.as_ref().map(|closure| (closure, sandbox, generation)),
+            served
+                .as_ref()
+                .map(|closure| (closure, sandbox, generation)),
         )?;
         if let Some(closure) = &served {
             self.served_runs()?
@@ -1090,7 +1140,7 @@ impl LocalAssembly {
         }
         self.fold_memory_at_the_limit(hold, &head)
             .map_err(chain_error("fold a memory chain"))?;
-        let (table, _, _) = runs::of_chain(hold.dir(), &head, Some(&base_data))
+        let (table, _, _) = runs::of_chain(hold.dir(), &head, Some(base_data.as_slice()))
             .map_err(chain_error("derive a run table"))?;
         let bytes = table.encode().map_err(|error| invalid(error.to_string()))?;
         let runs = hold.dir().join(runs_name(&head));
@@ -1124,12 +1174,12 @@ impl LocalAssembly {
     }
 
     /// The data blocks of the memory base a writer in `dir` stands on; a device base is all
-    /// data.
+    /// data. A base file's are sought once and kept.
     fn memory_base_data(
         &self,
         dir: &Path,
         writer: &Path,
-    ) -> Result<Vec<std::ops::Range<u64>>, BoxError> {
+    ) -> Result<Arc<Vec<std::ops::Range<u64>>>, BoxError> {
         let mut header = vec![0u8; 4096];
         fs::File::open(writer)
             .and_then(|file| std::os::unix::fs::FileExt::read_exact_at(&file, &mut header, 0))
@@ -1141,12 +1191,14 @@ impl LocalAssembly {
         let base = dir.join(MEMORY_BASE);
         let Ok(meta) = fs::metadata(&base) else {
             // No base in the directory: every page counts as data, the costliest reading.
-            return Ok(std::iter::once(0..blocks).collect());
+            return Ok(Arc::new(std::iter::once(0..blocks).collect()));
         };
         if std::os::unix::fs::FileTypeExt::is_block_device(&meta.file_type()) {
-            return Ok(std::iter::once(0..blocks).collect());
+            return Ok(Arc::new(std::iter::once(0..blocks).collect()));
         }
-        agentrun_chains::data_blocks(&base, size).map_err(chain_error("find a base's data"))
+        self.base_data
+            .data(&base, &meta, size)
+            .map_err(chain_error("find a base's data"))
     }
 
     /// Puts the fold a worker made of the memory chain below the writer in `dir` in place of
@@ -1537,10 +1589,12 @@ impl StartAssembly for LocalAssembly {
         saved: &VmDescription,
     ) -> Result<VmSpec, BoxError> {
         let vm = self.fresh_run(sandbox, generation)?;
-        let laid = self.lay_out_disks(&vm, checkpoint, saved, None).and_then(|spec| {
-            VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
-            Ok(spec)
-        });
+        let laid = self
+            .lay_out_disks(&vm, checkpoint, saved, None)
+            .and_then(|spec| {
+                VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
+                Ok(spec)
+            });
         if laid.is_err() {
             self.discard_run(vm.path());
         }

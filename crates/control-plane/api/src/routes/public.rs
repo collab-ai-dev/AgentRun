@@ -363,9 +363,13 @@ async fn action(
                     record(s.service.rollback(&caller, sandbox, request, &key).await?)
                 }
                 "template" => {
-                    idempotency_key(&headers)?;
-                    let _: public::PublishTemplateRequest = decode_public(&body)?;
-                    Err(not_offered("template publication"))
+                    let key = idempotency_key(&headers)?;
+                    let request: public::PublishTemplateRequest = decode_public(&body)?;
+                    operation_answer(
+                        s.service
+                            .publish_template(&caller, sandbox, request, &key)
+                            .await?,
+                    )
                 }
                 _ => Err(no_route()),
             }

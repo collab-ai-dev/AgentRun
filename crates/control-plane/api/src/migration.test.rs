@@ -88,3 +88,51 @@ fn each_attempt_restores_under_an_operation_of_its_own() {
     assert_ne!(restore_attempt(migration, 0), restore_attempt(migration, 1));
     assert_eq!(restore_attempt(migration, 2), restore_attempt(migration, 2));
 }
+
+#[test]
+fn a_holder_is_named_by_the_peer_endpoint_its_incarnation_registered() {
+    use agentrun_internal_api::models::{NodePeerEndpoint, NodeRegistrySnapshot};
+
+    let instance = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1));
+    let mut admissions = crate::nodes::NodeAdmissions::new();
+    admissions.admit(
+        agentrun_identity::NodeId::parse("nodea").unwrap(),
+        instance,
+        std::sync::Arc::from("control-token-a-0123456789"),
+    );
+    admissions.admit(
+        agentrun_identity::NodeId::parse("nodeb").unwrap(),
+        instance,
+        std::sync::Arc::from("control-token-b-0123456789"),
+    );
+    let mut stated = crate::testkit::node_record("nodea", instance, "node0001", "node-a.test:8443");
+    stated.peer = Some(NodePeerEndpoint {
+        endpoint_id: "ab".repeat(32),
+        direct_addresses: vec!["10.0.0.1:7443".to_owned()],
+    });
+    let silent = crate::testkit::node_record("nodeb", instance, "node0002", "node-b.test:8443");
+    let table = crate::nodes::NodeTable::new();
+    table.install(
+        &NodeRegistrySnapshot {
+            revision: 1,
+            nodes: vec![stated, silent],
+        },
+        &admissions,
+    );
+    let view = table.view();
+    let key = |node: &str| internal::NodeInstanceKey {
+        node_id: node.to_owned(),
+        instance_uid: instance,
+    };
+    let holder = super::peer_holder(&view, &key("nodea"));
+    assert_eq!(holder.endpoint_id, "ab".repeat(32));
+    assert_eq!(holder.direct_addresses, vec!["10.0.0.1:7443".to_owned()]);
+    // A holder that stated no endpoint is named by its node: the target reads the origin.
+    let holder = super::peer_holder(&view, &key("nodeb"));
+    assert_eq!(holder.endpoint_id, "nodeb");
+    assert!(holder.direct_addresses.is_empty());
+    // Another incarnation of the node is not the one that stated the endpoint.
+    let mut other = key("nodea");
+    other.instance_uid = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(5));
+    assert_eq!(super::peer_holder(&view, &other).endpoint_id, "nodea");
+}

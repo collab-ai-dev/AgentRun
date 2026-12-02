@@ -16,6 +16,7 @@ agentrun-domain.workspace = true
 agentrun-error.workspace = true
 agentrun-guest-wire.workspace = true
 agentrun-identity.workspace = true
+agentrun-image-builder.workspace = true
 agentrun-internal-api.workspace = true
 agentrun-launch.workspace = true
 agentrun-layer-codec.workspace = true
@@ -36,6 +37,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 snafu.workspace = true
+tar.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

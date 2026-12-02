@@ -59,6 +59,8 @@ struct Admitted<'a> {
     options: &'a StartOptions,
     /// The environment the start delivered, which the running commit records.
     environment: parking_lot::Mutex<Option<crate::entry::environment::EnvironmentView>>,
+    /// What a boot over the run's disks starts again, which the running commit records.
+    boot: parking_lot::Mutex<Option<crate::entry::disk_pause::BootRecord>>,
 }
 
 /// How a start that may have a VM failed.
@@ -365,6 +367,26 @@ impl<D: Driver + 'static> Engine<D> {
             Ok(application) => application.flatten(),
             Err(error) => return Err(self.end_failed(admitted, live, error)),
         };
+        // The boot record: the guest's whole map where the start knows it (a boot's, or what a
+        // restore replaced its map with), and the application a boot over the disks launches.
+        // Stock's map is its take's.
+        // A cold boot of an archive of the disks alone brought its own.
+        let boots = admitted.entry.record.start.kind == agentrun_node_store::StartKind::Boot;
+        let known = warm.is_none() && (boots || !environment.is_empty());
+        let mut boot = admitted.boot.lock();
+        match boot.as_mut() {
+            Some(brought) if !environment.is_empty() => {
+                brought.environment = Some(environment.clone());
+            }
+            Some(_) => {}
+            None => {
+                *boot = Some(crate::entry::disk_pause::BootRecord {
+                    environment: known.then(|| environment.clone()),
+                    application: application.clone(),
+                });
+            }
+        }
+        drop(boot);
         if let Some(application) = application {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
                 return Err(self.end_failed(
@@ -802,7 +824,26 @@ impl<D: Driver + 'static> Engine<D> {
             cancel: attempt.cancel_flag(),
             after_restore: checkpoint.after_restore && warm.is_none(),
         };
-        let live = match restore_vm(core, &input, guard) {
+        // A checkpoint of the disks alone is booted, not restored: its boot record comes with it.
+        let restored = match crate::entry::disk_pause::DiskCheckpoint::read(&directory) {
+            Some(disks) => {
+                let boot = crate::entry::disk_pause::ColdBoot {
+                    row: entry,
+                    operation,
+                    checkpoint: &disks,
+                    directory: &directory,
+                    execution,
+                    deadline: attempt.deadline(),
+                };
+                crate::entry::disk_pause::cold_boot_vm(core, &boot, guard).map(|booted| {
+                    *admitted.environment.lock() = booted.environment;
+                    *admitted.boot.lock() = Some(disks.boot.clone().unwrap_or_default());
+                    booted.live
+                })
+            }
+            None => restore_vm(core, &input, guard),
+        };
+        let live = match restored {
             Ok(live) => live,
             Err(RestoreFailure::NotStarted(error)) => {
                 self.end_start(&admitted, &error)?;
@@ -1013,6 +1054,7 @@ impl<D: Driver + 'static> Engine<D> {
                     admitted_at: Instant::now(),
                     options,
                     environment: parking_lot::Mutex::new(None),
+                    boot: parking_lot::Mutex::new(None),
                 })
             }
             Admit::Cancelled => Err(EngineError::Cancelled {
@@ -1205,6 +1247,9 @@ impl<D: Driver + 'static> Engine<D> {
         draft.record.timing = section(&timing)?;
         if let Some(environment) = admitted.environment.lock().take() {
             draft.record.environment = section(&environment)?;
+        }
+        if let Some(boot) = admitted.boot.lock().take() {
+            boot.write(&mut draft.record)?;
         }
         if let Some(warm) = warm {
             // Stock: `warm` with no business deadline, its readiness recorded.
@@ -1555,7 +1600,7 @@ const PROBE_BOUND: Duration = Duration::from_secs(5);
 /// Launches a boot's application and waits for its readiness check: the probe every period,
 /// within the readiness timeout and the start's deadline. A guest that answers the launch
 /// `failed`, or whose probe does not pass in time, fails the start.
-fn start_application<D: Driver + 'static>(
+pub(crate) fn start_application<D: Driver + 'static>(
     core: &Core<D>,
     target: &crate::subsystems::GuestTarget,
     operation: OperationId,

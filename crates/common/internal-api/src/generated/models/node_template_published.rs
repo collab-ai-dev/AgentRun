@@ -16,6 +16,17 @@ pub struct NodeTemplatePublished {
     pub images: Vec<models::PublishedImage>,
     #[serde(rename = "tools_drive_digest", skip_serializing_if = "Option::is_none")]
     pub tools_drive_digest: Option<String>,
+    /// The copy of each object the manifests name at the publication's origin; `new` where the publication stored it, else the source version's copy it keeps.
+    #[serde(rename = "copies")]
+    pub copies: Vec<models::ObjectCopyRef>,
+    /// The root's durable location, `origin://<origin>/objects/<name>.<copy>`: the copy of its disk chain document.
+    #[serde(rename = "durable_location")]
+    pub durable_location: String,
+    /// The root disk's bytes.
+    #[serde(rename = "virtual_size")]
+    pub virtual_size: u64,
+    #[serde(rename = "startup", skip_serializing_if = "Option::is_none")]
+    pub startup: Option<models::SealedArtifactDescriptor>,
 }
 
 impl NodeTemplatePublished {
@@ -24,6 +35,9 @@ impl NodeTemplatePublished {
         manifest: std::collections::HashMap<String, serde_json::Value>,
         lower_manifests: Vec<std::collections::HashMap<String, serde_json::Value>>,
         images: Vec<models::PublishedImage>,
+        copies: Vec<models::ObjectCopyRef>,
+        durable_location: String,
+        virtual_size: u64,
     ) -> NodeTemplatePublished {
         NodeTemplatePublished {
             manifest_digest,
@@ -31,6 +45,10 @@ impl NodeTemplatePublished {
             lower_manifests,
             images,
             tools_drive_digest: None,
+            copies,
+            durable_location,
+            virtual_size,
+            startup: None,
         }
     }
 }

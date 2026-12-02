@@ -301,7 +301,10 @@ fn memory_stored_as_a_chain_is_served_and_its_file_is_a_hole() {
     assert_eq!(served.source, root.manifest_digest().to_string());
     let memory = served.memory.unwrap();
     assert_eq!(memory.manifest.as_bytes(), document.as_slice());
-    assert_eq!(memory.document, ObjectDigest::from_bytes(*identity.as_bytes()));
+    assert_eq!(
+        memory.document,
+        ObjectDigest::from_bytes(*identity.as_bytes())
+    );
     // Every copy the root binds is granted, the document's among them.
     assert_eq!(served.grants.len(), root.copies.len());
     assert!(

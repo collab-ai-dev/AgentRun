@@ -292,6 +292,7 @@ impl<D: Driver + 'static> NodeApi<D> {
             restore_format: Some(crate::facts::inventory::restore_format(engine)),
             remote_memory,
             rootfs,
+            peer: settings.peer_endpoint.get(),
         })
     }
 

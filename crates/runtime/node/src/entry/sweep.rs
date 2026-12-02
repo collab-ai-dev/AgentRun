@@ -299,8 +299,32 @@ impl<D: Driver + 'static> Engine<D> {
             {
                 match self.own_pause(&entry, OwnPauseCause::ExpiryPause, entry.record.deadline_ms) {
                     OwnPause::Paused => own += 1,
-                    OwnPause::HookAborted => {
-                        // The hook's abort at an expiry kills the sandbox.
+                    OwnPause::HookAborted {
+                        disks_alone_at_expiry,
+                    } => {
+                        // The hook's abort at an expiry kills the sandbox, unless the hook asks
+                        // for a pause of the disks alone, which runs no hook; a kill follows
+                        // where that pause fails.
+                        if disks_alone_at_expiry
+                            && let Some(entry) = core.row(&sandbox)
+                            && entry.state == NodeState::Running
+                            && self.own_pause(
+                                &entry,
+                                OwnPauseCause::ExpiryDiskPause,
+                                entry.record.deadline_ms,
+                            ) == OwnPause::Paused
+                        {
+                            own += 1;
+                            continue;
+                        }
+                        let Some(entry) = core.row(&sandbox) else {
+                            continue;
+                        };
+                        if entry.state != NodeState::Running {
+                            continue;
+                        }
+                        // A failed fallback is not tried again: the kill ends it.
+                        core.own_pauses.lock().remove(&sandbox);
                         if end_run(
                             &self.core,
                             &entry,
@@ -362,7 +386,7 @@ impl<D: Driver + 'static> Engine<D> {
                 };
                 match self.own_pause(&entry, retry.cause, retry.anchor) {
                     OwnPause::Paused => paused += 1,
-                    OwnPause::Failed | OwnPause::HookAborted => failures += 1,
+                    OwnPause::Failed | OwnPause::HookAborted { .. } => failures += 1,
                 }
                 continue;
             }
@@ -389,7 +413,7 @@ impl<D: Driver + 'static> Engine<D> {
             match self.own_pause(&entry, OwnPauseCause::AutoPause, quiet_since) {
                 OwnPause::Paused => paused += 1,
                 OwnPause::Failed => failures += 1,
-                OwnPause::HookAborted => {
+                OwnPause::HookAborted { .. } => {
                     // An idle sandbox whose hook aborts waits a whole idle timeout again.
                     core.own_pauses.lock().insert(
                         sandbox,
@@ -421,19 +445,26 @@ impl<D: Driver + 'static> Engine<D> {
             .map_or(0, |retry| retry.attempt);
         let operation = OperationId::own_pause(sandbox, cause, anchor, attempt);
         let outcome = (|| -> Result<()> {
-            // An expiry whose pause kind keeps the disks alone pauses them alone, archived by
-            // no one.
+            // An expiry whose pause kind keeps the disks alone pauses them alone; it carries
+            // the row's archive as a memory pause does.
             let disks_alone = cause == OwnPauseCause::ExpiryDiskPause
                 || (cause == OwnPauseCause::ExpiryPause
                     && entry.record.lifecycle.expiry_pause_kind.as_deref()
                         == Some(crate::entry::disk_pause::FILESYSTEM_ONLY));
-            let plan = if disks_alone {
-                None
-            } else {
-                crate::entry::archive::row_plan(core, entry)
-            };
-            let mut run =
-                prepare_pause(core, entry, operation, None, false, None, true, plan, None)?;
+            let plan = crate::entry::archive::row_plan(core, entry);
+            // The disk-only pause an expiry's abort falls back to runs no hook.
+            let hook_timeout_ms = (cause == OwnPauseCause::ExpiryDiskPause).then_some(0);
+            let mut run = prepare_pause(
+                core,
+                entry,
+                operation,
+                None,
+                false,
+                hook_timeout_ms,
+                true,
+                plan,
+                None,
+            )?;
             if disks_alone {
                 crate::entry::disk_pause::keep_disks_alone(&mut run)?;
             }
@@ -450,9 +481,14 @@ impl<D: Driver + 'static> Engine<D> {
                 core.own_pauses.lock().remove(&sandbox);
                 OwnPause::Paused
             }
-            Err(EngineError::HookAborted { .. }) => {
+            Err(EngineError::HookAborted {
+                disks_alone_at_expiry,
+                ..
+            }) => {
                 core.own_pauses.lock().remove(&sandbox);
-                OwnPause::HookAborted
+                OwnPause::HookAborted {
+                    disks_alone_at_expiry,
+                }
             }
             Err(error) => {
                 METRICS.own_pause_failures_total.inc();
@@ -552,7 +588,11 @@ impl<D: Driver + 'static> Engine<D> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OwnPause {
     Paused,
-    HookAborted,
+    /// The `before_checkpoint` hook aborted; at an expiry it may ask for a pause of the disks
+    /// alone in place of the kill.
+    HookAborted {
+        disks_alone_at_expiry: bool,
+    },
     Failed,
 }
 

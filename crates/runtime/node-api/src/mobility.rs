@@ -180,15 +180,114 @@ pub(crate) async fn artifact_hold<D: Driver + 'static>(
             Ok(engine.holds_artifact(&artifact))
         })
         .await?;
+    // The closure comes from its holders over the peer transport, each tried in turn; where
+    // none answers (or none states a peer endpoint), the restore reads it from the origin.
+    let (mut objects, mut bytes) = (0, 0);
+    if !already_held {
+        let imports = imports_of(&request, artifact, now);
+        let imported = shared
+            .run(LaneKind::Mutations, move |engine| {
+                let holder = format!(
+                    "{}/{}",
+                    engine.identity().node_id(),
+                    engine.identity().instance().uuid()
+                );
+                for mut import in imports {
+                    import.holder.clone_from(&holder);
+                    match engine.import_from_peer(&import) {
+                        Ok(imported) => return Ok(Some(imported)),
+                        Err(error) => tracing::warn!(
+                            artifact = %import.artifact,
+                            peer = %import.source.instance,
+                            %error,
+                            "the closure was not imported from a holder"
+                        ),
+                    }
+                }
+                Ok(None)
+            })
+            .await?;
+        if let Some(imported) = imported {
+            objects = u64::from(imported.objects);
+            bytes = imported.bytes;
+        }
+    }
     Ok(json(
         StatusCode::OK,
         &internal::NodeArtifactHoldResult {
             artifact_id: request.held.artifact_id,
             already_held,
-            objects: 0,
-            bytes: 0,
+            objects,
+            bytes,
         },
     ))
+}
+
+/// The most objects, bytes, document bytes and depth a hold's import asks.
+pub const IMPORT_LIMITS: agentrun_node::subsystems::ImportLimits =
+    agentrun_node::subsystems::ImportLimits {
+        objects: 65_536,
+        bytes: 256 << 30,
+        document_bytes: 16 << 20,
+        depth: 64,
+    };
+
+/// The longest an import runs.
+pub const IMPORT_MOST_MS: u64 = 30 * 60 * 1_000;
+
+/// The import of a hold's closure from each holder that states a peer endpoint, in turn: a
+/// fresh attempt, until the hold's deadline and at most 30 minutes.
+fn imports_of(
+    request: &internal::NodeArtifactHoldRequest,
+    artifact: agentrun_identity::ArtifactId,
+    now_ms: u64,
+) -> Vec<agentrun_node::subsystems::PeerImport> {
+    let (Ok(manifest), Ok(root)) = (
+        agentrun_identity::ContentDigest::parse(&request.held.manifest_digest),
+        agentrun_identity::ObjectDigest::parse(&request.held.root),
+    ) else {
+        return Vec::new();
+    };
+    let deadline = match request.deadline_at {
+        0 => now_ms + IMPORT_MOST_MS,
+        at => at.min(now_ms + IMPORT_MOST_MS),
+    };
+    request
+        .held
+        .holders
+        .iter()
+        .filter(|holder| {
+            holder.endpoint_id.len() == 64
+                && holder
+                    .endpoint_id
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .filter_map(|holder| {
+            let addresses = holder
+                .direct_addresses
+                .iter()
+                .filter_map(|address| address.parse().ok())
+                .collect::<Vec<std::net::SocketAddr>>();
+            (!addresses.is_empty()).then(|| agentrun_node::subsystems::PeerImport {
+                attempt: OperationId::new_create(),
+                holder: String::new(),
+                artifact,
+                manifest,
+                root,
+                source: agentrun_node::subsystems::NamedPeer {
+                    endpoint: holder.endpoint_id.clone(),
+                    instance: format!(
+                        "{}/{}",
+                        holder.instance.node_id, holder.instance.instance_uid
+                    ),
+                    addresses,
+                },
+                limits: IMPORT_LIMITS,
+                deadline_unix_millis: deadline,
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

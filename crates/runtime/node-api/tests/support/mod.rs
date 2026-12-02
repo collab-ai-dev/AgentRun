@@ -748,6 +748,8 @@ impl Driver for FakeDriver {
 pub struct Script {
     /// Sandboxes whose `before_checkpoint` hook aborts.
     pub abort_before_checkpoint: Vec<SandboxId>,
+    /// An abort of `before_checkpoint` asks for a pause of the disks alone at an expiry.
+    pub abort_to_disks_alone: bool,
     /// Every hook the guest ran.
     pub hooks: Vec<(SandboxId, HookPoint, String)>,
     /// Every size the guest was asked to online.
@@ -833,6 +835,7 @@ impl GuestAgent for FakeGuest {
         {
             return Ok(HookOutcome::Aborted {
                 reason: "the script aborts".into(),
+                disks_alone_at_expiry: script.abort_to_disks_alone,
             });
         }
         Ok(HookOutcome::Ran)

@@ -290,7 +290,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             .guest
             .run_hook(&target, HookPoint::AfterRestore, &key, bound)
         {
-            Ok(HookOutcome::Aborted { reason }) => {
+            Ok(HookOutcome::Aborted { reason, .. }) => {
                 let error = GuestNotReadySnafu {
                     sandbox: input.sandbox,
                     reason: format!("its after_restore hook aborted: {reason}"),

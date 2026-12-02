@@ -22,6 +22,10 @@ mod remote;
 mod runs;
 mod served;
 
+/// The records of reads from named peers the node sends.
+pub use agentrun_node_channel::records::peer::{
+    ImportLimits, NamedPeer, PeerImport, PeerImported, PeerSeed, SeedPeer,
+};
 pub use assembly::{
     LaidOutRestore, LayeredMemory, PublishedDisk, ResolvedTemplate, RestoreMemory, SERVED_CLOSURE,
     ServedChain, ServedClosure, ServedDisk, StartAssembly, TemplateHooks,
@@ -48,15 +52,13 @@ pub use planes::{
     MountPlane, MountRefusal, MountedLive, NetworkPlane, NoArchives, NoMounts, NoNetwork,
     NoPublication, NoSessions, Publication, ReplicaAnswer, ReplicaRound, SessionActivity,
 };
-/// The records of reads from named peers the node sends.
-pub use agentrun_node_channel::records::peer::{PeerSeed, SeedPeer};
 pub use published::{
     KEPT_ROOT_BYTES, PublicationReads, PublishedCheckpoint, PublishedReader, SEED_LIFE_SECS,
     seed_of,
 };
 pub use remote::{
     ANSWER_BOUND, BACKGROUND_BOUND, CANCEL_BOUND, FillTarget, Forgotten, NoRemote, OPEN_BOUND,
-    RELEASE_BOUND, RemoteChannel, RemoteFile, RemotePublication, RemoteWatch, StoredObjects,
-    RemoteStore, RootRead,
+    RELEASE_BOUND, RemoteChannel, RemoteFile, RemotePublication, RemoteStore, RemoteWatch,
+    RootRead, StoredObjects,
 };
 pub use runs::derive as derive_run_table;

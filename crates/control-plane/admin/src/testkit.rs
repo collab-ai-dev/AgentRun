@@ -174,6 +174,7 @@ pub struct StoreState {
     pub distributed: Vec<RegisteredTemplateRef>,
     pub distributed_reads: usize,
     pub startups: Vec<StoreTemplateStartupRecord>,
+    pub registrations: Vec<StoreTemplateRegistration>,
     pub toolkits: Vec<PushedToolkit>,
     pub toolkit_ready: Vec<(String, ToolkitReadyRequest)>,
     pub toolkit_fail: Vec<(String, ToolkitFailRequest)>,
@@ -561,6 +562,22 @@ impl StoreApi for FakeStore {
         Ok(StoreTemplateRecord::default())
     }
 
+    async fn register_template(
+        &self,
+        registration: &StoreTemplateRegistration,
+    ) -> CallResult<StoreTemplateRecord> {
+        let mut s = self.state.lock();
+        s.registrations.push(registration.clone());
+        Ok(StoreTemplateRecord {
+            artifact_id: registration.artifact_id.clone(),
+            owner: registration.owner.clone(),
+            name: registration.name.clone(),
+            version: s.registrations.len() as u64,
+            created: true,
+            ..StoreTemplateRecord::default()
+        })
+    }
+
     async fn pushed_toolkits(&self) -> CallResult<PushedToolkits> {
         Ok(PushedToolkits {
             toolkits: self.state.lock().toolkits.clone(),
@@ -644,6 +661,7 @@ pub struct NodesState {
     pub dispositions: BTreeMap<agentrun_identity::Uuid, NodeOperationDisposition>,
     pub fork_sources: Vec<String>,
     pub prepares: Vec<NodeTemplatePrepareRequest>,
+    pub publishes: Vec<(String, NodeTemplatePublishRequest)>,
     pub materialize: BTreeMap<(String, u32), Vec<CallResult<NodeMaterializeResult>>>,
     pub materialized: Vec<(String, NodeMaterializeRequest)>,
     pub publication: Option<NodePublicationStatus>,
@@ -765,6 +783,19 @@ impl NodeApi for FakeNodes {
         request: &NodeTemplatePrepareRequest,
     ) -> CallResult<NodeOperationAccepted> {
         self.state.lock().prepares.push(request.clone());
+        Ok(NodeOperationAccepted::default())
+    }
+
+    async fn publish_template(
+        &self,
+        _node: &NodeTarget,
+        sandbox_id: &str,
+        request: &NodeTemplatePublishRequest,
+    ) -> CallResult<NodeOperationAccepted> {
+        self.state
+            .lock()
+            .publishes
+            .push((sandbox_id.to_owned(), request.clone()));
         Ok(NodeOperationAccepted::default())
     }
 

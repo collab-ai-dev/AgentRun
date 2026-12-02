@@ -21,8 +21,8 @@ use agentrun_error::BoxError;
 use agentrun_identity::SandboxId;
 use agentrun_net::channel::frames::{FrameReader, send_frame};
 use agentrun_node_channel::records::backing::{
-    MEMORY_DEVICE, MemoryBackingOwner, MemoryBackingSpec, PresentedMemoryDevice,
-    ROOT_OWNER, RootfsBackingOwner, RootfsBackingSpec,
+    MEMORY_DEVICE, MemoryBackingOwner, MemoryBackingSpec, PresentedMemoryDevice, ROOT_OWNER,
+    RootfsBackingOwner, RootfsBackingSpec,
 };
 use agentrun_node_channel::remote::v1 as wire;
 use agentrun_node_channel::{ContractVersion, encode_frame};
@@ -171,8 +171,13 @@ pub struct OpenedMemory {
 }
 
 fn read_record<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Result<T, EngineError> {
-    let bytes = std::fs::read(path)
-        .map_err(|error| refused(what, format!("{} is not read: {error}", path.display()), true))?;
+    let bytes = std::fs::read(path).map_err(|error| {
+        refused(
+            what,
+            format!("{} is not read: {error}", path.display()),
+            true,
+        )
+    })?;
     serde_json::from_slice(&bytes).map_err(|error| {
         refused(
             what,
@@ -205,10 +210,20 @@ impl RemoteChannel {
         let mut reader = FrameReader::new();
         let body = reader
             .read_frame(&stream)
-            .map_err(|error| refused(what, format!("the remote process did not answer: {error}"), true))?
+            .map_err(|error| {
+                refused(
+                    what,
+                    format!("the remote process did not answer: {error}"),
+                    true,
+                )
+            })?
             .ok_or_else(|| refused(what, "the remote process closed before it answered", true))?;
         let answer = wire::Answer::decode(body.as_slice()).map_err(|error| {
-            refused(what, format!("an answer that does not decode: {error}"), false)
+            refused(
+                what,
+                format!("an answer that does not decode: {error}"),
+                false,
+            )
         })?;
         ContractVersion::REMOTE
             .admit(answer.version.map(ContractVersion::from))
@@ -230,7 +245,8 @@ impl RemoteChannel {
     /// the chain `spec` names and hands its descriptor over.
     pub fn open_rootfs(&self, spec: &RootfsBackingSpec) -> Result<OpenedRoot, EngineError> {
         const WHAT: &str = "a root backing's open";
-        let bytes = serde_json::to_vec(spec).map_err(|error| refused(WHAT, error.to_string(), false))?;
+        let bytes =
+            serde_json::to_vec(spec).map_err(|error| refused(WHAT, error.to_string(), false))?;
         let (answer, mut reader, stream) = self.open(
             WHAT,
             wire::request::Request::OpenRootfs(wire::OpenRootfs { spec: bytes }),
@@ -266,7 +282,8 @@ impl RemoteChannel {
     /// device of the chain `spec` names; its records name the device.
     pub fn open_memory(&self, spec: &MemoryBackingSpec) -> Result<OpenedMemory, EngineError> {
         const WHAT: &str = "a memory backing's open";
-        let bytes = serde_json::to_vec(spec).map_err(|error| refused(WHAT, error.to_string(), false))?;
+        let bytes =
+            serde_json::to_vec(spec).map_err(|error| refused(WHAT, error.to_string(), false))?;
         let (answer, _reader, stream) = self.open(
             WHAT,
             wire::request::Request::OpenMemory(wire::OpenMemory { spec: bytes }),
@@ -274,8 +291,13 @@ impl RemoteChannel {
         let wire::answer::Answer::Opened(record) = answer else {
             return Err(refused(WHAT, format!("answered {answer:?}"), false));
         };
-        let owner: MemoryBackingOwner = serde_json::from_slice(&record.json)
-            .map_err(|error| refused(WHAT, format!("an owner that does not decode: {error}"), false))?;
+        let owner: MemoryBackingOwner = serde_json::from_slice(&record.json).map_err(|error| {
+            refused(
+                WHAT,
+                format!("an owner that does not decode: {error}"),
+                false,
+            )
+        })?;
         let device_path = spec.state_dir.join(MEMORY_DEVICE);
         let device = match std::fs::symlink_metadata(&device_path) {
             Ok(_) => Some(read_record::<PresentedMemoryDevice>(&device_path, WHAT)?),

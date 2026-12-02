@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use agentrun_agent_link::{AgentLink, Connected, Error as LinkError, LinkConfig, VsockTarget};
 use agentrun_guest_wire::operations::{
-    AgentRequest, AgentResponse, ApplicationStatus, EnvironmentApplyMode, HookFailure,
-    HookOutcome as WireOutcome, HookPoint as WirePoint, HookReason, QuiesceGuestRequest,
-    RestartApplicationRequest, RunHookRequest, SetEnvironmentRequest, SetMemoryGuardRequest,
-    SetOnlineMemoryRequest, SetOnlineVcpusRequest, ThawGuestRequest,
+    AgentRequest, AgentResponse, ApplicationStatus, EnvironmentApplyMode, ExpiryHookAbort,
+    HookFailure, HookOutcome as WireOutcome, HookPoint as WirePoint, HookReason,
+    QuiesceGuestRequest, RestartApplicationRequest, RunHookRequest, SetEnvironmentRequest,
+    SetMemoryGuardRequest, SetOnlineMemoryRequest, SetOnlineVcpusRequest, ThawGuestRequest,
 };
 use agentrun_guest_wire::{
     Hello, HelloAck, IdempotencyKey, ReclaimGuestRequest, ReclaimStep, RestoreSeed,
@@ -239,6 +239,8 @@ impl GuestAgent for LinkedGuest {
                 WireOutcome::Failed | WireOutcome::TimedOut => match ran.on_failure {
                     Some(HookFailure::Abort) => HookOutcome::Aborted {
                         reason: format!("the hook {}", ran.outcome.as_str()),
+                        disks_alone_at_expiry: ran.on_expiry_abort
+                            == Some(ExpiryHookAbort::FilesystemOnly),
                     },
                     _ => HookOutcome::Ignored,
                 },

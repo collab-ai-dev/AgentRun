@@ -135,6 +135,7 @@ pub struct DeviceDriver<P> {
     settings: DriverSettings,
     runtime: Handle,
     shared: Arc<shared::SharedDevices>,
+    peers: Option<Arc<crate::peer::PeerClient>>,
 }
 
 impl<P: fmt::Debug> fmt::Debug for DeviceDriver<P> {
@@ -183,7 +184,15 @@ impl<P: DevicePlane> DeviceDriver<P> {
             settings,
             runtime,
             shared: Arc::new(shared::SharedDevices::default()),
+            peers: None,
         }
+    }
+
+    /// The same driver reading the holders discovery and seeds name through `client`, after its
+    /// local sources and its origins.
+    pub fn with_peers(mut self, client: Arc<crate::peer::PeerClient>) -> Self {
+        self.peers = Some(client);
+        self
     }
 
     /// The plane.
@@ -196,7 +205,30 @@ impl<P: DevicePlane> DeviceDriver<P> {
         &self.shared
     }
 
-    fn broker(&self, kind: BrokerKind) -> Result<RangeBroker> {
+    /// A broker of one backing's chain: its holders found by `source` (the manifest digest a
+    /// seed names) and read for `tenant`.
+    fn broker_for(
+        &self,
+        kind: BrokerKind,
+        source: Option<&str>,
+        tenant: Option<&agentrun_identity::TenantId>,
+    ) -> Result<RangeBroker> {
+        let holder_source = source
+            .and_then(|text| agentrun_identity::ContentDigest::parse(text).ok())
+            .map(|digest| agentrun_identity::ObjectDigest::from_bytes(*digest.as_bytes()));
+        let peers: Option<Arc<dyn agentrun_remote_reads::PeerSources>> =
+            match (&self.peers, holder_source) {
+                (Some(client), Some(digest)) => Some(Arc::new(crate::peer::client::PeerSet::new(
+                    Arc::clone(client),
+                    crate::peer::client::ReadContext {
+                        artifact_id: String::new(),
+                        manifest_digest: *digest.as_bytes(),
+                        blob: String::new(),
+                        tenant: tenant.map(ToString::to_string).unwrap_or_default(),
+                    },
+                ))),
+                _ => self.sources.peers.clone(),
+            };
         let complete: Vec<Arc<dyn CompleteObjects>> = self
             .complete
             .iter()
@@ -210,12 +242,13 @@ impl<P: DevicePlane> DeviceDriver<P> {
                 settings: BrokerSettings {
                     kind,
                     background_class: RequestClass::Startup,
+                    holder_source,
                     ..BrokerSettings::default()
                 },
                 complete,
                 cache: self.sources.cache.clone(),
                 sources: self.sources.sources.clone(),
-                peers: self.sources.peers.clone(),
+                peers,
             },
             self.runtime.clone(),
         )
@@ -308,7 +341,10 @@ impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
         let document =
             agentrun_artifact_format::MemoryChainDocument::decode(spec.manifest.as_bytes())
                 .map_err(|error| {
-                    RemoteError::refused(format!("the memory chain does not decode: {error}"), false)
+                    RemoteError::refused(
+                        format!("the memory chain does not decode: {error}"),
+                        false,
+                    )
                 })?;
         let key = shared::device_key(&document, device.part.as_ref(), shape);
         let resumed = ctx.resume.as_ref().map(|record| record.device_id);
@@ -331,7 +367,8 @@ impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
                 false,
             ));
         }
-        let broker = self.broker(BrokerKind::Disk)?;
+        let broker =
+            self.broker_for(BrokerKind::Disk, Some(&spec.source), Some(&spec.tenant_id))?;
         let copies = copies(&spec.grants);
         let (_, reader) = open_disk(&spec.manifest, |object| {
             broker.byte_source(granted(object, &copies), ReadKind::Guest)
@@ -358,7 +395,11 @@ impl<P: DevicePlane> DeviceDriver<P> {
         shape: DeviceShape,
         ctx: &OpenContext,
     ) -> Result<(Box<dyn PlaneDevice>, DeviceRecord)> {
-        let broker = self.broker(BrokerKind::Memory)?;
+        let broker = self.broker_for(
+            BrokerKind::Memory,
+            Some(&spec.source),
+            Some(&spec.tenant_id),
+        )?;
         let copies = copies(&spec.grants);
         let opened = open_memory(&spec.manifest, |object| {
             broker.byte_source(granted(object, &copies), ReadKind::Guest)

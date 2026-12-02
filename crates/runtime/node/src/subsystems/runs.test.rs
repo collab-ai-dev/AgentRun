@@ -100,7 +100,12 @@ fn a_layer_owns_its_zeros_between_its_data_and_zero_runs_join_over_base_holes() 
         runs_of(&holes),
         vec![(1, 3, RunSource::Layer(1)), (6, 4, RunSource::Zero)]
     );
-    let data = super::derive_over(std::slice::from_ref(&layer), &[0], SIZE, Some(&blocks(8, 9)));
+    let data = super::derive_over(
+        std::slice::from_ref(&layer),
+        &[0],
+        SIZE,
+        Some(&blocks(8, 9)),
+    );
     assert_eq!(runs_of(&data).len(), 3);
 }
 
