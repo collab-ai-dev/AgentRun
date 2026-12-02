@@ -26,17 +26,25 @@
 //! - [`limits`]: `getrlimit`, `setrlimit`, `prlimit64`;
 //! - [`pidfd`]: `pidfd_open`, `pidfd_getfd` and the notice a pidfd polls;
 //! - [`ns`]: `unshare`, `setns`, UTS namespaces and their calls (`uname`, `sethostname`,
-//!   `setdomainname`).
+//!   `setdomainname`);
+//! - [`filter`]: `seccomp`, strict mode and tenant filters, their sync and actions;
+//! - [`bpf`]: classic BPF as a filter takes it: the checker, the interpreter, the abstract run.
 
+pub mod bpf;
 pub mod clone;
 pub mod creds;
 pub mod exit;
+pub mod filter;
 pub mod ids;
 pub mod in_place;
+pub mod info;
+pub mod keys;
 pub mod limits;
 pub mod ns;
 pub mod pidfd;
 pub mod prctl;
+pub mod sched;
+pub mod userns;
 pub mod wait;
 
 use std::sync::Arc;
@@ -44,6 +52,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use creds::commit_creds;
 pub use exit::{end_unstarted, exit_group, kill_process, thread_end};
+pub use filter::{Filter, compile_filter, install_filter, step as seccomp};
 pub use in_place::end_in_place;
 
 use crate::context::ThreadContext;
@@ -52,7 +61,6 @@ use crate::platform::{Errno, Host, SysResult};
 use crate::sys::CallTable;
 use crate::task::Thread;
 use crate::task::rlimit::{RLIM_INFINITY, RLIMIT_NPROC};
-use crate::task::thread::SECCOMP_FILTER;
 
 /// Registers the process calls.
 pub(crate) fn register(table: &mut CallTable) {
@@ -65,14 +73,10 @@ pub(crate) fn register(table: &mut CallTable) {
     limits::register(table);
     pidfd::register(table);
     ns::register(table);
-}
-
-/// A compiled tenant seccomp filter.
-#[derive(Debug)]
-pub struct Filter {
-    /// The program's 8-byte entries.
-    pub program: Vec<u8>,
-    pub log: bool,
+    filter::register(table);
+    sched::register(table);
+    info::register(table);
+    keys::register(table);
 }
 
 /// The sentry-wide part, `kernel.proc`.
@@ -83,6 +87,10 @@ pub struct KernelPart {
     /// The kernel itself, set once at its making: a thread the end in a thread's place starts
     /// holds it.
     pub me: std::sync::OnceLock<std::sync::Weak<crate::kernel::Kernel>>,
+    /// The keyrings and their users' quotas.
+    pub keys: keys::Keys,
+    /// The cgroup namespaces processes made that live.
+    pub cgroup_live: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl KernelPart {
@@ -158,35 +166,15 @@ pub struct ThreadPart {
     /// The PID namespace of the thread's children that `unshare(CLONE_NEWPID)` or a `setns`
     /// set; none is its process's own.
     pub pidns_children: Lock<Option<Arc<crate::task::PidNamespace>>>,
+    /// The thread's session keyring.
+    pub keys: keys::ThreadKeys,
+    /// The thread's cgroup namespace; none is the first.
+    pub cgroup: Lock<Option<Arc<ns::CgroupNamespace>>>,
 }
 
 /// The context's part, `ctx.proc`.
 #[derive(Debug, Default)]
 pub struct ContextPart {}
-
-/// Step 3 of a spawn: checks and compiles a classic BPF program. Until the filter interpreter
-/// exists, every program is refused with `ENOSYS`: a spawn never runs a process without the
-/// filter it asked for.
-pub fn compile_filter(program: &[u8], log: bool) -> SysResult<Filter> {
-    if program.is_empty() || !program.len().is_multiple_of(8) {
-        return Err(Errno::EINVAL);
-    }
-    let _ = log;
-    Err(Errno::ENOSYS)
-}
-
-/// Step 9 of a spawn: installs the filter (mode 2). The "filter allows" flags stay false until
-/// the filter's analysis computes them.
-pub fn install_filter(thread: &Thread, filter: Filter) {
-    *thread.proc.filter.lock() = Some(Arc::new(filter));
-    thread.set_work(thread.work() | SECCOMP_FILTER, false, false, false);
-}
-
-/// Step 3 of a call while the work word has a seccomp mode: runs the tenant's filter. Answers
-/// whether the filter finished the call.
-pub fn seccomp(_ctx: &mut ThreadContext) -> bool {
-    false
-}
 
 /// Releases the thread's `vfork` parent, if it owes one.
 pub fn release_vfork(ctx: &ThreadContext) {

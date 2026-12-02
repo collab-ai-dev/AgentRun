@@ -12,8 +12,9 @@ use std::sync::{Arc, OnceLock};
 use agentrun_aspace_sys::abi::ThreadState;
 use agentrun_aspace_sys::device::{self, Device, Via};
 use agentrun_sentry_kernel::exec::ExecFile;
+use agentrun_sentry_kernel::fs::handle::FileHandle;
 use agentrun_sentry_kernel::fs::types::make_dev;
-use agentrun_sentry_kernel::fs::{FileId, HostFs, LauncherBind, Stat, StatFs};
+use agentrun_sentry_kernel::fs::{FileId, HostFs, LauncherBind, MadeMount, Stat, StatFs};
 use agentrun_sentry_kernel::mm::HostMm;
 use agentrun_sentry_kernel::platform::{
     Errno, FileIdentity, HostCore, PollEntry, Space, SysResult, TaskSleep, Usage,
@@ -23,6 +24,7 @@ use parking_lot::Mutex;
 
 use super::channel::Maker;
 use super::pool::Pool;
+use super::scratch::{OwnIdentity, Scratch};
 use super::space::{LinuxSpace, Shared};
 use super::sys::{self, RESOLVE_NO_XDEV, args, call, cpath, errno, plain};
 
@@ -73,6 +75,8 @@ pub struct LinuxHost {
     reuse: AtomicBool,
     /// The maker: network namespaces and tenant tmpfs mounts.
     pub maker: Maker,
+    /// The names the view's requests made in the scratch tmpfs, and the trash.
+    scratch: Scratch,
 }
 
 impl std::fmt::Debug for LinuxHost {
@@ -88,6 +92,54 @@ thread_local! {
     static WORN: RefCell<Option<FileIdentity>> = const { RefCell::new(None) };
     static LAST_CLOSE: Cell<(i32, i32)> = const { Cell::new((-1, 0)) };
     static USAGE_BASE: Cell<Usage> = Cell::new(Usage::default());
+}
+
+/// The CPU clock base of each pooled sentry thread, by host thread ID: its scheduling,
+/// profiling and virtual clocks when it took its current tenant thread. A read of a sentry
+/// thread's clocks counts from its base, so a reused thread gives its new tenant thread none of
+/// the time of the one before.
+static CLOCK_BASES: Mutex<Option<HashMap<i32, [u64; 3]>>> = Mutex::new(None);
+
+/// The POSIX timers on a sentry thread's CPU clock, by guest timer ID: the base of the clock they
+/// count on, which an absolute time of the tenant's is shifted by.
+static THREAD_TIMERS: Mutex<Option<HashMap<i32, u64>>> = Mutex::new(None);
+
+/// The base of the CPU clock `clock_id` (a thread's clock: negative, bit 2 set) of a sentry
+/// thread: its scheduling, profiling or virtual base by the clock's kind; none for another clock.
+fn thread_clock_base(clock_id: i32) -> Option<u64> {
+    if clock_id >= 0 || clock_id & 4 == 0 {
+        return None;
+    }
+    let tid = !(clock_id >> 3);
+    let at = match clock_id & 3 {
+        2 => 0,
+        0 => 1,
+        1 => 2,
+        _ => return None,
+    };
+    let base = CLOCK_BASES
+        .lock()
+        .as_ref()
+        .and_then(|m| m.get(&tid).copied())
+        .unwrap_or_default();
+    Some(base[at])
+}
+
+/// An absolute `itimerspec` value of a timer on a thread's CPU clock, moved by the clock's base.
+pub fn shift_value(new: [i64; 4], base: u64) -> [i64; 4] {
+    if base == 0 || (new[2] == 0 && new[3] == 0) {
+        return new;
+    }
+    let ns = (new[2].max(0) as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(new[3].max(0) as u64)
+        .saturating_add(base);
+    [
+        new[0],
+        new[1],
+        (ns / 1_000_000_000).min(i64::MAX as u64) as i64,
+        (ns % 1_000_000_000) as i64,
+    ]
 }
 
 /// What the start hands the host.
@@ -139,6 +191,7 @@ impl LinuxHost {
             magics: Mutex::new(HashMap::new()),
             reuse: AtomicBool::new(true),
             maker: Maker::new(parts.maker, parts.mount_ns),
+            scratch: Scratch::default(),
         }))
     }
 
@@ -182,6 +235,76 @@ impl LinuxHost {
     }
 }
 
+/// `faccessat2(fd, "", mode, AT_EACCESS | AT_EMPTY_PATH)`: the right of the worn identity over
+/// the object a descriptor names, an `O_PATH` one too.
+#[allow(unsafe_code)]
+fn access_fd(fd: i32, mode: u32) -> SysResult<()> {
+    let empty = c"";
+    // SAFETY: the empty path is a NUL-terminated string borrowed for the call.
+    unsafe {
+        call(
+            libc::SYS_faccessat2,
+            args(&[
+                fd as u64,
+                empty.as_ptr() as u64,
+                u64::from(mode),
+                (libc::AT_EACCESS | libc::AT_EMPTY_PATH) as u64,
+            ]),
+        )
+    }
+    .map(drop)
+}
+
+/// What an exec reads of the program `fd` names: every attribute and the guest mount's
+/// `noexec`; with `execute`, a regular file's execute right in the worn identity (its error);
+/// with `read`, whether the worn identity may read it.
+pub fn exec_file(fd: i32, execute: bool, read: bool) -> SysResult<ExecFile> {
+    let st = sys::fstat(fd)?;
+    let regular = st.st_mode & libc::S_IFMT == libc::S_IFREG;
+    if execute && regular {
+        access_fd(fd, 1)?;
+    }
+    let unreadable = read && access_fd(fd, 4).is_err();
+    let fs = sys::fstatfs(fd)?;
+    let flags = fs.f_flags as u64;
+    Ok(ExecFile {
+        fd,
+        mode: st.st_mode,
+        uid: st.st_uid,
+        gid: st.st_gid,
+        dev: st.st_dev,
+        ino: st.st_ino,
+        size: st.st_size.max(0) as u64,
+        noexec: flags & crate::plan::flags::ST_NOEXEC != 0,
+        nosuid: false,
+        unreadable,
+    })
+}
+
+/// Opens the object of `fd` again through the sentry's own `/proc/self/fd/<fd>`, read-only and
+/// non-blocking, in the identity the thread wears; no right is checked past the guest's own open.
+#[allow(unsafe_code)]
+pub fn exec_reopen(fd: i32) -> SysResult<ExecFile> {
+    let path = cpath(format!("/proc/self/fd/{fd}").as_bytes())?;
+    // SAFETY: the path is a NUL-terminated string borrowed for the call.
+    let new = unsafe {
+        call(
+            libc::SYS_openat,
+            args(&[
+                libc::AT_FDCWD as i64 as u64,
+                path.as_ptr() as u64,
+                (libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64,
+                0,
+            ]),
+        )
+    }? as i32;
+    let file = exec_file(new, false, false);
+    if file.is_err() {
+        let _ = sys::close(new);
+    }
+    file
+}
+
 /// Reads the call slot of a page: the exit's number and the first three arguments, when the
 /// page holds a system call exit.
 #[allow(unsafe_code)]
@@ -208,6 +331,82 @@ fn page_words(addr: usize) -> Option<(u64, [u64; 3])> {
             word(regs + 12 * 8),
         ],
     ))
+}
+
+/// Arms or disarms `O_ASYNC` of a real descriptor for the watcher: `F_SETOWN_EX` naming process
+/// `pid` and `F_SETSIG` 62, then `O_ASYNC` in the status; a disarm clears `O_ASYNC` alone.
+#[allow(unsafe_code)]
+pub fn arm_async(fd: i32, pid: i32, on: bool) -> SysResult<()> {
+    if on {
+        // `struct f_owner_ex`: `F_OWNER_PID`, then the process ID.
+        let owner = [F_OWNER_PID, pid];
+        // SAFETY: the owner is two `int`s on this stack, borrowed for the call.
+        unsafe {
+            call(
+                libc::SYS_fcntl,
+                args(&[fd as u64, F_SETOWN_EX, owner.as_ptr() as u64]),
+            )
+        }?;
+        sys::fcntl(fd, F_SETSIG, SIG_IO as u64)?;
+    }
+    let fl = sys::fcntl(fd, libc::F_GETFL, 0)?;
+    let async_flag = libc::O_ASYNC as u64;
+    let want = if on {
+        fl | async_flag
+    } else {
+        fl & !async_flag
+    };
+    if want != fl {
+        sys::fcntl(fd, libc::F_SETFL, want)?;
+    }
+    Ok(())
+}
+
+/// Reads every record waiting on the watcher's signalfd: a timer's key and overrun, a
+/// descriptor's I/O with its band, or the queue's overflow.
+pub fn read_async(signalfd: i32, out: &mut HostEvents) -> SysResult<()> {
+    let mut buf = [0u8; 128 * 16];
+    loop {
+        let n = match sys::read(signalfd, &mut buf) {
+            Ok(n) => n,
+            Err(e) if e == Errno::EAGAIN => return Ok(()),
+            Err(e) if e == Errno::EINTR => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            return Ok(());
+        }
+        for rec in buf[..n].chunks_exact(128) {
+            let i32_at =
+                |o: usize| i32::from_ne_bytes([rec[o], rec[o + 1], rec[o + 2], rec[o + 3]]);
+            let u64_at = |o: usize| {
+                u64::from_ne_bytes([
+                    rec[o],
+                    rec[o + 1],
+                    rec[o + 2],
+                    rec[o + 3],
+                    rec[o + 4],
+                    rec[o + 5],
+                    rec[o + 6],
+                    rec[o + 7],
+                ])
+            };
+            let signo = i32_at(0);
+            out.push(if signo == SIG_TIMER {
+                AsyncEvent::Timer {
+                    key: u64_at(48),
+                    overrun: i32_at(32),
+                }
+            } else if signo == SIG_IO {
+                AsyncEvent::Io {
+                    fd: i32_at(20),
+                    band: i64::from(i32_at(28)),
+                }
+            } else {
+                AsyncEvent::Overflow
+            });
+        }
+    }
 }
 
 fn ts_ns(ts: &libc::timespec) -> u64 {
@@ -252,11 +451,50 @@ fn rusage_thread() -> SysResult<Usage> {
     })
 }
 
-/// Takes the usage base of the calling thread: a tenant thread's usage counts from here.
+/// The scheduling, profiling and virtual clocks of a sentry thread.
+fn thread_clocks(tid: i32) -> SysResult<[u64; 3]> {
+    Ok([
+        ts_ns(&clock(thread_clock(tid, 2))?),
+        ts_ns(&clock(thread_clock(tid, 0))?),
+        ts_ns(&clock(thread_clock(tid, 1))?),
+    ])
+}
+
+/// Takes the usage base and the CPU clock base of the calling thread: a tenant thread's usage
+/// and CPU time count from here.
 pub fn take_usage_base() {
     if let Ok(u) = rusage_thread() {
         USAGE_BASE.with(|b| b.set(u));
     }
+    let tid = sys::gettid();
+    if let Ok(base) = thread_clocks(tid) {
+        CLOCK_BASES
+            .lock()
+            .get_or_insert_with(HashMap::new)
+            .insert(tid, base);
+    }
+}
+
+/// Forgets the CPU clock base of the calling thread, at its end.
+pub fn drop_clock_base() {
+    let tid = sys::gettid();
+    if let Some(m) = CLOCK_BASES.lock().as_mut() {
+        m.remove(&tid);
+    }
+}
+
+/// The user and system time of clocks read past their base: the scheduling time divided as the
+/// virtual (user) and profiling (user and system) clocks divide it.
+pub fn split_cpu(now: [u64; 3], base: [u64; 3]) -> (u64, u64) {
+    let sched = now[0].saturating_sub(base[0]);
+    let prof = now[1].saturating_sub(base[1]);
+    let virt = now[2].saturating_sub(base[2]);
+    let user = if prof == 0 {
+        0
+    } else {
+        ((u128::from(sched) * u128::from(virt.min(prof))) / u128::from(prof)) as u64
+    };
+    (user.min(sched), sched - user.min(sched))
 }
 
 /// `capset` of the calling thread: effective, permitted and inheritable sets.
@@ -605,15 +843,13 @@ impl HostCore for LinuxHost {
 
     fn thread_cpu(&self, tid: i32) -> SysResult<(u64, u64)> {
         let tid = if tid == 0 { self.gettid() } else { tid };
-        let sched = ts_ns(&clock(thread_clock(tid, 2))?);
-        let prof = ts_ns(&clock(thread_clock(tid, 0))?);
-        let virt = ts_ns(&clock(thread_clock(tid, 1))?);
-        let user = if prof == 0 {
-            0
-        } else {
-            ((u128::from(sched) * u128::from(virt)) / u128::from(prof)) as u64
-        };
-        Ok((user.min(sched), sched - user.min(sched)))
+        let now = thread_clocks(tid)?;
+        let base = CLOCK_BASES
+            .lock()
+            .as_ref()
+            .and_then(|m| m.get(&tid).copied())
+            .unwrap_or_default();
+        Ok(split_cpu(now, base))
     }
 
     fn own_usage(&self) -> SysResult<Usage> {
@@ -687,29 +923,21 @@ impl HostMm for LinuxHost {
             0,
             self.scope(dir, resolve),
         )?;
-        let file = (|| {
-            let st = sys::fstat(fd)?;
-            if st.st_mode & libc::S_IFMT == libc::S_IFREG {
-                self.access_at(fd, b"", 1, 0)?;
-            }
-            let fs = sys::fstatfs(fd)?;
-            let flags = fs.f_flags as u64;
-            Ok(ExecFile {
-                fd,
-                mode: st.st_mode,
-                uid: st.st_uid,
-                gid: st.st_gid,
-                dev: st.st_dev,
-                ino: st.st_ino,
-                size: st.st_size.max(0) as u64,
-                noexec: flags & crate::plan::flags::ST_NOEXEC != 0,
-                nosuid: false,
-            })
-        })();
+        let file = exec_file(fd, true, false);
         if file.is_err() {
             let _ = sys::close(fd);
         }
         file
+    }
+
+    /// The descriptor's attributes, a regular file's execute right and the read right in the
+    /// worn identity, and the guest mount's `noexec`.
+    fn exec_check(&self, fd: i32) -> SysResult<ExecFile> {
+        exec_file(fd, true, true)
+    }
+
+    fn exec_reopen(&self, fd: i32) -> SysResult<ExecFile> {
+        exec_reopen(fd)
     }
 
     fn exec_read(&self, fd: i32, offset: u64, buf: &mut [u8]) -> SysResult<usize> {
@@ -722,6 +950,45 @@ impl HostMm for LinuxHost {
 
     fn membarrier_global(&self) -> SysResult<()> {
         plain(libc::SYS_membarrier, args(&[1, 0, 0])).map(drop)
+    }
+
+    /// Every sentry thread inherits nice 0: another value stops thread reuse.
+    fn set_nice(&self, tid: i32, nice: i32) -> SysResult<()> {
+        super::sched::set_nice(tid, nice)?;
+        if nice != 0 {
+            self.reuse.store(false, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn rr_interval(&self) -> SysResult<(i64, i64)> {
+        super::sched::rr_interval()
+    }
+
+    fn cpu_mask_size(&self) -> usize {
+        super::sched::mask_size()
+    }
+
+    fn sched_getaffinity(&self, tid: i32, buf: &mut [u8]) -> SysResult<usize> {
+        super::sched::get_affinity(tid, buf)
+    }
+
+    /// A mask other than the one every sentry thread inherited stops thread reuse.
+    fn sched_setaffinity(&self, tid: i32, mask: &[u8]) -> SysResult<()> {
+        let changes = super::sched::affinity_changes(tid, mask);
+        super::sched::set_affinity(tid, mask)?;
+        if changes {
+            self.reuse.store(false, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    fn sysinfo(&self, out: &mut [u8; 112]) -> SysResult<()> {
+        super::sched::sysinfo(out)
+    }
+
+    fn getrandom(&self, buf: &mut [u8], flags: u32) -> SysResult<usize> {
+        super::sched::getrandom(buf, flags)
     }
 }
 
@@ -780,6 +1047,48 @@ impl HostFs for LinuxHost {
 
     fn launcher_binds(&self) -> Vec<LauncherBind> {
         std::mem::take(&mut *self.binds.lock())
+    }
+
+    fn mount_copy(&self, source: i32, ro: bool, noexec: bool) -> SysResult<MadeMount> {
+        self.scratch.copy(&self.maker, self, source, ro, noexec)
+    }
+
+    fn mount_release(&self, token: u64) {
+        self.scratch.release(token);
+    }
+
+    fn empty_trash(&self) {
+        self.scratch.empty(&self.maker, self);
+    }
+
+    fn mount_change(&self, root: i32, set: u32, clear: u32) -> SysResult<()> {
+        if !self.maker.confined() {
+            return Err(Errno::ENODEV);
+        }
+        #[allow(unsafe_code)]
+        // SAFETY: the view holds the root's descriptor for the length of this request.
+        let root = unsafe { std::os::fd::BorrowedFd::borrow_raw(root) };
+        let r = crate::maker::MountRequest {
+            copy: false,
+            set,
+            clear,
+        };
+        self.maker.mount(&r, &[root]).map(drop)
+    }
+
+    fn mount_tmpfs(&self, attrs: u32, options: &[u8]) -> SysResult<MadeMount> {
+        let made = self.scratch.tmpfs(&self.maker, self, attrs, options)?;
+        // A new superblock: the kept filesystem types of devices go.
+        self.magics.lock().clear();
+        Ok(made)
+    }
+
+    fn tmpfs_reconfigure(&self, token: u64, options: &[u8]) -> SysResult<()> {
+        self.scratch.reconfigure(&self.maker, token, options)
+    }
+
+    fn mount_ramfs(&self, mode: u32, owner: Option<(u32, u32)>) -> SysResult<MadeMount> {
+        self.scratch.ramfs(&self.maker, self, mode, owner)
     }
 
     fn open_at(
@@ -1103,6 +1412,191 @@ impl HostFs for LinuxHost {
         }
         .map(|n| n as usize)
     }
+
+    /// An `O_PATH` descriptor goes through its own link (`getxattr` follows the magic link to
+    /// the descriptor's object itself, a link among them); any other through `fgetxattr`.
+    #[allow(unsafe_code)]
+    fn xattr_get(&self, fd: i32, opath: bool, name: &[u8], buf: &mut [u8]) -> SysResult<usize> {
+        let name = cpath(name)?;
+        let (ptr, len) = room_of(buf);
+        let r = if opath {
+            let link = fd_link(fd)?;
+            // SAFETY: the link and the name are NUL-terminated strings and the call writes at
+            // most `len` bytes at `ptr` (none when it is 0), all borrowed for the call.
+            unsafe {
+                call(
+                    libc::SYS_getxattr,
+                    args(&[link.as_ptr() as u64, name.as_ptr() as u64, ptr, len]),
+                )
+            }
+        } else {
+            // SAFETY: as above, with the descriptor in place of the link.
+            unsafe {
+                call(
+                    libc::SYS_fgetxattr,
+                    args(&[fd as u64, name.as_ptr() as u64, ptr, len]),
+                )
+            }
+        };
+        r.map(|n| n as usize)
+    }
+
+    #[allow(unsafe_code)]
+    fn xattr_set(
+        &self,
+        fd: i32,
+        opath: bool,
+        name: &[u8],
+        value: &[u8],
+        flags: u32,
+    ) -> SysResult<()> {
+        let name = cpath(name)?;
+        let (ptr, len) = (value.as_ptr() as u64, value.len() as u64);
+        let r = if opath {
+            let link = fd_link(fd)?;
+            // SAFETY: the link and the name are NUL-terminated strings and the call reads `len`
+            // bytes at `ptr`, all borrowed for the call.
+            unsafe {
+                call(
+                    libc::SYS_setxattr,
+                    args(&[
+                        link.as_ptr() as u64,
+                        name.as_ptr() as u64,
+                        ptr,
+                        len,
+                        u64::from(flags),
+                    ]),
+                )
+            }
+        } else {
+            // SAFETY: as above, with the descriptor in place of the link.
+            unsafe {
+                call(
+                    libc::SYS_fsetxattr,
+                    args(&[fd as u64, name.as_ptr() as u64, ptr, len, u64::from(flags)]),
+                )
+            }
+        };
+        r.map(drop)
+    }
+
+    #[allow(unsafe_code)]
+    fn xattr_list(&self, fd: i32, opath: bool, buf: &mut [u8]) -> SysResult<usize> {
+        let (ptr, len) = room_of(buf);
+        let r = if opath {
+            let link = fd_link(fd)?;
+            // SAFETY: the link is a NUL-terminated string and the call writes at most `len`
+            // bytes at `ptr` (none when it is 0), both borrowed for the call.
+            unsafe { call(libc::SYS_listxattr, args(&[link.as_ptr() as u64, ptr, len])) }
+        } else {
+            // SAFETY: as above, with the descriptor in place of the link.
+            unsafe { call(libc::SYS_flistxattr, args(&[fd as u64, ptr, len])) }
+        };
+        r.map(|n| n as usize)
+    }
+
+    #[allow(unsafe_code)]
+    fn xattr_remove(&self, fd: i32, opath: bool, name: &[u8]) -> SysResult<()> {
+        let name = cpath(name)?;
+        let r = if opath {
+            let link = fd_link(fd)?;
+            // SAFETY: the link and the name are NUL-terminated strings borrowed for the call.
+            unsafe {
+                call(
+                    libc::SYS_removexattr,
+                    args(&[link.as_ptr() as u64, name.as_ptr() as u64]),
+                )
+            }
+        } else {
+            // SAFETY: the name is a NUL-terminated string borrowed for the call.
+            unsafe {
+                call(
+                    libc::SYS_fremovexattr,
+                    args(&[fd as u64, name.as_ptr() as u64]),
+                )
+            }
+        };
+        r.map(drop)
+    }
+
+    fn syncfs(&self, fd: i32) -> SysResult<()> {
+        plain(libc::SYS_syncfs, args(&[fd as u64])).map(drop)
+    }
+
+    #[allow(unsafe_code)]
+    fn name_to_handle(&self, fd: i32, room: u32, fid: bool) -> SysResult<FileHandle> {
+        const AT_HANDLE_FID: u64 = 0x200;
+        let mut handle = [0u8; 8 + 128];
+        handle[..4].copy_from_slice(&room.min(128).to_ne_bytes());
+        let mut mount = [0u8; 8];
+        let empty = c"";
+        let flags = libc::AT_EMPTY_PATH as u64 | if fid { AT_HANDLE_FID } else { 0 };
+        // SAFETY: the empty path is a NUL-terminated string, the handle a `file_handle` header
+        // with room for the 128 bytes it names at most, and the mount ID room for 8 bytes, all
+        // on this stack and borrowed for the call.
+        let r = unsafe {
+            call(
+                libc::SYS_name_to_handle_at,
+                args(&[
+                    fd as u64,
+                    empty.as_ptr() as u64,
+                    handle.as_mut_ptr() as u64,
+                    mount.as_mut_ptr() as u64,
+                    flags,
+                ]),
+            )
+        };
+        let size = u32::from_ne_bytes([handle[0], handle[1], handle[2], handle[3]]);
+        let kind = i32::from_ne_bytes([handle[4], handle[5], handle[6], handle[7]]);
+        match r {
+            Ok(_) => Ok(FileHandle {
+                kind,
+                size,
+                bytes: handle[8..8 + (size as usize).min(128)].to_vec(),
+                overflow: false,
+            }),
+            Err(e) if e == Errno::EOVERFLOW => Ok(FileHandle {
+                kind,
+                size,
+                bytes: Vec::new(),
+                overflow: true,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The sentry's own link of its descriptor `fd`, through which a path call reaches the
+/// descriptor's object.
+fn fd_link(fd: i32) -> SysResult<std::ffi::CString> {
+    cpath(format!("/proc/self/fd/{fd}").as_bytes())
+}
+
+/// The pointer and length of a buffer a call fills: none for an empty one, which asks a length.
+fn room_of(buf: &mut [u8]) -> (u64, u64) {
+    if buf.is_empty() {
+        (0, 0)
+    } else {
+        (buf.as_mut_ptr() as u64, buf.len() as u64)
+    }
+}
+
+impl OwnIdentity for LinuxHost {
+    /// Wears the sentry's own identity for `f`, then the identity the thread wore. A thread that
+    /// cannot take its tenant's identity back would serve the next call as the sentry: the
+    /// sentry stops.
+    fn as_own(&self, f: &mut dyn FnMut() -> SysResult<()>) -> SysResult<()> {
+        let worn = WORN.with(|w| w.borrow().clone());
+        self.wear(None)?;
+        let answer = f();
+        if let Some(id) = worn
+            && self.wear(Some(&id)).is_err()
+            && self.wear(Some(&id)).is_err()
+        {
+            std::panic::panic_any("a thread could not wear its tenant's identity again".to_owned());
+        }
+        answer
+    }
 }
 
 impl HostSignals for LinuxHost {
@@ -1148,77 +1642,12 @@ impl HostSignals for LinuxHost {
     /// `F_SETOWN_EX` naming the sentry's process and `F_SETSIG` 62, then `O_ASYNC` in the
     /// status; a disarm clears `O_ASYNC` alone. Every thread blocks 62, so the guest kernel's
     /// signal waits on the process for the watcher's signalfd.
-    #[allow(unsafe_code)]
     fn async_arm(&self, fd: i32, on: bool) -> SysResult<()> {
-        if on {
-            // `struct f_owner_ex`: `F_OWNER_PID`, then the process ID.
-            let owner = [F_OWNER_PID, self.pid];
-            // SAFETY: the owner is two `int`s on this stack, borrowed for the call.
-            unsafe {
-                call(
-                    libc::SYS_fcntl,
-                    args(&[fd as u64, F_SETOWN_EX, owner.as_ptr() as u64]),
-                )
-            }?;
-            sys::fcntl(fd, F_SETSIG, SIG_IO as u64)?;
-        }
-        let fl = sys::fcntl(fd, libc::F_GETFL, 0)?;
-        let async_flag = libc::O_ASYNC as u64;
-        let want = if on {
-            fl | async_flag
-        } else {
-            fl & !async_flag
-        };
-        if want != fl {
-            sys::fcntl(fd, libc::F_SETFL, want)?;
-        }
-        Ok(())
+        arm_async(fd, self.pid, on)
     }
 
     fn async_take(&self, out: &mut HostEvents) -> SysResult<()> {
-        let fd = self.signalfd.load(Ordering::SeqCst);
-        let mut buf = [0u8; 128 * 16];
-        loop {
-            let n = match sys::read(fd, &mut buf) {
-                Ok(n) => n,
-                Err(e) if e == Errno::EAGAIN => return Ok(()),
-                Err(e) if e == Errno::EINTR => continue,
-                Err(e) => return Err(e),
-            };
-            if n == 0 {
-                return Ok(());
-            }
-            for rec in buf[..n].chunks_exact(128) {
-                let i32_at =
-                    |o: usize| i32::from_ne_bytes([rec[o], rec[o + 1], rec[o + 2], rec[o + 3]]);
-                let u64_at = |o: usize| {
-                    u64::from_ne_bytes([
-                        rec[o],
-                        rec[o + 1],
-                        rec[o + 2],
-                        rec[o + 3],
-                        rec[o + 4],
-                        rec[o + 5],
-                        rec[o + 6],
-                        rec[o + 7],
-                    ])
-                };
-                let signo = i32_at(0);
-                out.push(if signo == SIG_TIMER {
-                    AsyncEvent::Timer {
-                        key: u64_at(48),
-                        overrun: i32_at(32),
-                    }
-                } else if signo == SIG_IO {
-                    AsyncEvent::Io {
-                        fd: i32_at(20),
-                        band: i64::from(i32_at(28)),
-                    }
-                } else {
-                    AsyncEvent::Overflow
-                });
-            }
-        }
+        read_async(self.signalfd.load(Ordering::SeqCst), out)
     }
 
     #[allow(unsafe_code)]
@@ -1241,11 +1670,28 @@ impl HostSignals for LinuxHost {
                 ]),
             )
         }?;
+        // A timer on a thread's CPU clock stops thread reuse: a reused thread would carry it.
+        if let Some(base) = thread_clock_base(clock_id) {
+            self.reuse.store(false, Ordering::Relaxed);
+            self.pool.stop_reuse();
+            THREAD_TIMERS
+                .lock()
+                .get_or_insert_with(HashMap::new)
+                .insert(id, base);
+        }
         Ok(id)
     }
 
     #[allow(unsafe_code)]
     fn timer_settime(&self, id: i32, flags: u32, new: [i64; 4]) -> SysResult<[i64; 4]> {
+        let base = THREAD_TIMERS
+            .lock()
+            .as_ref()
+            .and_then(|m| m.get(&id).copied());
+        let new = match base {
+            Some(b) if flags & 1 != 0 => shift_value(new, b),
+            _ => new,
+        };
         let mut old = [0i64; 4];
         // SAFETY: both arrays are `struct itimerspec`s borrowed for the call.
         unsafe {
@@ -1277,6 +1723,9 @@ impl HostSignals for LinuxHost {
 
     fn timer_delete(&self, id: i32) {
         let _ = plain(libc::SYS_timer_delete, args(&[id as u64]));
+        if let Some(m) = THREAD_TIMERS.lock().as_mut() {
+            m.remove(&id);
+        }
     }
 
     #[allow(unsafe_code)]
@@ -1311,3 +1760,7 @@ impl HostSignals for LinuxHost {
         Ok(cur)
     }
 }
+
+#[cfg(test)]
+#[path = "host.test.rs"]
+mod tests;

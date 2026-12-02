@@ -307,6 +307,32 @@ impl HostIo for LinuxHost {
         path.extend_from_slice(name);
         sys::read_file(-100, &path, 1 << 20)
     }
+
+    /// Through the calling sentry thread's own `/proc/<pid>/task/<tid>/net`, never `/proc/self`
+    /// or `/proc/net`; a name of anything but the alphabet of the files is none.
+    fn guest_net(&self, name: &[u8]) -> SysResult<Vec<u8>> {
+        if name.is_empty() || !name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(Errno::ENOENT);
+        }
+        let mut path = format!("/proc/{}/task/{}/net/", self.pid(), sys::gettid()).into_bytes();
+        path.extend_from_slice(name);
+        sys::read_file(-100, &path, 1 << 20)
+    }
+
+    /// The file requests of the kernel's `fileioctl`: each passes a buffer of its request's whole
+    /// argument.
+    #[allow(unsafe_code)]
+    fn io_ioctl(&self, fd: i32, request: u32, arg: &mut [u8]) -> SysResult<i64> {
+        // SAFETY: the caller sizes `arg` for the request's whole argument, which the kernel reads
+        // and writes within; it is borrowed mutably for the call.
+        unsafe {
+            call(
+                libc::SYS_ioctl,
+                args(&[fd as u64, u64::from(request), arg.as_mut_ptr() as u64]),
+            )
+        }
+        .map(|v| v as i64)
+    }
 }
 
 #[allow(unsafe_code)]
@@ -575,6 +601,10 @@ impl HostNet for LinuxHost {
         sys::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK as u64).map(drop)
     }
 
+    fn net_file_status(&self, fd: i32) -> SysResult<u32> {
+        sys::fcntl(fd, libc::F_GETFL, 0).map(|fl| fl as u32)
+    }
+
     fn net_token(&self) -> SysResult<i32> {
         self.io_memfd(b"token", false)
     }
@@ -593,46 +623,56 @@ impl HostNet for LinuxHost {
         super::channel::helper_socket(channel, family, ty, protocol).map(IntoRawFd::into_raw_fd)
     }
 
-    /// The guest's own `ioctl` into the caller's buffer, which must hold what the request
-    /// writes: an `int` for `TIOCOUTQ`, a `timeval` for `SIOCGSTAMP`, a whole `ifreq` for a
-    /// device read. Any other request `ENOTTY`.
-    #[allow(unsafe_code)]
+    /// The guest's own `ioctl` into the caller's buffer ([`socket_ioctl`]).
     fn net_ioctl(&self, fd: i32, request: u32, arg: &mut [u8]) -> SysResult<()> {
-        let need = socket_ioctl_size(request).ok_or(Errno::ENOTTY)?;
-        if arg.len() < need {
-            return Err(Errno::EINVAL);
-        }
-        // SAFETY: the request writes at most `need` bytes at `arg`, which holds at least that
-        // many, borrowed mutably for the call.
-        unsafe {
-            call(
-                libc::SYS_ioctl,
-                args(&[fd as u64, u64::from(request), arg.as_mut_ptr() as u64]),
-            )
-        }
-        .map(drop)
+        socket_ioctl(fd, request, arg)
     }
 
-    /// `SIOCGIFCONF` with a `struct ifconf` on this stack: the buffer's length and address, or a
-    /// null address to ask the length every record needs; answers the length the guest wrote.
-    #[allow(unsafe_code)]
+    /// `SIOCGIFCONF` ([`ifconf`]).
     fn net_ifconf(&self, fd: i32, buf: Option<&mut [u8]>) -> SysResult<usize> {
-        let (len, at) = match buf {
-            Some(b) => (b.len().min(i32::MAX as usize) as u64, b.as_mut_ptr() as u64),
-            None => (0, 0),
-        };
-        // `struct ifconf`: the `int` length, padding, the buffer's address.
-        let mut conf = [len, at];
-        // SAFETY: the record is 16 bytes on this stack and the buffer, when given, is borrowed
-        // mutably for the call; the guest writes at most the length the record names into it.
-        unsafe {
-            call(
-                libc::SYS_ioctl,
-                args(&[fd as u64, u64::from(SIOCGIFCONF), conf.as_mut_ptr() as u64]),
-            )
-        }?;
-        Ok((conf[0] as u32 as i32).max(0) as usize)
+        ifconf(fd, buf)
     }
+}
+
+/// The guest's own `ioctl` of a socket into the caller's buffer, which must hold what the
+/// request writes: an `int` for `TIOCOUTQ`, a `timeval` for `SIOCGSTAMP`, a whole `ifreq` for a
+/// device read. Any other request `ENOTTY`.
+#[allow(unsafe_code)]
+pub fn socket_ioctl(fd: i32, request: u32, arg: &mut [u8]) -> SysResult<()> {
+    let need = socket_ioctl_size(request).ok_or(Errno::ENOTTY)?;
+    if arg.len() < need {
+        return Err(Errno::EINVAL);
+    }
+    // SAFETY: the request writes at most `need` bytes at `arg`, which holds at least that
+    // many, borrowed mutably for the call.
+    unsafe {
+        call(
+            libc::SYS_ioctl,
+            args(&[fd as u64, u64::from(request), arg.as_mut_ptr() as u64]),
+        )
+    }
+    .map(drop)
+}
+
+/// `SIOCGIFCONF` with a `struct ifconf` on this stack: the buffer's length and address, or a
+/// null address to ask the length every record needs; answers the length the guest wrote.
+#[allow(unsafe_code)]
+pub fn ifconf(fd: i32, buf: Option<&mut [u8]>) -> SysResult<usize> {
+    let (len, at) = match buf {
+        Some(b) => (b.len().min(i32::MAX as usize) as u64, b.as_mut_ptr() as u64),
+        None => (0, 0),
+    };
+    // `struct ifconf`: the `int` length, padding, the buffer's address.
+    let mut conf = [len, at];
+    // SAFETY: the record is 16 bytes on this stack and the buffer, when given, is borrowed
+    // mutably for the call; the guest writes at most the length the record names into it.
+    unsafe {
+        call(
+            libc::SYS_ioctl,
+            args(&[fd as u64, u64::from(SIOCGIFCONF), conf.as_mut_ptr() as u64]),
+        )
+    }?;
+    Ok((conf[0] as u32 as i32).max(0) as usize)
 }
 
 /// The bytes a socket `ioctl` the host serves writes at its argument.
@@ -649,3 +689,7 @@ pub fn socket_ioctl_size(request: u32) -> Option<usize> {
 pub const fn nonblock_cloexec() -> u64 {
     NONBLOCK_CLOEXEC
 }
+
+#[cfg(test)]
+#[path = "host_io.test.rs"]
+mod tests;

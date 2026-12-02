@@ -766,6 +766,7 @@ impl HostMm for FuzzHost {
             size: self.elf.len() as u64,
             noexec: false,
             nosuid: false,
+            unreadable: false,
         })
     }
 

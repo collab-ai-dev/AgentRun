@@ -67,6 +67,8 @@ pub struct Found {
     pub user_ns: u64,
     pub sys_ns: u64,
     pub maxrss_kb: u64,
+    /// The voluntary and involuntary context switches.
+    pub switches: [u64; 2],
 }
 
 fn eligible(child: &Process, exit_signal: u32, sel: Select, pgid: i32, options: u32) -> bool {
@@ -126,6 +128,10 @@ fn look(ctx: &ThreadContext, sel: Select, options: u32) -> Option<SysResult<Opti
                             cs.ended_user_ns.saturating_add(cs.time.children_user_ns),
                             cs.ended_sys_ns.saturating_add(cs.time.children_sys_ns),
                             cs.ended_maxrss_kb.max(cs.time.children_maxrss_kb),
+                            [
+                                cs.ended_switches[0].saturating_add(cs.time.children_switches[0]),
+                                cs.ended_switches[1].saturating_add(cs.time.children_switches[1]),
+                            ],
                         ),
                     ))
                 }
@@ -138,14 +144,20 @@ fn look(ctx: &ThreadContext, sel: Select, options: u32) -> Option<SysResult<Opti
                         0x7f | (sig as i32) << 8,
                         CLD_STOPPED,
                         sig as i32,
-                        (0, 0, 0),
+                        (0, 0, 0, [0; 2]),
                     ))
                 }
                 (None, Some(WaitReport::Continued)) if options & WCONTINUED != 0 => {
                     if !keep {
                         cs.signals.report = None;
                     }
-                    Some((None, 0xffff, CLD_CONTINUED, SIGCONT as i32, (0, 0, 0)))
+                    Some((
+                        None,
+                        0xffff,
+                        CLD_CONTINUED,
+                        SIGCONT as i32,
+                        (0, 0, 0, [0; 2]),
+                    ))
                 }
                 _ => None,
             }
@@ -161,6 +173,7 @@ fn look(ctx: &ThreadContext, sel: Select, options: u32) -> Option<SysResult<Opti
                 user_ns: usage.0,
                 sys_ns: usage.1,
                 maxrss_kb: usage.2,
+                switches: usage.3,
             })));
         }
     }
@@ -186,6 +199,7 @@ fn look(ctx: &ThreadContext, sel: Select, options: u32) -> Option<SysResult<Opti
                 user_ns: 0,
                 sys_ns: 0,
                 maxrss_kb: 0,
+                switches: [0; 2],
             })));
         }
     }
@@ -224,14 +238,21 @@ pub fn wait_child(ctx: &mut ThreadContext, sel: Select, options: u32) -> SysResu
             f.user_ns,
             f.sys_ns,
             f.maxrss_kb,
+            f.switches,
         );
         reap(&ctx.kernel, z);
     }
     Ok(found)
 }
 
-/// The `struct rusage` of a waited child: its two times and its largest resident size.
-pub fn rusage_bytes(user_ns: u64, sys_ns: u64, maxrss_kb: u64) -> [u8; RUSAGE_SIZE] {
+/// The `struct rusage` of a waited child: its two times, its largest resident size and its
+/// context switches.
+pub fn rusage_bytes(
+    user_ns: u64,
+    sys_ns: u64,
+    maxrss_kb: u64,
+    switches: [u64; 2],
+) -> [u8; RUSAGE_SIZE] {
     let mut b = [0u8; RUSAGE_SIZE];
     let tv = |ns: u64| ((ns / 1_000_000_000), (ns % 1_000_000_000) / 1000);
     let (us, uu) = tv(user_ns);
@@ -241,6 +262,8 @@ pub fn rusage_bytes(user_ns: u64, sys_ns: u64, maxrss_kb: u64) -> [u8; RUSAGE_SI
     b[16..24].copy_from_slice(&ss.to_le_bytes());
     b[24..32].copy_from_slice(&su.to_le_bytes());
     b[32..40].copy_from_slice(&maxrss_kb.to_le_bytes());
+    b[128..136].copy_from_slice(&switches[0].to_le_bytes());
+    b[136..144].copy_from_slice(&switches[1].to_le_bytes());
     b
 }
 
@@ -286,7 +309,7 @@ pub fn wait4(ctx: &mut ThreadContext) -> SysResult<u64> {
             .is_err();
     }
     if ru != 0 {
-        let b = rusage_bytes(f.user_ns, f.sys_ns, f.maxrss_kb);
+        let b = rusage_bytes(f.user_ns, f.sys_ns, f.maxrss_kb, f.switches);
         fault |= ctx.space.write(ru, &b).is_err();
     }
     if fault {
@@ -364,12 +387,13 @@ pub fn waitid(ctx: &mut ThreadContext) -> SysResult<u64> {
         info[0..4].copy_from_slice(&(SIGCHLD as i32).to_le_bytes());
         info[8..12].copy_from_slice(&code.to_le_bytes());
         info[16..20].copy_from_slice(&f.local.to_le_bytes());
-        info[20..24].copy_from_slice(&f.uid.to_le_bytes());
+        let uid = super::userns::uid_out(ctx, f.uid);
+        info[20..24].copy_from_slice(&uid.to_le_bytes());
         info[24..28].copy_from_slice(&status.to_le_bytes());
         fault |= ctx.space.write(infop, &info).is_err();
     }
     if ru != 0 {
-        let b = rusage_bytes(f.user_ns, f.sys_ns, f.maxrss_kb);
+        let b = rusage_bytes(f.user_ns, f.sys_ns, f.maxrss_kb, f.switches);
         fault |= ctx.space.write(ru, &b).is_err();
     }
     if fault {

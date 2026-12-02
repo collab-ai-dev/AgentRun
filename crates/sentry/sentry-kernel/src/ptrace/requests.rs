@@ -479,6 +479,7 @@ fn check_xstate(image: &[u8], host_features: u64) -> SysResult<()> {
 /// `PTRACE_GET_SYSCALL_INFO`: copies the smaller size and answers the full one.
 fn syscall_info(ctx: &mut ThreadContext, trace: &Trace, size: u64, data: u64) -> SysResult<u64> {
     let mut b = [0u8; 88];
+    let msg = trace.state.lock().event_msg as u32;
     let full = with_stop(trace, |s| {
         b[4..8].copy_from_slice(&crate::signals::AUDIT_ARCH_X86_64.to_ne_bytes());
         b[8..16].copy_from_slice(&s.regs.rip.to_ne_bytes());
@@ -505,6 +506,7 @@ fn syscall_info(ctx: &mut ThreadContext, trace: &Trace, size: u64, data: u64) ->
                 for (i, a) in s.regs.args().iter().enumerate() {
                     b[32 + i * 8..40 + i * 8].copy_from_slice(&a.to_ne_bytes());
                 }
+                b[80..84].copy_from_slice(&msg.to_ne_bytes());
                 84
             }
             _ => 24,

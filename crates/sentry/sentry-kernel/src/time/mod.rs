@@ -20,7 +20,7 @@ pub use timers::{
     ITIMER_PROF, ITIMER_REAL, ITIMER_VIRTUAL, KeyTarget, MAX_TIMERS, Timers, end_timers,
     exec_timers, fire, timer_taken, watch_cpu,
 };
-pub use usage::{add_child_usage, process_times};
+pub use usage::{add_child_usage, maxrss_kb, process_times, process_times_with};
 
 use crate::context::ThreadContext;
 use crate::lock::Lock;
@@ -160,6 +160,8 @@ pub struct StatePart {
     pub children_user_ns: u64,
     pub children_sys_ns: u64,
     pub children_maxrss_kb: u64,
+    /// The voluntary and involuntary context switches of waited children.
+    pub children_switches: [u64; 2],
 }
 
 /// The thread's part, `thread.time`.

@@ -104,7 +104,7 @@ pub const PID_FILES: [&str; 26] = [
 ];
 
 /// The directories of a process's directory.
-pub const PID_DIRS: [&str; 3] = ["fd", "fdinfo", "ns"];
+pub const PID_DIRS: [&str; 4] = ["fd", "fdinfo", "net", "ns"];
 
 /// The namespace links of `ns/`.
 pub const NS_NAMES: [&str; 8] = [
@@ -117,6 +117,51 @@ pub const NS_NAMES: [&str; 8] = [
     "user",
     "uts",
 ];
+
+/// The entries of a process's directory that need the read right with filesystem IDs, checked
+/// at the lookup.
+pub const READ_RIGHT: [&str; 14] = [
+    "environ",
+    "maps",
+    "smaps",
+    "smaps_rollup",
+    "fd",
+    "fdinfo",
+    "cwd",
+    "root",
+    "exe",
+    "mem",
+    "auxv",
+    "ns",
+    "io",
+    "personality",
+];
+
+/// The read right with filesystem IDs over `p`: the reader's own process; else `CAP_SYS_PTRACE`,
+/// or the reader's filesystem uid equal to the three uids of the process's first thread and its
+/// filesystem gid to the three gids; an undumpable process needs the capability; finally the
+/// process's permitted set within the reader's effective set, or the capability.
+pub fn may_read(ctx: &ThreadContext, p: &Arc<Process>) -> bool {
+    if Arc::ptr_eq(&ctx.process, p) {
+        return true;
+    }
+    let mine = ctx.thread.creds.get();
+    let theirs = p.credentials();
+    let cap = mine.has(crate::task::cred::CAP_SYS_PTRACE);
+    let ids = theirs.ruid == mine.fsuid
+        && theirs.euid == mine.fsuid
+        && theirs.suid == mine.fsuid
+        && theirs.rgid == mine.fsgid
+        && theirs.egid == mine.fsgid
+        && theirs.sgid == mine.fsgid;
+    if !cap && !ids {
+        return false;
+    }
+    if !cap && !p.state.lock().dumpable {
+        return false;
+    }
+    cap || theirs.caps.permitted & !mine.caps.effective == 0
+}
 
 /// The links of a process's directory.
 pub const PID_LINKS: [&str; 3] = ["exe", "cwd", "root"];
@@ -262,18 +307,29 @@ pub fn status(
     let _ = writeln!(o, "Pid:\t{}", local(ctx, tid));
     let _ = writeln!(o, "PPid:\t{}", local(ctx, p.parent_id()));
     let _ = writeln!(o, "TracerPid:\t0");
+    // The IDs as the reader's user namespace reads them.
+    let (u, g) = (
+        |id: u32| crate::proc::userns::uid_out(ctx, id),
+        |id: u32| crate::proc::userns::gid_out(ctx, id),
+    );
     let _ = writeln!(
         o,
         "Uid:\t{}\t{}\t{}\t{}",
-        creds.ruid, creds.euid, creds.suid, creds.fsuid
+        u(creds.ruid),
+        u(creds.euid),
+        u(creds.suid),
+        u(creds.fsuid)
     );
     let _ = writeln!(
         o,
         "Gid:\t{}\t{}\t{}\t{}",
-        creds.rgid, creds.egid, creds.sgid, creds.fsgid
+        g(creds.rgid),
+        g(creds.egid),
+        g(creds.sgid),
+        g(creds.fsgid)
     );
     let _ = writeln!(o, "FDSize:\t{fd_size}");
-    let groups: String = creds.groups.iter().map(|g| format!("{g} ")).collect();
+    let groups: String = creds.groups.iter().map(|&x| format!("{} ", g(x))).collect();
     let _ = writeln!(o, "Groups:\t{groups}");
     let _ = writeln!(o, "NStgid:\t{}", local(ctx, p.id()));
     let _ = writeln!(o, "NSpid:\t{}", local(ctx, tid));
@@ -318,7 +374,11 @@ pub fn status(
         .as_ref()
         .map_or(0, |t| t.work() & crate::task::thread::WORK_SECCOMP_MASK);
     let _ = writeln!(o, "Seccomp:\t{mode}");
-    let _ = writeln!(o, "Seccomp_filters:\t{}", u8::from(mode == 2));
+    let filters = thread
+        .as_ref()
+        .and_then(|t| t.proc.filter.lock().as_ref().map(|f| f.count()))
+        .unwrap_or(0);
+    let _ = writeln!(o, "Seccomp_filters:\t{filters}");
     Ok(o.into_bytes())
 }
 
@@ -354,14 +414,24 @@ pub fn stat(ctx: &ThreadContext, p: &Arc<Process>, t: Option<&Arc<Thread>>) -> S
         None => (0, -1),
     };
     let flags = if ended(p) { 4 } else { 0 };
-    let (utime, stime) = thread
-        .as_ref()
-        .and_then(|t| t.cpu_times(&**ctx.kernel.host()).ok())
-        .unwrap_or((0, 0));
+    // A process's file sums its threads (the ended ones too); a thread's file reads that thread.
+    // Both show the process's waited children.
+    let (utime, stime) = match t {
+        Some(t) => t.cpu_times(&**ctx.kernel.host()).unwrap_or((0, 0)),
+        None => crate::time::process_times(&ctx.kernel, p),
+    };
+    let (cutime, cstime) = {
+        let s = p.state.lock();
+        (s.time.children_user_ns, s.time.children_sys_ns)
+    };
     let ticks = |ns: u64| ns / (1_000_000_000 / HZ);
     let start = thread.as_ref().map_or(0, |t| ticks(t.start_ns()));
     let tid = thread.as_ref().map_or(p.id(), |t| t.id());
-    let nice: i64 = 0;
+    let sched = thread
+        .as_ref()
+        .map(|t| crate::proc::sched::Sched::of(t))
+        .unwrap_or_default();
+    let nice = i64::from(sched.nice);
     let mut f: Vec<String> = Vec::with_capacity(52);
     f.push(local(ctx, tid).to_string());
     f.push(format!("({comm})"));
@@ -375,9 +445,9 @@ pub fn stat(ctx: &ThreadContext, p: &Arc<Process>, t: Option<&Arc<Thread>>) -> S
     f.extend(["0", "0", "0", "0"].map(String::from));
     f.push(ticks(utime).to_string());
     f.push(ticks(stime).to_string());
-    f.push("0".to_owned());
-    f.push("0".to_owned());
-    f.push((20 + nice).to_string());
+    f.push(ticks(cutime).to_string());
+    f.push(ticks(cstime).to_string());
+    f.push(sched.stat_priority().to_string());
     f.push(nice.to_string());
     f.push(nthreads.to_string());
     f.push("0".to_owned());
@@ -392,6 +462,9 @@ pub fn stat(ctx: &ThreadContext, p: &Arc<Process>, t: Option<&Arc<Thread>>) -> S
     f.extend(std::iter::repeat_n("0".to_owned(), 6));
     f.extend(std::iter::repeat_n("0".to_owned(), 7));
     f.push(exit.to_string());
+    // rt_priority and policy: fields 40 and 41.
+    f[39] = sched.priority.to_string();
+    f[40] = sched.policy.to_string();
     let mut o = f.join(" ");
     o.push('\n');
     Ok(o.into_bytes())
@@ -700,7 +773,7 @@ fn mounts(ctx: &ThreadContext, p: &Process, t: Option<&Arc<Thread>>, info: bool)
     let reader_root = ctx.thread.fs.context.get().state().root.clone();
     let host = ctx.kernel.host();
     let mut o = String::new();
-    for m in state.view.mounts() {
+    for m in state.view.attached() {
         let point = match &reader_root {
             None => m.path.to_vec(),
             Some(root) => match below(root, &m.path) {
@@ -807,8 +880,10 @@ pub fn small(
                 .map_or(0, |t| t.timer_slack());
             format!("{slack}\n").into_bytes()
         }
-        "uid_map" | "gid_map" => b"         0          0 4294967295\n".to_vec(),
-        "setgroups" => b"allow\n".to_vec(),
+        "uid_map" | "gid_map" | "setgroups" => {
+            drop(s);
+            crate::proc::userns::read_file(ctx, p, t, name)
+        }
         "statm" => {
             drop(s);
             statm(p)
@@ -954,6 +1029,24 @@ pub fn sysctl(name: &[u8]) -> Option<Vec<u8>> {
         b"kernel/overflowuid" | b"kernel/overflowgid" => "65534",
         b"kernel/randomize_va_space" => "2",
         b"kernel/cap_last_cap" => "40",
+        b"kernel/shmmax" => return Some(format!("{}\n", crate::ipc::shm::SHMMAX).into_bytes()),
+        b"kernel/shmall" => return Some(format!("{}\n", crate::ipc::shm::SHMALL).into_bytes()),
+        b"kernel/shmmni" => return Some(format!("{}\n", crate::ipc::shm::SHMMNI).into_bytes()),
+        b"kernel/sem" => {
+            return Some(
+                format!(
+                    "{}\t{}\t{}\t{}\n",
+                    crate::ipc::sem::SEMMSL,
+                    crate::ipc::sem::SEMMNS,
+                    crate::ipc::sem::SEMOPM,
+                    crate::ipc::sem::SEMMNI
+                )
+                .into_bytes(),
+            );
+        }
+        b"kernel/msgmax" => return Some(format!("{}\n", crate::ipc::msg::MSGMAX).into_bytes()),
+        b"kernel/msgmnb" => return Some(format!("{}\n", crate::ipc::msg::MSGMNB).into_bytes()),
+        b"kernel/msgmni" => return Some(format!("{}\n", crate::ipc::msg::MSGMNI).into_bytes()),
         b"vm/overcommit_memory" => "0",
         b"vm/mmap_min_addr" => "65536",
         b"fs/suid_dumpable" => "0",
@@ -962,7 +1055,11 @@ pub fn sysctl(name: &[u8]) -> Option<Vec<u8>> {
         b"fs/mqueue/msgsize_default" | b"fs/mqueue/msgsize_max" => "8192",
         b"fs/mqueue/queues_max" => "256",
         b"crypto/fips_enabled" => "0",
-        _ => return None,
+        _ => {
+            let mut out = crate::ipc::sysctl(name)?.into_bytes();
+            out.push(b'\n');
+            return Some(out);
+        }
     };
     let mut out = v.as_bytes().to_vec();
     out.push(b'\n');
@@ -982,20 +1079,57 @@ pub fn sysctl_dir(name: &[u8]) -> Option<&'static [&'static str]> {
             "overflowgid",
             "randomize_va_space",
             "cap_last_cap",
+            "shmmax",
+            "shmall",
+            "shmmni",
+            "sem",
+            "msgmax",
+            "msgmnb",
+            "msgmni",
+            "threads-max",
             "hostname",
             "domainname",
             "keys",
             "random",
         ],
-        b"kernel/keys" | b"kernel/random" | b"net" | b"user" | b"fs/inotify" => &[],
-        b"vm" => &["overcommit_memory", "mmap_min_addr", "max_map_count"],
+        b"kernel/keys" => &[
+            "gc_delay",
+            "maxbytes",
+            "maxkeys",
+            "persistent_keyring_expiry",
+            "root_maxbytes",
+            "root_maxkeys",
+        ],
+        b"kernel/random" => &["boot_id", "entropy_avail", "poolsize", "uuid"],
+        b"vm" => &[
+            "overcommit_memory",
+            "overcommit_ratio",
+            "swappiness",
+            "mmap_min_addr",
+            "max_map_count",
+        ],
         b"fs" => &[
             "suid_dumpable",
             "aio-max-nr",
+            "aio-nr",
+            "file-nr",
+            "file-max",
             "nr_open",
             "mount-max",
+            "protected_fifos",
+            "protected_hardlinks",
+            "protected_regular",
+            "protected_symlinks",
+            "pipe-max-size",
+            "pipe-user-pages-hard",
+            "pipe-user-pages-soft",
             "inotify",
             "mqueue",
+        ],
+        b"fs/inotify" => &[
+            "max_queued_events",
+            "max_user_instances",
+            "max_user_watches",
         ],
         b"fs/mqueue" => &[
             "msg_default",
@@ -1004,6 +1138,10 @@ pub fn sysctl_dir(name: &[u8]) -> Option<&'static [&'static str]> {
             "msgsize_max",
             "queues_max",
         ],
+        b"net" => &["core", "ipv4", "ipv6", "unix"],
+        b"net/ipv4" => &["ping_group_range"],
+        b"net/core" | b"net/ipv6" | b"net/unix" => &[],
+        b"user" => &["max_user_namespaces"],
         b"crypto" => &["fips_enabled"],
         _ => return None,
     })

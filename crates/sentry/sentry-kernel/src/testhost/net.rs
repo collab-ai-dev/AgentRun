@@ -21,12 +21,15 @@ use crate::platform::{Errno, POLLHUP, POLLIN, POLLOUT, SysResult};
 pub const FD_IPC_MEMFD: i32 = 3000;
 /// The first number of the socket world.
 pub const FD_NET: i32 = 10_000;
+/// Numbers from here that the world does not make stat as character devices.
+pub const FD_DEVICES: i32 = 9_000;
 /// The PID the guest's own credentials name: the sentry's.
 pub const SENTRY_PID: i32 = 77;
 
 const S_IFSOCK: u32 = 0o140000;
 const S_IFIFO: u32 = 0o010000;
 const S_IFREG: u32 = 0o100000;
+const S_IFCHR: u32 = 0o020000;
 
 /// What the world was asked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -369,6 +372,16 @@ impl TestHost {
     }
 }
 
+/// The directory number and the name of a Unix address `/proc/self/fd/<dir>/<name>`.
+fn fd_path(addr: &[u8]) -> Option<(i32, &[u8])> {
+    let path = addr.get(2..)?;
+    let path = path.split(|&b| b == 0).next()?;
+    let rest = path.strip_prefix(b"/proc/self/fd/")?;
+    let slash = rest.iter().position(|&b| b == b'/')?;
+    let dir = std::str::from_utf8(&rest[..slash]).ok()?.parse().ok()?;
+    Some((dir, &rest[slash + 1..]))
+}
+
 fn family_only(family: i32) -> Vec<u8> {
     (family as u16).to_le_bytes().to_vec()
 }
@@ -457,7 +470,11 @@ impl HostNet for TestHost {
             w.sock_obj(o)?.name = Some(name.clone());
             w.names.insert(name, o);
             Ok(())
-        })
+        })?;
+        if let Some((dir, file)) = fd_path(addr) {
+            let _ = crate::fs::HostFs::mknod_at(self, dir, file, S_IFSOCK | 0o777, 0);
+        }
+        Ok(())
     }
 
     fn net_listen(&self, fd: i32, _backlog: i32) -> SysResult<()> {
@@ -630,10 +647,10 @@ impl HostNet for TestHost {
             if !peek {
                 let s = w.sock_obj(me)?;
                 if stream && !rest.is_empty() {
+                    // The rest of a part keeps its credentials; its descriptors went.
                     if let Some(f) = s.rx.front_mut() {
                         f.data = rest;
                         f.objs.clear();
-                        f.creds = false;
                     }
                 } else {
                     s.rx.pop_front();
@@ -781,6 +798,7 @@ impl HostNet for TestHost {
             let o = w.obj_of(fd);
             let mode = match &w.objs.get(&o).map(|x| &x.kind) {
                 Some(Kind::Sock(_)) => S_IFSOCK,
+                Some(Kind::Other(f)) if (FD_DEVICES..FD_DEVICES + 100).contains(f) => S_IFCHR,
                 Some(Kind::Other(f)) if (FD_PIPES..FD_NET).contains(f) => S_IFIFO,
                 _ => S_IFREG,
             };
@@ -795,6 +813,23 @@ impl HostNet for TestHost {
     fn net_set_nonblock(&self, fd: i32) -> SysResult<()> {
         self.net.call(NetCall::SetNonblock(fd));
         Ok(())
+    }
+
+    /// A pipe's write end is write-only and appends, its read end read-only; both are
+    /// non-blocking, as every descriptor the sentry holds; anything else reads and writes.
+    fn net_file_status(&self, fd: i32) -> SysResult<u32> {
+        self.with_world(|w| {
+            let o = w.obj_of(fd);
+            Ok(match w.objs.get(&o).map(|x| &x.kind) {
+                Some(Kind::Other(f))
+                    if (FD_PIPES..FD_NET).contains(f) && (f - FD_PIPES) % 2 == 1 =>
+                {
+                    0o4000 | 0o2000 | 1
+                }
+                Some(Kind::Other(f)) if (FD_PIPES..FD_NET).contains(f) => 0o4000,
+                _ => 0o4002,
+            })
+        })
     }
 
     fn net_token(&self) -> SysResult<i32> {

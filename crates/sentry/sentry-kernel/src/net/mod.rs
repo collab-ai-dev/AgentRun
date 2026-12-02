@@ -28,6 +28,7 @@ pub mod create;
 pub mod netlink;
 pub mod netns;
 pub mod options;
+pub mod procnet;
 pub mod socket;
 pub mod tokens;
 pub mod unix;
@@ -81,8 +82,8 @@ pub struct KernelPart {
     pub flight: Lock<tokens::Flight>,
     /// The look flag: a look may find a token to drop.
     pub look: AtomicBool,
-    /// Unix ends with `SO_PASSCRED` in the sentry.
-    pub passcred_ends: AtomicU32,
+    /// Unix ends with `SO_PASSCRED` in the sentry: each half counts itself while its flag is on.
+    pub passcred_ends: Arc<AtomicU32>,
     /// The counter of the autobinds of made namespaces.
     pub autobind: AtomicU32,
 }
@@ -95,7 +96,7 @@ impl KernelPart {
             creds: Lock::new(tokens::CredTokens::new()),
             flight: Lock::with_class(tokens::Flight::new(), "net::flight"),
             look: AtomicBool::new(false),
-            passcred_ends: AtomicU32::new(0),
+            passcred_ends: Arc::new(AtomicU32::new(0)),
             autobind: AtomicU32::new(0),
         })
     }
@@ -231,6 +232,12 @@ pub trait HostNet {
 
     /// Sets `O_NONBLOCK` on a received socket or FIFO.
     fn net_set_nonblock(&self, fd: i32) -> SysResult<()>;
+
+    /// The status flags of a received descriptor (`F_GETFL`), as its sender opened it. A host
+    /// that cannot tell answers `ENOSYS`, and the file reads and writes.
+    fn net_file_status(&self, _fd: i32) -> SysResult<u32> {
+        Err(Errno::ENOSYS)
+    }
 
     /// An empty memfd: a credential token.
     fn net_token(&self) -> SysResult<i32>;

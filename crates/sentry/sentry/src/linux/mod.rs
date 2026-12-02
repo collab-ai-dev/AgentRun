@@ -11,6 +11,8 @@ pub mod host;
 pub mod host_io;
 pub mod platform;
 pub mod pool;
+pub mod sched;
+pub mod scratch;
 pub mod seccomp;
 pub mod space;
 pub mod start;

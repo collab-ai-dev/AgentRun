@@ -461,6 +461,10 @@ impl Backend for KernelBackend {
             locked: 0,
             fs_type: fs_type.into(),
             src: below.as_bytes().into(),
+            own: None,
+            made: None,
+            held: true,
+            holds: None,
         };
         self.kernel.fs.first_view.add(mount);
         Ok(())

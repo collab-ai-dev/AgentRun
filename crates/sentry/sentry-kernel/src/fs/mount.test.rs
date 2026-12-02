@@ -1,0 +1,983 @@
+use super::*;
+use crate::fs::HostFs;
+use crate::fs::types::{O_DIRECTORY, O_RDONLY, O_WRONLY};
+use crate::testhost::fs::{Caller, FsLog};
+
+fn world() -> Caller {
+    Caller::with_binds(|fs, dev| {
+        fs.dir(dev, b"mnt", 0o755);
+        fs.dir(dev, b"mnt/a", 0o755);
+        fs.dir(dev, b"mnt/b", 0o755);
+        fs.dir(dev, b"src", 0o755);
+        fs.dir(dev, b"src/sub", 0o755);
+        fs.file(dev, b"src/f", b"data", 0o644);
+        fs.file(dev, b"src/sub/g", b"deep", 0o644);
+        fs.file(dev, b"file", b"one", 0o644);
+        fs.file(dev, b"other", b"two", 0o644);
+        fs.dir(dev, b"newroot", 0o755);
+        fs.dir(dev, b"newroot/old", 0o755);
+        fs.file(dev, b"newroot/inside", b"new", 0o644);
+        let root = fs.mount(dev, b"", false, false);
+        fs.bind(b"/", root, MNT_RELATIME);
+    })
+}
+
+/// `mount(src, target, type, flags, data)`; an empty string argument passes a null pointer.
+fn mount(
+    c: &mut Caller,
+    src: &[u8],
+    target: &[u8],
+    ty: &[u8],
+    flags: u64,
+    data: &[u8],
+) -> SysResult<u64> {
+    let s = if src.is_empty() { 0 } else { c.str(src) };
+    let t = c.str(target);
+    let y = if ty.is_empty() { 0 } else { c.str(ty) };
+    let d = if data.is_empty() { 0 } else { c.str(data) };
+    c.call(nr::MOUNT, &[s, t, y, flags, d])
+}
+
+fn umount(c: &mut Caller, target: &[u8], flags: u64) -> SysResult<u64> {
+    let t = c.str(target);
+    c.call(nr::UMOUNT2, &[t, flags])
+}
+
+fn view(c: &Caller) -> Arc<View> {
+    Arc::clone(&c.ctx.thread.fs.context.get().state().view)
+}
+
+fn holder(c: &Caller, path: &[u8]) -> Arc<Mount> {
+    view(c)
+        .holder(path)
+        .unwrap_or_else(|e| panic!("no holder of {}: {e}", String::from_utf8_lossy(path)))
+        .mount
+}
+
+fn read_file(c: &mut Caller, path: &[u8]) -> SysResult<Vec<u8>> {
+    let fd = c.open(path, O_RDONLY, 0)?;
+    let file = crate::fs::fd::file(&mut c.ctx, fd)?;
+    let real = file.real.as_ref().map_or(-1, HostFd::raw);
+    drop(file);
+    let out = c.fs().content(real).map(|(b, _)| b).ok_or(Errno::EBADF);
+    c.call(nr::CLOSE, &[fd as u64])?;
+    out
+}
+
+#[test]
+fn every_mount_call_needs_the_capability() {
+    let mut c = world();
+    c.become_user(1000, 1000);
+    assert_eq!(
+        mount(&mut c, b"none", b"/mnt", b"tmpfs", 0, b""),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(umount(&mut c, b"/", 0), Err(Errno::EPERM));
+    let (a, b) = (c.str(b"/newroot"), c.str(b"/newroot/old"));
+    assert_eq!(c.call(nr::PIVOT_ROOT, &[a, b]), Err(Errno::EPERM));
+}
+
+#[test]
+fn the_flags_are_checked_before_the_walk() {
+    let mut c = world();
+    // The magic of the top 16 bits is stripped; MS_NOUSER is refused.
+    assert_eq!(
+        mount(&mut c, b"none", b"/mnt", b"tmpfs", MS_NOUSER, b""),
+        Err(Errno::EINVAL)
+    );
+    // MS_NOUSER lies inside the magic, which goes.
+    assert_eq!(
+        mount(
+            &mut c,
+            b"none",
+            b"/mnt",
+            b"tmpfs",
+            0xC0ED_0000 | MS_NOUSER,
+            b""
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        mount(&mut c, b"none", b"/nothing", b"tmpfs", 0, b""),
+        Err(Errno::ENOENT)
+    );
+    assert_eq!(
+        mount(
+            &mut c,
+            b"none",
+            b"/mnt",
+            b"tmpfs",
+            u64::from(MS_NOSYMFOLLOW),
+            b""
+        ),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        mount(
+            &mut c,
+            b"",
+            b"/",
+            b"",
+            u64::from(MS_REMOUNT | MS_NOSYMFOLLOW),
+            b""
+        ),
+        Err(Errno::EINVAL)
+    );
+    // A bind takes no mount flag and ignores it.
+    assert_eq!(
+        mount(
+            &mut c,
+            b"/src",
+            b"/newroot",
+            b"",
+            u64::from(MS_BIND | MS_NOSYMFOLLOW),
+            b""
+        ),
+        Ok(0)
+    );
+}
+
+#[test]
+fn the_types_a_tenant_may_not_mount() {
+    let mut c = world();
+    assert_eq!(
+        mount(&mut c, b"/dev/vda", b"/mnt", b"ext4", 0, b""),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        mount(&mut c, b"x", b"/mnt", b"fuse.sshfs", 0, b""),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        mount(&mut c, b"x", b"/mnt", b"overlay", 0, b""),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        mount(&mut c, b"x", b"/mnt", b"nosuchfs", 0, b""),
+        Err(Errno::ENODEV)
+    );
+    assert_eq!(
+        mount(&mut c, b"x", b"/mnt", b"", 0, b""),
+        Err(Errno::EINVAL)
+    );
+    // A new mount needs a directory.
+    assert_eq!(
+        mount(&mut c, b"x", b"/file", b"tmpfs", 0, b""),
+        Err(Errno::ENOTDIR)
+    );
+    // Data past 4,095 bytes.
+    let long = vec![b'a'; 5000];
+    assert_eq!(
+        mount(&mut c, b"x", b"/mnt", b"tmpfs", 0, &long),
+        Err(Errno::ENAMETOOLONG)
+    );
+}
+
+#[test]
+fn a_tmpfs_is_a_real_tmpfs_of_the_broker_released_with_its_last_mount() {
+    let mut c = world();
+    assert_eq!(
+        mount(
+            &mut c,
+            b"tmp",
+            b"/mnt",
+            b"tmpfs",
+            u64::from(MS_NOEXEC),
+            b"size=1m,mode=0755"
+        ),
+        Ok(0)
+    );
+    let log = c.fs().log();
+    assert!(log.iter().any(|e| matches!(
+        e,
+        FsLog::Tmpfs(attrs, o) if *attrs == 0x8 && o == b"size=1m,mode=0755,uid=0,gid=0"
+    )));
+    let m = holder(&c, b"/mnt");
+    assert_eq!(&*m.fs_type, b"tmpfs");
+    assert_eq!(&*m.src, b"tmp");
+    assert!(m.has(MNT_NOEXEC) && m.has(MNT_RELATIME));
+    assert_eq!(m.made.as_ref().map(|f| f.kind), Some(MadeKind::Tmpfs));
+    drop(m);
+    // Files made there land on the tmpfs; the directories below are hidden.
+    let fd = c.open(b"/mnt/new", O_WRONLY | crate::fs::types::O_CREAT, 0o644);
+    assert!(fd.is_ok());
+    assert_eq!(c.stat(b"/mnt/a").map(|_| ()), Err(Errno::ENOENT));
+    let token = c.fs().live_tokens();
+    assert_eq!(token.len(), 1);
+    // Unmount: busy while a file of it is open; then the trash is emptied.
+    assert_eq!(umount(&mut c, b"/mnt", 0), Err(Errno::EBUSY));
+    let fd = fd.unwrap_or(-1);
+    assert_eq!(c.call(nr::CLOSE, &[fd as u64]), Ok(0));
+    assert_eq!(umount(&mut c, b"/mnt", 0), Ok(0));
+    assert!(c.stat(b"/mnt/a").is_ok());
+    assert_eq!(c.fs().released(), token);
+    assert!(c.fs().trash().is_empty());
+}
+
+#[test]
+fn tmpfs_options_are_checked() {
+    let mut c = world();
+    for bad in [&b"bogus=1"[..], b"uid=4294967295", b"sync"] {
+        assert_eq!(
+            mount(&mut c, b"t", b"/mnt", b"tmpfs", 0, bad),
+            Err(Errno::EINVAL)
+        );
+    }
+    assert_eq!(
+        mount(
+            &mut c,
+            b"t",
+            b"/mnt",
+            b"tmpfs",
+            0,
+            b"uid=7,gid=8,nr_inodes=10,rw"
+        ),
+        Ok(0)
+    );
+    assert!(c.fs().log().iter().any(|e| matches!(
+        e,
+        FsLog::Tmpfs(_, o) if o == b"nr_inodes=10,uid=7,gid=8"
+    )));
+    // A read-only tmpfs has a read-only superblock.
+    assert_eq!(
+        mount(&mut c, b"t", b"/src", b"tmpfs", u64::from(MS_RDONLY), b""),
+        Ok(0)
+    );
+    assert!(holder(&c, b"/src").read_only());
+    // `noswap` needs CAP_SYS_ADMIN; a user without it is refused by the capability first.
+}
+
+#[test]
+fn a_sentry_with_no_mount_namespace_of_its_own_makes_no_tmpfs() {
+    let mut c = Caller::new(|fs, dev| {
+        fs.dir(dev, b"mnt", 0o755);
+        fs.dir(dev, b"src", 0o755);
+        fs.no_copies();
+    });
+    assert_eq!(
+        mount(&mut c, b"t", b"/mnt", b"tmpfs", 0, b""),
+        Err(Errno::ENODEV)
+    );
+    assert_eq!(
+        mount(&mut c, b"t", b"/mnt", b"ramfs", 0, b""),
+        Err(Errno::ENODEV)
+    );
+    // A bind is the view's record alone.
+    assert_eq!(
+        mount(&mut c, b"/src", b"/mnt", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    assert!(holder(&c, b"/mnt").own.is_none());
+}
+
+#[test]
+fn a_ramfs_is_a_scratch_directory_with_a_copy_of_its_own() {
+    let mut c = world();
+    assert_eq!(
+        mount(&mut c, b"r", b"/mnt", b"ramfs", u64::from(MS_NOATIME), b""),
+        Err(Errno::EPERM)
+    );
+    assert_eq!(
+        mount(&mut c, b"r", b"/mnt", b"ramfs", 0, b"bogus"),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        mount(
+            &mut c,
+            b"r",
+            b"/mnt",
+            b"ramfs",
+            0,
+            b"size=1m,mode=700,uid=5"
+        ),
+        Ok(0)
+    );
+    assert!(
+        c.fs()
+            .log()
+            .iter()
+            .any(|e| matches!(e, FsLog::Ramfs(0o700, Some((5, 0)))))
+    );
+    let m = holder(&c, b"/mnt");
+    assert_eq!(&*m.fs_type, b"tmpfs");
+    assert!(m.own.is_some());
+    assert_eq!(m.made.as_ref().map(|f| f.kind), Some(MadeKind::Ramfs));
+    drop(m);
+    let s = c.stat(b"/mnt").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((s.mode & 0o7777, s.uid), (0o700, 5));
+    // Its directory and its copy go with its last mount.
+    assert_eq!(c.fs().live_tokens().len(), 2);
+    assert_eq!(umount(&mut c, b"/mnt", 0), Ok(0));
+    assert_eq!(c.fs().released().len(), 2);
+    // A read-only ramfs keeps its superblock mark through a remount to rw.
+    assert_eq!(
+        mount(&mut c, b"r", b"/mnt", b"ramfs", u64::from(MS_RDONLY), b""),
+        Ok(0)
+    );
+    assert_eq!(
+        mount(&mut c, b"", b"/mnt", b"", u64::from(MS_REMOUNT), b""),
+        Ok(0)
+    );
+    assert!(holder(&c, b"/mnt").read_only());
+}
+
+#[test]
+fn a_bind_of_a_directory_takes_a_copy_released_at_its_unmount() {
+    let mut c = world();
+    assert_eq!(
+        mount(&mut c, b"", b"/mnt", b"", u64::from(MS_BIND), b""),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        mount(&mut c, b"/src", b"/file", b"", u64::from(MS_BIND), b""),
+        Err(Errno::ENOTDIR)
+    );
+    assert_eq!(
+        mount(&mut c, b"/src", b"/mnt", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    assert!(
+        c.fs()
+            .log()
+            .iter()
+            .any(|e| matches!(e, FsLog::Copy(_, false, false)))
+    );
+    assert_eq!(read_file(&mut c, b"/mnt/f"), Ok(b"data".to_vec()));
+    let m = holder(&c, b"/mnt");
+    assert!(m.own.is_some());
+    let tokens = c.fs().live_tokens();
+    drop(m);
+    assert_eq!(umount(&mut c, b"/mnt", 0), Ok(0));
+    assert_eq!(c.fs().released(), tokens);
+    assert_eq!(c.stat(b"/mnt/f").map(|_| ()), Err(Errno::ENOENT));
+}
+
+#[test]
+fn a_bind_of_one_file_is_the_views_record() {
+    let mut c = world();
+    assert_eq!(
+        mount(&mut c, b"/file", b"/other", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    assert_eq!(read_file(&mut c, b"/other"), Ok(b"one".to_vec()));
+    assert!(holder(&c, b"/other").is_file());
+    assert_eq!(umount(&mut c, b"/other", 0), Ok(0));
+    assert_eq!(read_file(&mut c, b"/other"), Ok(b"two".to_vec()));
+}
+
+#[test]
+fn a_recursive_bind_copies_the_mounts_below_and_leaves_out_unbindable_ones() {
+    let mut c = world();
+    assert_eq!(mount(&mut c, b"t", b"/src/sub", b"tmpfs", 0, b""), Ok(0));
+    assert!(
+        c.open(b"/src/sub/t", O_WRONLY | crate::fs::types::O_CREAT, 0o644)
+            .is_ok()
+    );
+    // Without MS_REC the mount below is not copied.
+    assert_eq!(
+        mount(&mut c, b"/src", b"/mnt/a", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    assert_eq!(read_file(&mut c, b"/mnt/a/sub/g"), Ok(b"deep".to_vec()));
+    assert_eq!(
+        mount(
+            &mut c,
+            b"/src",
+            b"/mnt/b",
+            b"",
+            u64::from(MS_BIND | MS_REC),
+            b""
+        ),
+        Ok(0)
+    );
+    assert!(c.stat(b"/mnt/b/sub/t").is_ok());
+    assert!(holder(&c, b"/mnt/b/sub").own.is_some());
+    // An unbindable mount is left out of a recursive bind, and is no source.
+    assert_eq!(
+        mount(&mut c, b"", b"/src/sub", b"", u64::from(MS_UNBINDABLE), b""),
+        Ok(0)
+    );
+    assert_eq!(
+        mount(&mut c, b"/src/sub", b"/mnt", b"", u64::from(MS_BIND), b""),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        mount(
+            &mut c,
+            b"/src",
+            b"/mnt",
+            b"",
+            u64::from(MS_BIND | MS_REC),
+            b""
+        ),
+        Ok(0)
+    );
+    assert_eq!(read_file(&mut c, b"/mnt/sub/g"), Ok(b"deep".to_vec()));
+}
+
+#[test]
+fn a_remount_changes_the_guest_mount_first() {
+    let mut c = world();
+    assert_eq!(
+        mount(&mut c, b"/src", b"/mnt", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    let root = holder(&c, b"/mnt").root().map_or(-1, HostFd::raw);
+    // Not a mount root.
+    assert_eq!(
+        mount(
+            &mut c,
+            b"",
+            b"/mnt/sub",
+            b"",
+            u64::from(MS_REMOUNT | MS_BIND | MS_RDONLY),
+            b""
+        ),
+        Err(Errno::EINVAL)
+    );
+    // The guest holds relatime: another time mode answers EPERM.
+    assert_eq!(
+        mount(
+            &mut c,
+            b"",
+            b"/mnt",
+            b"",
+            u64::from(MS_REMOUNT | MS_BIND | MS_NOATIME),
+            b""
+        ),
+        Err(Errno::EPERM)
+    );
+    // A guest refusal changes nothing.
+    c.fs().script_change(Errno::EBUSY);
+    assert_eq!(
+        mount(
+            &mut c,
+            b"",
+            b"/mnt",
+            b"",
+            u64::from(MS_REMOUNT | MS_BIND | MS_RDONLY),
+            b""
+        ),
+        Err(Errno::EBUSY)
+    );
+    assert!(!holder(&c, b"/mnt").read_only());
+    assert_eq!(
+        mount(
+            &mut c,
+            b"",
+            b"/mnt",
+            b"",
+            u64::from(MS_REMOUNT | MS_BIND | MS_RDONLY),
+            b""
+        ),
+        Ok(0)
+    );
+    assert!(c.fs().log().contains(&FsLog::Change(root, 1, 0)));
+    assert_eq!(c.fs().guest_flags(root), Some((true, false)));
+    assert!(holder(&c, b"/mnt").read_only());
+    assert_eq!(c.open(b"/mnt/f", O_WRONLY, 0), Err(Errno::EROFS));
+    // The time flags stay when the call names none.
+    assert!(holder(&c, b"/mnt").has(MNT_RELATIME));
+    // Back to read-write.
+    assert_eq!(
+        mount(
+            &mut c,
+            b"",
+            b"/mnt",
+            b"",
+            u64::from(MS_REMOUNT | MS_BIND),
+            b""
+        ),
+        Ok(0)
+    );
+    assert!(c.open(b"/mnt/f", O_WRONLY, 0).is_ok());
+}
+
+#[test]
+fn a_superblock_remount_of_a_tmpfs_reconfigures_it() {
+    let mut c = world();
+    assert_eq!(mount(&mut c, b"t", b"/mnt", b"tmpfs", 0, b""), Ok(0));
+    assert_eq!(
+        mount(&mut c, b"", b"/mnt", b"", u64::from(MS_REMOUNT), b"bogus"),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        mount(
+            &mut c,
+            b"",
+            b"/mnt",
+            b"",
+            u64::from(MS_REMOUNT | MS_RDONLY),
+            b"size=2m"
+        ),
+        Ok(0)
+    );
+    assert!(c.fs().log().iter().any(|e| matches!(
+        e,
+        FsLog::Reconfigure(_, o) if o == b"size=2m,uid=0,gid=0,ro"
+    )));
+    let m = holder(&c, b"/mnt");
+    assert!(
+        m.made
+            .as_ref()
+            .is_some_and(|f| f.sb_rdonly.load(std::sync::atomic::Ordering::Acquire))
+    );
+    // Every mount of the filesystem reads the superblock mark.
+    drop(m);
+    assert_eq!(
+        mount(
+            &mut c,
+            b"/mnt",
+            b"/mnt/../src",
+            b"",
+            u64::from(MS_BIND),
+            b""
+        ),
+        Ok(0)
+    );
+    assert!(holder(&c, b"/src").read_only());
+}
+
+#[test]
+fn propagation_is_private() {
+    let mut c = world();
+    assert_eq!(
+        mount(&mut c, b"", b"/", b"", u64::from(MS_SHARED), b""),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        mount(
+            &mut c,
+            b"",
+            b"/",
+            b"",
+            u64::from(MS_SLAVE | MS_REC | MS_SILENT),
+            b""
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        mount(
+            &mut c,
+            b"",
+            b"/",
+            b"",
+            u64::from(MS_PRIVATE | MS_UNBINDABLE),
+            b""
+        ),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        mount(
+            &mut c,
+            b"",
+            b"/",
+            b"",
+            u64::from(MS_PRIVATE | MS_RDONLY),
+            b""
+        ),
+        Err(Errno::EINVAL)
+    );
+    // On a mount root only.
+    assert_eq!(
+        mount(&mut c, b"", b"/src", b"", u64::from(MS_PRIVATE), b""),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        mount(
+            &mut c,
+            b"",
+            b"/",
+            b"",
+            u64::from(MS_UNBINDABLE | MS_REC),
+            b""
+        ),
+        Ok(0)
+    );
+    assert!(holder(&c, b"/").has(MNT_UNBINDABLE));
+    assert_eq!(
+        mount(&mut c, b"/src", b"/mnt", b"", u64::from(MS_BIND), b""),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        mount(&mut c, b"", b"/", b"", u64::from(MS_PRIVATE), b""),
+        Ok(0)
+    );
+    assert!(!holder(&c, b"/").has(MNT_UNBINDABLE));
+}
+
+#[test]
+fn a_move_changes_places_in_the_view() {
+    let mut c = world();
+    assert_eq!(mount(&mut c, b"t", b"/mnt/a", b"tmpfs", 0, b""), Ok(0));
+    assert!(
+        c.open(b"/mnt/a/x", O_WRONLY | crate::fs::types::O_CREAT, 0o644)
+            .is_ok()
+    );
+    assert_eq!(
+        mount(&mut c, b"/src", b"/mnt/b", b"", u64::from(MS_MOVE), b""),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        mount(&mut c, b"/mnt/a", b"/mnt/a", b"", u64::from(MS_MOVE), b""),
+        Err(Errno::ELOOP)
+    );
+    assert_eq!(
+        mount(&mut c, b"/", b"/mnt/b", b"", u64::from(MS_MOVE), b""),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        mount(&mut c, b"/mnt/a", b"/mnt/b", b"", u64::from(MS_MOVE), b""),
+        Ok(0)
+    );
+    assert!(c.stat(b"/mnt/b/x").is_ok());
+    assert_eq!(c.stat(b"/mnt/a/x").map(|_| ()), Err(Errno::ENOENT));
+    // No guest mount moved: one tmpfs, still live.
+    assert_eq!(c.fs().live_tokens().len(), 1);
+}
+
+#[test]
+fn trees_mount_with_their_options() {
+    let mut c = world();
+    assert_eq!(
+        mount(&mut c, b"proc", b"/mnt/a", b"proc", 0, b"hidepid=2"),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        mount(&mut c, b"proc", b"/mnt/a", b"proc", 0, b"hidepid=0,rw"),
+        Ok(0)
+    );
+    assert_eq!(holder(&c, b"/mnt/a").tree(), Some(Tree::Proc));
+    assert!(c.lstat(b"/mnt/a/self").is_ok());
+    assert_eq!(
+        mount(&mut c, b"s", b"/mnt/b", b"sysfs", 0, b"gid=5"),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(mount(&mut c, b"s", b"/mnt/b", b"sysfs", 0, b""), Ok(0));
+    assert_eq!(mount(&mut c, b"m", b"/src", b"mqueue", 0, b""), Ok(0));
+    assert_eq!(
+        mount(&mut c, b"d", b"/newroot", b"devpts", 0, b"bogus=1"),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        mount(
+            &mut c,
+            b"d",
+            b"/newroot",
+            b"devpts",
+            0,
+            b"newinstance,ptmxmode=0666"
+        ),
+        Ok(0)
+    );
+    assert_eq!(holder(&c, b"/newroot").tree(), Some(Tree::Devpts));
+}
+
+#[test]
+fn unmount_flags_and_refusals() {
+    let mut c = world();
+    assert_eq!(umount(&mut c, b"/", 0x10), Err(Errno::EINVAL));
+    assert_eq!(
+        umount(&mut c, b"/", u64::from(MNT_EXPIRE | MNT_DETACH)),
+        Err(Errno::EINVAL)
+    );
+    // Not a mount root; the namespace root.
+    assert_eq!(umount(&mut c, b"/src", 0), Err(Errno::EINVAL));
+    assert_eq!(umount(&mut c, b"/", 0), Err(Errno::EBUSY));
+    assert_eq!(mount(&mut c, b"t", b"/mnt", b"tmpfs", 0, b""), Ok(0));
+    assert_eq!(
+        mount(&mut c, b"t", b"/mnt/x", b"tmpfs", 0, b"").map(|_| ()),
+        Err(Errno::ENOENT)
+    );
+    assert_eq!(c.path_call(nr::MKDIR, b"/mnt/x", &[0o755]), Ok(0));
+    assert_eq!(mount(&mut c, b"t", b"/mnt/x", b"tmpfs", 0, b""), Ok(0));
+    // A mount with mounts below it.
+    assert_eq!(umount(&mut c, b"/mnt", 0), Err(Errno::EBUSY));
+    // An expiry answers EAGAIN, or EBUSY when busy.
+    assert_eq!(
+        umount(&mut c, b"/mnt/x", u64::from(MNT_EXPIRE)),
+        Err(Errno::EAGAIN)
+    );
+    assert_eq!(
+        umount(&mut c, b"/mnt", u64::from(MNT_EXPIRE)),
+        Err(Errno::EBUSY)
+    );
+    assert_eq!(
+        umount(&mut c, b"/", u64::from(MNT_EXPIRE)),
+        Err(Errno::EINVAL)
+    );
+    // A forced unmount by the owner of the superblock does nothing more.
+    assert_eq!(umount(&mut c, b"/mnt/x", u64::from(MNT_FORCE)), Ok(0));
+    // A detaching unmount with no holder takes the whole tree.
+    assert_eq!(mount(&mut c, b"t", b"/mnt/x", b"tmpfs", 0, b""), Ok(0));
+    assert_eq!(umount(&mut c, b"/mnt", u64::from(MNT_DETACH)), Ok(0));
+    assert_eq!(c.stat(b"/mnt/x").map(|_| ()), Err(Errno::ENOENT));
+    assert!(c.stat(b"/mnt/a").is_ok());
+    assert!(c.fs().live_tokens().is_empty());
+}
+
+#[test]
+fn a_detaching_unmount_moves_its_holders_to_a_detached_place() {
+    let mut c = world();
+    assert_eq!(
+        mount(&mut c, b"/src", b"/mnt", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    assert_eq!(c.path_call(nr::CHDIR, b"/mnt/sub", &[]), Ok(0));
+    let dir = c.open(b"/mnt", O_RDONLY | O_DIRECTORY, 0).unwrap_or(-1);
+    assert!(dir >= 0);
+    // Busy without MNT_DETACH.
+    assert_eq!(umount(&mut c, b"/mnt", 0), Err(Errno::EBUSY));
+    assert_eq!(umount(&mut c, b"/mnt", u64::from(MNT_DETACH)), Ok(0));
+    // The place is gone from the view; the holders still reach the detached tree.
+    assert_eq!(c.stat(b"/mnt/f").map(|_| ()), Err(Errno::ENOENT));
+    assert_eq!(c.getcwd(), Ok(b"(unreachable)/sub".to_vec()));
+    assert_eq!(read_file(&mut c, b"g"), Ok(b"deep".to_vec()));
+    assert_eq!(read_file(&mut c, b"../f"), Ok(b"data".to_vec()));
+    // `..` stops at the tree's root.
+    assert_eq!(read_file(&mut c, b"../../../f"), Ok(b"data".to_vec()));
+    let p = c.str(b"f");
+    let fd = c.call(nr::OPENAT, &[dir as u64, p, u64::from(O_RDONLY), 0]);
+    assert!(fd.is_ok());
+    // No mount call into a detached place.
+    assert_eq!(
+        mount(&mut c, b"t", b".", b"tmpfs", 0, b""),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(umount(&mut c, b".", 0), Err(Errno::EINVAL));
+    assert!(c.fs().live_tokens().len() == 1);
+    // The last holder's drop dissolves the tree and releases its copy.
+    assert_eq!(c.call(nr::CLOSE, &[fd.unwrap_or(0)]), Ok(0));
+    assert_eq!(c.call(nr::CLOSE, &[dir as u64]), Ok(0));
+    assert_eq!(view(&c).counts().1, 1);
+    assert_eq!(c.path_call(nr::CHDIR, b"/", &[]), Ok(0));
+    // The thread's copy of its context goes at its next path call.
+    assert!(c.stat(b"/").is_ok());
+    assert_eq!(view(&c).counts().1, 0);
+    c.host().empty_trash();
+    assert!(c.fs().live_tokens().is_empty());
+}
+
+#[test]
+fn the_bound_of_mounts() {
+    let mut c = world();
+    let (attached, _) = view(&c).counts();
+    let max = format!("{}", attached + 2);
+    let ctx = &c.ctx;
+    assert!(
+        ctx.kernel
+            .pseudo
+            .write_sysctl(ctx, b"fs/mount-max", max.as_bytes())
+            .is_ok()
+    );
+    assert_eq!(mount(&mut c, b"t", b"/mnt/a", b"tmpfs", 0, b""), Ok(0));
+    assert_eq!(mount(&mut c, b"t", b"/mnt/b", b"tmpfs", 0, b""), Ok(0));
+    assert_eq!(
+        mount(&mut c, b"t", b"/src", b"tmpfs", 0, b""),
+        Err(Errno::ENOSPC)
+    );
+    // A refused tmpfs leaves no guest mount behind.
+    c.host().empty_trash();
+    assert_eq!(c.fs().live_tokens().len(), 2);
+}
+
+#[test]
+fn pivot_root_as_bubblewrap_uses_it() {
+    let mut c = world();
+    assert_eq!(
+        mount(
+            &mut c,
+            b"/newroot",
+            b"/newroot",
+            b"",
+            u64::from(MS_BIND | MS_REC),
+            b""
+        ),
+        Ok(0)
+    );
+    let (a, b) = (c.str(b"/newroot"), c.str(b"/src"));
+    assert_eq!(c.call(nr::PIVOT_ROOT, &[a, b]), Err(Errno::EINVAL));
+    let (a, b) = (c.str(b"/file"), c.str(b"/file"));
+    assert_eq!(c.call(nr::PIVOT_ROOT, &[a, b]), Err(Errno::ENOTDIR));
+    let (a, b) = (c.str(b"/"), c.str(b"/mnt"));
+    assert_eq!(c.call(nr::PIVOT_ROOT, &[a, b]), Err(Errno::EBUSY));
+    assert_eq!(c.path_call(nr::CHDIR, b"/newroot", &[]), Ok(0));
+    let (a, b) = (c.str(b"."), c.str(b"."));
+    assert_eq!(c.call(nr::PIVOT_ROOT, &[a, b]), Ok(0));
+    // The old root covers the new one until it is detached.
+    assert_eq!(umount(&mut c, b".", u64::from(MNT_DETACH)), Ok(0));
+    assert_eq!(c.path_call(nr::CHDIR, b"/", &[]), Ok(0));
+    assert_eq!(read_file(&mut c, b"/inside"), Ok(b"new".to_vec()));
+    assert_eq!(c.stat(b"/src").map(|_| ()), Err(Errno::ENOENT));
+    assert_eq!(c.getcwd(), Ok(b"/".to_vec()));
+}
+
+#[test]
+fn pivot_root_puts_the_old_root_at_put_old() {
+    let mut c = world();
+    assert_eq!(
+        mount(
+            &mut c,
+            b"/newroot",
+            b"/newroot",
+            b"",
+            u64::from(MS_BIND),
+            b""
+        ),
+        Ok(0)
+    );
+    let (a, b) = (c.str(b"/newroot"), c.str(b"/newroot/old"));
+    assert_eq!(c.call(nr::PIVOT_ROOT, &[a, b]), Ok(0));
+    assert_eq!(read_file(&mut c, b"/inside"), Ok(b"new".to_vec()));
+    assert_eq!(read_file(&mut c, b"/old/src/f"), Ok(b"data".to_vec()));
+    assert_eq!(umount(&mut c, b"/old", u64::from(MNT_DETACH)), Ok(0));
+    assert_eq!(c.stat(b"/old/src").map(|_| ()), Err(Errno::ENOENT));
+}
+
+#[test]
+fn a_copy_of_the_view_keeps_ids_and_releases_its_copies() {
+    let mut c = world();
+    assert_eq!(
+        mount(&mut c, b"/src", b"/mnt", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    let before = c.fs().live_tokens().len();
+    let v = view(&c);
+    let host = Arc::clone(c.ctx.kernel.host());
+    let (copy, _) = v.copy(&host, v.owner()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        copy.mounts().iter().map(|m| m.id).collect::<Vec<_>>(),
+        v.mounts().iter().map(|m| m.id).collect::<Vec<_>>()
+    );
+    assert!(c.fs().live_tokens().len() > before);
+    // A copy owned by another namespace locks every mount.
+    let (locked, _) = v.copy(&host, 7).unwrap_or_else(|e| panic!("{e}"));
+    assert!(locked.mounts().iter().all(|m| m.locked & LOCKED_MOUNT != 0));
+    drop(locked);
+    drop(copy);
+    host.empty_trash();
+    assert_eq!(c.fs().live_tokens().len(), before);
+}
+
+#[test]
+fn a_bind_of_a_namespace_file_holds_the_namespace() {
+    let mut c = world();
+    assert_eq!(
+        mount(
+            &mut c,
+            b"/proc/self/ns/net",
+            b"/mnt",
+            b"",
+            u64::from(MS_BIND),
+            b""
+        ),
+        Err(Errno::ENOTDIR)
+    );
+    // The caller's own mount namespace would hold itself.
+    assert_eq!(
+        mount(
+            &mut c,
+            b"/proc/self/ns/mnt",
+            b"/file",
+            b"",
+            u64::from(MS_BIND),
+            b""
+        ),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        mount(
+            &mut c,
+            b"/proc/self/ns/net",
+            b"/file",
+            b"",
+            u64::from(MS_BIND),
+            b""
+        ),
+        Ok(0)
+    );
+    let s = c.stat(b"/file").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(s.mode, crate::fs::types::S_IFREG | 0o444);
+    assert_eq!(s.ino, 4_026_531_840);
+    assert_eq!(c.stat(b"/file/x").map(|_| ()), Err(Errno::ENOTDIR));
+    let fd = c
+        .open(b"/file", O_RDONLY, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let f = crate::fs::fd::file(&mut c.ctx, fd).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(f.kind, crate::fs::FileKind::Namespace);
+    drop(f);
+    assert_eq!(c.open(b"/file", O_WRONLY, 0), Err(Errno::EACCES));
+    // A bind of the bind holds the same namespace.
+    assert_eq!(
+        mount(&mut c, b"/file", b"/other", b"", u64::from(MS_BIND), b""),
+        Ok(0)
+    );
+    assert_eq!(c.stat(b"/other").map(|s| s.ino), Ok(4_026_531_840));
+    // A copy of the view leaves namespace mounts out.
+    let v = view(&c);
+    let host = Arc::clone(c.ctx.kernel.host());
+    let (copy, _) = v.copy(&host, v.owner()).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        copy.mounts()
+            .iter()
+            .all(|m| m.tree() != Some(Tree::Namespace))
+    );
+}
+
+#[test]
+fn a_view_copied_into_a_new_user_namespace_locks_its_mounts() {
+    let mut c = world();
+    assert_eq!(
+        mount(
+            &mut c,
+            b"/src",
+            b"/mnt",
+            b"",
+            u64::from(MS_BIND | MS_RDONLY),
+            b""
+        ),
+        Ok(0)
+    );
+    assert_eq!(
+        mount(
+            &mut c,
+            b"",
+            b"/mnt",
+            b"",
+            u64::from(MS_REMOUNT | MS_BIND | MS_RDONLY),
+            b""
+        ),
+        Ok(0)
+    );
+    // A user namespace and a mount namespace of the process's own.
+    assert_eq!(c.call(nr::UNSHARE, &[0x1000_0000 | 0x2_0000]), Ok(0));
+    let v = view(&c);
+    assert_ne!(v.owner(), crate::fs::view::FIRST_USERNS);
+    assert!(v.mounts().iter().all(|m| m.locked & LOCKED_MOUNT != 0));
+    // The owner of the view may mount on it, but a locked mount stays.
+    assert_eq!(mount(&mut c, b"t", b"/newroot", b"tmpfs", 0, b""), Ok(0));
+    assert_eq!(umount(&mut c, b"/mnt", 0), Err(Errno::EINVAL));
+    assert_eq!(umount(&mut c, b"/newroot", 0), Ok(0));
+    // A remount may not clear a locked flag.
+    assert_eq!(
+        mount(
+            &mut c,
+            b"",
+            b"/mnt",
+            b"",
+            u64::from(MS_REMOUNT | MS_BIND),
+            b""
+        ),
+        Err(Errno::EPERM)
+    );
+    // A tmpfs owner the namespace does not map answers EINVAL.
+    assert_eq!(
+        mount(&mut c, b"t", b"/newroot", b"tmpfs", 0, b"uid=5"),
+        Err(Errno::EINVAL)
+    );
+    // `quota` is refused outside the first user namespace.
+    assert_eq!(
+        mount(&mut c, b"t", b"/newroot", b"tmpfs", 0, b"quota"),
+        Err(Errno::EINVAL)
+    );
+}

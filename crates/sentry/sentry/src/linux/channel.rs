@@ -65,6 +65,12 @@ impl Maker {
         }
     }
 
+    /// Whether the sentry has a mount namespace of its own: its mount and tmpfs requests can be
+    /// served.
+    pub fn confined(&self) -> bool {
+        self.mount_ns.is_some()
+    }
+
     /// A tmpfs request: the mount's root for a mount, nothing for an unmount or a reconfigure.
     pub fn tmpfs(&self, r: &TmpfsRequest) -> SysResult<Option<OwnedFd>> {
         let msg = r.encode().ok_or(Errno::EINVAL)?;

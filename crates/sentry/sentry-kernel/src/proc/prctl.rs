@@ -22,6 +22,7 @@ pub const PR_SET_KEEPCAPS: u32 = 8;
 pub const PR_SET_NAME: u32 = 15;
 pub const PR_GET_NAME: u32 = 16;
 pub const PR_GET_SECCOMP: u32 = 21;
+pub const PR_SET_SECCOMP: u32 = 22;
 pub const PR_CAPBSET_READ: u32 = 23;
 pub const PR_CAPBSET_DROP: u32 = 24;
 pub const PR_GET_SECUREBITS: u32 = 27;
@@ -122,6 +123,7 @@ pub fn prctl(ctx: &mut ThreadContext) -> SysResult<u64> {
             Ok(0)
         }
         PR_GET_SECCOMP => Ok(u64::from(ctx.thread.work() & WORK_SECCOMP_MASK)),
+        PR_SET_SECCOMP => super::filter::prctl_set(ctx, a2, a3),
         PR_CAPBSET_READ => {
             if a2 > u64::from(CAP_LAST) {
                 return Err(Errno::EINVAL);
@@ -130,7 +132,7 @@ pub fn prctl(ctx: &mut ThreadContext) -> SysResult<u64> {
         }
         PR_CAPBSET_DROP => {
             let old = ctx.thread.creds.get();
-            if !old.has(CAP_SETPCAP) {
+            if !old.has_own(CAP_SETPCAP) {
                 return Err(Errno::EPERM);
             }
             if a2 > u64::from(CAP_LAST) {
@@ -150,7 +152,7 @@ pub fn prctl(ctx: &mut ThreadContext) -> SysResult<u64> {
                 || (locks >> 1) & (old.securebits ^ new_bits) != 0
                 || locks & !new_bits != 0
                 || new_bits & !(SECUREBITS_ALL | SECUREBITS_LOCKS) != 0
-                || !old.has(CAP_SETPCAP)
+                || !old.has_own(CAP_SETPCAP)
             {
                 return Err(Errno::EPERM);
             }

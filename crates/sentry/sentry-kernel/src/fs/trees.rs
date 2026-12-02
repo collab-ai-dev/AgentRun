@@ -112,10 +112,49 @@ fn bare(tree: Tree, inner: &[u8]) -> SysResult<Node> {
     }
 }
 
+/// The node of a namespace mount: a file with nothing below it, whose inode is the namespace's
+/// ID, read from the link text `<kind>:[<id>]` the mount keeps as its inner path.
+fn namespace_node(inner: &[u8]) -> SysResult<Node> {
+    let text = inner.strip_prefix(b"/").unwrap_or(inner);
+    if text.contains(&b'/') {
+        return Err(Errno::ENOTDIR);
+    }
+    let id = text
+        .iter()
+        .position(|&b| b == b'[')
+        .and_then(|i| std::str::from_utf8(&text[i + 1..text.len().saturating_sub(1)]).ok())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    Ok(Node::Plain(Stat {
+        dev: Tree::Namespace.dev(),
+        ino: id,
+        nlink: 1,
+        mode: super::types::S_IFREG | 0o444,
+        blksize: 4096,
+        ..Stat::default()
+    }))
+}
+
+/// The namespace file a namespace mount of the caller's view at `inner` holds.
+fn namespace_file(ctx: &ThreadContext, inner: &[u8]) -> Option<Arc<OpenFile>> {
+    let text = inner.strip_prefix(b"/").unwrap_or(inner);
+    let view = ctx.thread.fs.context.get().state().view.clone();
+    view.mounts().into_iter().find_map(|m| match &m.source {
+        super::view::Source::Tree {
+            tree: Tree::Namespace,
+            inner: i,
+        } if **i == *text => m.holds.clone(),
+        _ => None,
+    })
+}
+
 /// The node at `inner` of `tree`.
 pub fn lookup(ctx: &ThreadContext, tree: Tree, inner: &[u8]) -> SysResult<Node> {
     if tree == Tree::Empty {
         return bare(tree, inner);
+    }
+    if tree == Tree::Namespace {
+        return namespace_node(inner);
     }
     match ctx.kernel.fs.trees.get() {
         Some(t) => t.lookup(ctx, tree, inner),
@@ -131,6 +170,21 @@ pub fn open(
     flags: u32,
     mode: u32,
 ) -> SysResult<Arc<OpenFile>> {
+    if tree == Tree::Namespace {
+        namespace_node(inner)?;
+        if flags & super::types::O_ACCMODE != super::types::O_RDONLY {
+            return Err(Errno::EACCES);
+        }
+        let held = namespace_file(ctx, inner).ok_or(Errno::ENOENT)?;
+        let ns = crate::io::file::object_as::<crate::proc::ns::NsFile>(&held)
+            .map(|f| f.ns.clone())
+            .ok_or(Errno::ENOENT)?;
+        return Ok(crate::proc::ns::ns_file(
+            &ctx.kernel,
+            ns,
+            super::fd::open_status(flags),
+        ));
+    }
     let trees = ctx.kernel.fs.trees.get().cloned();
     match trees {
         Some(t) if tree != Tree::Empty => t.open(ctx, tree, inner, flags, mode),

@@ -532,6 +532,127 @@ each private header is included at the end of its file in such a block; every ot
 `<linux/aspace.h>` that compiles to nothing without the option. The UMIP and vsyscall hooks extend the existing condition of their
 line, as the page says, so those two upstream lines change.
 
+### The local COW engine's settle inside Firecracker
+
+[vmm/firecracker.md](../vmm/firecracker.md#local-cow-engine) bounds a running cut's settle at 150 ms of draining completions, and
+the async engine keeps requests in flight. The engine `agentrun-cow` gives the VMM is synchronous: one request runs whole on the
+thread that serves its queue. **Meanwhile**: a `LocalCow` request completes before its queue thread takes the next one, so a drive
+that answers an update holds no request and the settle is immediate; the 150 ms bound only logs a warning when an update takes
+longer. No submission batching across requests of one queue.
+
+### Seccomp rules the Firecracker page calls "none new"
+
+[vmm/firecracker.md](../vmm/firecracker.md#block-device-size) says `BLKGETSIZE64` is already allowed on the VMM thread; the pinned
+upstream `vmm` filter does not allow it, and a runtime drive update or a pmem device sizes its file there. **Meanwhile**: the block
+device size patch adds `ioctl(BLKGETSIZE64)` to the `vmm` filter of both architectures; every other rule the page lists is added
+where its section says.
+
+### Bounce buffers of a drive of several queues
+
+[vmm/firecracker.md](../vmm/firecracker.md#direct-io) gives a drive at most 8 bounce buffers. Each queue of a
+drive with `num_queues` has its own engine on its own worker. **Meanwhile**: the bound is per engine (per queue), so a drive of
+four queues may hold 32 buffers; the buffers are allocated on first use, so an idle queue holds none.
+
+### Write-zeroes on a raw drive and on a drive without discard
+
+[vmm/firecracker.md](../vmm/firecracker.md#discard-and-write-zeroes) has a raw drive punch a hole for a write-zeroes request.
+**Meanwhile**: `fallocate(PUNCH_HOLE | KEEP_SIZE)` for a regular file and for a block device alike; a host that answers
+`EOPNOTSUPP` makes the request `VIRTIO_BLK_S_UNSUPP`; `VIRTIO_BLK_F_WRITE_ZEROES` is offered only with discard, and a guest that
+did not acknowledge discard gets neither.
+
+### Start-up proofs that boot a guest
+
+[vmm/firecracker.md](../vmm/firecracker.md#rules-for-every-change) has the node prove each change against the binary at start. The
+proofs that need no guest (data runs, discard, direct I/O) are functions of the Firecracker driver; the ones that boot a VM (the TAP
+queue, pmem, the vCPU cgroup, rounds, pagemap, the memory device, hot-plug) need a guest kernel and root the node start does not yet
+hand the driver. **Meanwhile**: the node takes those capabilities from the host's capability decisions, and the driver's
+integration test against the binary boots a proof guest that exercises them.
+
+### The sentry's mount calls: generic options of a tenant `tmpfs`
+
+[sentry/files-and-paths.md](../sentry/files-and-paths.md#mount) passes 16 `tmpfs` keys plus `uid` and `gid` and answers `EINVAL` to "any
+other key", while the guest kernel's own parser takes the generic options of every filesystem's data before its own keys, so
+`mount -o rw` or `async` written into the data of a `tmpfs` works natively. **Meanwhile**: the sentry also takes `rw`, `async`,
+`nolazytime` and `nomand` with no change, and `ro` as a read-only superblock, as the `fsconfig` row takes them; `sync`, `dirsync`,
+`lazytime`, `mand` and every other key answer `EINVAL`.
+
+### The sentry's busy mounts by the mount an open went through
+
+[sentry/files-and-paths.md](../sentry/files-and-paths.md#unmount-pivot-and-chroot) counts a working directory and an open file of a
+busy mount "only on the device of the mount's root", so a file opened before the mount covered its directory is the covered
+filesystem's. **Meanwhile**: the sentry counts them by the view mount ID their open recorded (any mount of the unmounted tree for a
+detaching unmount), which says the same thing more exactly and asks the guest kernel nothing; a file with no recorded mount (a
+pseudo file) counts by its path, and a mapping by its path and the devices of the tree's real mounts. A mapping does not pin a
+detached place: it names no path a later lookup starts from, and the broker's lazy unmount keeps its file.
+
+### The sentry's devpts mounts share the first instance
+
+A `devpts` mount or context makes "a new instance" with its options ([files-and-paths.md](../sentry/files-and-paths.md#mount)); the
+pseudo files serve one devpts instance. **Meanwhile**: each `devpts` mount checks its options and shows the first instance, so a
+`ptmx` opened through it allocates in the shared index space; a separate instance waits for the pseudo files to serve several.
+
+### The sentry's descriptor mount trees after their attach
+
+`move_mount` attaches the detached tree that an `fsmount` or `open_tree` file holds. **Meanwhile**: the file keeps naming the tree by its
+detached place, so after the attach a relative lookup through it resolves nothing (`ENOENT`) where Linux follows the attached mount;
+`fsmount`, `open_tree` and `move_mount` with an empty path, as libmount and `mount(8)` use them, are unaffected.
+
+### The mounts a descriptor meets
+
+[sentry/files-and-paths.md](../sentry/files-and-paths.md#lookups-in-a-view) gives a relative lookup whose directory's recorded mount
+no longer holds the directory's path (a later mount covers a place above it) the recorded mount's "seen set". **Meanwhile**: such a
+lookup resolves in the view by path, as it did before the sentry served mounts; it fails closed (the cover's files answer), so no
+lookup reaches a file a cover hides, and the seen set waits.
+
+### The sentry's own identity when its re-wear fails
+
+The sentry acts in its own identity to make and remove scratch directories and to give a `ramfs` an owner, and "a failed change back
+to the tenant's identity ends the process by `SIGKILL`" ([files-and-paths.md](../sentry/files-and-paths.md#file-identity)). The
+host, which makes the change, has no handle on the tenant process. **Meanwhile**: the host tries the change back twice and, failing,
+stops the sentry (as for a number that cannot be retired), so no tenant call is ever served in the sentry's identity.
+
+### The seccomp probe of `WAIT_KILLABLE_RECV`
+
+[sentry/census-probes-subsystem-arguments.md](../sentry/census-probes-subsystem-arguments.md) gave
+`SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` as `1 << 4`, which is `TSYNC_ESRCH` in Linux; the flag is `1 << 5`. As written the probe
+answered `EFAULT` natively and in the sentry, not the `EINVAL` it states. **Fixed**: the probe names `1 << 5`, and the sentry uses
+Linux's values for every filter flag.
+
+### Tenant filters: `LOG` counts as allowing
+
+[sentry/memory-and-processes.md](../sentry/memory-and-processes.md#tenant-seccomp-filters) keeps a cache of the numbers a filter
+chain always allows and three "filter allows" flags for the calls the switcher answers, without saying how `SECCOMP_RET_LOG`
+counts. **Meanwhile**: `LOG` counts as allowing, since the sentry's `LOG` only runs the call; a profile that logs keeps its cache
+and its published answers. A filter sees, and the cache keys, the low 32 bits of the number, as Linux reads it. Strict mode ends
+the process by `SIGKILL` and leaves `rdtsc` alone, where Linux ends only the thread and turns `rdtsc` off: a known difference to
+list on the page. The call metrics are counted at the dispatch, so a call a filter or a tracer decides is not counted, where the
+order of [sentry/system-calls.md](../sentry/system-calls.md#the-order-of-trace-filter-and-dispatch) counts before both.
+
+### The live bound of user namespaces and `max_user_namespaces`
+
+The sentry bounds the user namespaces processes make (1,024 live, 32 levels) and serves `/proc/sys/user/max_user_namespaces`
+with no value named. **Meanwhile**: the file shows the bound, 1,024, in the first user namespace (`INT_MAX` in a made one) until a
+write by global root sets another number, which it then shows; the write does not lower the bound. User namespace IDs come from
+the counter of the other made namespaces (from `0xF0000002`); a capability over a namespace that has ended is the first
+namespace's; a `uid_map` number past 2^32 answers `EINVAL` where Linux cuts it. The owners of PID, IPC and network namespaces are
+not kept (they count as the first namespace's); a mount namespace's owner is kept on its view.
+
+### An execute-only program and its user namespace
+
+An execute-only file reopened as the sentry makes the process undumpable, and "its user namespace for `/proc` reads is the
+nearest one that maps both the file's owner and group" ([memory-and-processes.md](../sentry/memory-and-processes.md#exec)).
+**Meanwhile**: the image is undumpable and the `/proc` namespace rule is not applied; a sentry of one user has no other identity
+and answers `EACCES` without the reopen; an unreadable file anywhere in the chain (the program, a script's interpreter, the ELF
+interpreter) makes the image undumpable, a little stricter than Linux. A reused sentry thread's CPU clocks count from a base the
+host keeps for it, so a new tenant thread never counts the time of the one before.
+
+### The guest's network files in `/proc/<pid>/net`
+
+**Meanwhile**: `/proc/<pid>/net` is one module of the network area. The guest's 21 files pass through as the guest renders them
+and `unix` is written anew. They are read through the calling sentry thread's own `/proc/<pid>/task/<tid>/net`, never through
+`/proc/self` or `/proc/net`. A namespace a process made shows the directory with no file. `sync` calls `syncfs` on each distinct
+root descriptor of the view's mounts, covered ones too.
+
 ## Settled: sandbox-lab's behavior
 
 ### Base lock in a restore burst

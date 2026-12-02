@@ -18,7 +18,7 @@ use crate::fs::types::{
     RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
     Stat, StatFs, make_dev,
 };
-use crate::fs::{HostFs, SpaceFs};
+use crate::fs::{HostFs, MadeMount, SpaceFs};
 use crate::platform::{Errno, FileIdentity, SysResult};
 
 /// The first descriptor of a file.
@@ -48,6 +48,21 @@ pub enum FsLog {
     CloseAnswer(i32),
     Copy(i32, bool, bool),
     DupMin(i32, i32),
+    /// A guest mount's last view mount dropped: its token.
+    Release(u64),
+    EmptyTrash,
+    /// A change of a guest mount: its root, set, clear.
+    Change(i32, u32, u32),
+    /// A tenant tmpfs: its attributes and options.
+    Tmpfs(u32, Vec<u8>),
+    Reconfigure(u64, Vec<u8>),
+    /// A tenant ramfs directory: its mode and owner.
+    Ramfs(u32, Option<(u32, u32)>),
+    /// An extended attribute request: the descriptor, whether it went through the descriptor's
+    /// own link, and the name (empty for a list).
+    Xattr(i32, bool, Vec<u8>),
+    Syncfs(i32),
+    Handle(i32, u32),
 }
 
 impl FsLog {
@@ -95,6 +110,10 @@ struct GuestMount {
     root: u64,
     ro: bool,
     noexec: bool,
+    /// The token of a mount the view's requests made; 0 for the script's own.
+    token: u64,
+    /// The last view mount that showed it dropped.
+    released: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -114,6 +133,8 @@ struct Mem {
     fds: HashMap<i32, Desc>,
     next_fd: i32,
     clock: i64,
+    /// The extended attributes of each inode.
+    xattrs: HashMap<(u64, u64), BTreeMap<Vec<u8>, Vec<u8>>>,
 }
 
 /// What a lookup found: the parent directory, the last name, and its inode when it exists.
@@ -135,6 +156,12 @@ pub struct FsScript {
     flush_answer: Mutex<Option<Errno>>,
     room: Mutex<Option<(i32, Errno)>>,
     no_copies: AtomicBool,
+    /// The answer of the next guest mount changes, in order.
+    change_answers: Mutex<VecDeque<Errno>>,
+    /// The tokens in the trash, until it is emptied.
+    trash: Mutex<Vec<u64>>,
+    /// The filesystem that holds the ramfs directories.
+    scratch_dev: Mutex<Option<u64>>,
 }
 
 const ROOT_CAPS: u64 = u64::MAX;
@@ -539,6 +566,27 @@ impl FsScript {
         self.add(dev, path, mode, Data::Node);
     }
 
+    /// Gives a node an extended attribute, whatever its name.
+    pub fn set_xattr(&self, dev: u64, path: &[u8], name: &[u8], value: &[u8]) {
+        let mut m = locked(&self.mem);
+        let root = Self::root_of(&m, dev);
+        if let Some(ino) = m.at(dev, root, path) {
+            m.xattrs
+                .entry((dev, ino))
+                .or_default()
+                .insert(name.to_vec(), value.to_vec());
+        }
+    }
+
+    /// The extended attributes of a node.
+    pub fn xattrs(&self, dev: u64, path: &[u8]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let m = locked(&self.mem);
+        let root = Self::root_of(&m, dev);
+        m.at(dev, root, path)
+            .and_then(|ino| m.xattrs.get(&(dev, ino)).cloned())
+            .unwrap_or_default()
+    }
+
     /// Gives a node an owner.
     pub fn chown(&self, dev: u64, path: &[u8], uid: u32, gid: u32) {
         let mut m = locked(&self.mem);
@@ -575,6 +623,8 @@ impl FsScript {
             root: ino,
             ro,
             noexec,
+            token: 0,
+            released: false,
         });
         let gm = m.mounts.len() - 1;
         m.new_fd(Desc {
@@ -654,6 +704,11 @@ impl FsScript {
         }
     }
 
+    /// The flags a descriptor was opened with.
+    pub fn open_flags(&self, fd: i32) -> Option<u32> {
+        locked(&self.mem).fds.get(&fd).map(|d| d.flags)
+    }
+
     /// The device and inode a descriptor names.
     pub fn named(&self, fd: i32) -> Option<(u64, u64)> {
         let m = locked(&self.mem);
@@ -681,6 +736,66 @@ impl FsScript {
     pub fn no_copies(&self) {
         self.no_copies.store(true, Ordering::SeqCst);
     }
+
+    /// The next change of a guest mount answers `errno`.
+    pub fn script_change(&self, errno: Errno) {
+        locked(&self.change_answers).push_back(errno);
+    }
+
+    /// The tokens of the guest mounts the view's requests made and no view mount shows any more,
+    /// whose trash was emptied.
+    pub fn released(&self) -> Vec<u64> {
+        let m = locked(&self.mem);
+        m.mounts
+            .iter()
+            .filter(|g| g.token != 0 && g.released)
+            .map(|g| g.token)
+            .collect()
+    }
+
+    /// The tokens of the guest mounts the view's requests made that a view mount still shows.
+    pub fn live_tokens(&self) -> Vec<u64> {
+        let m = locked(&self.mem);
+        m.mounts
+            .iter()
+            .filter(|g| g.token != 0 && !g.released)
+            .map(|g| g.token)
+            .collect()
+    }
+
+    /// The tokens in the trash.
+    pub fn trash(&self) -> Vec<u64> {
+        locked(&self.trash).clone()
+    }
+
+    /// Whether the guest mount of descriptor `fd` is read-only and noexec.
+    pub fn guest_flags(&self, fd: i32) -> Option<(bool, bool)> {
+        let m = locked(&self.mem);
+        let d = m.fds.get(&fd)?;
+        let g = m.mounts.get(d.gm)?;
+        Some((g.ro, g.noexec))
+    }
+
+    /// A new guest mount of a whole new filesystem, as the view's requests make one.
+    fn new_guest(&self, m: &mut Mem, dev: u64, root: u64, ro: bool, noexec: bool) -> MadeMount {
+        let token = (m.mounts.len() as u64) + 1;
+        m.mounts.push(GuestMount {
+            dev,
+            root,
+            ro,
+            noexec,
+            token,
+            released: false,
+        });
+        let gm = m.mounts.len() - 1;
+        let fd = m.new_fd(Desc {
+            gm,
+            ino: root,
+            flags: O_PATH | O_DIRECTORY,
+            pos: 0,
+        });
+        MadeMount { root: fd, token }
+    }
 }
 
 impl TestHost {
@@ -693,6 +808,33 @@ impl TestHost {
             }
         }
         root_identity()
+    }
+
+    /// A new descriptor of the object `fd` names, opened read-only through the sentry's own link
+    /// of it in the worn identity (`EACCES` when that identity may not read it); `other` makes it
+    /// name another inode of the same filesystem, as a link that changed would.
+    pub(crate) fn fs_reopen(&self, fd: i32, other: bool) -> SysResult<i32> {
+        use crate::fs::types::O_RDONLY;
+        let id = self.worn();
+        let mut m = locked(&self.fs.mem);
+        let d = m.desc(fd)?;
+        let dev = m.mounts[d.gm].dev;
+        if !may(&id, m.inode(dev, d.ino)?, 4) {
+            return Err(Errno::EACCES);
+        }
+        let ino = if other {
+            let i = m.inode(dev, d.ino)?.clone();
+            let t = m.tick();
+            m.new_inode(dev, Inode { time: t, ..i })
+        } else {
+            d.ino
+        };
+        Ok(m.new_fd(Desc {
+            gm: d.gm,
+            ino,
+            flags: O_RDONLY,
+            pos: 0,
+        }))
     }
 }
 
@@ -738,27 +880,129 @@ impl HostFs for TestHost {
         locked(&self.fs.binds).clone()
     }
 
-    fn mount_copy(&self, source: i32, ro: bool, noexec: bool) -> SysResult<i32> {
+    fn mount_copy(&self, source: i32, ro: bool, noexec: bool) -> SysResult<MadeMount> {
         self.fs.record(FsLog::Copy(source, ro, noexec));
         if self.fs.no_copies.load(Ordering::SeqCst) {
             return Err(Errno::ENODEV);
         }
+        self.empty_trash();
         let mut m = locked(&self.fs.mem);
         let d = m.desc(source)?;
         let src = m.mounts[d.gm];
-        m.mounts.push(GuestMount {
-            dev: src.dev,
-            root: d.ino,
-            ro: ro || src.ro,
-            noexec: noexec || src.noexec,
-        });
-        let gm = m.mounts.len() - 1;
-        Ok(m.new_fd(Desc {
-            gm,
-            ino: d.ino,
-            flags: O_PATH | O_DIRECTORY,
-            pos: 0,
-        }))
+        Ok(self
+            .fs
+            .new_guest(&mut m, src.dev, d.ino, ro || src.ro, noexec || src.noexec))
+    }
+
+    fn mount_release(&self, token: u64) {
+        self.fs.record(FsLog::Release(token));
+        locked(&self.fs.trash).push(token);
+    }
+
+    fn empty_trash(&self) {
+        let tokens = std::mem::take(&mut *locked(&self.fs.trash));
+        if tokens.is_empty() {
+            return;
+        }
+        self.fs.record(FsLog::EmptyTrash);
+        let mut m = locked(&self.fs.mem);
+        for g in m.mounts.iter_mut() {
+            if g.token != 0 && tokens.contains(&g.token) {
+                g.released = true;
+            }
+        }
+    }
+
+    fn mount_change(&self, root: i32, set: u32, clear: u32) -> SysResult<()> {
+        self.fs.record(FsLog::Change(root, set, clear));
+        if self.fs.no_copies.load(Ordering::SeqCst) {
+            return Err(Errno::ENODEV);
+        }
+        if let Some(e) = locked(&self.fs.change_answers).pop_front() {
+            return Err(e);
+        }
+        let mut m = locked(&self.fs.mem);
+        let d = m.desc(root)?;
+        let g = &mut m.mounts[d.gm];
+        if set & 1 != 0 {
+            g.ro = true;
+        }
+        if clear & 1 != 0 {
+            g.ro = false;
+        }
+        if set & 8 != 0 {
+            g.noexec = true;
+        }
+        if clear & 8 != 0 {
+            g.noexec = false;
+        }
+        Ok(())
+    }
+
+    fn mount_tmpfs(&self, attrs: u32, options: &[u8]) -> SysResult<MadeMount> {
+        self.fs.record(FsLog::Tmpfs(attrs, options.to_vec()));
+        if self.fs.no_copies.load(Ordering::SeqCst) {
+            return Err(Errno::ENODEV);
+        }
+        self.empty_trash();
+        let dev = self.fs.mkfs();
+        let mut m = locked(&self.fs.mem);
+        let root = FsScript::root_of(&m, dev);
+        let id = self.worn();
+        if let Ok(r) = m.inode_mut(dev, root) {
+            r.mode = S_IFDIR | 0o1777;
+            r.uid = id.fsuid;
+            r.gid = id.fsgid;
+        }
+        Ok(self
+            .fs
+            .new_guest(&mut m, dev, root, attrs & 1 != 0, attrs & 8 != 0))
+    }
+
+    fn tmpfs_reconfigure(&self, token: u64, options: &[u8]) -> SysResult<()> {
+        self.fs.record(FsLog::Reconfigure(token, options.to_vec()));
+        if let Some(e) = locked(&self.fs.change_answers).pop_front() {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn mount_ramfs(&self, mode: u32, owner: Option<(u32, u32)>) -> SysResult<MadeMount> {
+        self.fs.record(FsLog::Ramfs(mode, owner));
+        if self.fs.no_copies.load(Ordering::SeqCst) {
+            return Err(Errno::ENODEV);
+        }
+        let dev = {
+            let mut d = locked(&self.fs.scratch_dev);
+            match *d {
+                Some(dev) => dev,
+                None => {
+                    let dev = self.fs.mkfs();
+                    *d = Some(dev);
+                    dev
+                }
+            }
+        };
+        let id = self.worn();
+        let mut m = locked(&self.fs.mem);
+        let root = FsScript::root_of(&m, dev);
+        let (uid, gid) = owner.unwrap_or((id.fsuid, id.fsgid));
+        let ino = m.new_inode(
+            dev,
+            Inode {
+                mode: S_IFDIR | (mode & 0o7777),
+                uid,
+                gid,
+                nlink: 2,
+                data: Data::Dir(BTreeMap::new()),
+                parent: root,
+                time: 0,
+                xdev: false,
+            },
+        );
+        let name = format!("m{ino}");
+        m.add_entry(dev, root, name.as_bytes(), ino)?;
+        Ok(self.fs.new_guest(&mut m, dev, ino, false, false))
     }
 
     fn open_at(
@@ -1288,7 +1532,7 @@ impl HostFs for TestHost {
             fsid: [g.dev as i32, 0],
             namelen: 255,
             frsize: 4096,
-            flags: if g.ro { 0x21 } else { 0x20 },
+            flags: if g.ro { 0x1021 } else { 0x1020 },
         })
     }
 
@@ -1336,6 +1580,152 @@ impl HostFs for TestHost {
             x.pos = pos;
         }
         Ok(at)
+    }
+
+    fn xattr_get(&self, fd: i32, opath: bool, name: &[u8], buf: &mut [u8]) -> SysResult<usize> {
+        self.fs.record(FsLog::Xattr(fd, opath, name.to_vec()));
+        let id = self.worn();
+        let m = locked(&self.fs.mem);
+        let d = m.desc(fd)?;
+        let dev = m.mounts[d.gm].dev;
+        let i = m.inode(dev, d.ino)?;
+        if name.starts_with(b"user.") {
+            if !i.is_dir() && i.mode & S_IFMT != S_IFREG {
+                return Err(Errno::ENODATA);
+            }
+            if !may(&id, i, 4) {
+                return Err(Errno::EACCES);
+            }
+        }
+        let value = m
+            .xattrs
+            .get(&(dev, d.ino))
+            .and_then(|x| x.get(name))
+            .ok_or(Errno::ENODATA)?;
+        if buf.is_empty() {
+            return Ok(value.len());
+        }
+        if buf.len() < value.len() {
+            return Err(Errno::ERANGE);
+        }
+        buf[..value.len()].copy_from_slice(value);
+        Ok(value.len())
+    }
+
+    fn xattr_set(
+        &self,
+        fd: i32,
+        opath: bool,
+        name: &[u8],
+        value: &[u8],
+        flags: u32,
+    ) -> SysResult<()> {
+        self.fs.record(FsLog::Xattr(fd, opath, name.to_vec()));
+        let id = self.worn();
+        let mut m = locked(&self.fs.mem);
+        let d = m.desc(fd)?;
+        let g = m.mounts[d.gm];
+        let i = m.inode(g.dev, d.ino)?;
+        if g.ro {
+            return Err(Errno::EROFS);
+        }
+        if name.starts_with(b"user.") {
+            if !i.is_dir() && i.mode & S_IFMT != S_IFREG {
+                return Err(Errno::EPERM);
+            }
+            if !may(&id, i, 2) {
+                return Err(Errno::EACCES);
+            }
+        } else if !m.owner_or_fowner(&id, i) {
+            return Err(Errno::EPERM);
+        }
+        let names = m.xattrs.entry((g.dev, d.ino)).or_default();
+        let exists = names.contains_key(name);
+        if flags & 1 != 0 && exists {
+            return Err(Errno::EEXIST);
+        }
+        if flags & 2 != 0 && !exists {
+            return Err(Errno::ENODATA);
+        }
+        names.insert(name.to_vec(), value.to_vec());
+        Ok(())
+    }
+
+    fn xattr_list(&self, fd: i32, opath: bool, buf: &mut [u8]) -> SysResult<usize> {
+        self.fs.record(FsLog::Xattr(fd, opath, Vec::new()));
+        let m = locked(&self.fs.mem);
+        let d = m.desc(fd)?;
+        let dev = m.mounts[d.gm].dev;
+        let mut list = Vec::new();
+        for name in m
+            .xattrs
+            .get(&(dev, d.ino))
+            .into_iter()
+            .flat_map(BTreeMap::keys)
+        {
+            list.extend_from_slice(name);
+            list.push(0);
+        }
+        if buf.is_empty() {
+            return Ok(list.len());
+        }
+        if buf.len() < list.len() {
+            return Err(Errno::ERANGE);
+        }
+        buf[..list.len()].copy_from_slice(&list);
+        Ok(list.len())
+    }
+
+    fn xattr_remove(&self, fd: i32, opath: bool, name: &[u8]) -> SysResult<()> {
+        self.fs.record(FsLog::Xattr(fd, opath, name.to_vec()));
+        let id = self.worn();
+        let mut m = locked(&self.fs.mem);
+        let d = m.desc(fd)?;
+        let g = m.mounts[d.gm];
+        let i = m.inode(g.dev, d.ino)?;
+        if g.ro {
+            return Err(Errno::EROFS);
+        }
+        if name.starts_with(b"user.") && !may(&id, i, 2) {
+            return Err(Errno::EACCES);
+        }
+        m.xattrs
+            .get_mut(&(g.dev, d.ino))
+            .and_then(|x| x.remove(name))
+            .map(drop)
+            .ok_or(Errno::ENODATA)
+    }
+
+    fn syncfs(&self, fd: i32) -> SysResult<()> {
+        self.fs.record(FsLog::Syncfs(fd));
+        Ok(())
+    }
+
+    /// A handle of 8 bytes, the inode, of type 1; a smaller room answers the 8 it needs with
+    /// the type 255.
+    fn name_to_handle(
+        &self,
+        fd: i32,
+        room: u32,
+        _fid: bool,
+    ) -> SysResult<crate::fs::handle::FileHandle> {
+        self.fs.record(FsLog::Handle(fd, room));
+        let m = locked(&self.fs.mem);
+        let d = m.desc(fd)?;
+        if room < 8 {
+            return Ok(crate::fs::handle::FileHandle {
+                kind: 255,
+                size: 8,
+                bytes: Vec::new(),
+                overflow: true,
+            });
+        }
+        Ok(crate::fs::handle::FileHandle {
+            kind: 1,
+            size: 8,
+            bytes: d.ino.to_ne_bytes().to_vec(),
+            overflow: false,
+        })
     }
 }
 

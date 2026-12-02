@@ -184,6 +184,9 @@ pub struct OpenFile {
     /// Set by the record-lock code at the file's first OFD lock or sentry `flock`: its last drop
     /// ends them.
     pub lock_end: std::sync::OnceLock<crate::io::locks::FileLockEnd>,
+    /// Set when a detaching unmount moved the file's place to a detached place: the file's path
+    /// there, and the place's pin, which the file keeps until its last drop.
+    pub detached: std::sync::OnceLock<(Arc<[u8]>, Arc<super::view::Pin>)>,
 }
 
 impl Drop for OpenFile {
@@ -208,7 +211,16 @@ impl OpenFile {
             opener: AtomicU64::new(0),
             posix_locked: AtomicBool::new(false),
             lock_end: std::sync::OnceLock::new(),
+            detached: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The view path of the file now: its detached path once a detaching unmount moved it.
+    pub fn view_path(&self) -> Option<Arc<[u8]>> {
+        match self.detached.get() {
+            Some((path, _)) => Some(Arc::clone(path)),
+            None => self.path.clone(),
+        }
     }
 
     /// The status flags the tenant sees.

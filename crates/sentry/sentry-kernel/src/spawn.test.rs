@@ -364,13 +364,14 @@ fn a_failed_first_process_ends_its_pid_namespace() {
 }
 
 #[test]
-fn what_s3_cannot_do_yet_is_refused() {
+fn a_bad_filter_is_refused() {
     let world = World::new();
+    // One instruction that is no return.
     let filter = SpawnRequest {
         seccomp: Some((vec![0; 8], false)),
         ..request("/bin/sh")
     };
-    assert_eq!(world.made_with(&filter).map(|_| ()), Err(Errno::ENOSYS));
+    assert_eq!(world.made_with(&filter).map(|_| ()), Err(Errno::EINVAL));
     let empty = SpawnRequest {
         seccomp: Some((Vec::new(), false)),
         ..request("/bin/sh")
@@ -423,4 +424,26 @@ fn a_held_gate() {
     world.kernel.hold(made.process.id(), Arc::clone(&gate));
     assert!(world.kernel.drop_gate(made.process.id()));
     assert!(!gate.wait(world.kernel.host(), &made.process));
+}
+
+#[test]
+fn a_good_filter_is_installed() {
+    let world = World::new();
+    // `RET ALLOW`: the thread takes filter mode with every "filter allows" flag.
+    let allow = SpawnRequest {
+        seccomp: Some((vec![0x06, 0, 0, 0, 0, 0, 0xff, 0x7f], false)),
+        ..request("/bin/sh")
+    };
+    let made = world
+        .made_with(&allow)
+        .unwrap_or_else(|e| panic!("a spawn with a filter: {e}"));
+    assert_eq!(
+        made.thread.work() & crate::task::thread::WORK_SECCOMP_MASK,
+        crate::task::thread::SECCOMP_FILTER
+    );
+    assert_eq!(made.thread.filter_allows(), (true, true, true));
+    assert_eq!(
+        made.thread.proc.filter.lock().as_ref().map(|f| f.count()),
+        Some(1)
+    );
 }

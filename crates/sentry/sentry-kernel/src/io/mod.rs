@@ -23,10 +23,12 @@
 //! | [`asyncio`] | `O_ASYNC`: the kinds of a call and the look after it |
 //! | [`sig`] | The signals an I/O call raises (`SIGPIPE`, `SIGXFSZ`), through the signals' queues |
 
+pub mod aio;
 pub mod asyncio;
 pub mod epoll;
 pub mod fcntl;
 pub mod file;
+pub mod fileioctl;
 pub mod inotify;
 pub mod ioctl;
 pub mod locks;
@@ -56,6 +58,7 @@ pub(crate) fn register(table: &mut CallTable) {
     inotify::register(table);
     ioctl::register(table);
     fcntl::register(table);
+    aio::register(table);
 }
 
 /// The sentry-wide part, `kernel.io`.
@@ -67,6 +70,8 @@ pub struct KernelPart {
     pub owners: fcntl::Owners,
     /// The record-lock table.
     pub locks: Arc<locks::LockTable>,
+    /// The sum of the AIO contexts' capacities.
+    pub aio: aio::AioTotal,
 }
 
 impl KernelPart {
@@ -207,4 +212,16 @@ pub trait HostIo {
     /// A file of the guest's `/proc` the sentry may read (`cpuinfo`, `meminfo`, `loadavg`, ...),
     /// read whole from its own private procfs, at most 1 MiB.
     fn guest_proc(&self, name: &[u8]) -> SysResult<Vec<u8>>;
+
+    /// A network file of the guest's `/proc` (`tcp`, `unix`, ...) of the first network namespace,
+    /// read through the calling sentry thread's own process directory, at most 1 MiB.
+    fn guest_net(&self, _name: &[u8]) -> SysResult<Vec<u8>> {
+        Err(crate::platform::Errno::ENOENT)
+    }
+
+    /// The guest's `ioctl` of a file request whose argument the sentry holds in `arg`, read and
+    /// written in place (the attribute flags, `fsxattr`, the extent map); answers the call's value.
+    fn io_ioctl(&self, _fd: i32, _request: u32, _arg: &mut [u8]) -> SysResult<i64> {
+        Err(crate::platform::Errno::ENOTTY)
+    }
 }

@@ -123,6 +123,7 @@ fn sys_sendfile(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
     let guest = real_regular(&input)
         && output.real.is_some()
+        && !crate::net::calls::write_needs_send(&output)
         && !(real_regular(&output) && ctx.process.fsize_limit() != RLIM_INFINITY);
     let mut off = offset;
     let answer = if guest {
@@ -211,8 +212,12 @@ fn read_piece(
     o.read(ctx, input, &mut sink, max, at)
 }
 
-/// Writes a piece to the output; a blocking pipe or socket waits for room.
+/// Writes a piece to the output; a blocking pipe or socket waits for room. A socket the sentry
+/// must see the bytes of takes them through the sentry's send.
 fn write_piece(ctx: &mut ThreadContext, output: &FileRef, data: &[u8]) -> SysResult<usize> {
+    if crate::net::calls::write_needs_send(output) {
+        return crate::net::calls::send_bytes(ctx, output, data).map(|n| n as usize);
+    }
     if let Some(fd) = output.raw() {
         loop {
             match ctx.kernel.host().io_write(fd, data, None) {
@@ -334,6 +339,9 @@ fn sys_splice(ctx: &mut ThreadContext) -> SysResult<u64> {
         flags as u32 & SPLICE_F_NONBLOCK != 0 || nonblocking(&input) || nonblocking(&output);
     let len = len.min(MAX_RW_COUNT) as usize;
     if input.real.is_some() && output.real.is_some() {
+        if crate::net::calls::write_needs_send(&output) {
+            return splice_into_send(ctx, &input, off_in, &output, off_out, len, nonblock);
+        }
         return guest_splice(ctx, &input, off_in, &output, off_out, len, nonblock);
     }
     sentry_splice(ctx, &input, off_in, &output, off_out, len, nonblock)
@@ -417,6 +425,45 @@ fn guest_splice(
         write_offset(ctx, off_out, o)?;
     }
     answer.map(|n| n as u64)
+}
+
+/// A pipe into a socket the sentry must see the bytes of (a netlink socket, a Unix socket with
+/// `SO_PASSCRED` at either end): at most 64 KiB read from the pipe, then the sentry's send.
+#[allow(clippy::too_many_arguments)]
+fn splice_into_send(
+    ctx: &mut ThreadContext,
+    input: &FileRef,
+    off_in: u64,
+    output: &FileRef,
+    off_out: u64,
+    len: usize,
+    nonblock: bool,
+) -> SysResult<u64> {
+    if !pipe_like(input.kind) {
+        return Err(Errno::EINVAL);
+    }
+    if off_in != 0 {
+        return Err(Errno::ESPIPE);
+    }
+    if off_out != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let Some(in_fd) = input.raw() else {
+        return Err(Errno::EINVAL);
+    };
+    let mut buf = vec![0u8; len.min(SPLICE_PIECE)];
+    let n = loop {
+        match ctx.kernel.host().io_read(in_fd, &mut buf, None) {
+            Err(e) if e == Errno::EAGAIN && !nonblock => {
+                wait_fd(ctx, in_fd, POLLIN, None)?;
+            }
+            other => break other?,
+        }
+    };
+    if n == 0 {
+        return Ok(0);
+    }
+    crate::net::calls::send_bytes(ctx, output, &buf[..n])
 }
 
 /// Whether a sentry file takes an offset in a transfer: a pseudo file or a device.

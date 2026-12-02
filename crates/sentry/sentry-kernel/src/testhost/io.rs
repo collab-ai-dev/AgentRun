@@ -118,6 +118,9 @@ static NEXT: AtomicI32 = AtomicI32::new(FIRST_OBJECT);
 static OBJECTS: LazyLock<Mutex<HashMap<i32, Object>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static RANDOM: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+/// The attribute flags and `fsxattr` of each descriptor the file requests named.
+type Attrs = HashMap<i32, (u32, [u8; 28])>;
+static ATTRS: LazyLock<Mutex<Attrs>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn add(object: Object) -> i32 {
     let fd = NEXT.fetch_add(1, Ordering::SeqCst);
@@ -853,6 +856,47 @@ impl HostIo for TestHost {
         Ok(())
     }
 
+    fn guest_net(&self, name: &[u8]) -> SysResult<Vec<u8>> {
+        match name {
+            b"tcp" => Ok(b"  sl  local_address rem_address   st\n".to_vec()),
+            b"unix" => Ok(b"Num       RefCount Protocol Flags    Type St Inode Path\n".to_vec()),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// The attribute flags and `fsxattr` of any descriptor, kept by number; the immutable and
+    /// append-only flags `EPERM`, as a guest whose caller lacks `CAP_LINUX_IMMUTABLE`; an extent
+    /// map of one extent of 4,096 bytes.
+    fn io_ioctl(&self, fd: i32, request: u32, arg: &mut [u8]) -> SysResult<i64> {
+        use crate::io::fileioctl::{
+            FS_IOC_FIEMAP, FS_IOC_FSGETXATTR, FS_IOC_FSSETXATTR, FS_IOC_GETFLAGS, FS_IOC_SETFLAGS,
+        };
+        let mut attrs = locked(&ATTRS);
+        let entry = attrs.entry(fd).or_insert_with(|| (0, [0u8; 28]));
+        match request {
+            FS_IOC_GETFLAGS => arg[..4].copy_from_slice(&entry.0.to_ne_bytes()),
+            FS_IOC_SETFLAGS => {
+                let flags = u32::from_ne_bytes([arg[0], arg[1], arg[2], arg[3]]);
+                if flags & 0x30 != 0 {
+                    return Err(Errno::EPERM);
+                }
+                entry.0 = flags;
+            }
+            FS_IOC_FSGETXATTR => arg[..28].copy_from_slice(&entry.1),
+            FS_IOC_FSSETXATTR => entry.1.copy_from_slice(&arg[..28]),
+            FS_IOC_FIEMAP => {
+                arg[20..24].copy_from_slice(&1u32.to_ne_bytes());
+                if arg.len() >= 32 + 56 {
+                    arg[32 + 8..32 + 16].copy_from_slice(&4096u64.to_ne_bytes());
+                    arg[32 + 16..32 + 24].copy_from_slice(&4096u64.to_ne_bytes());
+                    arg[32 + 40..32 + 44].copy_from_slice(&1u32.to_ne_bytes());
+                }
+            }
+            _ => return Err(Errno::ENOTTY),
+        }
+        Ok(0)
+    }
+
     fn io_sync_file_range(
         &self,
         fd: i32,
@@ -867,6 +911,13 @@ impl HostIo for TestHost {
         Ok(match name {
             b"loadavg" => b"0.25 0.50 0.75 1/100 999\n".to_vec(),
             b"meminfo" => b"MemTotal:        1024000 kB\n".to_vec(),
+            b"sys/kernel/threads-max" => b"1000\n".to_vec(),
+            b"sys/fs/file-max" => b"9223372036854775807\n".to_vec(),
+            b"sys/net/core/somaxconn" => b"4096\n".to_vec(),
+            b"sys/net/ipv4/conf" | b"sys/net/ipv4/conf/all" => return Err(Errno::EISDIR),
+            b"pressure/cpu" => b"some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n".to_vec(),
+            b"pressure/io" | b"pressure/memory" => b"some avg10=0.00\nfull avg10=0.00\n".to_vec(),
+            b"pressure/irq" => return Err(Errno::ENOENT),
             _ => Vec::new(),
         })
     }

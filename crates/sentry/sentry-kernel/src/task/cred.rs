@@ -79,6 +79,8 @@ pub struct Credentials {
     pub caps: CapSets,
     pub securebits: u32,
     pub no_new_privs: bool,
+    /// The user namespace the capabilities count in: none is the first.
+    pub userns: super::userns::NsRef,
 }
 
 impl Credentials {
@@ -101,6 +103,7 @@ impl Credentials {
             caps,
             securebits: 0,
             no_new_privs: nnp,
+            userns: None,
         }
     }
 
@@ -158,19 +161,57 @@ impl Credentials {
         Ok(Credentials::of_user(uid, gid, groups, caps, no_new_privs))
     }
 
-    /// The identity the guest kernel's file checks see.
+    /// The identity the guest kernel's file checks see. The capabilities of a namespace a process
+    /// made count for no file of the guest kernel.
     pub fn file_identity(&self) -> FileIdentity {
         FileIdentity {
             fsuid: self.fsuid,
             fsgid: self.fsgid,
             groups: self.groups.to_vec(),
-            caps: self.caps.effective & FILE_IDENTITY_CAPS,
+            caps: if self.userns.is_some() {
+                0
+            } else {
+                self.caps.effective & FILE_IDENTITY_CAPS
+            },
         }
     }
 
-    /// Whether the effective set holds `cap`.
+    /// Whether the effective set holds `cap` in the first user namespace.
     pub fn has(&self, cap: u32) -> bool {
+        self.userns.is_none() && self.has_own(cap)
+    }
+
+    /// Whether the effective set holds `cap` over the credentials' own user namespace.
+    pub fn has_own(&self, cap: u32) -> bool {
         cap <= CAP_LAST && self.caps.effective & (1 << cap) != 0
+    }
+
+    /// Whether the credentials hold `cap` over user namespace `target`.
+    pub fn capable_over(&self, target: &super::userns::NsRef, cap: u32) -> bool {
+        super::userns::capable_over(&self.userns, self.euid, self.caps.effective, target, cap)
+    }
+
+    /// The sentry user that is root of the credentials' namespace; none maps it while the
+    /// namespace has no user map.
+    pub fn root_uid(&self) -> u32 {
+        super::userns::to_kernel_uid(&self.userns, 0).unwrap_or(NO_ID)
+    }
+
+    /// The credentials of entering user namespace `ns`: every capability in the effective,
+    /// permitted and bounding sets, none inheritable or ambient, keep-caps and the securebits
+    /// cleared.
+    pub fn entering(&self, ns: Arc<super::userns::UserNs>) -> Credentials {
+        let mut n = self.clone();
+        n.caps = CapSets {
+            bounding: ALL_CAPS,
+            effective: ALL_CAPS,
+            permitted: ALL_CAPS,
+            inheritable: 0,
+            ambient: 0,
+        };
+        n.securebits = 0;
+        n.userns = Some(ns);
+        n
     }
 }
 
@@ -201,9 +242,9 @@ pub struct ExecCreds {
 }
 
 impl Credentials {
-    /// Whether any of the three user IDs is root.
-    fn any_root(&self) -> bool {
-        self.ruid == 0 || self.euid == 0 || self.suid == 0
+    /// Whether any of the three user IDs is `root`.
+    fn any_root(&self, root: u32) -> bool {
+        self.ruid == root || self.euid == root || self.suid == root
     }
 
     /// The kernel's fix-ups after a change of user IDs from `old`, unless
@@ -214,17 +255,18 @@ impl Credentials {
         if self.securebits & SECBIT_NO_SETUID_FIXUP != 0 {
             return;
         }
-        if old.any_root() && !self.any_root() {
+        let root = old.root_uid();
+        if old.any_root(root) && !self.any_root(root) {
             if self.securebits & SECBIT_KEEP_CAPS == 0 {
                 self.caps.permitted = 0;
                 self.caps.effective = 0;
             }
             self.caps.ambient = 0;
         }
-        if old.euid == 0 && self.euid != 0 {
+        if old.euid == root && self.euid != root {
             self.caps.effective = 0;
         }
-        if old.euid != 0 && self.euid == 0 {
+        if old.euid != root && self.euid == root {
             self.caps.effective = self.caps.permitted;
         }
         self.fix_fsuid(old.fsuid);
@@ -236,10 +278,11 @@ impl Credentials {
         if self.securebits & SECBIT_NO_SETUID_FIXUP != 0 {
             return;
         }
-        if old_fsuid == 0 && self.fsuid != 0 {
+        let root = self.root_uid();
+        if old_fsuid == root && self.fsuid != root {
             self.caps.effective &= !FS_CAPS;
         }
-        if old_fsuid != 0 && self.fsuid == 0 {
+        if old_fsuid != root && self.fsuid == root {
             self.caps.effective |= self.caps.permitted & FS_CAPS;
         }
     }
@@ -250,7 +293,7 @@ impl Credentials {
             return Err(Errno::EINVAL);
         }
         let mut n = self.clone();
-        if self.has(CAP_SETUID) {
+        if self.has_own(CAP_SETUID) {
             (n.ruid, n.euid, n.suid) = (uid, uid, uid);
         } else if uid == self.ruid || uid == self.suid {
             n.euid = uid;
@@ -264,7 +307,7 @@ impl Credentials {
 
     /// `setreuid`.
     pub fn set_reuid(&self, r: u32, e: u32) -> SysResult<Credentials> {
-        let cap = self.has(CAP_SETUID);
+        let cap = self.has_own(CAP_SETUID);
         let mut n = self.clone();
         if r != NO_ID {
             if !cap && r != self.ruid && r != self.euid {
@@ -288,7 +331,7 @@ impl Credentials {
 
     /// `setresuid`: with no change the credentials stay whole, the filesystem ID among them.
     pub fn set_resuid(&self, r: u32, e: u32, s: u32) -> SysResult<Credentials> {
-        let cap = self.has(CAP_SETUID);
+        let cap = self.has_own(CAP_SETUID);
         let ok = |v: u32| v == NO_ID || cap || v == self.ruid || v == self.euid || v == self.suid;
         if !ok(r) || !ok(e) || !ok(s) {
             return Err(Errno::EPERM);
@@ -320,7 +363,7 @@ impl Credentials {
             return Err(Errno::EINVAL);
         }
         let mut n = self.clone();
-        if self.has(CAP_SETGID) {
+        if self.has_own(CAP_SETGID) {
             (n.rgid, n.egid, n.sgid) = (gid, gid, gid);
         } else if gid == self.rgid || gid == self.sgid {
             n.egid = gid;
@@ -333,7 +376,7 @@ impl Credentials {
 
     /// `setregid`.
     pub fn set_regid(&self, r: u32, e: u32) -> SysResult<Credentials> {
-        let cap = self.has(CAP_SETGID);
+        let cap = self.has_own(CAP_SETGID);
         let mut n = self.clone();
         if r != NO_ID {
             if !cap && r != self.rgid && r != self.egid {
@@ -356,7 +399,7 @@ impl Credentials {
 
     /// `setresgid`.
     pub fn set_resgid(&self, r: u32, e: u32, s: u32) -> SysResult<Credentials> {
-        let cap = self.has(CAP_SETGID);
+        let cap = self.has_own(CAP_SETGID);
         let ok = |v: u32| v == NO_ID || cap || v == self.rgid || v == self.egid || v == self.sgid;
         if !ok(r) || !ok(e) || !ok(s) {
             return Err(Errno::EPERM);
@@ -390,7 +433,7 @@ impl Credentials {
             || uid == self.euid
             || uid == self.suid
             || uid == self.fsuid
-            || self.has(CAP_SETUID);
+            || self.has_own(CAP_SETUID);
         if !allowed || uid == self.fsuid {
             return None;
         }
@@ -409,7 +452,7 @@ impl Credentials {
             || gid == self.egid
             || gid == self.sgid
             || gid == self.fsgid
-            || self.has(CAP_SETGID);
+            || self.has_own(CAP_SETGID);
         if !allowed || gid == self.fsgid {
             return None;
         }
@@ -420,7 +463,7 @@ impl Credentials {
 
     /// `setgroups`: needs `CAP_SETGID`; the groups are kept sorted.
     pub fn set_groups(&self, groups: &[u32]) -> SysResult<Credentials> {
-        if !self.has(CAP_SETGID) {
+        if !self.has_own(CAP_SETGID) {
             return Err(Errno::EPERM);
         }
         let mut n = self.clone();
@@ -447,7 +490,7 @@ impl Credentials {
         if p & !old.permitted != 0 || e & !p != 0 {
             return Err(Errno::EPERM);
         }
-        if !self.has(CAP_SETPCAP) && i & !(old.inheritable | old.permitted) != 0 {
+        if !self.has_own(CAP_SETPCAP) && i & !(old.inheritable | old.permitted) != 0 {
             return Err(Errno::EPERM);
         }
         if i & !(old.inheritable | old.bounding) != 0 {
@@ -475,6 +518,10 @@ impl Credentials {
         honored: u64,
     ) -> ExecCreds {
         let old = self;
+        // The caller's namespace must map both the file's owner and its group.
+        let honor_setid = honor_setid
+            && super::userns::from_kernel_uid(&self.userns, file_uid).is_some()
+            && super::userns::from_kernel_gid(&self.userns, file_gid).is_some();
         let mut n = self.clone();
         n.securebits &= !SECBIT_KEEP_CAPS;
         if honor_setid && mode & 0o4000 != 0 {
@@ -487,7 +534,8 @@ impl Credentials {
         if id_changed {
             n.caps.ambient = 0;
         }
-        let root = (n.euid == 0 || n.ruid == 0) && n.securebits & SECBIT_NOROOT == 0;
+        let root_uid = n.root_uid();
+        let root = (n.euid == root_uid || n.ruid == root_uid) && n.securebits & SECBIT_NOROOT == 0;
         let mut permitted = if root {
             (n.caps.inheritable | n.caps.bounding) & honored
         } else {
@@ -496,14 +544,14 @@ impl Credentials {
         permitted |= n.caps.ambient;
         let gained = permitted & !old.caps.permitted != 0;
         if (id_changed || gained) && unsafe_exec {
-            if !old.has(CAP_SETUID) || old.no_new_privs {
+            if !old.has_own(CAP_SETUID) || old.no_new_privs {
                 n.euid = n.ruid;
                 n.egid = n.rgid;
             }
             permitted &= old.caps.permitted;
         }
         n.caps.permitted = permitted;
-        n.caps.effective = if root && n.euid == 0 {
+        n.caps.effective = if root && n.euid == root_uid {
             permitted
         } else {
             n.caps.ambient
@@ -517,7 +565,8 @@ impl Credentials {
         let secure = id_changed
             || n.euid != old.ruid
             || n.egid != old.rgid
-            || (n.ruid != 0 && (n.euid == 0 || n.caps.permitted & !n.caps.ambient != 0));
+            || (n.ruid != root_uid
+                && (n.euid == root_uid || n.caps.permitted & !n.caps.ambient != 0));
         ExecCreds {
             creds: n,
             secure,
@@ -532,7 +581,24 @@ impl Credentials {
             || self.egid != new.egid
             || self.fsuid != new.fsuid
             || self.fsgid != new.fsgid
-            || new.caps.permitted & !self.caps.permitted != 0
+            || !self.permitted_holds(new)
+    }
+
+    /// Whether `new`'s permitted set lies within this one's: within one namespace a subset;
+    /// across namespaces, this namespace is the parent of one in the new one's line that this
+    /// effective user owns.
+    fn permitted_holds(&self, new: &Credentials) -> bool {
+        if super::userns::same(&self.userns, &new.userns) {
+            return new.caps.permitted & !self.caps.permitted == 0;
+        }
+        let mut ns = new.userns.clone();
+        while let Some(n) = ns {
+            if super::userns::same(n.parent(), &self.userns) && n.owner().0 == self.euid {
+                return true;
+            }
+            ns = n.parent().clone();
+        }
+        false
     }
 }
 
@@ -567,11 +633,12 @@ pub struct ThreadCreds {
 
 impl ThreadCreds {
     pub fn new(creds: Arc<Credentials>) -> ThreadCreds {
+        let child = creds.userns.is_some();
         ThreadCreds {
             creds: Lock::new(creds),
             id: AtomicU64::new(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
             generation: AtomicU64::new(1),
-            in_child_userns: AtomicBool::new(false),
+            in_child_userns: AtomicBool::new(child),
         }
     }
 
@@ -585,6 +652,7 @@ impl ThreadCreds {
     #[track_caller]
     pub fn commit(&self, new: Arc<Credentials>) -> Arc<Credentials> {
         let changed = *self.get() != *new;
+        self.set_in_child_userns(new.userns.is_some());
         let old = self.creds.swap(new);
         if changed {
             self.id
@@ -598,6 +666,7 @@ impl ThreadCreds {
     /// own); answers the old ones, to drop unlocked.
     #[track_caller]
     pub fn commit_fresh(&self, new: Arc<Credentials>) -> Arc<Credentials> {
+        self.set_in_child_userns(new.userns.is_some());
         let old = self.creds.swap(new);
         self.id
             .store(NEXT_ID.fetch_add(1, Ordering::Relaxed), Ordering::Release);

@@ -8,7 +8,7 @@ use super::fs_state;
 use super::path::{self, target_of, walk};
 use super::trees::Tree;
 use super::types::{MNT_NOEXEC, MNT_RDONLY, MNT_RELATIME, O_DIRECTORY, O_PATH};
-use super::view::{FIRST_VIEW_ID, Mount, Source, View, below, new_mount_id};
+use super::view::{FIRST_VIEW_ID, Guest, Mount, Source, View, below, new_mount_id};
 use crate::context::ThreadContext;
 use crate::platform::{Errno, Host, HostFd, SysResult};
 
@@ -49,6 +49,10 @@ pub fn first_view(host: &Arc<dyn Host>) -> SysResult<View> {
             locked: 0,
             fs_type: tree.fs_type().into(),
             src: tree.fs_type().into(),
+            own: None,
+            made: None,
+            held: false,
+            holds: None,
         });
     }
     for b in binds {
@@ -67,6 +71,10 @@ pub fn first_view(host: &Arc<dyn Host>) -> SysResult<View> {
             locked: 0,
             fs_type: b.fs_type.into(),
             src: b.source.into(),
+            own: None,
+            made: None,
+            held: false,
+            holds: None,
         });
     }
     // Stable: trees came first, so they stay before real mounts of equal depth.
@@ -81,7 +89,7 @@ pub fn first_view(host: &Arc<dyn Host>) -> SysResult<View> {
 /// A bind of the view's `source` (a target) at `place`, as the read-only paths make it: a
 /// directory takes a guest copy of its own where the broker makes one (`ENODEV`: the view's record
 /// alone); a file is the view's record alone; a tree's place is a tree mount at that place.
-fn bind_of(
+pub(super) fn bind_of(
     ctx: &ThreadContext,
     source: &path::Target,
     place: &[u8],
@@ -89,6 +97,7 @@ fn bind_of(
     flags: u32,
 ) -> SysResult<Mount> {
     let m = &source.mount;
+    let mut own = None;
     let src = match &m.source {
         Source::Tree { tree, .. } => Source::Tree {
             tree: *tree,
@@ -100,13 +109,21 @@ fn bind_of(
                 (true, Some(root)) => root.clone(),
                 _ => path::open_target(ctx, source, O_PATH | O_DIRECTORY, 0)?.0,
             };
-            match host.mount_copy(root.raw(), flags & MNT_RDONLY != 0, flags & MNT_NOEXEC != 0) {
-                Ok(copy) => Source::Real {
-                    root: HostFd::new(copy, Arc::clone(host)),
-                    file: None,
-                },
-                Err(e) if e == Errno::ENODEV => Source::Real { root, file: None },
-                Err(e) => return Err(e),
+            if m.held {
+                Source::Real { root, file: None }
+            } else {
+                match host.mount_copy(root.raw(), flags & MNT_RDONLY != 0, flags & MNT_NOEXEC != 0)
+                {
+                    Ok(copy) => {
+                        own = Some(Guest::new(copy.token, Arc::clone(host)));
+                        Source::Real {
+                            root: HostFd::new(copy.root, Arc::clone(host)),
+                            file: None,
+                        }
+                    }
+                    Err(e) if e == Errno::ENODEV => Source::Real { root, file: None },
+                    Err(e) => return Err(e),
+                }
             }
         }
         Source::Real { root, file } => {
@@ -127,6 +144,8 @@ fn bind_of(
                     (dir, name.into())
                 }
             };
+            // A bind of one file keeps the source mount's guest mount alive.
+            own.clone_from(&m.own);
             Source::Real {
                 root: dir,
                 file: Some(name),
@@ -142,6 +161,10 @@ fn bind_of(
         locked: m.locked,
         fs_type: Arc::clone(&m.fs_type),
         src: Arc::clone(&m.src),
+        own,
+        made: m.made.clone(),
+        held: m.held,
+        holds: m.holds.clone(),
     })
 }
 
@@ -214,6 +237,10 @@ fn mask(ctx: &mut ThreadContext, view: &View, path: &[u8]) -> SysResult<()> {
         locked: 0,
         fs_type: tree.fs_type().into(),
         src: tree.fs_type().into(),
+        own: None,
+        made: None,
+        held: false,
+        holds: None,
     });
     ctx.kernel.fs.moved(ctx.thread.id());
     Ok(())
@@ -234,6 +261,7 @@ pub fn prepare_paths(
     for p in masked {
         mask(ctx, &view, p)?;
     }
+    ctx.kernel.host().empty_trash();
     Ok(())
 }
 

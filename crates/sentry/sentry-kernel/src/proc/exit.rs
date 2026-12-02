@@ -13,7 +13,7 @@ use crate::context::ThreadContext;
 use crate::kernel::{Kernel, KernelEvent};
 use crate::lock::Lock;
 use crate::mm::AddressMap;
-use crate::platform::SysResult;
+use crate::platform::{SysResult, Usage};
 use crate::signals::{
     CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, SIGCHLD, SIGCONT, SIGHUP, SIGKILL, SigInfo,
 };
@@ -101,12 +101,34 @@ pub fn thread_end(ctx: &mut ThreadContext) {
     //    last closes queued.
     fs::end_thread_files(ctx);
     pseudo::deliver_hangups(&ctx.kernel);
-    end_thread(&ctx.kernel, &ctx.process, &ctx.thread);
+    // The thread's one read of its own usage: its CPU time, its context switches, its most
+    // resident memory.
+    // The most resident memory is the space's, not the sentry thread's.
+    let counts = match ctx.kernel.host().own_usage() {
+        Ok(u) => EndCounts::Own(Usage {
+            maxrss_kb: time::maxrss_kb(&ctx.process, &*ctx.space),
+            ..u
+        }),
+        Err(_) => EndCounts::Kept,
+    };
+    end_thread_with(&ctx.kernel, &ctx.process, &ctx.thread, counts);
+}
+
+/// What a thread's end adds to its process's ended counts.
+#[derive(Clone, Copy, Debug)]
+pub enum EndCounts {
+    /// The thread's own read of its usage at its own end; the rule that no read goes back runs
+    /// on it under the state lock, after any reader of the process's time.
+    Own(Usage),
+    /// What another thread read at its claim, for an end in the thread's place.
+    Claim(super::in_place::ClaimRead),
+    /// No read: the thread's last answer.
+    Kept,
 }
 
 /// Steps 5 to 8 of a thread's end.
 pub fn end_thread(kernel: &Kernel, process: &Arc<Process>, thread: &Arc<Thread>) {
-    end_thread_counted(kernel, process, thread, None);
+    end_thread_with(kernel, process, thread, EndCounts::Kept);
 }
 
 /// [`end_thread`], with the CPU time and I/O counts that another thread read at its claim when it
@@ -118,21 +140,59 @@ pub fn end_thread_counted(
     thread: &Arc<Thread>,
     read: Option<super::in_place::ClaimRead>,
 ) {
+    let counts = read.map_or(EndCounts::Kept, EndCounts::Claim);
+    end_thread_with(kernel, process, thread, counts);
+}
+
+/// [`end_thread`] with the counts the end adds to the process: the CPU time, the context
+/// switches, the most resident memory and the I/O counts go to the process's ended counts in the
+/// same hold of the state lock that takes the thread off its list, so a reader of the process's
+/// time counts the thread once.
+pub fn end_thread_with(
+    kernel: &Kernel,
+    process: &Arc<Process>,
+    thread: &Arc<Thread>,
+    counts: EndCounts,
+) {
     thread.set_alive(false);
     let tid = thread.id();
     let leader = tid == process.id();
+    // The address map's peak as its reads left it: the process keeps it past the map.
+    let peak_kb = process
+        .mm
+        .map
+        .get()
+        .lock()
+        .peak_resident
+        .saturating_mul(crate::mm::record::PAGE / 1024);
     let (ended, exec_waiter, stopped) = {
         let mut s = process.state.lock();
         s.threads.retain(|t| !Arc::ptr_eq(t, thread));
         thread.stop_pending.store(false, Ordering::SeqCst);
-        if let Some(r) = &read {
-            s.ended_user_ns = s.ended_user_ns.saturating_add(r.cpu.0);
-            s.ended_sys_ns = s.ended_sys_ns.saturating_add(r.cpu.1);
+        let (cpu, switches, maxrss) = match counts {
+            EndCounts::Own(u) => (
+                thread.kept_times((u.user_ns, u.sys_ns)),
+                [u.voluntary_switches, u.involuntary_switches],
+                u.maxrss_kb,
+            ),
+            EndCounts::Claim(r) => (r.cpu, [0; 2], 0),
+            EndCounts::Kept => (thread.last_times(), [0; 2], 0),
+        };
+        s.ended_user_ns = s.ended_user_ns.saturating_add(cpu.0);
+        s.ended_sys_ns = s.ended_sys_ns.saturating_add(cpu.1);
+        s.ended_maxrss_kb = s.ended_maxrss_kb.max(maxrss).max(peak_kb);
+        for (sum, n) in s.ended_switches.iter_mut().zip(switches) {
+            *sum = sum.saturating_add(n);
         }
         s.ended_io = {
-            let io = read
-                .as_ref()
-                .map_or_else(|| thread.io_counts.read(), |r| r.io);
+            let host = &**kernel.host();
+            let io = match counts {
+                EndCounts::Claim(r) => {
+                    thread.io_counts.page_owner.store(0, Ordering::Relaxed);
+                    r.io
+                }
+                _ => thread.io_counts.finish(host),
+            };
             let mut sum = s.ended_io;
             for (a, b) in sum.iter_mut().zip(io) {
                 *a = a.saturating_add(b);

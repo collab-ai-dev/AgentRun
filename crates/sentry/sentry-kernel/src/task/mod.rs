@@ -11,6 +11,7 @@ pub mod process;
 pub mod rlimit;
 pub mod table;
 pub mod thread;
+pub mod userns;
 
 pub use cred::{CapSets, Credentials, ThreadCreds};
 pub use oldspace::OldSpace;

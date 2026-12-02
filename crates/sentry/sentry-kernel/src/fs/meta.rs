@@ -90,8 +90,16 @@ pub fn stat_file(ctx: &ThreadContext, f: &ByFd) -> SysResult<Stat> {
 }
 
 fn write_stat(ctx: &ThreadContext, addr: u64, s: &Stat) -> SysResult<u64> {
+    let s = in_callers_ids(ctx, s);
     ctx.space.write(addr, &s.to_bytes())?;
     Ok(0)
+}
+
+/// A stat with its owner and group as the caller's user namespace reads them (the overflow ID
+/// where it maps none).
+fn in_callers_ids(ctx: &ThreadContext, s: &Stat) -> Stat {
+    let (uid, gid) = crate::proc::userns::ids_for(&ctx.thread, s.uid, s.gid);
+    Stat { uid, gid, ..*s }
 }
 
 /// What a stat found and where.
@@ -242,8 +250,10 @@ pub fn sys_statx(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
     let p = at_path(ctx, addr, flags)?;
     let f = stat_any(ctx, dirfd, p, flags & AT_SYMLINK_NOFOLLOW == 0)?;
-    ctx.space
-        .write(buf, &statx_bytes(&f.stat, mask, f.mount, f.mount_root))?;
+    ctx.space.write(
+        buf,
+        &statx_bytes(&in_callers_ids(ctx, &f.stat), mask, f.mount, f.mount_root),
+    )?;
     Ok(0)
 }
 

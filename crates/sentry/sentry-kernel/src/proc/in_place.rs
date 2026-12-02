@@ -52,6 +52,7 @@ pub const LATER_FIRST_NS: u64 = 1_000_000;
 pub const LATER_LONGEST_NS: u64 = 1_000_000_000;
 
 /// What the claimer read while the thread slept: its CPU time (user, system) and its I/O counts.
+/// Context switches are not read: only a thread reads its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClaimRead {
     pub cpu: (u64, u64),
@@ -181,7 +182,7 @@ fn claim(kernel: &Kernel, process: &Arc<Process>, thread: &Arc<Thread>) -> bool 
         if still {
             read = ClaimRead {
                 cpu: thread.cpu_times(&**host).unwrap_or_default(),
-                io: thread.io_counts.read(),
+                io: thread.io_counts.total(&**host),
             };
         }
         still

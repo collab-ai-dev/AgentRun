@@ -202,8 +202,13 @@ impl Thread {
         self.host_tid.load(Ordering::SeqCst)
     }
 
+    /// Records the host thread ID; a sentry thread that takes the thread is also the one whose
+    /// page counts the I/O the switcher answers for it.
     pub fn set_host_tid(&self, tid: i32) {
         self.host_tid.store(tid, Ordering::SeqCst);
+        if tid > 0 {
+            self.io_counts.page_owner.store(tid, Ordering::Relaxed);
+        }
     }
 
     /// Whether the thread is in its application now.

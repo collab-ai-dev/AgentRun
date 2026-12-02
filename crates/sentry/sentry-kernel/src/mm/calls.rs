@@ -767,6 +767,10 @@ pub fn mremap(ctx: &mut ThreadContext) -> SysResult<u64> {
     if new_len > old_len && first.named_as().is_some_and(Named::is_vdso) {
         return Err(Errno::EFAULT);
     }
+    // An AIO context's page does not grow.
+    if crate::io::aio::refuses_growth(&m, old, old_len, new_len) {
+        return Err(Errno::EFAULT);
+    }
     // 11.
     let growth = new_len.saturating_sub(old_len);
     let replaced = if fixed {
@@ -818,6 +822,7 @@ pub fn mremap(ctx: &mut ThreadContext) -> SysResult<u64> {
             whole.start = dest;
             whole.end = dest + new_len;
             m.insert(whole);
+            crate::io::aio::moved(&mut m, old, old_len.min(new_len), dest);
             Ok(dest)
         }
         Err(e) if e == Errno::EFAULT || e == Errno::EINVAL || e == Errno::ENOMEM => {
@@ -858,6 +863,7 @@ fn move_each(
                 moved.start = to;
                 moved.end = to + part.len();
                 m.insert(moved);
+                crate::io::aio::moved(m, part.start, part.len(), to);
             }
             Err(e) => {
                 if e == Errno::EFAULT || e == Errno::EINVAL || e == Errno::ENOMEM {

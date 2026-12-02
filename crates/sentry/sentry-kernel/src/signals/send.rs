@@ -72,7 +72,7 @@ pub fn may_signal(
         }
     }
     let c = ctx.thread.creds.get();
-    c.has(CAP_KILL)
+    c.capable_over(&target_creds.userns, CAP_KILL)
         || c.euid == target_creds.suid
         || c.euid == target_creds.ruid
         || c.ruid == target_creds.suid

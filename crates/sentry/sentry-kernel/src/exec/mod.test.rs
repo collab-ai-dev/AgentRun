@@ -589,3 +589,268 @@ fn the_resolved_view_mount_decides_noexec_and_nosuid() {
     ok(load(&mut c.ctx, b"/bin/prog", &[b"p".to_vec()], &[]));
     assert_eq!(c.ctx.thread.creds.get().euid, 0);
 }
+
+/// A view world with programs a user of 1000 may only execute: `/bin/xonly` (mode 0711, root's),
+/// `/bin/nox` (0700, root's: no right of the user's), and a script `/bin/script` whose interpreter
+/// is `/jail/bin/prog`.
+fn rights_world() -> crate::testhost::fs::Caller {
+    use crate::fs::types::MNT_NOEXEC;
+    let c = crate::testhost::fs::Caller::with_binds(|fs, dev| {
+        fs.dir(dev, b"bin", 0o755);
+        fs.file(dev, b"bin/prog", &static_program(), 0o4755);
+        fs.file(dev, b"bin/xonly", &static_program(), 0o711);
+        fs.file(dev, b"bin/nox", &static_program(), 0o700);
+        fs.file(dev, b"bin/script", b"#!/jail/bin/prog -x\n", 0o755);
+        fs.link(dev, b"bin/sh", b"prog");
+        fs.dir(dev, b"jail", 0o755);
+        fs.dir(dev, b"jail/bin", 0o755);
+        fs.file(dev, b"jail/bin/prog", &static_program(), 0o755);
+        fs.dir(dev, b"nx", 0o755);
+        let root = fs.mount(dev, b"", false, false);
+        fs.bind(b"/", root, 0);
+        let bin = fs.mount(dev, b"bin", false, false);
+        fs.bind(b"/nx", bin, MNT_NOEXEC);
+    });
+    c.host().exec_by_view();
+    c
+}
+
+fn wears(c: &crate::testhost::fs::Caller) -> Vec<Option<u32>> {
+    c.host()
+        .log()
+        .into_iter()
+        .filter_map(|e| match e {
+            crate::testhost::HostLog::Wear(id) => Some(id.map(|i| i.fsuid)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn an_execute_only_program_is_opened_again_as_the_sentry() {
+    let mut c = rights_world();
+    c.become_user(1000, 1000);
+    let before = wears(&c).len();
+    ok(load(&mut c.ctx, b"/bin/xonly", &[b"x".to_vec()], &[]));
+    // The read-only open was refused; the path descriptor was checked, then opened again in
+    // the sentry's own identity, and the thread wears its own again.
+    let checked = c.host().mm.checked.lock().unwrap().clone();
+    let reopened = c.host().mm.reopened.lock().unwrap().clone();
+    assert_eq!(checked.len(), 1);
+    assert_eq!(reopened, checked);
+    assert_eq!(wears(&c)[before..], [None, Some(1000)]);
+    assert_eq!(exe(&c), b"/bin/xonly");
+    // An image the user may not read makes the process undumpable.
+    assert!(!c.ctx.process.state.lock().dumpable);
+    // A readable program keeps it dumpable and is opened once.
+    let mut c = rights_world();
+    c.become_user(1000, 1000);
+    ok(load(&mut c.ctx, b"/jail/bin/prog", &[b"p".to_vec()], &[]));
+    assert!(c.host().mm.reopened.lock().unwrap().is_empty());
+    assert!(c.ctx.process.state.lock().dumpable);
+}
+
+#[test]
+fn an_execute_only_program_that_changed_or_has_no_right_answers_eacces() {
+    let mut c = rights_world();
+    c.become_user(1000, 1000);
+    c.host()
+        .mm
+        .reopen_other
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        load(&mut c.ctx, b"/bin/xonly", &[b"x".to_vec()], &[]),
+        Err(Errno::EACCES)
+    );
+    // The thread wears its own identity again.
+    assert_eq!(wears(&c).last(), Some(&Some(1000)));
+    // No execute right: the check through the path descriptor refuses, and nothing opens again.
+    let mut c = rights_world();
+    c.become_user(1000, 1000);
+    assert_eq!(
+        load(&mut c.ctx, b"/bin/nox", &[b"x".to_vec()], &[]),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(c.host().mm.checked.lock().unwrap().len(), 1);
+    assert!(c.host().mm.reopened.lock().unwrap().is_empty());
+    // A noexec mount refuses before any open as the sentry.
+    let mut c = rights_world();
+    c.become_user(1000, 1000);
+    assert_eq!(
+        load(&mut c.ctx, b"/nx/xonly", &[b"x".to_vec()], &[]),
+        Err(Errno::EACCES)
+    );
+    assert!(c.host().mm.reopened.lock().unwrap().is_empty());
+}
+
+/// Runs `execveat(dirfd, path, [arg0], NULL, flags)` after a first image; answers the result and
+/// the new stack.
+fn execveat_of(
+    c: &mut crate::testhost::fs::Caller,
+    dirfd: i32,
+    path: &[u8],
+    flags: u32,
+) -> SysResult<Started> {
+    let p = c.str(path);
+    let arg0 = c.str(b"arg0");
+    let argv = c.bytes(&[arg0.to_le_bytes(), 0u64.to_le_bytes()].concat());
+    c.call(
+        nr::EXECVEAT,
+        &[i64::from(dirfd) as u64, p, argv, 0, u64::from(flags)],
+    )?;
+    let id = c.ctx.space.id();
+    let space = crate::testhost::mm::space(id)
+        .or_else(|| c.host().spaces().into_iter().find(|s| s.id() == id))
+        .unwrap_or_else(|| panic!("no new space"));
+    Ok(started(&space, c.ctx.regs.rsp))
+}
+
+fn execfn(s: &Started, c: &crate::testhost::fs::Caller) -> Vec<u8> {
+    let id = c.ctx.space.id();
+    let space = crate::testhost::mm::space(id)
+        .or_else(|| c.host().spaces().into_iter().find(|s| s.id() == id))
+        .unwrap_or_else(|| panic!("no new space"));
+    read_str(&space, aux(s, AT_EXECFN).unwrap_or(0))
+}
+
+fn first_image() -> crate::testhost::fs::Caller {
+    let mut c = rights_world();
+    ok(load(&mut c.ctx, b"/jail/bin/prog", &[b"p".to_vec()], &[]));
+    c
+}
+
+#[test]
+fn execveat_runs_a_path_below_a_directory_descriptor() {
+    use crate::fs::types::{O_DIRECTORY, O_RDONLY};
+    let mut c = first_image();
+    let dir = ok(c.open(b"/bin", O_RDONLY | O_DIRECTORY, 0));
+    let s = ok(execveat_of(&mut c, dir, b"prog", 0));
+    assert_eq!(exe(&c), b"/bin/prog");
+    assert_eq!(s.argv, [b"arg0".to_vec()]);
+    assert_eq!(execfn(&s, &c), format!("/dev/fd/{dir}/prog").into_bytes());
+    assert_eq!(c.ctx.process.state.lock().comm(), b"prog");
+    // A path that is absolute ignores the descriptor and is named as given.
+    let mut c = first_image();
+    let dir = ok(c.open(b"/bin", O_RDONLY | O_DIRECTORY, 0));
+    let s = ok(execveat_of(&mut c, dir, b"/jail/bin/prog", 0));
+    assert_eq!(execfn(&s, &c), b"/jail/bin/prog");
+    // A descriptor that is no directory: ENOTDIR; a free one: EBADF.
+    let mut c = first_image();
+    let file = ok(c.open(b"/bin/prog", O_RDONLY, 0));
+    assert_eq!(
+        execveat_of(&mut c, file, b"prog", 0).err(),
+        Some(Errno::ENOTDIR)
+    );
+    assert_eq!(
+        execveat_of(&mut c, 900, b"prog", 0).err(),
+        Some(Errno::EBADF)
+    );
+    // No-follow of a last name that is a link: ELOOP.
+    assert_eq!(
+        execveat_of(&mut c, AT_FDCWD, b"/bin/sh", AT_SYMLINK_NOFOLLOW).err(),
+        Some(Errno::ELOOP)
+    );
+    // Other flags: EINVAL.
+    assert_eq!(
+        execveat_of(&mut c, AT_FDCWD, b"/bin/prog", 0x4).err(),
+        Some(Errno::EINVAL)
+    );
+}
+
+#[test]
+fn execveat_runs_a_descriptors_own_object() {
+    use crate::fs::types::{O_DIRECTORY, O_PATH, O_RDONLY};
+    // A readable descriptor serves the exec itself.
+    let mut c = first_image();
+    let fd = ok(c.open(b"/jail/bin/prog", O_RDONLY, 0));
+    let s = ok(execveat_of(&mut c, fd, b"", AT_EMPTY_PATH));
+    assert_eq!(exe(&c), b"/jail/bin/prog");
+    assert_eq!(execfn(&s, &c), format!("/dev/fd/{fd}").into_bytes());
+    // `comm` is the image's own file name.
+    assert_eq!(c.ctx.process.state.lock().comm(), b"prog");
+    assert!(c.host().mm.reopened.lock().unwrap().is_empty());
+    assert_eq!(c.host().mm.checked.lock().unwrap().len(), 1);
+    // An `O_PATH` descriptor is opened again as the sentry.
+    let mut c = first_image();
+    c.become_user(1000, 1000);
+    let fd = ok(c.open(b"/bin/xonly", O_PATH, 0));
+    ok(execveat_of(&mut c, fd, b"", AT_EMPTY_PATH));
+    assert_eq!(exe(&c), b"/bin/xonly");
+    assert_eq!(c.host().mm.reopened.lock().unwrap().len(), 1);
+    assert!(!c.ctx.process.state.lock().dumpable);
+    assert_eq!(wears(&c).last(), Some(&Some(1000)));
+    // An empty path needs AT_EMPTY_PATH.
+    let mut c = first_image();
+    let fd = ok(c.open(b"/jail/bin/prog", O_RDONLY, 0));
+    assert_eq!(execveat_of(&mut c, fd, b"", 0).err(), Some(Errno::ENOENT));
+    // A directory, the working directory, and a file of a noexec mount: EACCES.
+    let dir = ok(c.open(b"/bin", O_RDONLY | O_DIRECTORY, 0));
+    assert_eq!(
+        execveat_of(&mut c, dir, b"", AT_EMPTY_PATH).err(),
+        Some(Errno::EACCES)
+    );
+    assert_eq!(
+        execveat_of(&mut c, AT_FDCWD, b"", AT_EMPTY_PATH).err(),
+        Some(Errno::EACCES)
+    );
+    let nx = ok(c.open(b"/nx/prog", O_RDONLY, 0));
+    assert_eq!(
+        execveat_of(&mut c, nx, b"", AT_EMPTY_PATH).err(),
+        Some(Errno::EACCES)
+    );
+    // A descriptor of a set-ID program through a mount that allows it takes the identity.
+    let mut c = first_image();
+    c.become_user(1000, 1000);
+    let fd = ok(c.open(b"/bin/prog", O_RDONLY, 0));
+    ok(execveat_of(&mut c, fd, b"", AT_EMPTY_PATH));
+    assert_eq!(c.ctx.thread.creds.get().euid, 0);
+}
+
+#[test]
+fn a_script_through_a_close_on_exec_descriptor_answers_enoent() {
+    use crate::fs::types::{O_CLOEXEC, O_DIRECTORY, O_RDONLY};
+    let mut c = first_image();
+    let fd = ok(c.open(b"/bin/script", O_RDONLY | O_CLOEXEC, 0));
+    assert_eq!(
+        execveat_of(&mut c, fd, b"", AT_EMPTY_PATH).err(),
+        Some(Errno::ENOENT)
+    );
+    let dir = ok(c.open(b"/bin", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0));
+    assert_eq!(
+        execveat_of(&mut c, dir, b"script", 0).err(),
+        Some(Errno::ENOENT)
+    );
+    // A program through a close-on-exec descriptor runs.
+    ok(execveat_of(&mut c, dir, b"prog", 0));
+    // Without close-on-exec the interpreter takes the descriptor's name for the script.
+    let mut c = first_image();
+    let fd = ok(c.open(b"/bin/script", O_RDONLY, 0));
+    let s = ok(execveat_of(&mut c, fd, b"", AT_EMPTY_PATH));
+    assert_eq!(
+        s.argv,
+        [
+            b"/jail/bin/prog".to_vec(),
+            b"-x".to_vec(),
+            format!("/dev/fd/{fd}").into_bytes(),
+        ]
+    );
+    assert_eq!(exe(&c), b"/jail/bin/prog");
+}
+
+#[test]
+fn an_exec_keeps_the_old_images_most_resident_memory() {
+    let world = World::new();
+    world
+        .host
+        .add_image(b"/bin/prog", Image::of(static_program()));
+    let mut ctx = world.context();
+    let first = world.space_of(&ctx);
+    ok(load(&mut ctx, b"/bin/prog", &[b"prog".to_vec()], &[]));
+    // The old image peaked at 50 resident pages.
+    ctx.process.mm.map.get().lock().peak_resident = 50;
+    first.poke(0x40_2100, b"/bin/prog\0");
+    ctx.regs.set_args([0x40_2100, 0, 0, 0, 0, 0]);
+    ok(execve(&mut ctx));
+    assert_eq!(ctx.process.mm.map.get().lock().peak_resident, 0);
+    assert_eq!(ctx.process.state.lock().ended_maxrss_kb, 200);
+}

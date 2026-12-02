@@ -30,6 +30,8 @@ pub struct FsState {
     /// The root a `chroot` set, as a view path; none for `/`.
     pub root: Option<Arc<[u8]>>,
     pub view: Arc<View>,
+    /// The detached places the working directory or the root lie in, which they pin.
+    pub pins: Vec<Arc<super::view::Pin>>,
 }
 
 /// A filesystem context: shared by `CLONE_FS`.
@@ -57,6 +59,7 @@ impl FsContext {
                 cwd_mount: 0,
                 root: None,
                 view,
+                pins: Vec::new(),
             })),
             generation: AtomicU64::new(GENERATION.fetch_add(1, Ordering::Relaxed)),
             umask: AtomicU32::new(umask & 0o777),
@@ -180,11 +183,26 @@ pub fn open_dir_path(ctx: &mut ThreadContext, path: &[u8]) -> SysResult<OpenedDi
 }
 
 fn set_cwd(ctx: &mut ThreadContext, dir: OpenedDir) {
+    set_cwd_pinned(ctx, dir, None);
+}
+
+/// Sets the working directory; a directory in a detached place brings the place's pin. The pins
+/// that neither the working directory nor the root lie in any more go.
+fn set_cwd_pinned(ctx: &mut ThreadContext, dir: OpenedDir, pin: Option<Arc<super::view::Pin>>) {
     let context = ctx.thread.fs.context.get();
     context.update(|s| {
         s.cwd = dir.path;
         s.cwd_fd = dir.fd;
         s.cwd_mount = dir.mount;
+        s.pins.extend(pin);
+        let (cwd, root) = (Arc::clone(&s.cwd), s.root.clone());
+        s.pins.retain(|p| {
+            let holds = |path: &[u8]| {
+                path.strip_prefix(p.place())
+                    .is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+            };
+            holds(&cwd) || root.as_deref().is_some_and(holds)
+        });
     });
 }
 
@@ -203,23 +221,30 @@ pub fn sys_fchdir(ctx: &mut ThreadContext) -> SysResult<u64> {
     if !matches!(file.kind, FileKind::Directory | FileKind::PseudoDir) {
         return Err(Errno::ENOTDIR);
     }
-    let path = file.path.clone().ok_or(Errno::ENOTDIR)?;
+    let path = file.view_path().ok_or(Errno::ENOTDIR)?;
     if let Some(real) = &file.real {
         ctx.kernel.host().access_at(real.raw(), b"", X_OK, 0)?;
     }
-    set_cwd(
+    let pin = file.detached.get().map(|(_, pin)| Arc::clone(pin));
+    set_cwd_pinned(
         ctx,
         OpenedDir {
             path,
             fd: file.real.clone(),
             mount: file.mount,
         },
+        pin,
     );
     Ok(0)
 }
 
 /// The path `getcwd` shows: below the root, else `(unreachable)` and the view path.
 pub fn shown_cwd(cwd: &[u8], root: Option<&[u8]>) -> Vec<u8> {
+    if let Some(place) = super::view::place_of(cwd) {
+        let mut v = b"(unreachable)/".to_vec();
+        v.extend_from_slice(cwd[place.len()..].strip_prefix(b"/").unwrap_or_default());
+        return v;
+    }
     match root {
         None => cwd.to_vec(),
         Some(root) => match below(root, cwd) {
@@ -276,7 +301,7 @@ pub fn sys_umask(ctx: &mut ThreadContext) -> SysResult<u64> {
 pub fn sys_chroot(ctx: &mut ThreadContext) -> SysResult<u64> {
     let p = path::read_nonempty(ctx, ctx.arg(0))?;
     let dir = open_dir_at(ctx, super::types::AT_FDCWD, &p)?;
-    if !ctx.thread.creds.get().has(CAP_SYS_CHROOT) {
+    if !ctx.thread.creds.get().has_own(CAP_SYS_CHROOT) {
         return Err(Errno::EPERM);
     }
     let root: Option<Arc<[u8]>> = if &*dir.path == b"/" {

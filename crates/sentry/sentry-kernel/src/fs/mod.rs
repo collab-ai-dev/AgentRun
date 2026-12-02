@@ -24,8 +24,11 @@
 pub mod cwd;
 pub mod fd;
 mod fdcalls;
+pub mod fsapi;
+pub mod handle;
 pub mod holders;
 pub mod meta;
+pub mod mount;
 pub mod mounts;
 pub mod names;
 pub mod open;
@@ -34,6 +37,7 @@ pub mod trees;
 pub mod types;
 pub mod utf8;
 pub mod view;
+pub mod xattr;
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,7 +50,7 @@ pub use view::View;
 
 use crate::context::ThreadContext;
 use crate::kernel::Kernel;
-use crate::lock::Slot;
+use crate::lock::{Lock, Slot};
 use crate::platform::{Errno, Host, NumberHold, SysResult};
 use crate::spawn::SpawnRequest;
 use crate::sys::{CallTable, nr};
@@ -113,6 +117,12 @@ pub(crate) fn register(table: &mut CallTable) {
     table.handle(nr::GETCWD, cwd::sys_getcwd);
     table.handle(nr::UMASK, cwd::sys_umask);
     table.handle(nr::CHROOT, cwd::sys_chroot);
+    // Mounts.
+    mount::register(table);
+    fsapi::register(table);
+    // Extended attributes, handles and syncs.
+    xattr::register(table);
+    handle::register(table);
 }
 
 /// The files part of the space: path lookups with no descriptor, each "not offered" (`None`) by
@@ -148,6 +158,19 @@ pub trait SpaceFs {
         _dir: i32,
         _path: &[u8],
         _resolve: u64,
+        _buf: &mut [u8],
+    ) -> Option<SysResult<usize>> {
+        None
+    }
+
+    /// `PATH_LISTXATTR`: the names of the extended attributes of `path` into `buf` (an empty
+    /// buffer asks the length), following the last name when `follow`.
+    fn path_listxattr(
+        &self,
+        _dir: i32,
+        _path: &[u8],
+        _resolve: u64,
+        _follow: bool,
         _buf: &mut [u8],
     ) -> Option<SysResult<usize>> {
         None
@@ -188,9 +211,46 @@ pub trait HostFs {
     }
 
     /// The broker's copy of the guest mount of `source` (a directory), with `ro` and `noexec` set
-    /// as asked; answers the copy's root descriptor. `ENODEV`: no copy, the view alone holds the
+    /// as asked, on a fresh scratch name (the trash emptied first); answers the copy's root
+    /// descriptor and the token its release names. `ENODEV`: no copy, the view alone holds the
     /// flags.
-    fn mount_copy(&self, _source: i32, _ro: bool, _noexec: bool) -> SysResult<i32> {
+    fn mount_copy(&self, _source: i32, _ro: bool, _noexec: bool) -> SysResult<MadeMount> {
+        Err(Errno::ENODEV)
+    }
+
+    /// The last view mount that showed the guest mount or scratch directory `token` names
+    /// dropped: its scratch name goes to the trash. Makes no request: the trash is emptied later.
+    fn mount_release(&self, _token: u64) {}
+
+    /// Empties the trash in the sentry's own identity: a mounted scratch name is unmounted lazily
+    /// by the broker and removed, a directory removed with its tree.
+    fn empty_trash(&self) {}
+
+    /// Sets and clears read-only (`0x1`) and noexec (`0x8`) on the guest mount whose root `root`
+    /// names, through the broker; the guest kernel's answer comes as it is (`EBUSY`, `EPERM` for
+    /// a floor attribute). `ENODEV`: no guest mount of the sentry's own, the view alone changes.
+    fn mount_change(&self, _root: i32, _set: u32, _clear: u32) -> SysResult<()> {
+        Err(Errno::ENODEV)
+    }
+
+    /// A tenant `tmpfs`: a scratch directory made as the sentry, then the broker's mount on it
+    /// with `attrs` (the time mode, read-only `0x1`, noexec `0x8`) and the options (comma
+    /// separated, already checked). Answers the mount's root and its token. `ENODEV`: a sentry
+    /// with no mount namespace of its own.
+    fn mount_tmpfs(&self, _attrs: u32, _options: &[u8]) -> SysResult<MadeMount> {
+        Err(Errno::ENODEV)
+    }
+
+    /// Reconfigures the tenant `tmpfs` of `token` with the options (and `ro` or `rw` when named),
+    /// through the broker.
+    fn tmpfs_reconfigure(&self, _token: u64, _options: &[u8]) -> SysResult<()> {
+        Err(Errno::ENODEV)
+    }
+
+    /// A tenant `ramfs`: a scratch directory made in the worn identity with `mode`, given to
+    /// `owner` in the sentry's own identity when that differs from the worn one. Answers an
+    /// `O_PATH` descriptor of the directory and its token. `ENODEV`: no scratch tmpfs.
+    fn mount_ramfs(&self, _mode: u32, _owner: Option<(u32, u32)>) -> SysResult<MadeMount> {
         Err(Errno::ENODEV)
     }
 
@@ -292,6 +352,56 @@ pub trait HostFs {
     fn getdents64(&self, _fd: i32, _buf: &mut [u8]) -> SysResult<usize> {
         Err(Errno::ENOSYS)
     }
+
+    /// The value of the extended attribute `name` of the file `fd` names, into `buf`; an empty
+    /// buffer asks the value's length. `opath`: `fd` is an `O_PATH` descriptor, reached through
+    /// its own `/proc/self/fd` link.
+    fn xattr_get(&self, _fd: i32, _opath: bool, _name: &[u8], _buf: &mut [u8]) -> SysResult<usize> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// Sets the extended attribute `name` of the file `fd` names (`XATTR_CREATE`,
+    /// `XATTR_REPLACE` in `flags`).
+    fn xattr_set(
+        &self,
+        _fd: i32,
+        _opath: bool,
+        _name: &[u8],
+        _value: &[u8],
+        _flags: u32,
+    ) -> SysResult<()> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// The names of the extended attributes of the file `fd` names, into `buf`; an empty buffer
+    /// asks the list's length.
+    fn xattr_list(&self, _fd: i32, _opath: bool, _buf: &mut [u8]) -> SysResult<usize> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// Removes the extended attribute `name` of the file `fd` names.
+    fn xattr_remove(&self, _fd: i32, _opath: bool, _name: &[u8]) -> SysResult<()> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// `syncfs` of the filesystem of `fd`.
+    fn syncfs(&self, _fd: i32) -> SysResult<()> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// The guest's `name_to_handle_at(fd, "", AT_EMPTY_PATH)` with room for `room` bytes of
+    /// handle (`fid`: `AT_HANDLE_FID`).
+    fn name_to_handle(&self, _fd: i32, _room: u32, _fid: bool) -> SysResult<handle::FileHandle> {
+        Err(Errno::ENOSYS)
+    }
+}
+
+/// A guest mount (or scratch directory) the host made for the view: its root's descriptor and
+/// the token its release names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MadeMount {
+    pub root: i32,
+    pub token: u64,
 }
 
 /// The default umask of a spawned process.
@@ -323,6 +433,9 @@ pub struct KernelPart {
     pub trees: OnceLock<Arc<dyn trees::Trees>>,
     /// The view copies processes made that live.
     pub views_live: Arc<std::sync::atomic::AtomicUsize>,
+    /// Held across a remount's change of the guest mount and of the view, so two remounts at once
+    /// leave the two alike; no hot path takes it.
+    pub remount_lock: Lock<()>,
 }
 
 impl fmt::Debug for KernelPart {
@@ -343,6 +456,7 @@ impl KernelPart {
             lock_release: OnceLock::new(),
             trees: OnceLock::new(),
             views_live: Arc::default(),
+            remount_lock: Lock::with_class((), "remount"),
         })
     }
 
@@ -523,7 +637,11 @@ impl Drop for CountedView {
 /// `CLONE_NEWNS`: a copy of `context` over a copy of its view, the working directory moved into
 /// the copy (opened again there, through the copy's mount). `ENOSPC` while
 /// [`MAX_VIEW_COPIES`] copies live.
-pub fn copy_for_new_view(kernel: &Kernel, context: &FsContext) -> SysResult<Arc<FsContext>> {
+pub fn copy_for_new_view(
+    kernel: &Kernel,
+    context: &FsContext,
+    owner: u64,
+) -> SysResult<Arc<FsContext>> {
     let live = &kernel.fs.views_live;
     if live
         .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -537,7 +655,7 @@ pub fn copy_for_new_view(kernel: &Kernel, context: &FsContext) -> SysResult<Arc<
         live: Arc::clone(live),
     };
     let state = context.state();
-    let (view, ids) = state.view.copy(&**kernel.host())?;
+    let (view, ids) = state.view.copy(kernel.host(), owner)?;
     view.hold_counted(Box::new(counted));
     let view = Arc::new(view);
     let copy = context.copy();

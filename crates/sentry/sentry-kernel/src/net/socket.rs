@@ -4,7 +4,7 @@
 
 use std::any::Any;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use super::create::Kind;
@@ -45,6 +45,8 @@ pub struct UnixHalf {
     pub file: OnceLock<Weak<OpenFile>>,
     /// The sender of the unread rest of a stream read that filled its buffers.
     pub unread_sender: Lock<Option<Identity>>,
+    /// The sentry's count of ends with `SO_PASSCRED`, which this half is in while its flag is on.
+    ends: OnceLock<Arc<AtomicU32>>,
 }
 
 impl UnixHalf {
@@ -52,6 +54,17 @@ impl UnixHalf {
         let h = UnixHalf::default();
         h.passcred.store(passcred, Ordering::Relaxed);
         Arc::new(h)
+    }
+
+    /// Sets `SO_PASSCRED` of the half and keeps the sentry's count of such ends.
+    pub fn set_passcred(&self, on: bool, ends: &Arc<AtomicU32>) {
+        let ends = self.ends.get_or_init(|| Arc::clone(ends));
+        let was = self.passcred.swap(on, Ordering::AcqRel);
+        if on && !was {
+            ends.fetch_add(1, Ordering::AcqRel);
+        } else if was && !on {
+            ends.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Pairs two halves.
@@ -74,6 +87,16 @@ impl UnixHalf {
     }
 }
 
+impl Drop for UnixHalf {
+    fn drop(&mut self) {
+        if *self.passcred.get_mut()
+            && let Some(ends) = self.ends.get()
+        {
+            ends.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// The state of a socket that changes after its install.
 #[derive(Debug, Default)]
 pub struct SockState {
@@ -91,6 +114,8 @@ pub struct SockState {
     pub bound: Option<Vec<u8>>,
     /// The path the guest bound for it (`/proc/self/fd/<dir>/<name>`), forgotten at its end.
     pub guest_path: Option<Vec<u8>>,
+    /// The directory of that path, held so its number names no other directory meanwhile.
+    pub guest_dir: Option<crate::platform::HostFd>,
     /// The listener this socket registered.
     pub listener: Option<(ListenKey, Arc<Listener>)>,
 }

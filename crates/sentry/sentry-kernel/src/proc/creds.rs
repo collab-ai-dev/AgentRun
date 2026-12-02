@@ -1,5 +1,7 @@
-//! The credential calls and the change of a thread's credentials. Every task holds its
-//! credentials in the first user namespace, which maps every ID but -1.
+//! The credential calls and the change of a thread's credentials. A credential holds sentry IDs;
+//! a call translates the IDs it takes from the caller's user namespace (`EINVAL` where it maps
+//! none) and the IDs it answers into it (the overflow ID where it maps none). The first namespace
+//! maps every ID but -1.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -10,6 +12,7 @@ use crate::sys::{CallTable, nr};
 use crate::task::Credentials;
 use crate::task::cred::NO_ID;
 use crate::task::rlimit::{RLIM_INFINITY, RLIMIT_NPROC};
+use crate::task::userns::{gid_munged, to_kernel_gid, to_kernel_uid, uid_munged};
 
 /// The capability versions: one word, and the two of two words.
 pub const CAP_V1: u32 = 0x1998_0330;
@@ -89,19 +92,42 @@ fn change_uids(
 }
 
 pub fn getuid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    Ok(u64::from(ctx.thread.creds.get().ruid))
+    let c = ctx.thread.creds.get();
+    Ok(u64::from(uid_munged(&c.userns, c.ruid)))
 }
 
 pub fn geteuid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    Ok(u64::from(ctx.thread.creds.get().euid))
+    let c = ctx.thread.creds.get();
+    Ok(u64::from(uid_munged(&c.userns, c.euid)))
 }
 
 pub fn getgid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    Ok(u64::from(ctx.thread.creds.get().rgid))
+    let c = ctx.thread.creds.get();
+    Ok(u64::from(gid_munged(&c.userns, c.rgid)))
 }
 
 pub fn getegid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    Ok(u64::from(ctx.thread.creds.get().egid))
+    let c = ctx.thread.creds.get();
+    Ok(u64::from(gid_munged(&c.userns, c.egid)))
+}
+
+/// A user ID a call names, as a sentry ID: -1 stays -1 where `keep` (unchanged), else an unmapped
+/// ID answers `EINVAL`.
+fn uid_arg(ctx: &ThreadContext, id: u32, keep: bool) -> SysResult<u32> {
+    if keep && id == NO_ID {
+        return Ok(NO_ID);
+    }
+    let c = ctx.thread.creds.get();
+    to_kernel_uid(&c.userns, id).ok_or(Errno::EINVAL)
+}
+
+/// A group ID a call names, as a sentry ID.
+fn gid_arg(ctx: &ThreadContext, id: u32, keep: bool) -> SysResult<u32> {
+    if keep && id == NO_ID {
+        return Ok(NO_ID);
+    }
+    let c = ctx.thread.creds.get();
+    to_kernel_gid(&c.userns, id).ok_or(Errno::EINVAL)
 }
 
 fn write_three(ctx: &ThreadContext, addrs: [u64; 3], ids: [u32; 3]) -> SysResult<u64> {
@@ -115,68 +141,82 @@ fn write_three(ctx: &ThreadContext, addrs: [u64; 3], ids: [u32; 3]) -> SysResult
 
 pub fn getresuid(ctx: &mut ThreadContext) -> SysResult<u64> {
     let c = ctx.thread.creds.get();
+    let m = |id: u32| uid_munged(&c.userns, id);
     write_three(
         ctx,
         [ctx.arg(0), ctx.arg(1), ctx.arg(2)],
-        [c.ruid, c.euid, c.suid],
+        [m(c.ruid), m(c.euid), m(c.suid)],
     )
 }
 
 pub fn getresgid(ctx: &mut ThreadContext) -> SysResult<u64> {
     let c = ctx.thread.creds.get();
+    let m = |id: u32| gid_munged(&c.userns, id);
     write_three(
         ctx,
         [ctx.arg(0), ctx.arg(1), ctx.arg(2)],
-        [c.rgid, c.egid, c.sgid],
+        [m(c.rgid), m(c.egid), m(c.sgid)],
     )
 }
 
 pub fn setuid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    let uid = ctx.arg_u32(0);
+    let uid = uid_arg(ctx, ctx.arg_u32(0), false)?;
     change_uids(ctx, |c| c.set_uid(uid))
 }
 
 pub fn setreuid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    let (r, e) = (ctx.arg_u32(0), ctx.arg_u32(1));
+    let r = uid_arg(ctx, ctx.arg_u32(0), true)?;
+    let e = uid_arg(ctx, ctx.arg_u32(1), true)?;
     change_uids(ctx, |c| c.set_reuid(r, e))
 }
 
 pub fn setresuid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    let (r, e, s) = (ctx.arg_u32(0), ctx.arg_u32(1), ctx.arg_u32(2));
+    let r = uid_arg(ctx, ctx.arg_u32(0), true)?;
+    let e = uid_arg(ctx, ctx.arg_u32(1), true)?;
+    let s = uid_arg(ctx, ctx.arg_u32(2), true)?;
     change_uids(ctx, |c| c.set_resuid(r, e, s))
 }
 
 pub fn setgid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    let gid = ctx.arg_u32(0);
+    let gid = gid_arg(ctx, ctx.arg_u32(0), false)?;
     change_uids(ctx, |c| c.set_gid(gid))
 }
 
 pub fn setregid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    let (r, e) = (ctx.arg_u32(0), ctx.arg_u32(1));
+    let r = gid_arg(ctx, ctx.arg_u32(0), true)?;
+    let e = gid_arg(ctx, ctx.arg_u32(1), true)?;
     change_uids(ctx, |c| c.set_regid(r, e))
 }
 
 pub fn setresgid(ctx: &mut ThreadContext) -> SysResult<u64> {
-    let (r, e, s) = (ctx.arg_u32(0), ctx.arg_u32(1), ctx.arg_u32(2));
+    let r = gid_arg(ctx, ctx.arg_u32(0), true)?;
+    let e = gid_arg(ctx, ctx.arg_u32(1), true)?;
+    let s = gid_arg(ctx, ctx.arg_u32(2), true)?;
     change_uids(ctx, |c| c.set_resgid(r, e, s))
 }
 
-/// `setfsuid`: answers the old ID.
+/// `setfsuid`: answers the old ID; an unmapped ID changes nothing.
 pub fn setfsuid(ctx: &mut ThreadContext) -> SysResult<u64> {
     let old = ctx.thread.creds.get();
-    if let Some(new) = old.set_fsuid(ctx.arg_u32(0)) {
+    let was = uid_munged(&old.userns, old.fsuid);
+    if let Some(id) = to_kernel_uid(&old.userns, ctx.arg_u32(0))
+        && let Some(new) = old.set_fsuid(id)
+    {
         commit_creds(ctx, new, false);
     }
-    Ok(u64::from(old.fsuid))
+    Ok(u64::from(was))
 }
 
-/// `setfsgid`: answers the old ID.
+/// `setfsgid`: answers the old ID; an unmapped ID changes nothing.
 pub fn setfsgid(ctx: &mut ThreadContext) -> SysResult<u64> {
     let old = ctx.thread.creds.get();
-    if let Some(new) = old.set_fsgid(ctx.arg_u32(0)) {
+    let was = gid_munged(&old.userns, old.fsgid);
+    if let Some(id) = to_kernel_gid(&old.userns, ctx.arg_u32(0))
+        && let Some(new) = old.set_fsgid(id)
+    {
         commit_creds(ctx, new, false);
     }
-    Ok(u64::from(old.fsgid))
+    Ok(u64::from(was))
 }
 
 /// `getgroups`.
@@ -194,17 +234,22 @@ pub fn getgroups(ctx: &mut ThreadContext) -> SysResult<u64> {
     if (size as usize) < n {
         return Err(Errno::EINVAL);
     }
-    let bytes: Vec<u8> = c.groups.iter().flat_map(|g| g.to_le_bytes()).collect();
+    let bytes: Vec<u8> = c
+        .groups
+        .iter()
+        .flat_map(|&g| gid_munged(&c.userns, g).to_le_bytes())
+        .collect();
     ctx.space.write(list, &bytes).map_err(|_| Errno::EFAULT)?;
     Ok(n as u64)
 }
 
-/// `setgroups`: the right first, then the count, then the list.
+/// `setgroups`: the right first (`CAP_SETGID` over the caller's own namespace, and in a made one
+/// a group map with `setgroups` not denied), then the count, then the list, each group mapped.
 pub fn setgroups(ctx: &mut ThreadContext) -> SysResult<u64> {
     let size = ctx.arg_i32(0);
     let list = ctx.arg(1);
     let old = ctx.thread.creds.get();
-    if !old.has(crate::task::cred::CAP_SETGID) {
+    if !super::userns::may_setgroups(&old) {
         return Err(Errno::EPERM);
     }
     if size < 0 || size as usize > NGROUPS_MAX {
@@ -218,11 +263,9 @@ pub fn setgroups(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
     let groups: Vec<u32> = bytes
         .chunks_exact(4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect();
-    if groups.contains(&NO_ID) {
-        return Err(Errno::EINVAL);
-    }
+        .map(|b| to_kernel_gid(&old.userns, u32::from_le_bytes([b[0], b[1], b[2], b[3]])))
+        .collect::<Option<Vec<u32>>>()
+        .ok_or(Errno::EINVAL)?;
     let new = old.set_groups(&groups)?;
     commit_creds(ctx, new, false);
     Ok(0)

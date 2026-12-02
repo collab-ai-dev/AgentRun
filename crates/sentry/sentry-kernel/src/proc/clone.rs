@@ -284,13 +284,19 @@ pub fn do_clone(ctx: &mut ThreadContext, args: CloneArgs) -> SysResult<u64> {
     {
         return Err(Errno::EINVAL);
     }
+    // 7 and 8: a new user namespace, from a caller outside a `chroot`.
+    let userns = if f & CLONE_NEWUSER != 0 {
+        Some(super::userns::make(ctx)?)
+    } else {
+        None
+    };
     // 9.
     if over_nproc(ctx) {
         return Err(Errno::EAGAIN);
     }
     // 10.
     let creds = ctx.thread.creds.get();
-    if f & CLONE_NEWALL != 0 && f & CLONE_NEWUSER == 0 && !creds.has(CAP_SYS_ADMIN) {
+    if f & CLONE_NEWALL != 0 && f & CLONE_NEWUSER == 0 && !creds.has_own(CAP_SYS_ADMIN) {
         return Err(Errno::EPERM);
     }
     // 11.
@@ -309,16 +315,13 @@ pub fn do_clone(ctx: &mut ThreadContext, args: CloneArgs) -> SysResult<u64> {
     if !args.set_tid.is_empty() {
         return Err(Errno::EPERM);
     }
-    // 15. The namespaces. No user or cgroup namespace of a process's own is served.
-    if f & (CLONE_NEWUSER | CLONE_NEWCGROUP) != 0 {
-        return Err(Errno::EINVAL);
-    }
+    // 15. The namespaces: the user namespace is made with the others, first.
     let pidns = if f & CLONE_NEWPID != 0 {
         PidNamespace::child(&base_pidns, ctx.kernel.pidns_live())?
     } else {
         base_pidns
     };
-    let made = ns::make_namespaces(ctx, f)?;
+    let made = ns::make_namespaces_in(ctx, f, userns)?;
     // 16.
     let id = ctx.kernel.table.lock().new_id().ok_or(Errno::EAGAIN)?;
     // 17.
@@ -377,7 +380,11 @@ fn make_task(
         .clock_gettime(CLOCK_BOOTTIME)
         .map(|(s, ns)| (s.max(0) as u64) * 1_000_000_000 + ns.max(0) as u64)
         .unwrap_or(0);
-    let creds = ctx.thread.creds.get();
+    // A new user namespace's credentials are the child's.
+    let creds = match &made.creds {
+        Some(c) => Arc::new(c.clone()),
+        None => ctx.thread.creds.get(),
+    };
     // The process.
     let process = match mm_part {
         None => Arc::clone(&ctx.process),
@@ -483,6 +490,10 @@ fn make_task(
         let mut s = process.state.lock();
         if thread_clone && s.signals.stopped() {
             thread.stop_pending.store(true, Ordering::SeqCst);
+        }
+        if thread_clone {
+            // A filter sync since the inherit holds this lock: it reaches the new thread here.
+            super::filter::join(&ctx.thread, &thread);
         }
         s.threads.push(Arc::clone(&thread));
     }
@@ -594,19 +605,26 @@ fn give_pidfd(ctx: &mut ThreadContext, process: &Arc<Process>, args: &CloneArgs)
 }
 
 /// What a new task copies of its creator beside the signals: scheduling with reset-on-fork
-/// applied, the timer slack (as both slack and default), the seccomp mode and filters,
-/// `no_new_privs` (in the credentials).
+/// applied, the NUMA policy, the session keyring, the timer slack (as both slack and default), the
+/// seccomp mode and filters, `no_new_privs` (in the credentials).
 fn inherit(ctx: &ThreadContext, thread: &Thread) {
     let mut sched = ctx.thread.sched.load(Ordering::Relaxed);
     if sched & (1 << 24) != 0 {
-        // Real-time and deadline become normal, a negative nice 0.
-        sched &= !0xffff;
+        // Real-time and deadline become normal, a negative nice 0, and the child does not
+        // reset again.
+        sched &= !(0xffff | (1 << 24));
         let nice = ((sched >> 16) & 0xff) as u8 as i8;
         if nice < 0 {
             sched &= !(0xff << 16);
         }
     }
     thread.sched.store(sched, Ordering::Relaxed);
+    thread.mm.policy.store(
+        ctx.thread.mm.policy.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
+    let keyring = ctx.thread.proc.keys.session.lock().clone();
+    drop(thread.proc.keys.session.swap(keyring));
     let slack = ctx.thread.timer_slack();
     thread.slack.store(slack, Ordering::Relaxed);
     thread.slack_default.store(slack, Ordering::Relaxed);
@@ -650,6 +668,7 @@ fn start(
 ) {
     let host = Arc::clone(kernel.host());
     thread.set_host_tid(host.gettid());
+    super::sched::start_thread(&*host, &thread);
     let mut ctx = ThreadContext::new(kernel, Arc::clone(&thread), process, space);
     ctx.regs = regs;
     let _ = host.fpu_set(fpu.as_deref());

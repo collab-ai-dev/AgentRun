@@ -745,3 +745,7 @@ pub fn send(fd: BorrowedFd<'_>, msg: &[u8], with: &[BorrowedFd<'_>]) -> SysResul
         }
     }
 }
+
+#[cfg(test)]
+#[path = "broker.test.rs"]
+mod tests;

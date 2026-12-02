@@ -16,6 +16,7 @@
 
 pub mod calls;
 pub mod place;
+pub mod policy;
 pub mod record;
 
 use std::fmt;
@@ -33,6 +34,7 @@ use crate::sys::CallTable;
 /// Registers the memory calls.
 pub(crate) fn register(table: &mut CallTable) {
     calls::register(table);
+    policy::register(table);
 }
 
 /// One `MMAP` request: always fixed at `addr`.
@@ -114,6 +116,21 @@ pub trait HostMm {
         Err(Errno::ENOSYS)
     }
 
+    /// The program a descriptor names (any access mode, `O_PATH` too), in the worn identity: a
+    /// regular file's execute right checked, and whether the worn identity may read it. Answers
+    /// every attribute the exec checks, with `fd` itself; the descriptor stays the caller's.
+    fn exec_check(&self, _fd: i32) -> SysResult<ExecFile> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// Opens the object of descriptor `fd` again, read-only and non-blocking, through the
+    /// sentry's own link of it (`/proc/self/fd/<fd>`), in the identity the thread wears now (the
+    /// caller wears the sentry's own first) and with no right checked beyond the guest's own.
+    /// Answers the new descriptor and every attribute; the caller compares the device and inode.
+    fn exec_reopen(&self, _fd: i32) -> SysResult<ExecFile> {
+        Err(Errno::ENOSYS)
+    }
+
     /// Reads at `offset` of an opened program.
     fn exec_read(&self, fd: i32, offset: u64, buf: &mut [u8]) -> SysResult<usize>;
 
@@ -122,6 +139,49 @@ pub trait HostMm {
 
     /// The guest's global memory barrier.
     fn membarrier_global(&self) -> SysResult<()>;
+
+    /// The guest's own `sched_yield` of the calling sentry thread.
+    fn sched_yield(&self) {
+        std::thread::yield_now();
+    }
+
+    /// Sets the guest nice of sentry thread `tid` (0 or above). A value other than the one every
+    /// sentry thread inherited stops thread reuse.
+    fn set_nice(&self, _tid: i32, _nice: i32) -> SysResult<()> {
+        Ok(())
+    }
+
+    /// The calling sentry thread's round-robin interval: seconds and nanoseconds.
+    fn rr_interval(&self) -> SysResult<(i64, i64)> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// The size in bytes of the guest's CPU mask (`cpumask_size`), at most 1,024.
+    fn cpu_mask_size(&self) -> usize {
+        8
+    }
+
+    /// The CPU mask of sentry thread `tid` into `buf`; answers the bytes written, or the guest's
+    /// `EINVAL` for a buffer short of its CPUs.
+    fn sched_getaffinity(&self, _tid: i32, _buf: &mut [u8]) -> SysResult<usize> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// Sets the CPU mask of sentry thread `tid`; the guest cuts or zero-fills `mask` to its own
+    /// size. A mask other than the one every sentry thread inherited stops thread reuse.
+    fn sched_setaffinity(&self, _tid: i32, _mask: &[u8]) -> SysResult<()> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// The guest's 112-byte `sysinfo` record.
+    fn sysinfo(&self, _out: &mut [u8; 112]) -> SysResult<()> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// The guest's `getrandom` with `flags` into `buf`; answers the bytes it gave.
+    fn getrandom(&self, buf: &mut [u8], _flags: u32) -> SysResult<usize> {
+        self.exec_random(buf).map(|()| buf.len())
+    }
 }
 
 /// The sentry-wide part, `kernel.mm`.
@@ -205,7 +265,10 @@ pub struct StatePart {}
 
 /// The thread's part, `thread.mm`.
 #[derive(Debug, Default)]
-pub struct ThreadPart {}
+pub struct ThreadPart {
+    /// The thread's NUMA policy word (mode and mode flags), 0 for the default; inherited.
+    pub policy: std::sync::atomic::AtomicU32,
+}
 
 /// The context's part, `ctx.mm`.
 #[derive(Debug, Default)]

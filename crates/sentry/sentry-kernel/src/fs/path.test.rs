@@ -332,3 +332,51 @@ fn lexical_forms() {
     assert!(trailing_slash(b"a/"));
     assert!(!trailing_slash(b"/"));
 }
+
+#[test]
+fn a_top_link_is_noted_by_the_walk_and_read_once_after() {
+    let mut c = world();
+    // The first path through `/lib` meets the link and walks; the walk notes it.
+    assert!(c.stat(b"/lib/libc.so").is_ok());
+    let state = crate::fs::fs_state(&mut c.ctx);
+    assert_eq!(state.view.top().find(b"/lib/libc.so"), Some(3));
+    drop(state);
+    // Now one read of the link and one stat of the spliced path.
+    c.fs().clear_log();
+    assert!(c.stat(b"/lib/libc.so").is_ok());
+    let log = c.fs().lookups();
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert!(matches!(&log[0], FsLog::Readlink(_, n) if n == b"lib"));
+    assert!(matches!(&log[1], FsLog::Stat(_, p, ..) if p == b"usr/lib/libc.so"));
+    // An absolute target splices too.
+    assert!(c.stat(b"/bin/sh").is_ok());
+    c.fs().clear_log();
+    assert!(c.stat(b"/bin/sh").is_ok());
+    assert_eq!(c.fs().lookups().len(), 2);
+    // A hint needs a name after the link.
+    let state = crate::fs::fs_state(&mut c.ctx);
+    assert_eq!(state.view.top().find(b"/lib"), None);
+    assert_eq!(state.view.top().find(b"/lib/"), None);
+}
+
+#[test]
+fn a_top_link_that_is_no_link_is_forgotten() {
+    let mut c = world();
+    let state = crate::fs::fs_state(&mut c.ctx);
+    state.view.top().note(b"etc");
+    assert_eq!(state.view.top().find(b"/etc/passwd"), Some(3));
+    assert!(c.stat(b"/etc/passwd").is_ok());
+    assert_eq!(state.view.top().find(b"/etc/passwd"), None);
+    // Four words: a fifth name takes the word its value picks.
+    for n in [&b"a"[..], b"b", b"c", b"d", b"e"] {
+        state.view.top().note(n);
+    }
+    let held = [&b"/a/x"[..], b"/b/x", b"/c/x", b"/d/x", b"/e/x"]
+        .iter()
+        .filter(|p| state.view.top().find(p).is_some())
+        .count();
+    assert_eq!(held, 4);
+    // Names past 8 bytes are never hints.
+    state.view.top().note(b"ninebytes");
+    assert_eq!(state.view.top().find(b"/ninebytes/x"), None);
+}

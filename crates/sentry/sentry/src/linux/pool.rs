@@ -100,6 +100,7 @@ fn worker(first: Job, shared: &Shared, list: &Mutex<Vec<Arc<Idle>>>, reuse: &Ato
         super::host::take_usage_base();
         job(false);
     }
+    super::host::drop_clock_base();
     forget_thread(shared);
 }
 

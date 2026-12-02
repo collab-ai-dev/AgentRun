@@ -1,6 +1,8 @@
 //! The socket calls.
 
 use std::ops::Deref;
+
+use agentrun_aspace_sys::abi::{IO_MAX_BYTES, IO_MAX_RANGES};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -32,6 +34,11 @@ const S_IFMT: u32 = 0o170000;
 const S_IFSOCK: u32 = 0o140000;
 const S_IFIFO: u32 = 0o010000;
 const S_IFREG: u32 = 0o100000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFLNK: u32 = 0o120000;
+/// The status a received file keeps of its sender's: the access mode, `O_APPEND`, `O_DIRECT`,
+/// `O_NOATIME` and `O_PATH`.
+const RECEIVED_STATUS: u32 = 0o3 | 0o2000 | 0o40000 | 0o1000000 | 0o10000000;
 /// The top of the user half.
 const USER_TOP: u64 = 0x7fff_ffff_f000;
 
@@ -373,8 +380,8 @@ fn put_name(ctx: &ThreadContext, addr: u64, len_addr: u64, len: i32, name: &[u8]
 /// `bind`.
 pub fn bind(ctx: &mut ThreadContext) -> SysResult<u64> {
     let fd = ctx.arg_i32(0);
-    let a = read_addr(ctx, ctx.arg(1), i64::from(ctx.arg_i32(2)))?;
     let (file, raw) = lookup(ctx, fd)?;
+    let a = read_addr(ctx, ctx.arg(1), i64::from(ctx.arg_i32(2)))?;
     let s = sock(ctx, &file, raw);
     let host = Arc::clone(ctx.host());
     match s.kind.family {
@@ -426,13 +433,24 @@ fn bind_unix(ctx: &mut ThreadContext, s: &Socket, raw: i32, a: &[u8]) -> SysResu
             Ok(0)
         }
         UnixAddr::Path(p) => {
-            // The name is made in the view: the guest binds `/proc/self/fd/<dir>/<name>`.
+            // The name is made in the view: the guest binds `/proc/self/fd/<dir>/<name>`. A name
+            // too long for the guest's room binds a random short name in the directory, renamed
+            // to the given one after the bind.
             let (dir, name) = crate::fs::names::unix_bind_path(ctx, &p)?;
-            let mut guest = format!("/proc/self/fd/{}/", dir.raw()).into_bytes();
-            guest.extend_from_slice(&name);
-            if guest.len() >= addr::PATH_MAX_GUEST {
-                return Err(Errno::ENAMETOOLONG);
-            }
+            let prefix = format!("/proc/self/fd/{}/", dir.raw()).into_bytes();
+            let mut full = prefix.clone();
+            full.extend_from_slice(&name);
+            let short = if full.len() >= addr::PATH_MAX_GUEST {
+                let mut r = [0u8; 8];
+                host.io_random(&mut r)?;
+                Some(format!("{SHORT_NAME}{:016x}", u64::from_le_bytes(r)).into_bytes())
+            } else {
+                None
+            };
+            let guest = match &short {
+                Some(n) => [prefix.as_slice(), n.as_slice()].concat(),
+                None => full.clone(),
+            };
             let umask = ctx.thread.fs.context.get().umask();
             if umask != 0 {
                 host.net_set_mode(raw, 0o777 & !umask)?;
@@ -442,16 +460,45 @@ fn bind_unix(ctx: &mut ThreadContext, s: &Socket, raw: i32, a: &[u8]) -> SysResu
                 let _ = host.net_set_mode(raw, 0o777);
             }
             bound?;
-            if let Ok((d, i)) = host.net_unix_key(&guest) {
+            if let Some(n) = &short {
+                rename_short(&host, dir.raw(), n, &name)?;
+            }
+            if let Ok((d, i)) = host.net_unix_key(&full) {
                 register_listener(ctx, s, ListenKey::Inode(d, i));
             }
             ctx.kernel.net.listeners.add_path(guest.clone(), p.clone());
             let mut st = s.state.lock();
             st.bound = Some(p);
             st.guest_path = Some(guest);
+            // The directory's number stays taken while the socket lives, so the path the guest
+            // bound names this socket alone.
+            st.guest_dir = Some(dir);
             Ok(0)
         }
     }
+}
+
+/// The prefix of the short name of a bind whose name is too long for the guest's room.
+pub const SHORT_NAME: &str = ".agentrun-sentry-";
+/// `RENAME_NOREPLACE`.
+const RENAME_NOREPLACE: u32 = 1;
+
+/// Renames a bind's short name to the given one with `RENAME_NOREPLACE`, or a plain rename on a
+/// filesystem without the flag (`EINVAL`). A failed rename removes the short name; `EEXIST`
+/// answers `EADDRINUSE`.
+fn rename_short(host: &Arc<dyn Host>, dir: i32, short: &[u8], name: &[u8]) -> SysResult<()> {
+    let r = match host.rename_at(dir, short, dir, name, RENAME_NOREPLACE) {
+        Err(e) if e == Errno::EINVAL => host.rename_at(dir, short, dir, name, 0),
+        r => r,
+    };
+    r.map_err(|e| {
+        let _ = host.unlink_at(dir, short, 0);
+        if e == Errno::EEXIST {
+            Errno::EADDRINUSE
+        } else {
+            e
+        }
+    })
 }
 
 fn bind_netlink(ctx: &mut ThreadContext, s: &Socket, raw: i32, a: &[u8]) -> SysResult<u64> {
@@ -571,8 +618,8 @@ pub fn listen(ctx: &mut ThreadContext) -> SysResult<u64> {
 /// `connect`.
 pub fn connect(ctx: &mut ThreadContext) -> SysResult<u64> {
     let fd = ctx.arg_i32(0);
-    let a = read_addr(ctx, ctx.arg(1), i64::from(ctx.arg_i32(2)))?;
     let (file, raw) = lookup(ctx, fd)?;
+    let a = read_addr(ctx, ctx.arg(1), i64::from(ctx.arg_i32(2)))?;
     let s = sock(ctx, &file, raw);
     let host = Arc::clone(ctx.host());
     match s.kind.family {
@@ -580,6 +627,11 @@ pub fn connect(ctx: &mut ThreadContext) -> SysResult<u64> {
         AF_NETLINK => {
             if a.len() < netlink::ADDR_SIZE {
                 return Err(Errno::EINVAL);
+            }
+            // A device-event socket's destination: its family, then a port or groups, which
+            // need `CAP_NET_ADMIN`.
+            if s.kind.uevent {
+                netlink::check_uevent_dest(&a)?;
             }
             ensure_port(ctx, &s, raw)?;
             host.net_connect(raw, &a).map(|()| 0)
@@ -632,7 +684,9 @@ fn connect_unix(ctx: &mut ThreadContext, s: &Socket, raw: i32, a: &[u8]) -> SysR
     let me = peer_identity(ctx);
     let mut q = l.queue();
     host.net_connect(raw, &guest)?;
-    let server = UnixHalf::new(true);
+    // The server half takes credentials until its accept, as an embryo socket does.
+    let server = UnixHalf::new(false);
+    server.set_passcred(true, &ctx.kernel.net.passcred_ends);
     UnixHalf::pair(&server, half);
     q.push_back((me, server));
     drop(q);
@@ -682,8 +736,10 @@ fn accept_with(ctx: &mut ThreadContext, flags: i32) -> SysResult<u64> {
         let h = taken
             .as_ref()
             .map_or_else(|| UnixHalf::new(false), |(_, h)| Arc::clone(h));
-        h.passcred
-            .store(lh.passcred.load(Ordering::Relaxed), Ordering::Relaxed);
+        h.set_passcred(
+            lh.passcred.load(Ordering::Acquire),
+            &ctx.kernel.net.passcred_ends,
+        );
         if let Some((id, _)) = &taken {
             h.set_peer(Some(*id));
         }
@@ -890,12 +946,7 @@ pub fn setsockopt(ctx: &mut ThreadContext) -> SysResult<u64> {
         && let Some(h) = &s.half
     {
         let on = v.len() >= 4 && i32::from_le_bytes([v[0], v[1], v[2], v[3]]) != 0;
-        let was = h.passcred.swap(on, Ordering::AcqRel);
-        if on && !was {
-            ctx.kernel.net.passcred_ends.fetch_add(1, Ordering::AcqRel);
-        } else if was && !on {
-            ctx.kernel.net.passcred_ends.fetch_sub(1, Ordering::AcqRel);
-        }
+        h.set_passcred(on, &ctx.kernel.net.passcred_ends);
     }
     Ok(0)
 }
@@ -1085,6 +1136,21 @@ struct Outgoing {
     iov: Vec<(u64, u64)>,
     total: u64,
     control: Vec<u8>,
+    /// Bytes the sentry already holds (a transfer from another file), in place of the ranges.
+    bytes: Option<Vec<u8>>,
+}
+
+impl Outgoing {
+    /// At most `max` bytes of the message from byte `skip` on.
+    fn piece(&self, ctx: &ThreadContext, skip: u64, max: u64) -> SysResult<Vec<u8>> {
+        let max = max.min(self.total.saturating_sub(skip));
+        if let Some(b) = &self.bytes {
+            let from = (skip as usize).min(b.len());
+            let to = (from + max as usize).min(b.len());
+            return Ok(b[from..to].to_vec());
+        }
+        gather_window(ctx, &self.iov, skip, max)
+    }
 }
 
 /// Reads and checks an array of ranges: more than 1,024 `EMSGSIZE`; a negative length `EINVAL`;
@@ -1148,17 +1214,52 @@ fn read_header(ctx: &ThreadContext, hdr: u64, send: bool) -> SysResult<(Outgoing
             iov,
             total,
             control,
+            bytes: None,
         },
         h,
     ))
 }
 
-fn gather(ctx: &ThreadContext, iov: &[(u64, u64)], total: u64) -> SysResult<Vec<u8>> {
-    let mut data = Vec::with_capacity(total as usize);
+/// At most `max` bytes of the ranges from byte `skip` on, read in one copy.
+fn gather_window(
+    ctx: &ThreadContext,
+    iov: &[(u64, u64)],
+    mut skip: u64,
+    max: u64,
+) -> SysResult<Vec<u8>> {
+    let mut data = Vec::with_capacity(max as usize);
     for &(base, len) in iov {
-        data.extend_from_slice(&read_mem(ctx, base, len as usize)?);
+        if data.len() as u64 >= max {
+            break;
+        }
+        if skip >= len {
+            skip -= len;
+            continue;
+        }
+        let take = (len - skip).min(max - data.len() as u64);
+        data.extend_from_slice(&read_mem(ctx, base + skip, take as usize)?);
+        skip = 0;
     }
     Ok(data)
+}
+
+/// A send's piece of a byte stream: at most 1 MiB.
+pub const SEND_PIECE: u64 = 1 << 20;
+
+/// The answer of a send whose bytes fault before any went: the guest checks the length of an
+/// ICMP echo or an IPv4 UDP datagram before it reads them (above 65,535 bytes `EMSGSIZE`, an echo
+/// below 8 bytes `EINVAL`); any other `EFAULT`.
+fn fault_answer(s: &Socket, total: u64) -> Errno {
+    let dgram = s.kind.ty == SOCK_DGRAM && s.kind.is_ip();
+    let icmp = dgram && (s.kind.protocol == IPPROTO_ICMP || s.kind.protocol == IPPROTO_ICMPV6);
+    let udp4 = dgram && !icmp && s.kind.family == AF_INET;
+    if (icmp || udp4) && total > 65_535 {
+        Errno::EMSGSIZE
+    } else if icmp && total < 8 {
+        Errno::EINVAL
+    } else {
+        Errno::EFAULT
+    }
 }
 
 /// The named credentials' checks: unmapped IDs `EINVAL`; another PID needs `CAP_SYS_ADMIN`; a uid
@@ -1285,19 +1386,22 @@ fn take_tokens(ctx: &ThreadContext, keys: &[Key]) {
     drop(taken);
 }
 
-/// Sends one message: answers the bytes that went.
+/// Sends one message: answers the bytes that went. A byte stream goes in pieces of at most
+/// 1 MiB read from the process's pages, the address and the control with the first; any other
+/// message goes in one copy of at most 8 MiB (`sendto` cuts a longer one there, the other sends
+/// answer `EMSGSIZE`).
 fn send_one(
     ctx: &mut ThreadContext,
-    fd: i32,
+    file: &Arc<OpenFile>,
+    raw: i32,
     out: Outgoing,
     flags: i32,
     is_sendto: bool,
 ) -> SysResult<u64> {
-    let (file, raw) = lookup(ctx, fd)?;
     if flags & !SEND_FLAGS != 0 {
         return Err(Errno::EOPNOTSUPP);
     }
-    let s = sock(ctx, &file, raw);
+    let s = sock(ctx, file, raw);
     if s.kind.family == AF_UNIX && flags & MSG_OOB != 0 {
         return Err(Errno::EOPNOTSUPP);
     }
@@ -1326,40 +1430,49 @@ fn send_one(
         }
         return Ok(out.total);
     }
-    let data = gather(ctx, &out.iov, out.total)?;
+    let stream = s.kind.is_unix_stream() || s.kind.is_tcp();
+    let mut total = out.total;
+    if !stream && total > MAX_COPY as u64 {
+        if !is_sendto || s.kind.is_netlink() {
+            return Err(Errno::EMSGSIZE);
+        }
+        total = MAX_COPY as u64;
+    }
+    let first_len = if stream { total.min(SEND_PIECE) } else { total };
+    let mut piece = match out.piece(ctx, 0, first_len) {
+        Ok(p) => p,
+        Err(e) if e == Errno::EFAULT => return Err(fault_answer(&s, total)),
+        Err(e) => return Err(e),
+    };
     if s.kind.is_netlink() {
-        return send_netlink(ctx, &s, raw, name.as_deref(), &data, flags);
+        return send_netlink(ctx, &s, raw, name.as_deref(), &piece, flags);
     }
     let to = if s.kind.family == AF_UNIX && s.made {
         destination(ctx, &s, key.as_ref())
     } else {
         None
     };
-    let guest_control = build_control(ctx, &s, &control, to.as_ref())?;
-    let (control_bytes, _held, tokens) = guest_control;
-    let blocking = !nonblocking(&file) && flags & MSG_DONTWAIT == 0;
-    let msg = OutMsg {
-        name: name.as_deref(),
-        data: &data,
-        control: &control_bytes,
-        flags: (flags & !(MSG_NOSIGNAL | MSG_DONTWAIT)) | MSG_DONTWAIT | MSG_NOSIGNAL,
-    };
-    let mut sent = 0usize;
+    let (control_bytes, _held_rights, tokens) = build_control(ctx, &s, &control, to.as_ref())?;
+    let blocking = !nonblocking(file) && flags & MSG_DONTWAIT == 0;
+    let guest_flags = (flags & !(MSG_NOSIGNAL | MSG_DONTWAIT)) | MSG_DONTWAIT | MSG_NOSIGNAL;
+    let mut sent = 0u64;
+    let mut at = 0usize;
     let result = loop {
-        let piece = OutMsg {
-            data: &data[sent..],
-            control: if sent == 0 { msg.control } else { &[] },
-            name: if sent == 0 { msg.name } else { None },
-            ..msg
+        let msg = OutMsg {
+            name: if sent == 0 { name.as_deref() } else { None },
+            data: &piece[at..],
+            control: if sent == 0 { &control_bytes } else { &[] },
+            flags: guest_flags,
         };
-        match host.net_sendmsg(raw, &piece) {
+        match host.net_sendmsg(raw, &msg) {
             Ok(n) => {
-                sent += n;
-                if sent >= data.len() || (!s.kind.is_unix_stream() && !s.kind.is_tcp()) || !blocking
-                {
+                sent += n as u64;
+                at += n;
+                if sent >= total || !stream || !blocking || n == 0 {
                     break Ok(());
                 }
-                // A send that moved bytes looks at its socket before it goes on.
+                // A send that moved bytes looks at its socket before it goes on: its error stays
+                // for the next call.
                 let mut e = [PollEntry {
                     fd: raw,
                     events: POLLOUT,
@@ -1368,8 +1481,22 @@ fn send_one(
                 if host.poll(&mut e, Some(0)).is_ok() && e[0].revents & POLLERR != 0 {
                     break Ok(());
                 }
+                if crate::io::rw::fatal_pending(ctx) {
+                    break Ok(());
+                }
+                if at >= piece.len() {
+                    match out.piece(ctx, sent, SEND_PIECE) {
+                        Ok(p) if !p.is_empty() => {
+                            piece = p;
+                            at = 0;
+                        }
+                        Ok(_) => break Ok(()),
+                        Err(e) => break Err(e),
+                    }
+                }
             }
-            Err(e) if e == Errno::EAGAIN && blocking => {
+            // `EINPROGRESS` is a Fast Open connect that has not finished.
+            Err(e) if (e == Errno::EAGAIN || e == Errno::EINPROGRESS) && blocking => {
                 if let Err(w) = wait_for(ctx, raw, POLLOUT, s.sndtimeo()) {
                     break Err(w);
                 }
@@ -1378,18 +1505,12 @@ fn send_one(
         }
     };
     match result {
-        Ok(()) => Ok(sent as u64),
-        Err(e) if sent > 0 => {
-            let _ = e;
-            Ok(sent as u64)
-        }
+        Ok(()) => Ok(sent),
+        Err(_) if sent > 0 => Ok(sent),
         Err(e) => {
             take_tokens(ctx, &tokens);
             if e == Errno::EPIPE && flags & MSG_NOSIGNAL == 0 {
                 raise_sigpipe(ctx);
-            }
-            if e == Errno::EAGAIN && blocking {
-                return Err(Errno::EAGAIN);
             }
             Err(e)
         }
@@ -1447,9 +1568,6 @@ fn send_netlink(
     data: &[u8],
     flags: i32,
 ) -> SysResult<u64> {
-    if data.len() > MAX_COPY {
-        return Err(Errno::EMSGSIZE);
-    }
     let host = Arc::clone(ctx.host());
     if data.len() > netlink::SMALL_SEND {
         let mut v = [0u8; 4];
@@ -1488,7 +1606,7 @@ fn send_netlink(
     Ok(data.len() as u64)
 }
 
-/// `sendto`.
+/// `sendto`: the buffer's range (`EFAULT`), the descriptor, then the address.
 pub fn sendto(ctx: &mut ThreadContext) -> SysResult<u64> {
     let fd = ctx.arg_i32(0);
     let buf = ctx.arg(1);
@@ -1496,21 +1614,23 @@ pub fn sendto(ctx: &mut ThreadContext) -> SysResult<u64> {
     let flags = ctx.arg_i32(3);
     let addr_ptr = ctx.arg(4);
     let addr_len = ctx.arg_i32(5);
+    if buf.checked_add(len).is_none_or(|e| e > USER_TOP) {
+        return Err(Errno::EFAULT);
+    }
+    let (file, raw) = lookup(ctx, fd)?;
     let name = if addr_ptr == 0 {
         None
     } else {
         Some(read_addr(ctx, addr_ptr, i64::from(addr_len))?)
     };
-    if buf.checked_add(len).is_none_or(|e| e > USER_TOP) {
-        return Err(Errno::EFAULT);
-    }
     let out = Outgoing {
         name,
         iov: vec![(buf, len)],
         total: len,
         control: Vec::new(),
+        bytes: None,
     };
-    send_one(ctx, fd, out, flags, true)
+    send_one(ctx, &file, raw, out, flags, true)
 }
 
 /// `sendmsg`.
@@ -1521,9 +1641,9 @@ pub fn sendmsg(ctx: &mut ThreadContext) -> SysResult<u64> {
     if flags & MSG_CMSG_COMPAT != 0 {
         return Err(Errno::EINVAL);
     }
-    lookup(ctx, fd)?;
+    let (file, raw) = lookup(ctx, fd)?;
     let (out, _) = read_header(ctx, hdr, true)?;
-    send_one(ctx, fd, out, flags, false)
+    send_one(ctx, &file, raw, out, flags, false)
 }
 
 /// `sendmmsg`: one message at a time; an error after the first answers the count.
@@ -1535,12 +1655,12 @@ pub fn sendmmsg(ctx: &mut ThreadContext) -> SysResult<u64> {
     if flags & MSG_CMSG_COMPAT != 0 {
         return Err(Errno::EINVAL);
     }
-    lookup(ctx, fd)?;
+    let (file, raw) = lookup(ctx, fd)?;
     let mut done = 0u64;
     for i in 0..u64::from(count) {
         let hdr = vec + i * 64;
         let r = read_header(ctx, hdr, true)
-            .and_then(|(out, _)| send_one(ctx, fd, out, flags, false))
+            .and_then(|(out, _)| send_one(ctx, &file, raw, out, flags, false))
             .and_then(|n| write_mem(ctx, hdr + 56, &(n as u32).to_le_bytes()));
         match r {
             Ok(()) => done += 1,
@@ -1570,27 +1690,112 @@ pub fn write_needs_send(file: &OpenFile) -> bool {
     })
 }
 
-/// A `write` (`writev`, `sendfile` and `splice` into the socket included, with the ranges of
-/// the application's pages that hold the bytes) served as a send with no flags.
-pub fn write_as_send(ctx: &mut ThreadContext, fd: i32, ranges: Vec<(u64, u64)>) -> SysResult<u64> {
+/// Whether a write (or a read) of `total` bytes in `ranges` vectors must go as one message
+/// through the sentry's copy: a socket that is no byte stream, past what one request of the guest
+/// moves, so the message is neither split nor cut.
+pub fn write_is_one_message(file: &OpenFile, total: u64, ranges: usize) -> bool {
+    let stream = match socket_of(file) {
+        Some(s) => s.kind.is_unix_stream() || s.kind.is_tcp(),
+        None => return false,
+    };
+    !stream && (total > IO_MAX_BYTES || ranges > IO_MAX_RANGES)
+}
+
+/// A `write` (`writev` included, with the ranges of the application's pages that hold the bytes)
+/// served as a send with no flags.
+pub fn write_as_send(
+    ctx: &mut ThreadContext,
+    file: &Arc<OpenFile>,
+    ranges: Vec<(u64, u64)>,
+) -> SysResult<u64> {
+    let raw = file.raw().ok_or(Errno::EBADF)?;
     let total = ranges.iter().map(|r| r.1).sum::<u64>().min(MAX_RW_COUNT);
     let out = Outgoing {
         name: None,
         iov: ranges,
         total,
         control: Vec::new(),
+        bytes: None,
     };
-    send_one(ctx, fd, out, 0, false)
+    send_one(ctx, file, raw, out, 0, false)
+}
+
+/// A `read` (`readv` included) of a message that one request of the guest would cut: a socket
+/// that is no byte stream, read into the sentry's buffer of at most 8 MiB and scattered to the
+/// ranges.
+pub fn read_as_recv(
+    ctx: &mut ThreadContext,
+    file: &Arc<OpenFile>,
+    ranges: &[(u64, u64)],
+    total: u64,
+) -> SysResult<u64> {
+    let raw = file.raw().ok_or(Errno::EBADF)?;
+    let (mut inc, data) = recv_one(ctx, file, raw, total, 0, 0)?;
+    inc.drop_files(ctx);
+    scatter(ctx, ranges, &data)?;
+    Ok(data.len() as u64)
+}
+
+/// Bytes the sentry holds (`sendfile` and `splice` into the socket) sent with no flags.
+pub fn send_bytes(ctx: &mut ThreadContext, file: &Arc<OpenFile>, data: &[u8]) -> SysResult<u64> {
+    let raw = file.raw().ok_or(Errno::EBADF)?;
+    let out = Outgoing {
+        name: None,
+        iov: Vec::new(),
+        total: data.len() as u64,
+        control: Vec::new(),
+        bytes: Some(data.to_vec()),
+    };
+    send_one(ctx, file, raw, out, 0, false)
 }
 
 // ---- Receive.
 
-/// What a receive gave the tenant.
+/// The numbers a receive installed, each with its file.
+type Installed = Vec<(i32, Arc<OpenFile>)>;
+
+/// What a receive took from the guest, its descriptors not yet installed: they are installed
+/// only after the data reached the process.
 struct Incoming {
     count: usize,
     name: Vec<u8>,
-    control: Vec<u8>,
     flags: i32,
+    /// The message carried credentials: the identity `SCM_CREDENTIALS` shows.
+    creds: Option<Option<Identity>>,
+    files: Vec<Arc<OpenFile>>,
+    other: Vec<(i32, i32, Vec<u8>)>,
+}
+
+impl Incoming {
+    /// The control the process takes, built within `room` as the kernel cuts it: credentials
+    /// first, then the descriptors installed (those beyond the room closed), then the rest.
+    /// Answers the control, its flags, and the numbers installed with their files.
+    fn control(
+        &mut self,
+        ctx: &mut ThreadContext,
+        room: usize,
+        cloexec: bool,
+    ) -> (Vec<u8>, i32, Installed) {
+        let mut builder = Builder::new(room);
+        if let Some(id) = self.creds {
+            builder.put(SOL_SOCKET, SCM_CREDENTIALS, &creds_bytes(ctx, id));
+        }
+        let files = std::mem::take(&mut self.files);
+        let installed = install_rights(ctx, files, cloexec, &mut builder);
+        for (l, t, d) in &self.other {
+            builder.put(*l, *t, d);
+        }
+        (builder.out, builder.flags, installed)
+    }
+
+    /// Closes the message's descriptors (a data buffer that faults): a Unix socket among them
+    /// may leave a token to drop.
+    fn drop_files(&mut self, ctx: &ThreadContext) {
+        if !self.files.is_empty() {
+            self.files.clear();
+            ctx.kernel.net.look.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// The descriptors a receive carried: the sender a last credential token names, and the open
@@ -1644,40 +1849,58 @@ fn rights_in(
 }
 
 /// Installs the received files that fit the room: the process gets the files installed before a
-/// failed install, the rest are closed, and the message is cut.
+/// failed install, the rest are closed, and the message is cut. Answers the numbers installed.
 fn install_rights(
     ctx: &mut ThreadContext,
     files: Vec<Arc<OpenFile>>,
     cloexec: bool,
     builder: &mut Builder,
-) {
+) -> Installed {
     let room = builder.rights_room();
     let mut installed = Vec::new();
     let mut cut = files.len() > room;
     for f in files.into_iter().take(room) {
-        match fds::install(ctx, f, 0, cloexec) {
-            Ok(n) => installed.push(n),
+        match fds::install(ctx, Arc::clone(&f), 0, cloexec) {
+            Ok(n) => installed.push((n, f)),
             Err(_) => {
                 cut = true;
                 break;
             }
         }
     }
-    builder.put_rights(&installed, cut);
+    let numbers: Vec<i32> = installed.iter().map(|(n, _)| *n).collect();
+    builder.put_rights(&numbers, cut);
     if cut {
         ctx.kernel.net.look.store(true, Ordering::Release);
     }
+    installed
 }
 
-/// A real descriptor a message carried in: a socket must be a kind `socket` makes (`EPERM`,
-/// counted); a socket or FIFO is set non-blocking in the guest.
+/// Takes back the numbers a receive installed, each while it still holds the file the receive
+/// put there.
+fn take_back_all(ctx: &mut ThreadContext, installed: &[(i32, Arc<OpenFile>)]) {
+    for (n, f) in installed {
+        take_back(ctx, *n, f);
+    }
+}
+
+/// A real descriptor a message carried in: it must pass the open type check (a regular file, a
+/// directory, a link, a FIFO or a socket; else `EPERM`); a socket must be a kind `socket` makes
+/// (`EPERM`, counted); a socket or FIFO is set non-blocking in the guest. The open file keeps the
+/// status its sender opened it with, never `O_NONBLOCK`.
 fn received_file(ctx: &mut ThreadContext, real: HostFd, mode: u32) -> SysResult<Arc<OpenFile>> {
     let host = Arc::clone(ctx.host());
     let kind = match mode & S_IFMT {
         S_IFSOCK => FileKind::Socket,
         S_IFIFO => FileKind::Fifo,
         S_IFREG => FileKind::Regular,
-        other => FileKind::of_type(other),
+        S_IFDIR => FileKind::Directory,
+        S_IFLNK => FileKind::Symlink,
+        _ => return Err(Errno::EPERM),
+    };
+    let status = match host.net_file_status(real.raw()) {
+        Ok(fl) => fl & RECEIVED_STATUS,
+        Err(_) => O_RDWR,
     };
     let mut object: Option<Arc<dyn crate::fs::fd::FileObject>> = None;
     if kind == FileKind::Socket {
@@ -1717,7 +1940,7 @@ fn received_file(ctx: &mut ThreadContext, real: HostFd, mode: u32) -> SysResult<
     }
     let file = OpenFile::new(OpenFileInit {
         kind,
-        status: O_RDWR,
+        status,
         real: Some(real),
         path: None,
         mount: 0,
@@ -1747,24 +1970,29 @@ fn route_groups_ok(host: &Arc<dyn Host>, raw: i32) -> bool {
     })
 }
 
-/// Receives one message.
+/// The longest stream read that reads on past a credential token: one request.
+const READ_ON_MAX: usize = 1 << 20;
+/// The control a look at the next part of a stream takes.
+const READ_ON_CONTROL: usize = 64;
+
+/// Receives one message; its descriptors are not installed yet.
 fn recv_one(
     ctx: &mut ThreadContext,
-    fd: i32,
+    file: &Arc<OpenFile>,
+    raw: i32,
     want: u64,
     control_room: usize,
     flags: i32,
 ) -> SysResult<(Incoming, Vec<u8>)> {
-    let (file, raw) = lookup(ctx, fd)?;
     if flags & !RECV_FLAGS != 0 {
         return Err(Errno::EOPNOTSUPP);
     }
-    let s = sock(ctx, &file, raw);
+    let s = sock(ctx, file, raw);
     if s.kind.family == AF_UNIX && flags & MSG_OOB != 0 {
         return Err(Errno::EOPNOTSUPP);
     }
     let host = Arc::clone(ctx.host());
-    let blocking = !nonblocking(&file) && flags & (MSG_DONTWAIT | MSG_ERRQUEUE | MSG_OOB) == 0;
+    let blocking = !nonblocking(file) && flags & (MSG_DONTWAIT | MSG_ERRQUEUE | MSG_OOB) == 0;
     let guest_flags =
         (flags & !(MSG_NOSIGNAL | MSG_WAITALL | MSG_WAITFORONE | MSG_CMSG_CLOEXEC)) | MSG_DONTWAIT;
     let want = want.min(MAX_COPY as u64) as usize;
@@ -1819,23 +2047,53 @@ fn recv_one(
             Incoming {
                 count: 0,
                 name: Vec::new(),
-                control: Vec::new(),
                 flags: 0,
+                creds: None,
+                files: Vec::new(),
+                other: Vec::new(),
             },
             Vec::new(),
         ));
     };
-    let count = if stream_all { data.len() } else { n };
+    let mut count = if stream_all { data.len() } else { n };
     let received = cmsg::parse_received(&m.control);
     let peek = flags & MSG_PEEK != 0;
     if m.flags & MSG_CTRUNC != 0 && s.kind.family == AF_UNIX {
         ctx.kernel.net.look.store(true, Ordering::Release);
     }
     let (token_sender, files) = rights_in(ctx, &received, peek)?;
-    // Credentials come first, then the descriptors, as the kernel builds them.
-    let mut builder = Builder::new(control_room);
-    if let Some((pid, _, _)) = received.creds {
-        let id = token_sender
+    // A stream read whose part came with a credential token reads on while the next part has
+    // the same sender (any sender for a reader without `SO_PASSCRED`) and no descriptor: the
+    // guest stops at each part that carries one, where Linux reads on.
+    if let (Some(sender), Some(half)) = (token_sender, &s.half)
+        && !peek
+        && s.kind.is_unix_stream()
+        && want <= READ_ON_MAX
+    {
+        let any = !half.passcred.load(Ordering::Acquire);
+        while data.len() < want {
+            if !next_part_from(ctx, raw, sender, any) {
+                break;
+            }
+            let Ok((k, more)) =
+                host.net_recvmsg(raw, want - data.len(), cmsg::TOKEN_ROOM, MSG_DONTWAIT)
+            else {
+                break;
+            };
+            let more_rights = cmsg::parse_received(&more.control);
+            drop(rights_in(ctx, &more_rights, false));
+            if k == 0 || more.data.is_empty() {
+                break;
+            }
+            data.extend_from_slice(&more.data);
+            count = data.len();
+        }
+        // A read that filled its buffers leaves the rest of its part with no token: it keeps
+        // its sender.
+        *half.unread_sender.lock() = (data.len() >= want).then_some(sender);
+    }
+    let creds = received.creds.map(|(pid, _, _)| {
+        token_sender
             .or_else(|| s.half.as_ref().and_then(|h| *h.unread_sender.lock()))
             .or_else(|| {
                 if pid == 0 {
@@ -1843,23 +2101,52 @@ fn recv_one(
                 } else {
                     s.half.as_ref().and_then(|h| h.peer())
                 }
-            });
-        builder.put(SOL_SOCKET, SCM_CREDENTIALS, &creds_bytes(ctx, id));
-    }
-    install_rights(ctx, files, flags & MSG_CMSG_CLOEXEC != 0, &mut builder);
-    for (l, t, d) in &received.other {
-        builder.put(*l, *t, d);
-    }
+            })
+    });
     let name = tenant_addr(ctx, &s, &m.name);
     Ok((
         Incoming {
             count,
             name,
-            control: builder.out,
-            flags: m.flags | builder.flags,
+            flags: m.flags,
+            creds,
+            files,
+            other: received.other,
         },
         data,
     ))
+}
+
+/// Whether the next part of a stream comes from `sender` (any sender where `any`) with no
+/// descriptor but its credential token: a peek of 1 byte and 64 bytes of control. The
+/// descriptors a peek carries close at once.
+fn next_part_from(ctx: &ThreadContext, raw: i32, sender: Identity, any: bool) -> bool {
+    let host = Arc::clone(ctx.host());
+    let Ok((n, m)) = host.net_recvmsg(raw, 1, READ_ON_CONTROL, MSG_PEEK | MSG_DONTWAIT) else {
+        return false;
+    };
+    let got = cmsg::parse_received(&m.control);
+    let reals: Vec<HostFd> = got
+        .rights
+        .iter()
+        .map(|&fd| HostFd::new(fd, Arc::clone(&host)))
+        .collect();
+    if n == 0 || m.flags & MSG_CTRUNC != 0 {
+        return false;
+    }
+    match reals.as_slice() {
+        [] => any,
+        [one] => {
+            let Ok(key) = host.net_file_key(one.raw()) else {
+                return false;
+            };
+            match ctx.kernel.net.creds.lock().sender(key) {
+                Some(id) => any || id == sender,
+                None => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// `SCM_CREDENTIALS` as the reader sees the sender; nobody is PID 0 with IDs 65,534.
@@ -1892,7 +2179,8 @@ fn scatter(ctx: &ThreadContext, iov: &[(u64, u64)], data: &[u8]) -> SysResult<()
     Ok(())
 }
 
-/// `recvfrom`.
+/// `recvfrom`: the buffer's range, the descriptor, the receive; the address length is read after
+/// it.
 pub fn recvfrom(ctx: &mut ThreadContext) -> SysResult<u64> {
     let fd = ctx.arg_i32(0);
     let buf = ctx.arg(1);
@@ -1900,13 +2188,16 @@ pub fn recvfrom(ctx: &mut ThreadContext) -> SysResult<u64> {
     let flags = ctx.arg_i32(3);
     let addr_ptr = ctx.arg(4);
     let len_ptr = ctx.arg(5);
-    if flags & MSG_WAITFORONE != 0 {
-        return Err(Errno::EOPNOTSUPP);
-    }
     if buf.checked_add(len).is_none_or(|e| e > USER_TOP) {
         return Err(Errno::EFAULT);
     }
-    let (inc, data) = recv_one(ctx, fd, len, 0, flags)?;
+    let (file, raw) = lookup(ctx, fd)?;
+    if flags & MSG_WAITFORONE != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let (mut inc, data) = recv_one(ctx, &file, raw, len, 0, flags)?;
+    // No room for control: the message's descriptors close.
+    inc.drop_files(ctx);
     write_mem(ctx, buf, &data[..data.len().min(len as usize)])?;
     if addr_ptr != 0 {
         let l = read_i32(ctx, len_ptr)?;
@@ -1918,8 +2209,17 @@ pub fn recvfrom(ctx: &mut ThreadContext) -> SysResult<u64> {
     Ok(inc.count as u64)
 }
 
-/// One `recvmsg` of a header at `hdr`.
-fn recvmsg_at(ctx: &mut ThreadContext, fd: i32, hdr: u64, flags: i32) -> SysResult<u64> {
+/// One `recvmsg` of a header at `hdr`. The data reaches the process before any descriptor is
+/// installed: a data buffer that faults closes the message's descriptors and answers the fault.
+/// A control buffer that faults takes back every descriptor installed, sets `MSG_CTRUNC` and a
+/// control length of 0, and answers the data.
+fn recvmsg_at(
+    ctx: &mut ThreadContext,
+    file: &Arc<OpenFile>,
+    raw: i32,
+    hdr: u64,
+    flags: i32,
+) -> SysResult<u64> {
     let (out, h) = read_header(ctx, hdr, false)?;
     let control_ptr = u64_at(&h, 32);
     let room = if control_ptr == 0 {
@@ -1927,8 +2227,13 @@ fn recvmsg_at(ctx: &mut ThreadContext, fd: i32, hdr: u64, flags: i32) -> SysResu
     } else {
         (u64_at(&h, 40) as usize).min(MAX_CONTROL)
     };
-    let (inc, data) = recv_one(ctx, fd, out.total, room, flags)?;
-    scatter(ctx, &out.iov, &data)?;
+    let (mut inc, data) = recv_one(ctx, file, raw, out.total, room, flags)?;
+    if let Err(e) = scatter(ctx, &out.iov, &data) {
+        inc.drop_files(ctx);
+        return Err(e);
+    }
+    let (control, cflags, installed) = inc.control(ctx, room, flags & MSG_CMSG_CLOEXEC != 0);
+    let msg_flags = inc.flags | cflags;
     let name_ptr = u64_at(&h, 0);
     let namelen = i32::from_le_bytes([h[8], h[9], h[10], h[11]]).max(0) as usize;
     if name_ptr != 0 {
@@ -1940,13 +2245,23 @@ fn recvmsg_at(ctx: &mut ThreadContext, fd: i32, hdr: u64, flags: i32) -> SysResu
         hdr + 8,
         &(inc.name.len().min(MAX_ADDR) as i32).to_le_bytes(),
     )?;
-    if control_ptr != 0 && write_mem(ctx, control_ptr, &inc.control).is_err() {
+    if control_ptr != 0 && write_mem(ctx, control_ptr, &control).is_err() {
+        let had = !installed.is_empty();
+        take_back_all(ctx, &installed);
+        if had {
+            ctx.kernel.net.look.store(true, Ordering::Release);
+        }
+        let shown = if had {
+            msg_flags | MSG_CTRUNC
+        } else {
+            msg_flags
+        };
         write_mem(ctx, hdr + 40, &0u64.to_le_bytes())?;
-        write_mem(ctx, hdr + 48, &(inc.flags | MSG_CTRUNC).to_le_bytes())?;
+        write_mem(ctx, hdr + 48, &shown.to_le_bytes())?;
         return Ok(inc.count as u64);
     }
-    write_mem(ctx, hdr + 40, &(inc.control.len() as u64).to_le_bytes())?;
-    write_mem(ctx, hdr + 48, &inc.flags.to_le_bytes())?;
+    write_mem(ctx, hdr + 40, &(control.len() as u64).to_le_bytes())?;
+    write_mem(ctx, hdr + 48, &msg_flags.to_le_bytes())?;
     Ok(inc.count as u64)
 }
 
@@ -1958,11 +2273,11 @@ pub fn recvmsg(ctx: &mut ThreadContext) -> SysResult<u64> {
     if flags & MSG_CMSG_COMPAT != 0 {
         return Err(Errno::EINVAL);
     }
+    let (file, raw) = lookup(ctx, fd)?;
     if flags & MSG_WAITFORONE != 0 {
         return Err(Errno::EOPNOTSUPP);
     }
-    lookup(ctx, fd)?;
-    recvmsg_at(ctx, fd, hdr, flags)
+    recvmsg_at(ctx, &file, raw, hdr, flags)
 }
 
 /// `recvmmsg`: `MSG_CMSG_COMPAT`, then the timeout's errors, then the descriptor; one message at
@@ -1987,11 +2302,11 @@ pub fn recvmmsg(ctx: &mut ThreadContext) -> SysResult<u64> {
         }
         Some(monotonic_ns(&**ctx.host()) + sec as u64 * 1_000_000_000 + nsec as u64)
     };
-    lookup(ctx, fd)?;
+    let (file, raw) = lookup(ctx, fd)?;
     let mut done = 0u64;
     for i in 0..u64::from(count) {
         let hdr = vec + i * 64;
-        let r = recvmsg_at(ctx, fd, hdr, flags & !MSG_WAITFORONE)
+        let r = recvmsg_at(ctx, &file, raw, hdr, flags & !MSG_WAITFORONE)
             .and_then(|n| write_mem(ctx, hdr + 56, &(n as u32).to_le_bytes()));
         match r {
             Ok(()) => done += 1,

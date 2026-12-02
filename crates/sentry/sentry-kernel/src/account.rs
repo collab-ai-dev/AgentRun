@@ -238,6 +238,27 @@ impl IoCounters {
             self.wchar.load(Ordering::Relaxed),
         ]
     }
+
+    /// The thread's own counts and those the page of its sentry thread holds of the I/O the
+    /// switcher answered for it.
+    pub fn total(&self, host: &dyn Host) -> [u64; 4] {
+        let mut c = self.read();
+        let owner = self.page_owner.load(Ordering::Relaxed);
+        if owner > 0 {
+            for (a, b) in c.iter_mut().zip(host.answered_io(owner)) {
+                *a = a.wrapping_add(b);
+            }
+        }
+        c
+    }
+
+    /// The thread's final counts at its end: its total; the page owner becomes 0, so no later
+    /// read adds the page again.
+    pub fn finish(&self, host: &dyn Host) -> [u64; 4] {
+        let c = self.total(host);
+        self.page_owner.store(0, Ordering::Relaxed);
+        c
+    }
 }
 
 /// No read gives less user or system time than the read before: a read `(user, system)` of the
@@ -272,6 +293,12 @@ impl Thread {
             return Ok((kept.user_ns, kept.sys_ns));
         }
         let read = host.thread_cpu(tid)?;
+        Ok(self.kept_times(read))
+    }
+
+    /// A read `(user, system)` of the thread's time passed through the rule that no read goes
+    /// back: answers the adjusted pair and keeps it as the last answer.
+    pub fn kept_times(&self, read: (u64, u64)) -> (u64, u64) {
         let mut kept = self.last_cpu.lock();
         let mut pair = (kept.user_ns, kept.sys_ns);
         let answer = monotonic_times(&mut pair, read);
@@ -279,7 +306,13 @@ impl Thread {
             user_ns: pair.0,
             sys_ns: pair.1,
         };
-        Ok(answer)
+        answer
+    }
+
+    /// The thread's last answer, with no read.
+    pub fn last_times(&self) -> (u64, u64) {
+        let kept = self.last_cpu.lock();
+        (kept.user_ns, kept.sys_ns)
     }
 }
 

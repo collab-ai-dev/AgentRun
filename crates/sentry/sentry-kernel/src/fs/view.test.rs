@@ -16,6 +16,10 @@ fn tree(id: u64, parent: u64, path: &[u8], tree: Tree) -> Mount {
         locked: 0,
         fs_type: b"tmpfs".as_slice().into(),
         src: b"none".as_slice().into(),
+        own: None,
+        made: None,
+        held: false,
+        holds: None,
     }
 }
 
@@ -32,6 +36,10 @@ fn real(id: u64, parent: u64, path: &[u8], host: &Arc<dyn Host>, fd: i32) -> Mou
         locked: 0,
         fs_type: b"ext4".as_slice().into(),
         src: b"/dev/vda".as_slice().into(),
+        own: None,
+        made: None,
+        held: false,
+        holds: None,
     }
 }
 

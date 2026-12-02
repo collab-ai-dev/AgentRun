@@ -125,9 +125,11 @@ fn unshare_checks_its_flags() {
         sys(&mut ctx, unshare, [0x80, 0, 0, 0, 0, 0]),
         Err(Errno::EINVAL)
     );
+    // A user namespace of the process's own is served.
+    let mut other = world.context();
     assert_eq!(
-        sys(&mut ctx, unshare, [CLONE_NEWUSER, 0, 0, 0, 0, 0]),
-        Err(Errno::EINVAL)
+        sys(&mut other, unshare, [CLONE_NEWUSER, 0, 0, 0, 0, 0]),
+        Ok(0)
     );
     // A task that shares nothing: a no-op.
     assert_eq!(

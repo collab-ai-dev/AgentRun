@@ -53,12 +53,33 @@ pub enum Dir {
     Fd(Arc<Process>),
     Fdinfo(Arc<Process>),
     Ns,
+    /// A process's `net` directory.
+    Net(Arc<Process>, Option<Arc<Thread>>),
     /// A directory of `/proc/sys`, by its path below it.
     Sysctl(Vec<u8>),
     /// A directory of fixed entries.
     Fixed(&'static [&'static str], &'static [u8]),
     DevRoot,
     DevptsRoot,
+    /// `/proc/pressure`: the guest's files that it has.
+    Pressure,
+}
+
+/// The files of `/proc/pressure`, as the guest names them below its `/proc`.
+pub const PRESSURE: [&str; 4] = [
+    "pressure/cpu",
+    "pressure/io",
+    "pressure/memory",
+    "pressure/irq",
+];
+
+/// The files of `/proc/pressure` the guest has.
+fn pressure_files(ctx: &ThreadContext) -> Vec<&'static str> {
+    PRESSURE
+        .iter()
+        .copied()
+        .filter(|n| ctx.kernel.host().guest_proc(n.as_bytes()).is_ok())
+        .collect()
 }
 
 /// A file of a tree.
@@ -70,9 +91,13 @@ pub enum FileNode {
     Guest(&'static str),
     Pid(Arc<Process>, Option<Arc<Thread>>, &'static str),
     Fdinfo(Arc<Process>, i32),
+    /// A file of a process's `net` directory.
+    Net(Arc<Process>, Option<Arc<Thread>>, &'static str),
     Sysctl(Vec<u8>),
     /// A file of `/sys` of fixed text.
     Sys(&'static str),
+    /// `/proc/<pid>/mem`.
+    Mem(Arc<Process>),
 }
 
 /// A device node.
@@ -135,7 +160,7 @@ pub fn resolve(ctx: &ThreadContext, tree: Tree, inner: &[u8]) -> SysResult<Node>
     match tree {
         Tree::Proc => resolve_proc(ctx, &path),
         Tree::Sys => resolve_sys(&path),
-        Tree::Dev => resolve_dev(&path),
+        Tree::Dev => resolve_dev(ctx, &path),
         Tree::Devpts => resolve_devpts(ctx, &path),
         _ => Err(Errno::ENOENT),
     }
@@ -170,7 +195,19 @@ fn resolve_proc(ctx: &ThreadContext, path: &[&[u8]]) -> SysResult<Node> {
         b"mounts" if rest.is_empty() => return Ok(Node::Link(b"self/mounts".to_vec())),
         b"net" if rest.is_empty() => return Ok(Node::Link(b"self/net".to_vec())),
         b"fs" if rest.is_empty() => return Ok(Node::Dir(Dir::Fixed(&[], b"/fs"))),
-        b"sys" => return resolve_sysctl(rest),
+        b"pressure" => {
+            let has = pressure_files(ctx);
+            return match rest {
+                [] if !has.is_empty() => Ok(Node::Dir(Dir::Pressure)),
+                [name] => has
+                    .into_iter()
+                    .find(|n| n.strip_prefix("pressure/").map(str::as_bytes) == Some(*name))
+                    .map(|n| Node::File(FileNode::Guest(n)))
+                    .ok_or(Errno::ENOENT),
+                _ => Err(Errno::ENOENT),
+            };
+        }
+        b"sys" => return resolve_sysctl(ctx, rest),
         _ => {}
     }
     if rest.is_empty() {
@@ -217,7 +254,11 @@ fn resolve_task(
     let Some((&name, rest)) = rest.split_first() else {
         return Ok(Node::Dir(Dir::Pid(p, t)));
     };
+    if find(&proc::READ_RIGHT, name).is_some() && !proc::may_read(ctx, &p) {
+        return Err(Errno::EACCES);
+    }
     match name {
+        b"mem" if rest.is_empty() => Ok(Node::File(FileNode::Mem(p))),
         b"task" if t.is_none() => match rest {
             [] => Ok(Node::Dir(Dir::Task(p))),
             [tid, more @ ..] => {
@@ -251,6 +292,17 @@ fn resolve_task(
             }
             _ => Err(Errno::ENOTDIR),
         },
+        b"net" => {
+            let ns = net_of(ctx, &p, t.as_ref());
+            match rest {
+                [] => Ok(Node::Dir(Dir::Net(p, t))),
+                [n] => {
+                    let name = crate::net::procnet::find(&ns, n)?;
+                    Ok(Node::File(FileNode::Net(p, t, name)))
+                }
+                _ => Err(Errno::ENOTDIR),
+            }
+        }
         b"ns" => match rest {
             [] => Ok(Node::Dir(Dir::Ns)),
             [n] => {
@@ -286,23 +338,32 @@ fn resolve_task(
     }
 }
 
-fn resolve_sysctl(rest: &[&[u8]]) -> SysResult<Node> {
+/// The network namespace of a process's directory: its thread's, else its first thread's.
+fn net_of(
+    ctx: &ThreadContext,
+    p: &Process,
+    t: Option<&Arc<Thread>>,
+) -> Arc<crate::net::NetNamespace> {
+    let thread = t.cloned().or_else(|| p.threads().into_iter().next());
+    match thread {
+        Some(th) => crate::net::namespace_of(&ctx.kernel, &th),
+        None => Arc::clone(&ctx.kernel.net.first),
+    }
+}
+
+fn resolve_sysctl(ctx: &ThreadContext, rest: &[&[u8]]) -> SysResult<Node> {
     let path = rest.join(&b'/');
     if proc::sysctl_dir(&path).is_some() {
         return Ok(Node::Dir(Dir::Sysctl(path)));
     }
-    let writable = matches!(
-        path.as_slice(),
-        b"kernel/hostname"
-            | b"kernel/domainname"
-            | b"fs/nr_open"
-            | b"fs/mount-max"
-            | b"vm/max_map_count"
-    );
-    if proc::sysctl(&path).is_some() || writable {
+    if proc::sysctl(&path).is_some() {
         return Ok(Node::File(FileNode::Sysctl(path)));
     }
-    Err(Errno::ENOENT)
+    match super::sysctl::lookup(ctx, &path) {
+        Some(true) => Ok(Node::Dir(Dir::Sysctl(path))),
+        Some(false) => Ok(Node::File(FileNode::Sysctl(path))),
+        None => Err(Errno::ENOENT),
+    }
 }
 
 fn resolve_sys(path: &[&[u8]]) -> SysResult<Node> {
@@ -341,8 +402,10 @@ pub const DEV_NAMES: [&str; 13] = [
     "stdout", "stderr",
 ];
 
-fn resolve_dev(path: &[&[u8]]) -> SysResult<Node> {
+fn resolve_dev(ctx: &ThreadContext, path: &[&[u8]]) -> SysResult<Node> {
     Ok(match path {
+        // `pts` is the first devpts instance.
+        [b"pts", rest @ ..] => return resolve_devpts(ctx, rest),
         [] => Node::Dir(Dir::DevRoot),
         [b"null"] => Node::Device(DevNode::Plain(Device::Null)),
         [b"zero"] => Node::Device(DevNode::Plain(Device::Zero)),
@@ -351,7 +414,6 @@ fn resolve_dev(path: &[&[u8]]) -> SysResult<Node> {
         [b"urandom"] => Node::Device(DevNode::Plain(Device::Urandom)),
         [b"tty"] => Node::Device(DevNode::Tty),
         [b"ptmx"] => Node::Device(DevNode::Ptmx),
-        [b"pts"] => Node::Dir(Dir::Fixed(&[], b"/pts")),
         [b"shm"] => Node::Dir(Dir::Fixed(&[], b"/shm")),
         [b"fd"] => Node::Link(b"/proc/self/fd".to_vec()),
         [b"stdin"] => Node::Link(b"/proc/self/fd/0".to_vec()),
@@ -398,7 +460,14 @@ pub fn stat_of(ctx: &ThreadContext, tree: Tree, inner: &[u8], node: &Node) -> Sy
     } else {
         inode(&canonical(tree, inner))
     };
-    let dev = tree_dev(tree);
+    // `/dev/pts` shows the first devpts instance, with its device.
+    let devpts =
+        tree == Tree::Devpts || (tree == Tree::Dev && names(inner).first() == Some(&&b"pts"[..]));
+    let dev = if devpts {
+        tree_dev(Tree::Devpts)
+    } else {
+        tree_dev(tree)
+    };
     let base = Stat {
         dev,
         ino,
@@ -409,7 +478,7 @@ pub fn stat_of(ctx: &ThreadContext, tree: Tree, inner: &[u8], node: &Node) -> Sy
     Ok(match node {
         Node::Dir(_) => Stat {
             nlink: 2,
-            mode: S_IFDIR | if tree == Tree::Devpts { 0o755 } else { 0o555 },
+            mode: S_IFDIR | if devpts { 0o755 } else { 0o555 },
             ..base
         },
         Node::Magic(text) => Stat {
@@ -436,25 +505,23 @@ pub fn stat_of(ctx: &ThreadContext, tree: Tree, inner: &[u8], node: &Node) -> Sy
         Node::File(f) => {
             let writable = match f {
                 FileNode::Pid(_, _, n) => proc::PID_WRITABLE.contains(n),
-                FileNode::Sysctl(p) => matches!(
-                    p.as_slice(),
-                    b"kernel/hostname"
-                        | b"kernel/domainname"
-                        | b"fs/nr_open"
-                        | b"fs/mount-max"
-                        | b"vm/max_map_count"
-                ),
+                FileNode::Sysctl(p) => super::sysctl::writable(p),
                 _ => false,
             };
             let (uid, gid) = match f {
-                FileNode::Pid(p, _, _) => {
+                FileNode::Pid(p, _, _) | FileNode::Mem(p) => {
                     let c = p.credentials();
                     (c.euid, c.egid)
                 }
                 _ => (0, 0),
             };
+            let mode = match f {
+                FileNode::Mem(_) => 0o600,
+                _ if writable => 0o644,
+                _ => 0o444,
+            };
             Stat {
-                mode: S_IFREG | if writable { 0o644 } else { 0o444 },
+                mode: S_IFREG | mode,
                 uid,
                 gid,
                 size: if tree == Tree::Sys { 4096 } else { 0 },
@@ -470,14 +537,14 @@ pub fn stat_of(ctx: &ThreadContext, tree: Tree, inner: &[u8], node: &Node) -> Sy
                 DevNode::Tty => (make_dev(5, 0), 0o666, 0, 0, ino),
                 DevNode::Ptmx => (
                     make_dev(5, 2),
-                    if tree == Tree::Devpts {
+                    if devpts {
                         ctx.kernel.pseudo.devpts.options.ptmxmode
                     } else {
                         0o666
                     },
                     0,
                     0,
-                    if tree == Tree::Devpts { 2 } else { ino },
+                    if devpts { 2 } else { ino },
                 ),
                 DevNode::Pts(n) => {
                     let t = ctx.kernel.pseudo.devpts.terminal(*n).ok_or(Errno::ENOENT)?;
@@ -527,6 +594,13 @@ pub fn list(ctx: &ThreadContext, dir: &Dir) -> SysResult<Vec<(Vec<u8>, u8)>> {
                 "buddyinfo",
                 "interrupts",
                 "softirqs",
+            ] {
+                add(n, DT_REG);
+            }
+            if !pressure_files(ctx).is_empty() {
+                add("pressure", DT_DIR);
+            }
+            for n in [
                 "modules",
                 "cgroups",
                 "cpuinfo",
@@ -546,7 +620,7 @@ pub fn list(ctx: &ThreadContext, dir: &Dir) -> SysResult<Vec<(Vec<u8>, u8)>> {
             add("sys", DT_DIR);
             add("fs", DT_DIR);
         }
-        Dir::Pid(p, t) => {
+        Dir::Pid(_, t) => {
             for n in PID_FILES {
                 add(n, DT_REG);
             }
@@ -556,12 +630,12 @@ pub fn list(ctx: &ThreadContext, dir: &Dir) -> SysResult<Vec<(Vec<u8>, u8)>> {
             for n in PID_DIRS {
                 add(n, DT_DIR);
             }
+            add("mem", DT_REG);
             if t.is_none() {
                 add("task", DT_DIR);
             } else {
                 add("children", DT_REG);
             }
-            let _ = p;
         }
         Dir::Task(p) => {
             let mut ids: Vec<i32> = p
@@ -589,6 +663,11 @@ pub fn list(ctx: &ThreadContext, dir: &Dir) -> SysResult<Vec<(Vec<u8>, u8)>> {
         Dir::Ns => {
             for n in NS_NAMES {
                 add(n, DT_LNK);
+            }
+        }
+        Dir::Net(p, t) => {
+            for n in crate::net::procnet::names(&net_of(ctx, p, t.as_ref())) {
+                add(n, DT_REG);
             }
         }
         Dir::Sysctl(path) => {
@@ -626,6 +705,11 @@ pub fn list(ctx: &ThreadContext, dir: &Dir) -> SysResult<Vec<(Vec<u8>, u8)>> {
                 add(n, t);
             }
         }
+        Dir::Pressure => {
+            for n in pressure_files(ctx) {
+                add(n.trim_start_matches("pressure/"), DT_REG);
+            }
+        }
         Dir::DevptsRoot => {
             add("ptmx", DT_CHR);
             for i in ctx.kernel.pseudo.devpts.indexes() {
@@ -640,6 +724,8 @@ pub fn list(ctx: &ThreadContext, dir: &Dir) -> SysResult<Vec<(Vec<u8>, u8)>> {
 pub fn render(ctx: &ThreadContext, node: &FileNode) -> SysResult<Vec<u8>> {
     let reaped = |p: &Process| p.state.lock().reaped;
     match node {
+        // Its content is read through its own file.
+        FileNode::Mem(_) => Ok(Vec::new()),
         FileNode::Own(n) => proc::root_file(ctx, n),
         FileNode::Guest(n) => ctx.kernel.host().guest_proc(n.as_bytes()),
         FileNode::Pid(p, t, n) => {
@@ -669,6 +755,12 @@ pub fn render(ctx: &ThreadContext, node: &FileNode) -> SysResult<Vec<u8>> {
                 other => proc::small(ctx, p, t.as_ref(), other),
             }
         }
+        FileNode::Net(p, t, n) => {
+            if reaped(p) {
+                return Err(Errno::ESRCH);
+            }
+            crate::net::procnet::render(&ctx.kernel, &net_of(ctx, p, t.as_ref()), n)
+        }
         FileNode::Fdinfo(p, fd) => {
             let table = proc::table_of(p).ok_or(Errno::ESRCH)?;
             let file = table.get(*fd).ok_or(Errno::ENOENT)?;
@@ -676,21 +768,11 @@ pub fn render(ctx: &ThreadContext, node: &FileNode) -> SysResult<Vec<u8>> {
             Ok(proc::fdinfo(&file, cloexec))
         }
         FileNode::Sysctl(path) => match path.as_slice() {
-            b"kernel/hostname" | b"kernel/domainname" => {
-                let names = ctx.kernel.pseudo.names.lock();
-                let mut v = if path.as_slice() == b"kernel/hostname" {
-                    names.0.clone()
-                } else {
-                    names.1.clone()
-                };
-                v.push(b'\n');
-                Ok(v)
-            }
             b"fs/nr_open" | b"fs/mount-max" | b"vm/max_map_count" => {
                 let v = ctx.kernel.pseudo.sysctl_value(path);
                 Ok(format!("{v}\n").into_bytes())
             }
-            _ => proc::sysctl(path).ok_or(Errno::ENOENT),
+            _ => super::sysctl::render(ctx, path),
         },
         FileNode::Sys(n) => THP
             .iter()
@@ -720,11 +802,14 @@ pub struct PseudoFile {
     pos: Lock<u64>,
     seek_end: SeekEnd,
     splice: bool,
+    /// The opener's credentials: a write of an ID map needs the opener's rights too.
+    opener: Option<Arc<crate::task::Credentials>>,
 }
 
 impl PseudoFile {
     fn new(node: FileNode, content: Vec<u8>) -> PseudoFile {
         let (sentry_kind, seek_end, splice) = match &node {
+            FileNode::Mem(_) => (SentryKind::ProcMem, SeekEnd::Invalid, false),
             FileNode::Sysctl(_) => (SentryKind::Proc { sysctl: true }, SeekEnd::Zero, true),
             FileNode::Sys(_) => (SentryKind::Sys, SeekEnd::Page, true),
             FileNode::Pid(_, _, n) if matches!(*n, "environ" | "cmdline" | "auxv") => {
@@ -740,7 +825,9 @@ impl PseudoFile {
                 SeekEnd::Invalid,
                 proc::ROOT_SPLICE.contains(n),
             ),
-            FileNode::Fdinfo(..) => (SentryKind::Proc { sysctl: false }, SeekEnd::Invalid, false),
+            FileNode::Fdinfo(..) | FileNode::Net(..) => {
+                (SentryKind::Proc { sysctl: false }, SeekEnd::Invalid, false)
+            }
         };
         PseudoFile {
             node,
@@ -749,6 +836,7 @@ impl PseudoFile {
             pos: Lock::with_class(0, "pseudo::trees position"),
             seek_end,
             splice,
+            opener: None,
         }
     }
 
@@ -803,9 +891,24 @@ impl SentryFile for PseudoFile {
         ctx: &mut ThreadContext,
         _file: &OpenFile,
         data: &[u8],
-        _offset: Option<u64>,
+        offset: Option<u64>,
     ) -> SysResult<usize> {
         match &self.node {
+            FileNode::Pid(p, t, n) if matches!(*n, "uid_map" | "gid_map" | "setgroups") => {
+                if p.state.lock().reaped {
+                    return Err(Errno::ESRCH);
+                }
+                let opener = self
+                    .opener
+                    .clone()
+                    .unwrap_or_else(|| ctx.thread.creds.get());
+                let at = offset.unwrap_or_else(|| *self.pos.lock());
+                let n = crate::proc::userns::write_file(ctx, &opener, p, t.as_ref(), n, data, at)?;
+                if offset.is_none() {
+                    *self.pos.lock() = at + n as u64;
+                }
+                Ok(n)
+            }
             FileNode::Pid(p, _, n) => {
                 if p.state.lock().reaped {
                     return Err(Errno::ESRCH);
@@ -957,6 +1060,13 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
             });
             Ok(sentry_file(FileKind::PseudoDir, status, d, Some(path)))
         }
+        Node::File(FileNode::Mem(p)) => {
+            if flags & O_DIRECTORY != 0 {
+                return Err(Errno::ENOTDIR);
+            }
+            let mem = Arc::new(super::mem::ProcMem::open(&p));
+            Ok(sentry_file(FileKind::Pseudo, status, mem, Some(path)))
+        }
         Node::File(f) => {
             if flags & O_DIRECTORY != 0 {
                 return Err(Errno::ENOTDIR);
@@ -967,12 +1077,33 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
                 Err(e) => return Err(e),
             };
             if flags & O_ACCMODE != O_RDONLY {
-                let st = stat_of(ctx, tree, inner, &Node::File(f.clone()))?;
-                if st.mode & 0o200 == 0 {
+                if let FileNode::Sysctl(p) = &f
+                    && super::sysctl::writable(p)
+                    && !super::sysctl::may_write(ctx, p)
+                {
                     return Err(Errno::EACCES);
                 }
+                let st = stat_of(ctx, tree, inner, &Node::File(f.clone()))?;
+                let creds = ctx.thread.creds.get();
+                let dac = creds.has(crate::task::cred::CAP_DAC_OVERRIDE);
+                if st.mode & 0o200 == 0 {
+                    // A `/proc` file with no write mode opens with `CAP_DAC_OVERRIDE` alone, and
+                    // its writes answer `EIO`; no capability overrides a `/proc/sys` mode.
+                    if tree != Tree::Proc || matches!(f, FileNode::Sysctl(_)) || !dac {
+                        return Err(Errno::EACCES);
+                    }
+                } else if let FileNode::Pid(p, t, n) = &f {
+                    // A writable file of a process's directory opens for the owner of the
+                    // directory's files; a thread's `comm` for each thread of its own process.
+                    let own_comm = *n == "comm" && t.is_some() && Arc::ptr_eq(p, &ctx.process);
+                    if st.uid != creds.fsuid && !dac && !own_comm {
+                        return Err(Errno::EACCES);
+                    }
+                }
             }
-            let file = Arc::new(PseudoFile::new(f, content));
+            let mut file = PseudoFile::new(f, content);
+            file.opener = Some(ctx.thread.creds.get());
+            let file = Arc::new(file);
             Ok(sentry_file(FileKind::Pseudo, status, file, Some(path)))
         }
         Node::Device(d) => {

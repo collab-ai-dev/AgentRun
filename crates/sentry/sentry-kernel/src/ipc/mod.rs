@@ -147,6 +147,32 @@ pub(crate) fn namespace(ctx: &ThreadContext) -> Arc<IpcNamespace> {
     namespace_of(&ctx.kernel, &ctx.thread)
 }
 
+/// The IPC limits `/proc/sys/kernel` shows, read-only: `shmmax`, `shmall`, `shmmni`, `sem` (four
+/// numbers with tabs), `msgmax`, `msgmnb` and `msgmni`.
+pub fn sysctl(name: &[u8]) -> Option<String> {
+    Some(match name {
+        b"kernel/shmmax" => shm::SHMMAX.to_string(),
+        b"kernel/shmall" => shm::SHMALL.to_string(),
+        b"kernel/shmmni" => shm::SHMMNI.to_string(),
+        b"kernel/sem" => format!(
+            "{}\t{}\t{}\t{}",
+            sem::SEMMSL,
+            sem::SEMMNS,
+            sem::SEMOPM,
+            sem::SEMMNI
+        ),
+        b"kernel/msgmax" => msg::MSGMAX.to_string(),
+        b"kernel/msgmnb" => msg::MSGMNB.to_string(),
+        b"kernel/msgmni" => msg::MSGMNI.to_string(),
+        _ => return None,
+    })
+}
+
+/// The names of [`sysctl`] below `/proc/sys/kernel`.
+pub const SYSCTL_NAMES: [&str; 7] = [
+    "shmmax", "shmall", "shmmni", "sem", "msgmax", "msgmnb", "msgmni",
+];
+
 /// The real-time clock's seconds.
 pub(crate) fn now_secs(ctx: &ThreadContext) -> i64 {
     ctx.host()

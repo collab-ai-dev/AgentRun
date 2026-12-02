@@ -265,7 +265,7 @@ pub fn may_access(
     if Arc::ptr_eq(caller, target) {
         return true;
     }
-    let cap = mine.has(CAP_SYS_PTRACE);
+    let cap = mine.capable_over(&theirs.userns, CAP_SYS_PTRACE);
     let ids = theirs.ruid == mine.ruid
         && theirs.euid == mine.ruid
         && theirs.suid == mine.ruid
@@ -278,7 +278,8 @@ pub fn may_access(
     if !cap && !target.state.lock().dumpable {
         return false;
     }
-    cap || theirs.caps.permitted & !mine.caps.permitted == 0
+    cap || (crate::task::userns::same(&mine.userns, &theirs.userns)
+        && theirs.caps.permitted & !mine.caps.permitted == 0)
 }
 
 #[cfg(test)]

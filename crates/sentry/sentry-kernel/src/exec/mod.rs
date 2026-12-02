@@ -24,14 +24,16 @@ use std::sync::atomic::Ordering;
 use self::args::{SCRIPT_HEAD, SCRIPT_LEVELS, UserReader, budget, shebang};
 use self::elf::{Elf, Loaded};
 use self::stack::AuxInputs;
-use crate::context::{ThreadContext, published};
-use crate::fs::types::{MNT_NOEXEC, MNT_NOSUID, VIEW_SCOPE};
+use crate::context::{ThreadContext, Worn, published};
+use crate::fs::FileKind;
+use crate::fs::types::{MNT_NOEXEC, MNT_NOSUID, O_ACCMODE, O_PATH, O_WRONLY, VIEW_SCOPE};
 use crate::mm::SpaceMap;
 use crate::mm::place;
 use crate::mm::record::{
-    AddressMap, MapFile, Mapping, Named, PROT_EXEC, PROT_READ, PROT_WRITE, page_down, page_up,
+    AddressMap, MapFile, Mapping, Named, PAGE, PROT_EXEC, PROT_READ, PROT_WRITE, page_down, page_up,
 };
 use crate::platform::{Errno, Host, HostFd, Regs, Space, SysResult};
+use crate::serve::settle_identity;
 use crate::sys::{CallTable, nr};
 use crate::task::ExitStatus;
 use crate::task::cred::ROOT_CAPS;
@@ -84,6 +86,8 @@ pub struct ExecFile {
     pub noexec: bool,
     /// The program's mount is `nosuid`.
     pub nosuid: bool,
+    /// The worn identity may not read the program: the image makes the process undumpable.
+    pub unreadable: bool,
 }
 
 /// The sentry-wide part, `kernel.exec`.
@@ -142,50 +146,119 @@ impl Opened {
     }
 }
 
-/// The path made absolute against the thread's working directory.
-fn absolute(ctx: &ThreadContext, path: &[u8]) -> Vec<u8> {
-    if path.first() == Some(&b'/') {
-        return path.to_vec();
+/// Where an exec's first program comes from: a path from a directory (`AT_FDCWD` for the working
+/// directory), or a descriptor's own object (`AT_EMPTY_PATH`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin<'a> {
+    Path { dirfd: i32, path: &'a [u8] },
+    Fd(i32),
+}
+
+impl Origin<'_> {
+    /// The name the exec gives the program (the stack's executable name, a script's argument):
+    /// the path as given from the working directory or when it is absolute, else
+    /// `/dev/fd/N/path`, or `/dev/fd/N` for a descriptor alone.
+    fn name(&self) -> Vec<u8> {
+        match *self {
+            Origin::Path { dirfd, path } if dirfd == AT_FDCWD || path.first() == Some(&b'/') => {
+                path.to_vec()
+            }
+            Origin::Path { dirfd, path } => {
+                let mut n = format!("/dev/fd/{dirfd}/").into_bytes();
+                n.extend_from_slice(path);
+                n
+            }
+            Origin::Fd(fd) => format!("/dev/fd/{fd}").into_bytes(),
+        }
     }
-    let mut full = ctx.thread.fs.context.get().cwd();
+
+    /// The descriptor the program's name derives from: none from the working directory or for
+    /// an absolute path.
+    fn descriptor(&self) -> Option<i32> {
+        match *self {
+            Origin::Path { dirfd, path } if dirfd == AT_FDCWD || path.first() == Some(&b'/') => {
+                None
+            }
+            Origin::Path { dirfd, .. } | Origin::Fd(dirfd) => Some(dirfd),
+        }
+    }
+}
+
+/// The path made absolute against the directory `dirfd` names (the working directory for
+/// `AT_FDCWD`).
+fn absolute(ctx: &mut ThreadContext, dirfd: i32, path: &[u8]) -> SysResult<Vec<u8>> {
+    if path.first() == Some(&b'/') {
+        return Ok(path.to_vec());
+    }
+    let mut full = if dirfd == AT_FDCWD {
+        ctx.thread.fs.context.get().cwd()
+    } else {
+        let file = fs::fd::file(ctx, dirfd)?;
+        fs::path::dir_base(&file)?.path.to_vec()
+    };
     if !full.ends_with(b"/") {
         full.push(b'/');
     }
     full.extend_from_slice(path.strip_prefix(b"./").unwrap_or(path));
-    full
+    Ok(full)
 }
 
-/// Opens a program: a regular file of a mount that may execute, a trailing `/` `ENOTDIR`. A host
-/// that opens below a directory of the view gets the directory and the name the caller's lookup
-/// resolved (its view, its links, its root); the view mount it resolved adds its `noexec` and
-/// decides `nosuid`, and the executable's path is the resolved one.
-fn open(ctx: &mut ThreadContext, path: &[u8]) -> SysResult<Opened> {
-    let host = Arc::clone(ctx.kernel.host());
-    let (mut file, full, view_flags) = if host.exec_opens_at() {
-        let (file, t) = open_in_view(ctx, path)?;
-        (file, t.path, Some(t.mount.flags))
-    } else {
-        let full = absolute(ctx, path);
-        (host.exec_open(&full)?, full, None)
-    };
-    let fd = HostFd::new(file.fd, host);
-    if let Some(flags) = view_flags {
-        file.noexec |= flags & MNT_NOEXEC != 0;
-        file.nosuid = flags & MNT_NOSUID != 0;
-    }
+/// What the lookup of a program opened: a descriptor read-only, or, where that open answered
+/// `EACCES`, an `O_PATH` descriptor whose execute right the worn identity holds.
+#[derive(Debug)]
+enum Found {
+    Read(ExecFile),
+    Checked(HostFd, ExecFile),
+}
+
+/// The checks of an opened program: a regular file (a trailing `/` on another `ENOTDIR`), no
+/// trailing `/`, a mount that may execute.
+fn check_program(file: &ExecFile, trailing: bool) -> SysResult<()> {
     if file.mode & S_IFMT != S_IFREG {
-        return Err(if path.ends_with(b"/") {
+        return Err(if trailing {
             Errno::ENOTDIR
         } else {
             Errno::EACCES
         });
     }
-    if path.ends_with(b"/") {
+    if trailing {
         return Err(Errno::ENOTDIR);
     }
     if file.noexec {
         return Err(Errno::EACCES);
     }
+    Ok(())
+}
+
+/// Opens a program: a regular file of a mount that may execute, a trailing `/` `ENOTDIR`. A host
+/// that opens below a directory of the view gets the directory and the name the caller's lookup
+/// resolved (its view, its links, its root); the view mount it resolved adds its `noexec` and
+/// decides `nosuid`, and the executable's path is the resolved one. A program the worn identity
+/// may execute but not read is opened again as the sentry. `follow` follows a last name that is
+/// a link (else it answers `ELOOP`).
+fn open(ctx: &mut ThreadContext, dirfd: i32, path: &[u8], follow: bool) -> SysResult<Opened> {
+    let host = Arc::clone(ctx.kernel.host());
+    let (found, full, view_flags) = if host.exec_opens_at() {
+        let (found, t) = open_in_view(ctx, dirfd, path, follow)?;
+        (found, t.path, Some(t.mount.flags))
+    } else {
+        let full = absolute(ctx, dirfd, path)?;
+        (Found::Read(host.exec_open(&full)?), full, None)
+    };
+    let (fd, mut file, checked) = match found {
+        Found::Read(f) => (HostFd::new(f.fd, Arc::clone(&host)), f, false),
+        Found::Checked(fd, f) => (fd, f, true),
+    };
+    if let Some(flags) = view_flags {
+        file.noexec |= flags & MNT_NOEXEC != 0;
+        file.nosuid = flags & MNT_NOSUID != 0;
+    }
+    check_program(&file, path.ends_with(b"/"))?;
+    let (fd, file) = if checked {
+        reopen_as_sentry(ctx, fd, file)?
+    } else {
+        (fd, file)
+    };
     Ok(Opened {
         fd,
         file,
@@ -195,20 +268,123 @@ fn open(ctx: &mut ThreadContext, path: &[u8]) -> SysResult<Opened> {
 
 /// The lookup of a program through the caller's view: the fast attempt, then the walk, which
 /// follows every link (a magic link of the sentry's `/proc` to its object too). The resolved
-/// name opens on the host below its mount's root or an anchor under the view scope. A node of a
-/// sentry tree is no program (`EACCES`); a link there sends the lookup to the walk.
-fn open_in_view(ctx: &mut ThreadContext, path: &[u8]) -> SysResult<(ExecFile, fs::path::Target)> {
-    fs::path::resolve(ctx, AT_FDCWD, path, true, |ctx, t| {
+/// name opens on the host below its mount's root or an anchor under the view scope, read-only;
+/// where that open answers `EACCES`, it opens `O_PATH` and the host checks the execute right
+/// through it. A node of a sentry tree is no program (`EACCES`); a link there sends the lookup to
+/// the walk.
+fn open_in_view(
+    ctx: &mut ThreadContext,
+    dirfd: i32,
+    path: &[u8],
+    follow: bool,
+) -> SysResult<(Found, fs::path::Target)> {
+    fs::path::resolve(ctx, dirfd, path, follow, |ctx, t| {
         if t.tree().is_some() {
             fs::path::stat_target(ctx, t, true)?;
             return Err(Errno::EACCES);
         }
         let (dir, _) = t.real(Errno::EACCES)?;
-        let file = ctx
-            .kernel
-            .host()
-            .exec_open_at(dir, t.open_rel(), VIEW_SCOPE)?;
-        Ok((file, t.clone()))
+        let host = ctx.kernel.host();
+        match host.exec_open_at(dir, t.open_rel(), VIEW_SCOPE) {
+            Ok(file) => Ok((Found::Read(file), t.clone())),
+            Err(e) if e == Errno::EACCES => {
+                let (fd, _) = host.open_at(dir, t.open_rel(), O_PATH, 0, VIEW_SCOPE)?;
+                let fd = HostFd::new(fd, Arc::clone(host));
+                let mut file = host.exec_check(fd.raw())?;
+                file.unreadable = true;
+                Ok((Found::Checked(fd, file), t.clone()))
+            }
+            Err(e) => Err(e),
+        }
+    })
+}
+
+/// An execute-only program: opened again in the sentry's own identity through the link of the
+/// descriptor that was checked, which must name the same device and inode (`EACCES`); the thread
+/// then wears its own identity again, and a failure of that ends the process by `SIGKILL`. A
+/// sentry of one user holds no other identity: `EACCES`.
+fn reopen_as_sentry(
+    ctx: &mut ThreadContext,
+    checked: HostFd,
+    file: ExecFile,
+) -> SysResult<(HostFd, ExecFile)> {
+    let host = Arc::clone(ctx.kernel.host());
+    if host.one_user().is_some() {
+        return Err(Errno::EACCES);
+    }
+    let opened = match host.wear(None) {
+        Ok(()) => {
+            ctx.worn = Worn::Own;
+            host.exec_reopen(checked.raw())
+        }
+        Err(_) => {
+            ctx.worn = Worn::Unknown;
+            Err(Errno::EACCES)
+        }
+    }
+    .map(|f| (HostFd::new(f.fd, Arc::clone(&host)), f));
+    drop(checked);
+    if !settle_identity(ctx) {
+        return Err(Errno::EACCES);
+    }
+    let (fd, again) = opened?;
+    if again.dev != file.dev || again.ino != file.ino || again.mode & S_IFMT != S_IFREG {
+        return Err(Errno::EACCES);
+    }
+    Ok((
+        fd,
+        ExecFile {
+            fd: again.fd,
+            noexec: file.noexec || again.noexec,
+            nosuid: file.nosuid,
+            unreadable: file.unreadable,
+            ..again
+        },
+    ))
+}
+
+/// The program of a descriptor alone (`AT_EMPTY_PATH`): a regular file or a memfd, else
+/// `EACCES`; a `noexec` view mount of its open `EACCES`; no set-ID identity for a file with no
+/// record of its mount. A readable descriptor serves the exec itself; an `O_PATH` or write-only
+/// one is opened again as the sentry. The path is the file's own.
+fn open_fd(ctx: &mut ThreadContext, n: i32) -> SysResult<Opened> {
+    if n == AT_FDCWD {
+        return Err(Errno::EACCES);
+    }
+    let file = fs::fd::file(ctx, n)?;
+    if !matches!(file.kind, FileKind::Regular | FileKind::MemFd) {
+        return Err(Errno::EACCES);
+    }
+    let real = file.real.clone().ok_or(Errno::EACCES)?;
+    let mount = if file.mount != 0 {
+        fs::meta::mount_of(ctx, file.mount, file.path.as_deref())
+    } else {
+        None
+    };
+    let host = Arc::clone(ctx.kernel.host());
+    let mut checked = host.exec_check(real.raw())?;
+    match &mount {
+        Some(m) => {
+            checked.noexec |= m.has(MNT_NOEXEC);
+            checked.nosuid = m.has(MNT_NOSUID);
+        }
+        None => checked.nosuid = true,
+    }
+    check_program(&checked, false)?;
+    let path = match &file.path {
+        Some(p) => p.to_vec(),
+        None => crate::pseudo::proc::fd_link(ctx, &file, n),
+    };
+    let status = file.status();
+    let (fd, exec) = if status & O_PATH != 0 || status & O_ACCMODE == O_WRONLY {
+        reopen_as_sentry(ctx, real, checked)?
+    } else {
+        (real, checked)
+    };
+    Ok(Opened {
+        fd,
+        file: exec,
+        path,
     })
 }
 
@@ -219,17 +395,46 @@ struct Prepared {
     elf: Elf,
     interp: Option<(Opened, Elf)>,
     argv: Vec<Vec<u8>>,
-    /// The path the caller gave: the executable's name of the stack and the source of `comm`.
+    /// The name of the program: the executable's name of the stack.
     given: Vec<u8>,
+    /// The base name `comm` takes: the given name's, or for a descriptor alone the image's own.
+    comm: Vec<u8>,
+    /// A file of the exec the worn identity may not read: the process becomes undumpable.
+    unreadable: bool,
 }
 
-fn prepare(ctx: &mut ThreadContext, path: &[u8], argv: Vec<Vec<u8>>) -> SysResult<Prepared> {
+fn prepare(
+    ctx: &mut ThreadContext,
+    origin: Origin<'_>,
+    follow: bool,
+    argv: Vec<Vec<u8>>,
+) -> SysResult<Prepared> {
     let host = Arc::clone(ctx.kernel.host());
+    let given = origin.name();
+    // A name derived from a close-on-exec descriptor is gone after the exec: no script runs
+    // through it.
+    let inaccessible = origin
+        .descriptor()
+        .is_some_and(|fd| ctx.thread.fs.files.get().cloexec(fd).unwrap_or(false));
     let mut argv = argv;
-    let mut target = path.to_vec();
+    let mut target = given.clone();
     let mut levels = 0;
+    let mut unreadable = false;
+    let mut comm = basename(&given).to_vec();
     let program = loop {
-        let opened = open(ctx, &target)?;
+        let opened = if levels == 0 {
+            match origin {
+                Origin::Fd(fd) => {
+                    let o = open_fd(ctx, fd)?;
+                    comm = basename(o.path.strip_suffix(b" (deleted)").unwrap_or(&o.path)).to_vec();
+                    o
+                }
+                Origin::Path { dirfd, path } => open(ctx, dirfd, path, follow)?,
+            }
+        } else {
+            open(ctx, AT_FDCWD, &target, true)?
+        };
+        unreadable |= opened.file.unreadable;
         let mut head = [0u8; SCRIPT_HEAD];
         let mut n = 0;
         while n < head.len() {
@@ -242,6 +447,9 @@ fn prepare(ctx: &mut ThreadContext, path: &[u8], argv: Vec<Vec<u8>>) -> SysResul
         match shebang(&head[..n])? {
             None => break opened,
             Some(line) => {
+                if levels == 0 && inaccessible {
+                    return Err(Errno::ENOENT);
+                }
                 levels += 1;
                 if levels > SCRIPT_LEVELS {
                     return Err(Errno::ELOOP);
@@ -258,13 +466,14 @@ fn prepare(ctx: &mut ThreadContext, path: &[u8], argv: Vec<Vec<u8>>) -> SysResul
     let elf = elf::parse(&mut |off, buf| program.read(&*host, off, buf), false)?;
     let interp = match &elf.interp {
         Some(p) => {
-            let opened = open(ctx, p).map_err(|e| {
+            let opened = open(ctx, AT_FDCWD, p, true).map_err(|e| {
                 if e == Errno::ENOEXEC {
                     Errno::ELIBBAD
                 } else {
                     e
                 }
             })?;
+            unreadable |= opened.file.unreadable;
             let ie = elf::parse(&mut |off, buf| opened.read(&*host, off, buf), true)?;
             Some((opened, ie))
         }
@@ -275,7 +484,9 @@ fn prepare(ctx: &mut ThreadContext, path: &[u8], argv: Vec<Vec<u8>>) -> SysResul
         elf,
         interp,
         argv,
-        given: path.to_vec(),
+        given,
+        comm,
+        unreadable,
     })
 }
 
@@ -297,7 +508,11 @@ pub fn load(
     } else {
         argv.to_vec()
     };
-    let prepared = prepare(ctx, path, argv)?;
+    let origin = Origin::Path {
+        dirfd: AT_FDCWD,
+        path,
+    };
+    let prepared = prepare(ctx, origin, true, argv)?;
     install(ctx, prepared, envp, true)
 }
 
@@ -307,8 +522,8 @@ pub fn execve(ctx: &mut ThreadContext) -> SysResult<u64> {
     exec_call(ctx, path, argv, envp, None)
 }
 
-/// `execveat`: a path relative to a descriptor, or a descriptor alone, needs the descriptor
-/// subsystem's lookup, which the exec has not yet: `ENOSYS`.
+/// `execveat`: a path from a directory descriptor, or a descriptor's own object with
+/// `AT_EMPTY_PATH`.
 pub fn execveat(ctx: &mut ThreadContext) -> SysResult<u64> {
     let dirfd = ctx.arg_i32(0);
     let (path, argv, envp) = (ctx.arg(1), ctx.arg(2), ctx.arg(3));
@@ -333,13 +548,12 @@ fn exec_call(
         return Err(Errno::ENOENT);
     }
     proc::check_deferred_nproc(ctx)?;
-    if let Some((dirfd, flags)) = at {
+    let mut follow = true;
+    if let Some((_, flags)) = at {
         if flags & !(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW) != 0 {
             return Err(Errno::EINVAL);
         }
-        if path.is_empty() || (path[0] != b'/' && dirfd != AT_FDCWD) {
-            return Err(Errno::ENOSYS);
-        }
+        follow = flags & AT_SYMLINK_NOFOLLOW == 0;
     }
     let mut room = budget(stack_limit);
     let mut argv = reader.vector(argv_addr, &mut room)?;
@@ -351,7 +565,15 @@ fn exec_call(
         argv.push(Vec::new());
     }
     drop(reader);
-    let prepared = prepare(ctx, &path, argv)?;
+    let origin = match at {
+        Some((dirfd, _)) if path.is_empty() => Origin::Fd(dirfd),
+        Some((dirfd, _)) => Origin::Path { dirfd, path: &path },
+        None => Origin::Path {
+            dirfd: AT_FDCWD,
+            path: &path,
+        },
+    };
+    let prepared = prepare(ctx, origin, follow, argv)?;
     install(ctx, prepared, &envp, false)?;
     Ok(0)
 }
@@ -417,7 +639,12 @@ fn install(ctx: &mut ThreadContext, p: Prepared, envp: &[Vec<u8>], first: bool) 
         p.program.file.mode,
         honor,
         old.no_new_privs || traced,
-        ROOT_CAPS & old.caps.bounding,
+        // The sixteen of a root tenant in the first namespace; all in a namespace a process made.
+        if old.userns.is_some() {
+            old.caps.bounding
+        } else {
+            ROOT_CAPS & old.caps.bounding
+        },
     );
     // 8. The stack.
     let random: [u8; 16] = {
@@ -459,14 +686,14 @@ fn install(ctx: &mut ThreadContext, p: Prepared, envp: &[Vec<u8>], first: bool) 
     // 9. Dumpability, the credentials, `comm`, the executable path.
     {
         let mut s = ctx.process.state.lock();
-        s.dumpable = old.euid == old.ruid && old.egid == old.rgid;
+        s.dumpable = !p.unreadable && old.euid == old.ruid && old.egid == old.rgid;
         if decided.secure {
             s.pdeath_signal = 0;
         }
         if honor && setid {
             s.proc.personality &= !PER_CLEAR_ON_SETID;
         }
-        s.set_comm(basename(&p.given));
+        s.set_comm(&p.comm);
         s.exec.exe = p.program.path.clone();
         if !first {
             s.proc.execed = true;
@@ -481,6 +708,12 @@ fn install(ctx: &mut ThreadContext, p: Prepared, envp: &[Vec<u8>], first: bool) 
         .replace(Arc::new(crate::lock::Lock::new(map)));
     drop(guard);
     let shared_map = Arc::strong_count(&old_map) > 1;
+    // The old image's most resident memory stays the process's.
+    let old_peak = old_map.lock().peak_resident.saturating_mul(PAGE / 1024);
+    {
+        let mut s = ctx.process.state.lock();
+        s.ended_maxrss_kb = s.ended_maxrss_kb.max(old_peak);
+    }
     drop(old_map);
     ctx.space.drop_copied();
     withdraw_answers(ctx);

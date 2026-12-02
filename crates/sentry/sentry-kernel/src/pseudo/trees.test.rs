@@ -248,10 +248,11 @@ fn writes_of_proc() {
         call(&mut ctx, nr::WRITE, &[adj as u64, BUF, 4]),
         Err(Errno::EINVAL)
     );
-    // A file with no write mode opens for no write.
+    // A file with no write mode opens for root's `CAP_DAC_OVERRIDE` alone, and writes `EIO`.
+    let status = open_tree(&mut ctx, Tree::Proc, b"/self/status", O_WRONLY).unwrap();
     assert_eq!(
-        open_tree(&mut ctx, Tree::Proc, b"/self/status", O_WRONLY).map(|_| ()),
-        Err(Errno::EACCES)
+        call(&mut ctx, nr::WRITE, &[status as u64, BUF, 1]),
+        Err(Errno::EIO)
     );
     // The host name sysctl, for root.
     let host = open_tree(&mut ctx, Tree::Proc, b"/sys/kernel/hostname", O_RDWR).unwrap();
@@ -412,6 +413,10 @@ fn mounts_and_mountinfo_show_the_view() {
         locked: 0,
         fs_type: Arc::from(&b"proc"[..]),
         src: Arc::from(&b"proc"[..]),
+        own: None,
+        made: None,
+        held: false,
+        holds: None,
     });
     let mounts = cat(&mut ctx, Tree::Proc, b"/self/mounts");
     assert!(
@@ -478,5 +483,101 @@ fn getdents_lists_a_tree_directory_from_its_position() {
     assert_eq!(
         call(&mut ctx, nr::GETDENTS64, &[fd as u64, BUF, 8]),
         Err(Errno::EINVAL)
+    );
+}
+
+#[test]
+fn dev_pts_is_the_first_devpts_instance() {
+    let (_world, mut ctx) = io_world();
+    let master = open_tree(&mut ctx, Tree::Dev, b"/ptmx", O_RDWR).unwrap();
+    // The terminal's number, then its unlock.
+    call(
+        &mut ctx,
+        nr::IOCTL,
+        &[master as u64, u64::from(crate::pseudo::pty::TIOCGPTN), BUF],
+    )
+    .unwrap();
+    let n = u32::from_ne_bytes(peek(&ctx, BUF, 4).try_into().unwrap());
+    poke(&ctx, BUF, &0i32.to_ne_bytes());
+    call(
+        &mut ctx,
+        nr::IOCTL,
+        &[
+            master as u64,
+            u64::from(crate::pseudo::pty::TIOCSPTLCK),
+            BUF,
+        ],
+    )
+    .unwrap();
+    // `/dev/pts` lists the terminal and opens it.
+    let ViewNode::Plain(pts) = PseudoTrees.lookup(&ctx, Tree::Dev, b"/pts").unwrap() else {
+        panic!("a directory");
+    };
+    assert_eq!(pts.mode, S_IFDIR | 0o755);
+    assert_eq!(pts.dev, make_dev(0, DEVPTS_MINOR));
+    let slave_path = format!("/pts/{n}");
+    let ViewNode::Plain(slave) = PseudoTrees
+        .lookup(&ctx, Tree::Dev, slave_path.as_bytes())
+        .unwrap()
+    else {
+        panic!("a device");
+    };
+    assert_eq!(slave.mode & crate::fs::types::S_IFMT, S_IFCHR);
+    assert_eq!(slave.rdev, crate::pseudo::pty::pts_dev(n));
+    assert_eq!(slave.ino, u64::from(n) + 3);
+    let slave = open_tree(&mut ctx, Tree::Dev, slave_path.as_bytes(), O_RDWR).unwrap();
+    assert!(slave >= 0);
+    let dir = open_tree(&mut ctx, Tree::Dev, b"/pts", O_RDONLY).unwrap();
+    let n_read = call(&mut ctx, nr::GETDENTS64, &[dir as u64, BUF, 4096]).unwrap();
+    let listing = peek(&ctx, BUF, n_read as usize);
+    let has = |name: &[u8]| {
+        listing
+            .windows(name.len() + 1)
+            .any(|w| &w[..name.len()] == name && w[name.len()] == 0)
+    };
+    assert!(has(b"ptmx"));
+    assert!(has(n.to_string().as_bytes()));
+    // A number with no terminal is no node.
+    assert_eq!(
+        PseudoTrees.lookup(&ctx, Tree::Dev, b"/pts/999").map(|_| ()),
+        Err(Errno::ENOENT)
+    );
+}
+
+#[test]
+fn proc_files_open_for_writing_by_their_owner_or_the_override() {
+    let (world, mut ctx) = io_world();
+    let other = world.made();
+    let adj = format!("/{}/oom_score_adj", other.process.id());
+    // Root holds CAP_DAC_OVERRIDE: a file with no write mode opens, and its writes answer EIO.
+    let v = open_tree(&mut ctx, Tree::Proc, b"/version", O_WRONLY).unwrap();
+    poke(&ctx, BUF, b"x");
+    assert_eq!(
+        call(&mut ctx, nr::WRITE, &[v as u64, BUF, 1]),
+        Err(Errno::EIO)
+    );
+    // No capability overrides a `/proc/sys` mode.
+    assert_eq!(
+        open_tree(&mut ctx, Tree::Proc, b"/sys/kernel/osrelease", O_WRONLY).map(|_| ()),
+        Err(Errno::EACCES)
+    );
+    assert!(open_tree(&mut ctx, Tree::Proc, adj.as_bytes(), O_WRONLY).is_ok());
+    // A user with no capability: its own process's file opens, another owner's does not.
+    let creds =
+        Arc::new(crate::task::Credentials::for_spawn(1000, 1000, &[], None, false, None).unwrap());
+    drop(ctx.thread.creds.commit(Arc::clone(&creds)));
+    drop(ctx.process.set_credentials(creds));
+    assert!(open_tree(&mut ctx, Tree::Proc, b"/self/oom_score_adj", O_WRONLY).is_ok());
+    assert_eq!(
+        open_tree(&mut ctx, Tree::Proc, b"/self/status", O_WRONLY).map(|_| ()),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        open_tree(&mut ctx, Tree::Proc, adj.as_bytes(), O_WRONLY).map(|_| ()),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        open_tree(&mut ctx, Tree::Proc, b"/version", O_WRONLY).map(|_| ()),
+        Err(Errno::EACCES)
     );
 }

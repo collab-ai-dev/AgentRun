@@ -120,6 +120,8 @@ pub struct TestHost {
     cycles: AtomicU64,
     cycle_step: AtomicU64,
     cpu: Mutex<HashMap<i32, (u64, u64)>>,
+    usage: Mutex<HashMap<i32, Usage>>,
+    answered: Mutex<HashMap<i32, [u64; 4]>>,
     sleeps: Mutex<HashMap<i32, std::collections::VecDeque<TaskSleep>>>,
     spaces: Mutex<Vec<Arc<TestSpace>>>,
     pub mm: mm::MmScript,
@@ -154,6 +156,8 @@ impl TestHost {
             cycles: AtomicU64::new(0),
             cycle_step: AtomicU64::new(0),
             cpu: Mutex::new(HashMap::new()),
+            usage: Mutex::new(HashMap::new()),
+            answered: Mutex::new(HashMap::new()),
             sleeps: Mutex::new(HashMap::new()),
             spaces: Mutex::new(Vec::new()),
             mm: mm::MmScript::default(),
@@ -215,6 +219,17 @@ impl TestHost {
     /// The CPU time a thread's next read answers.
     pub fn set_cpu(&self, tid: i32, user: u64, system: u64) {
         locked(&self.cpu).insert(tid, (user, system));
+    }
+
+    /// The usage the own read of host thread `tid` answers; `tid` 0 answers for every thread
+    /// that has none of its own. An unscripted thread's read answers `ENOSYS`.
+    pub fn set_usage(&self, tid: i32, usage: Usage) {
+        locked(&self.usage).insert(tid, usage);
+    }
+
+    /// The I/O counts the page of sentry thread `tid` holds of the calls the switcher answered.
+    pub fn set_answered(&self, tid: i32, counts: [u64; 4]) {
+        locked(&self.answered).insert(tid, counts);
     }
 
     /// How a sentry thread sleeps: each read answers the next of `answers`, the last one for
@@ -488,8 +503,21 @@ impl HostCore for TestHost {
         }
     }
 
+    fn answered_io(&self, tid: i32) -> [u64; 4] {
+        locked(&self.answered)
+            .get(&tid)
+            .copied()
+            .unwrap_or_default()
+    }
+
     fn own_usage(&self) -> SysResult<Usage> {
-        panic!("the test host has no usage scripted")
+        let tid = self.gettid();
+        let usage = locked(&self.usage);
+        usage
+            .get(&tid)
+            .or_else(|| usage.get(&0))
+            .copied()
+            .ok_or(Errno::ENOSYS)
     }
 
     fn task_sleep(&self, tid: i32) -> TaskSleep {
@@ -698,7 +726,7 @@ impl SpaceCore for TestSpace {
     }
 
     fn stat(&self) -> SysResult<(u64, u64)> {
-        Ok((0, 0))
+        Ok((self.mm.resident.load(Ordering::SeqCst), 0))
     }
 
     fn id(&self) -> usize {

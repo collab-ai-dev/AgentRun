@@ -221,7 +221,7 @@ fn pidfd_getfd_copies_a_number_of_the_named_process() {
         0,
         Arc::new(crate::proc::ns::NsFile::new(
             &world.kernel,
-            crate::proc::ns::NsRef::User,
+            crate::proc::ns::NsRef::User(None),
         )),
         None,
     );

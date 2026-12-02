@@ -16,8 +16,10 @@
 //! | [`trees`] | The nodes of `/proc`, `/sys`, `/dev` and devpts, and their open files |
 
 pub mod dev;
+pub mod mem;
 pub mod proc;
 pub mod pty;
+pub mod sysctl;
 pub mod trees;
 pub mod tty;
 
@@ -47,6 +49,8 @@ pub struct KernelPart {
     nr_open: AtomicU64,
     mount_max: AtomicU64,
     max_map_count: AtomicU64,
+    /// The key limits and the user namespaces' limit.
+    pub values: sysctl::Values,
 }
 
 impl KernelPart {
@@ -59,6 +63,7 @@ impl KernelPart {
             nr_open: AtomicU64::new(1_048_576),
             mount_max: AtomicU64::new(100_000),
             max_map_count: AtomicU64::new(65_530),
+            values: sysctl::Values::default(),
         })
     }
 
@@ -71,29 +76,17 @@ impl KernelPart {
         }
     }
 
-    /// A write of a writable sysctl: effective uid 0 alone (`EPERM` at the write). The names
-    /// are cut at the first newline or NUL and to 64 bytes; a number is the write's first word,
-    /// in its range, else `EINVAL`.
+    /// A write of a writable sysctl: effective uid 0 alone (`EPERM` at the write); a number is
+    /// the write's first word, in its range, else `EINVAL`. The names, the key limits and the
+    /// user namespaces' limit are the sysctl module's.
     pub fn write_sysctl(&self, ctx: &ThreadContext, path: &[u8], data: &[u8]) -> SysResult<usize> {
+        if let Some(r) = sysctl::write(ctx, path, data) {
+            return r;
+        }
         if ctx.thread.creds.get().euid != 0 {
             return Err(Errno::EPERM);
         }
         match path {
-            b"kernel/hostname" | b"kernel/domainname" => {
-                let end = data
-                    .iter()
-                    .position(|&b| b == b'\n' || b == 0)
-                    .unwrap_or(data.len())
-                    .min(64);
-                let value = data[..end].to_vec();
-                let mut names = self.names.lock();
-                if path == b"kernel/hostname" {
-                    names.0 = value;
-                } else {
-                    names.1 = value;
-                }
-                Ok(data.len())
-            }
             b"fs/nr_open" | b"fs/mount-max" | b"vm/max_map_count" => {
                 let text = std::str::from_utf8(data).map_err(|_| Errno::EINVAL)?;
                 let word = text.split_whitespace().next().ok_or(Errno::EINVAL)?;

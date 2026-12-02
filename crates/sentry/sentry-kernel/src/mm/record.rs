@@ -282,6 +282,8 @@ pub struct AddressMap {
     pub auxv: Vec<(u64, u64)>,
     /// The vDSO's text, 0 for none.
     pub vdso: u64,
+    /// The AIO contexts of the address space, by the address of each one's page.
+    pub aio: crate::io::aio::Contexts,
 }
 
 impl AddressMap {
@@ -673,6 +675,7 @@ impl AddressMap {
             stack: self.stack,
             auxv: self.auxv.clone(),
             vdso: self.vdso,
+            aio: crate::io::aio::Contexts::new(),
         };
         for m in self.iter().filter(|m| !m.dont_fork) {
             let mut m = m.clone();

@@ -4,7 +4,7 @@
 //! |---|---|
 //! | Any | `FIOCLEX`, `FIONCLEX`; `FIONBIO` (the sentry's flag only; the real descriptor stays non-blocking); `FIOASYNC` |
 //! | A socket | `FIOSETOWN`, `SIOCSPGRP`, `FIOGETOWN`, `SIOCGPGRP` (`ENOTTY` on any other file) |
-//! | A real descriptor | `FIONREAD`; terminal requests and everything else `ENOTTY` |
+//! | A real descriptor | `FIONREAD`; the file requests of `fileioctl`; terminal requests and everything else `ENOTTY` |
 //! | A terminal side | Its requests |
 //! | A pseudo file | `FIONREAD`: the size less the position; everything else `ENOTTY` |
 //! | `/dev/random`, `/dev/urandom` | `FIONREAD` `EINVAL`; everything else `ENOTTY` |
@@ -90,6 +90,9 @@ fn sys_ioctl(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
     if let Some(o) = sentry_of(&file).cloned() {
         return o.ioctl(ctx, &file, request, arg);
+    }
+    if let Some(answer) = crate::io::fileioctl::real_file_ioctl(ctx, &file, request, arg) {
+        return answer;
     }
     match (request, file.raw()) {
         (FIONREAD, Some(raw)) => {

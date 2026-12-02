@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use super::{TestHost, TestSpace, locked};
 use crate::exec::ExecFile;
 use crate::mm::{HostMm, SpaceMap, SpaceMm};
-use crate::platform::{Errno, Exit, Space, SpaceCore, SysResult};
+use crate::platform::{Errno, Exit, HostCore, Space, SpaceCore, SysResult};
 
 /// The first descriptor of a scripted program.
 pub const FD_IMAGES: i32 = 3000;
@@ -57,6 +57,8 @@ pub struct SpaceMmScript {
     pub exe: AtomicI32,
     /// The exits a fork's or a handle's new space answers.
     fork_exits: Mutex<VecDeque<SysResult<Exit>>>,
+    /// The resident pages the space's `STAT` answers.
+    pub resident: AtomicU64,
 }
 
 /// A program a test serves by path.
@@ -98,7 +100,23 @@ pub struct MmScript {
     by_view: std::sync::atomic::AtomicBool,
     pub synced: Mutex<Vec<i32>>,
     pub barriers: AtomicUsize,
+    /// The descriptors the exec checked, and those it opened again.
+    pub checked: Mutex<Vec<i32>>,
+    pub reopened: Mutex<Vec<i32>>,
+    /// The next re-open names another inode.
+    pub reopen_other: std::sync::atomic::AtomicBool,
+    /// The guest nice each sentry thread was given, by host thread ID.
+    pub nice: Mutex<HashMap<i32, i32>>,
+    /// The CPU mask each sentry thread was given, by host thread ID.
+    pub affinity: Mutex<HashMap<i32, Vec<u8>>>,
+    /// The flags of each `getrandom` the host made.
+    pub random_flags: Mutex<Vec<u32>>,
+    /// The guest yields.
+    pub yields: AtomicUsize,
 }
+
+/// The CPUs of the test guest: four, so its mask is one word of which the low four bits count.
+pub const TEST_CPUS: u8 = 0x0f;
 
 static SPACES: Mutex<Vec<Arc<TestSpace>>> = Mutex::new(Vec::new());
 
@@ -166,6 +184,11 @@ impl TestSpace {
     /// The next space a fork or a handle makes answers these exits.
     pub fn script_fork_exits(&self, exits: impl IntoIterator<Item = SysResult<Exit>>) {
         locked(&self.mm.fork_exits).extend(exits);
+    }
+
+    /// The resident pages the space's `STAT` answers.
+    pub fn set_resident(&self, pages: u64) {
+        self.mm.resident.store(pages, Ordering::SeqCst);
     }
 
     /// The space's vDSO text.
@@ -326,6 +349,7 @@ impl HostMm for TestHost {
             size: image.bytes.len() as u64,
             noexec: image.noexec,
             nosuid: image.nosuid,
+            unreadable: false,
         };
         locked(&self.mm.open).insert(fd, image);
         Ok(file)
@@ -368,6 +392,77 @@ impl HostMm for TestHost {
             size,
             noexec,
             nosuid: false,
+            unreadable: false,
+        })
+    }
+
+    /// The files subsystem's descriptor: its attributes, a regular file's execute right and the
+    /// read right in the worn identity; the bytes kept for the exec's reads when the descriptor
+    /// reads.
+    fn exec_check(&self, fd: i32) -> SysResult<ExecFile> {
+        use crate::fs::HostFs;
+        use crate::fs::types::{O_ACCMODE, O_PATH, O_WRONLY, S_IFMT, S_IFREG};
+        locked(&self.mm.checked).push(fd);
+        let st = HostFs::fstat(self, fd)?;
+        if st.mode & S_IFMT == S_IFREG {
+            self.access_at(fd, b"", 1, 0)?;
+        }
+        let unreadable = self.access_at(fd, b"", 4, 0).is_err();
+        let (bytes, noexec) = self.fs.content(fd).unwrap_or_default();
+        let size = bytes.len() as u64;
+        let flags = self.fs.open_flags(fd).unwrap_or(O_PATH);
+        if flags & O_PATH == 0 && flags & O_ACCMODE != O_WRONLY {
+            let image = Image {
+                bytes: Arc::new(bytes),
+                mode: st.mode,
+                uid: st.uid,
+                gid: st.gid,
+                ..Image::default()
+            };
+            locked(&self.mm.open).insert(fd, image);
+        }
+        Ok(ExecFile {
+            fd,
+            mode: st.mode,
+            uid: st.uid,
+            gid: st.gid,
+            dev: st.dev,
+            ino: st.ino,
+            size,
+            noexec,
+            nosuid: false,
+            unreadable,
+        })
+    }
+
+    /// A read-only open of the object `fd` names, in the worn identity.
+    fn exec_reopen(&self, fd: i32) -> SysResult<ExecFile> {
+        use crate::fs::HostFs;
+        locked(&self.mm.reopened).push(fd);
+        let other = self.mm.reopen_other.swap(false, Ordering::SeqCst);
+        let new = self.fs_reopen(fd, other)?;
+        let st = HostFs::fstat(self, new)?;
+        let (bytes, noexec) = self.fs.content(new).unwrap_or_default();
+        let size = bytes.len() as u64;
+        let image = Image {
+            bytes: Arc::new(bytes),
+            mode: st.mode,
+            uid: st.uid,
+            gid: st.gid,
+            ..Image::default()
+        };
+        locked(&self.mm.open).insert(new, image);
+        Ok(ExecFile {
+            fd: new,
+            mode: st.mode,
+            uid: st.uid,
+            gid: st.gid,
+            dev: st.dev,
+            ino: st.ino,
+            size,
+            noexec,
+            nosuid: false,
+            unreadable: false,
         })
     }
 
@@ -394,6 +489,59 @@ impl HostMm for TestHost {
     fn membarrier_global(&self) -> SysResult<()> {
         self.mm.barriers.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn sched_yield(&self) {
+        self.mm.yields.fetch_add(1, Ordering::SeqCst);
+        std::thread::yield_now();
+    }
+
+    fn set_nice(&self, tid: i32, nice: i32) -> SysResult<()> {
+        let tid = if tid == 0 { self.gettid() } else { tid };
+        locked(&self.mm.nice).insert(tid, nice);
+        Ok(())
+    }
+
+    fn rr_interval(&self) -> SysResult<(i64, i64)> {
+        Ok((0, 100_000_000))
+    }
+
+    fn cpu_mask_size(&self) -> usize {
+        8
+    }
+
+    fn sched_getaffinity(&self, tid: i32, buf: &mut [u8]) -> SysResult<usize> {
+        let mut mask = locked(&self.mm.affinity)
+            .get(&tid)
+            .cloned()
+            .unwrap_or_else(|| vec![TEST_CPUS, 0, 0, 0, 0, 0, 0, 0]);
+        mask.resize(8, 0);
+        let n = buf.len().min(8);
+        buf[..n].copy_from_slice(&mask[..n]);
+        Ok(n)
+    }
+
+    fn sched_setaffinity(&self, tid: i32, mask: &[u8]) -> SysResult<()> {
+        if mask.first().is_none_or(|b| b & TEST_CPUS == 0) {
+            return Err(Errno::EINVAL);
+        }
+        locked(&self.mm.affinity).insert(tid, mask.to_vec());
+        Ok(())
+    }
+
+    fn sysinfo(&self, out: &mut [u8; 112]) -> SysResult<()> {
+        // Uptime 100 s, total RAM 1 GiB in units of 1 byte, the guest's own process count 7.
+        out.fill(0);
+        out[..8].copy_from_slice(&100u64.to_le_bytes());
+        out[32..40].copy_from_slice(&(1u64 << 30).to_le_bytes());
+        out[80..82].copy_from_slice(&7u16.to_le_bytes());
+        out[104..108].copy_from_slice(&1u32.to_le_bytes());
+        Ok(())
+    }
+
+    fn getrandom(&self, buf: &mut [u8], flags: u32) -> SysResult<usize> {
+        locked(&self.mm.random_flags).push(flags);
+        self.exec_random(buf).map(|()| buf.len())
     }
 }
 

@@ -25,6 +25,7 @@ use crate::platform::{Errno, SysResult};
 use crate::signals::PidfdTarget;
 use crate::sys::{CallTable, nr};
 use crate::task::cred::{CAP_SYS_ADMIN, CAP_SYS_CHROOT};
+use crate::task::userns::NsRef as UserNsRef;
 use crate::task::{PidNamespace, Process, Thread};
 use crate::{fs, ipc, net};
 
@@ -67,11 +68,22 @@ pub struct UtsNamespace {
     id: u64,
     names: Lock<(Vec<u8>, Vec<u8>)>,
     live: Arc<AtomicUsize>,
+    /// The user namespace that owns it.
+    owner: UserNsRef,
 }
 
 impl UtsNamespace {
     /// A copy of `names`: `ENOSPC` while [`MAX_LIVE`] made namespaces live.
     pub fn made(names: (Vec<u8>, Vec<u8>), live: &Arc<AtomicUsize>) -> SysResult<Arc<Self>> {
+        UtsNamespace::owned(names, live, None)
+    }
+
+    /// A copy of `names` owned by user namespace `owner`.
+    pub fn owned(
+        names: (Vec<u8>, Vec<u8>),
+        live: &Arc<AtomicUsize>,
+        owner: UserNsRef,
+    ) -> SysResult<Arc<Self>> {
         if live
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_LIVE).then_some(n + 1)
@@ -84,12 +96,64 @@ impl UtsNamespace {
             id: NEXT_UTS.fetch_add(1, Ordering::Relaxed),
             names: Lock::with_class(names, "proc::ns uts names"),
             live: Arc::clone(live),
+            owner,
         }))
     }
 
     pub fn id(&self) -> u64 {
         self.id
     }
+
+    pub fn owner(&self) -> &UserNsRef {
+        &self.owner
+    }
+}
+
+/// A cgroup namespace a process made: it roots at the sentry's one cgroup, so it changes no
+/// path; it holds its place among the live ones and its owner.
+#[derive(Debug)]
+pub struct CgroupNamespace {
+    id: u64,
+    live: Arc<AtomicUsize>,
+    owner: UserNsRef,
+}
+
+impl CgroupNamespace {
+    /// `ENOSPC` while [`MAX_LIVE`] made namespaces live.
+    pub fn made(live: &Arc<AtomicUsize>, owner: UserNsRef) -> SysResult<Arc<Self>> {
+        if live
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_LIVE).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return Err(Errno::ENOSPC);
+        }
+        Ok(Arc::new(CgroupNamespace {
+            id: NEXT_UTS.fetch_add(1, Ordering::Relaxed),
+            live: Arc::clone(live),
+            owner,
+        }))
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn owner(&self) -> &UserNsRef {
+        &self.owner
+    }
+}
+
+impl Drop for CgroupNamespace {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// A thread's cgroup namespace; none is the first.
+pub fn cgroup_of(thread: &Thread) -> Option<Arc<CgroupNamespace>> {
+    thread.proc.cgroup.lock().clone()
 }
 
 impl Drop for UtsNamespace {
@@ -152,10 +216,10 @@ pub enum NsRef {
     Ipc(Arc<IpcNamespace>),
     Pid(Arc<PidNamespace>),
     Net(Arc<NetNamespace>),
-    /// The first cgroup namespace: the only one.
-    Cgroup,
-    /// The first user namespace: the only one.
-    User,
+    /// None is the first.
+    Cgroup(Option<Arc<CgroupNamespace>>),
+    /// None is the first.
+    User(UserNsRef),
 }
 
 impl NsRef {
@@ -167,8 +231,8 @@ impl NsRef {
             NsRef::Ipc(_) => CLONE_NEWIPC,
             NsRef::Pid(_) => CLONE_NEWPID,
             NsRef::Net(_) => CLONE_NEWNET,
-            NsRef::Cgroup => CLONE_NEWCGROUP,
-            NsRef::User => CLONE_NEWUSER,
+            NsRef::Cgroup(_) => CLONE_NEWCGROUP,
+            NsRef::User(_) => CLONE_NEWUSER,
         }
     }
 
@@ -178,10 +242,12 @@ impl NsRef {
         const BASE: u64 = 4_026_531_835;
         const MADE: u64 = 4_026_532_000;
         let (kind, id) = match self {
-            NsRef::Cgroup => ("cgroup", BASE),
+            NsRef::Cgroup(None) => ("cgroup", BASE),
+            NsRef::Cgroup(Some(ns)) => ("cgroup", MADE + 0x70_0000 + ns.id()),
             NsRef::Pid(ns) if ns.is_first() => ("pid", BASE + 1),
             NsRef::Pid(ns) => ("pid", MADE + 0x10_0000 + u64::from(ns.level()) * 0x1000),
-            NsRef::User => ("user", BASE + 2),
+            NsRef::User(None) => ("user", BASE + 2),
+            NsRef::User(Some(ns)) => ("user", MADE + 0x60_0000 + (ns.id() & 0xf_ffff)),
             NsRef::Uts(None) => ("uts", BASE + 3),
             NsRef::Uts(Some(ns)) => ("uts", MADE + 0x20_0000 + ns.id()),
             NsRef::Ipc(ns) if ns.is_first() => ("ipc", BASE + 4),
@@ -217,14 +283,17 @@ pub fn namespace_of(
         "pid" => NsRef::Pid(Arc::clone(process.pidns())),
         "pid_for_children" => NsRef::Pid(pidns_for_children(process, thread)),
         "net" => NsRef::Net(net::namespace_of(kernel, thread)),
-        "cgroup" | "cgroup_for_children" => NsRef::Cgroup,
-        "user" => NsRef::User,
+        "cgroup" | "cgroup_for_children" => NsRef::Cgroup(cgroup_of(thread)),
+        "user" => NsRef::User(thread.creds.get().userns.clone()),
         _ => return None,
     })
 }
 
-/// `NS_GET_NSTYPE`.
+/// The namespace file requests.
+pub const NS_GET_USERNS: u32 = 0xb701;
+pub const NS_GET_PARENT: u32 = 0xb702;
 pub const NS_GET_NSTYPE: u32 = 0xb703;
+pub const NS_GET_OWNER_UID: u32 = 0xb704;
 
 /// A namespace file's object.
 #[derive(Debug)]
@@ -247,13 +316,45 @@ impl SentryFile for NsFile {
 
     fn ioctl(
         &self,
-        _ctx: &mut ThreadContext,
+        ctx: &mut ThreadContext,
         _file: &FileRef,
         request: u32,
-        _arg: u64,
+        arg: u64,
     ) -> SysResult<u64> {
         match request {
             NS_GET_NSTYPE => Ok(self.ns.flag()),
+            NS_GET_USERNS => {
+                let owner = self.ns.owner().ok_or(Errno::EPERM)?;
+                visible_user(ctx, &owner)?;
+                install_ns(ctx, NsRef::User(owner))
+            }
+            NS_GET_PARENT => match &self.ns {
+                NsRef::User(Some(ns)) => {
+                    let parent = ns.parent().clone();
+                    visible_user(ctx, &parent)?;
+                    install_ns(ctx, NsRef::User(parent))
+                }
+                NsRef::User(None) => Err(Errno::EPERM),
+                NsRef::Pid(ns) => {
+                    let parent = ns.parent().cloned().ok_or(Errno::EPERM)?;
+                    if !parent.is_or_below(ctx.process.pidns()) {
+                        return Err(Errno::EPERM);
+                    }
+                    install_ns(ctx, NsRef::Pid(parent))
+                }
+                _ => Err(Errno::EINVAL),
+            },
+            NS_GET_OWNER_UID => {
+                let NsRef::User(ns) = &self.ns else {
+                    return Err(Errno::EINVAL);
+                };
+                let owner = ns.as_ref().map_or(0, |n| n.owner().0);
+                let uid = super::userns::uid_out(ctx, owner);
+                ctx.space
+                    .write(arg, &uid.to_le_bytes())
+                    .map_err(|_| Errno::EFAULT)?;
+                Ok(0)
+            }
             _ => Err(Errno::ENOTTY),
         }
     }
@@ -276,6 +377,40 @@ impl SentryFile for NsFile {
     }
 }
 
+/// Whether a user namespace lies at or below the caller's: else `EPERM`, as a namespace outside
+/// the caller's line is not shown to it.
+fn visible_user(ctx: &ThreadContext, ns: &UserNsRef) -> SysResult<()> {
+    let mine = ctx.thread.creds.get().userns.clone();
+    let shown = match &mine {
+        None => true,
+        Some(m) => m.holds(ns),
+    };
+    if shown { Ok(()) } else { Err(Errno::EPERM) }
+}
+
+/// A new read-only, close-on-exec namespace file of `ns` in the caller's table.
+fn install_ns(ctx: &mut ThreadContext, ns: NsRef) -> SysResult<u64> {
+    let file = ns_file(&ctx.kernel, ns, crate::io::file::O_RDONLY);
+    let n = crate::fs::fd::install(ctx, file, 0, true)?;
+    Ok(n as u64)
+}
+
+impl NsRef {
+    /// The user namespace that owns this namespace (a user namespace's own parent); `None` for
+    /// the first user namespace, which nothing owns.
+    pub fn owner(&self) -> Option<UserNsRef> {
+        match self {
+            NsRef::User(None) => None,
+            NsRef::User(Some(ns)) => Some(ns.parent().clone()),
+            NsRef::Uts(Some(ns)) => Some(ns.owner().clone()),
+            NsRef::Cgroup(Some(ns)) => Some(ns.owner().clone()),
+            NsRef::Mnt(view) => Some(super::userns::by_id(view.owner())),
+            // The owners of the other kinds are not kept: the first namespace.
+            _ => Some(None),
+        }
+    }
+}
+
 /// A new namespace file of `ns`, read-only.
 pub fn ns_file(kernel: &Kernel, ns: NsRef, status: u32) -> Arc<OpenFile> {
     crate::io::file::sentry_file(
@@ -292,14 +427,46 @@ pub struct Made {
     pub net: Option<Arc<NetNamespace>>,
     pub ipc: Option<Arc<IpcNamespace>>,
     pub uts: Option<Arc<UtsNamespace>>,
+    pub cgroup: Option<Arc<CgroupNamespace>>,
     pub context: Option<Arc<FsContext>>,
+    /// The credentials of the user namespace made: every capability in it.
+    pub creds: Option<crate::task::Credentials>,
 }
 
-/// Makes the namespaces of `flags` other than PID and user for a thread of `ctx`'s: a network
-/// namespace through the maker, an IPC namespace, a copy of the caller's UTS names, and for
-/// `CLONE_NEWNS` a filesystem context over a copy of the caller's view.
+/// Makes the namespaces of `flags` other than PID for a thread of `ctx`'s: first a user namespace
+/// (the others are then its own), a network namespace through the maker, an IPC namespace, a
+/// copy of the caller's UTS names, a cgroup namespace, and for `CLONE_NEWNS` a filesystem context
+/// over a copy of the caller's view.
 pub fn make_namespaces(ctx: &mut ThreadContext, flags: u64) -> SysResult<Made> {
+    let userns = if flags & CLONE_NEWUSER != 0 {
+        Some(super::userns::make(ctx)?)
+    } else {
+        None
+    };
+    make_namespaces_in(ctx, flags, userns)
+}
+
+/// [`make_namespaces`] with the user namespace made already, where `flags` names one.
+pub fn make_namespaces_in(
+    ctx: &mut ThreadContext,
+    flags: u64,
+    userns: Option<Arc<crate::task::userns::UserNs>>,
+) -> SysResult<Made> {
     let mut made = Made::default();
+    if let Some(ns) = userns {
+        made.creds = Some(ctx.thread.creds.get().entering(ns));
+    }
+    let owner: UserNsRef = made.creds.as_ref().map_or_else(
+        || ctx.thread.creds.get().userns.clone(),
+        |c| c.userns.clone(),
+    );
+    let owner_id = crate::task::userns::id_of(&owner);
+    if flags & CLONE_NEWCGROUP != 0 {
+        made.cgroup = Some(CgroupNamespace::made(
+            &ctx.kernel.proc.cgroup_live,
+            owner.clone(),
+        )?);
+    }
     if flags & CLONE_NEWNET != 0 {
         made.net = Some(net::new_namespace(&ctx.kernel)?);
     }
@@ -309,11 +476,11 @@ pub fn make_namespaces(ctx: &mut ThreadContext, flags: u64) -> SysResult<Made> {
     }
     if flags & CLONE_NEWUTS != 0 {
         let names = uts_names(&ctx.kernel, &ctx.thread);
-        made.uts = Some(UtsNamespace::made(names, uts_live(&ctx.kernel))?);
+        made.uts = Some(UtsNamespace::owned(names, uts_live(&ctx.kernel), owner)?);
     }
     if flags & CLONE_NEWNS != 0 {
         let context = fs::context(ctx).clone();
-        made.context = Some(fs::copy_for_new_view(&ctx.kernel, &context)?);
+        made.context = Some(fs::copy_for_new_view(&ctx.kernel, &context, owner_id)?);
     }
     Ok(made)
 }
@@ -336,11 +503,13 @@ pub fn give_thread(kernel: &Kernel, creator: &Thread, thread: &Thread, made: &Ma
     }
     let uts = made.uts.clone().or_else(|| uts_of(creator));
     *thread.proc.uts.lock() = uts;
+    let cgroup = made.cgroup.clone().or_else(|| cgroup_of(creator));
+    *thread.proc.cgroup.lock() = cgroup;
 }
 
-/// Whether the calling thread holds `CAP_SYS_ADMIN`.
+/// Whether the calling thread holds `CAP_SYS_ADMIN` over its own user namespace.
 fn admin(ctx: &ThreadContext) -> bool {
-    ctx.thread.creds.get().has(CAP_SYS_ADMIN)
+    ctx.thread.creds.get().has_own(CAP_SYS_ADMIN)
 }
 
 /// `unshare(flags)`.
@@ -349,7 +518,11 @@ pub fn unshare(ctx: &mut ThreadContext) -> SysResult<u64> {
     if flags & !UNSHARE_KNOWN != 0 {
         return Err(Errno::EINVAL);
     }
-    // A new mount namespace takes a context of its own; a new user namespace would too.
+    // A new user namespace is the whole process's and takes a context of its own; a new mount
+    // namespace takes a context of its own.
+    if flags & CLONE_NEWUSER != 0 {
+        flags |= CLONE_THREAD | CLONE_FS;
+    }
     if flags & CLONE_NEWNS != 0 {
         flags |= CLONE_FS;
     }
@@ -366,12 +539,10 @@ pub fn unshare(ctx: &mut ThreadContext) -> SysResult<u64> {
             return Err(Errno::EINVAL);
         }
     }
-    if flags & (CLONE_NEWALL_UNSHARED) != 0 && !admin(ctx) {
+    // The capability over the namespace the caller will have: a new user namespace gives every
+    // one.
+    if flags & CLONE_NEWALL_UNSHARED != 0 && flags & CLONE_NEWUSER == 0 && !admin(ctx) {
         return Err(Errno::EPERM);
-    }
-    // No user or cgroup namespace of a process's own is served.
-    if flags & (CLONE_NEWUSER | CLONE_NEWCGROUP) != 0 {
-        return Err(Errno::EINVAL);
     }
     if flags & CLONE_NEWPID != 0 && ctx.thread.proc.pidns_children.lock().is_some() {
         return Err(Errno::EINVAL);
@@ -386,8 +557,11 @@ pub fn unshare(ctx: &mut ThreadContext) -> SysResult<u64> {
         None
     };
     let made = make_namespaces(ctx, flags)?;
-    // Then, in order: PID for children, network, the undo record, IPC, UTS, the table, the
-    // context.
+    // Then, in order: the credentials, PID for children, network, the undo record, IPC, cgroup,
+    // UTS, the table, the context.
+    if let Some(creds) = made.creds.clone() {
+        super::creds::commit_creds(ctx, creds, false);
+    }
     if let Some(ns) = pidns {
         *ctx.thread.proc.pidns_children.lock() = Some(ns);
     }
@@ -399,6 +573,10 @@ pub fn unshare(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
     if let Some(ns) = made.ipc {
         drop(ipc::set_namespace(&ctx.thread, ns));
+    }
+    if let Some(ns) = made.cgroup {
+        let old = ctx.thread.proc.cgroup.lock().replace(ns);
+        drop(old);
     }
     if let Some(ns) = made.uts {
         let old = ctx.thread.proc.uts.lock().replace(ns);
@@ -449,8 +627,9 @@ pub fn setns(ctx: &mut ThreadContext) -> SysResult<u64> {
         if nstype != 0 && nstype != ns.flag() {
             return Err(Errno::EINVAL);
         }
-        check_join(ctx, &ns)?;
-        join(ctx, ns);
+        let creds = ctx.thread.creds.get();
+        let entered = check_join(ctx, &creds, &ns)?;
+        join(ctx, ns, entered);
         return Ok(0);
     }
     let Some(target) = super::pidfd::target_of(&file) else {
@@ -474,11 +653,9 @@ pub fn setns(ctx: &mut ThreadContext) -> SysResult<u64> {
     if !crate::ptrace::may_access(&mine, &ctx.process, &thread.creds.get(), &process) {
         return Err(Errno::EPERM);
     }
-    // Every task is in the first user namespace: joining it is joining the caller's own.
-    if nstype & CLONE_NEWUSER != 0 {
-        return Err(Errno::EINVAL);
-    }
+    // The user namespace first; each later check sees the credentials joining it gives.
     let order = [
+        ("user", CLONE_NEWUSER),
         ("mnt", CLONE_NEWNS),
         ("uts", CLONE_NEWUTS),
         ("ipc", CLONE_NEWIPC),
@@ -486,30 +663,67 @@ pub fn setns(ctx: &mut ThreadContext) -> SysResult<u64> {
         ("cgroup", CLONE_NEWCGROUP),
         ("net", CLONE_NEWNET),
     ];
+    let mut creds = ctx.thread.creds.get();
+    let mut entered = None;
     let mut joins = Vec::new();
     for (name, flag) in order {
         if nstype & flag == 0 {
             continue;
         }
         let ns = namespace_of(&ctx.kernel, &process, Some(&thread), name).ok_or(Errno::ESRCH)?;
-        check_join(ctx, &ns)?;
+        if let Some(c) = check_join(ctx, &creds, &ns)? {
+            creds = Arc::new(c.clone());
+            entered = Some(c);
+        }
         joins.push(ns);
     }
     for ns in joins {
-        join(ctx, ns);
+        let c = match &ns {
+            NsRef::User(_) => entered.take(),
+            _ => None,
+        };
+        join(ctx, ns, c);
     }
     Ok(0)
 }
 
-/// The checks of a join: `CAP_SYS_ADMIN` (`EPERM`); a PID namespace that is the caller's own or
-/// below it (`EINVAL`); a mount namespace also needs `CAP_SYS_CHROOT` (`EPERM`) and a context
-/// no other task shares (`EINVAL`).
-fn check_join(ctx: &mut ThreadContext, ns: &NsRef) -> SysResult<()> {
+/// Whether `creds` hold `CAP_SYS_ADMIN` over a namespace's owner and over their own namespace.
+fn admin_over(creds: &crate::task::Credentials, ns: &NsRef) -> bool {
+    let owner = ns.owner().unwrap_or(None);
+    creds.capable_over(&owner, CAP_SYS_ADMIN) && creds.has_own(CAP_SYS_ADMIN)
+}
+
+/// The checks of a join with `creds`: `CAP_SYS_ADMIN` over the namespace's owner and over their
+/// own (`EPERM`); a PID namespace that is the caller's own or below it (`EINVAL`); a mount
+/// namespace also needs `CAP_SYS_CHROOT` (`EPERM`) and a context no other task shares (`EINVAL`).
+/// A user namespace refuses the caller's own, a process of other threads or a shared context
+/// (`EINVAL`) and needs `CAP_SYS_ADMIN` over it (`EPERM`); it answers the credentials of the
+/// join.
+fn check_join(
+    ctx: &mut ThreadContext,
+    creds: &crate::task::Credentials,
+    ns: &NsRef,
+) -> SysResult<Option<crate::task::Credentials>> {
     match ns {
-        NsRef::User => return Err(Errno::EINVAL),
+        NsRef::User(target) => {
+            if crate::task::userns::same(target, &creds.userns) {
+                return Err(Errno::EINVAL);
+            }
+            if ctx.process.state.lock().threads.len() > 1 || context_shared(ctx) {
+                return Err(Errno::EINVAL);
+            }
+            let Some(target) = target else {
+                // The first namespace is an ancestor of every made one: no capability reaches
+                // it from below.
+                return Err(Errno::EPERM);
+            };
+            if !creds.capable_over(&Some(Arc::clone(target)), CAP_SYS_ADMIN) {
+                return Err(Errno::EPERM);
+            }
+            return Ok(Some(creds.entering(Arc::clone(target))));
+        }
         NsRef::Mnt(_) => {
-            let c = ctx.thread.creds.get();
-            if !c.has(CAP_SYS_ADMIN) || !c.has(CAP_SYS_CHROOT) {
+            if !admin_over(creds, ns) || !creds.has_own(CAP_SYS_CHROOT) {
                 return Err(Errno::EPERM);
             }
             if context_shared(ctx) {
@@ -517,7 +731,7 @@ fn check_join(ctx: &mut ThreadContext, ns: &NsRef) -> SysResult<()> {
             }
         }
         NsRef::Pid(target) => {
-            if !admin(ctx) {
+            if !admin_over(creds, ns) {
                 return Err(Errno::EPERM);
             }
             if !target.is_or_below(ctx.process.pidns()) {
@@ -525,16 +739,16 @@ fn check_join(ctx: &mut ThreadContext, ns: &NsRef) -> SysResult<()> {
             }
         }
         _ => {
-            if !admin(ctx) {
+            if !admin_over(creds, ns) {
                 return Err(Errno::EPERM);
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
-/// Joins a namespace the checks passed.
-fn join(ctx: &mut ThreadContext, ns: NsRef) {
+/// Joins a namespace the checks passed; a user namespace with the credentials its check made.
+fn join(ctx: &mut ThreadContext, ns: NsRef, creds: Option<crate::task::Credentials>) {
     match ns {
         NsRef::Mnt(view) => {
             let current = Arc::clone(fs::context(ctx));
@@ -560,7 +774,15 @@ fn join(ctx: &mut ThreadContext, ns: NsRef) {
             drop(old);
         }
         NsRef::Net(ns) => drop(net::set_namespace(&ctx.thread, ns)),
-        NsRef::Cgroup | NsRef::User => {}
+        NsRef::Cgroup(ns) => {
+            let old = std::mem::replace(&mut *ctx.thread.proc.cgroup.lock(), ns);
+            drop(old);
+        }
+        NsRef::User(_) => {
+            if let Some(c) = creds {
+                super::creds::commit_creds(ctx, c, false);
+            }
+        }
     }
 }
 
@@ -604,7 +826,8 @@ pub fn uname(ctx: &mut ThreadContext) -> SysResult<u64> {
 }
 
 fn set_name(ctx: &mut ThreadContext, host: bool) -> SysResult<u64> {
-    if !admin(ctx) {
+    let owner = uts_of(&ctx.thread).and_then(|u| u.owner().clone());
+    if !ctx.thread.creds.get().capable_over(&owner, CAP_SYS_ADMIN) {
         return Err(Errno::EPERM);
     }
     let len = ctx.arg_i32(1);

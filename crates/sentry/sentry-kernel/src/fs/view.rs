@@ -4,11 +4,13 @@
 //! descriptor every lookup below it starts from.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 use super::trees::Tree;
-use super::types::{MNT_RDONLY, MNT_SB_RDONLY, O_DIRECTORY, O_PATH, VIEW_SCOPE};
+use super::types::{
+    MNT_NOEXEC, MNT_RDONLY, MNT_SB_RDONLY, MNT_UNBINDABLE, O_DIRECTORY, O_PATH, VIEW_SCOPE,
+};
 use crate::lock::{Kept, keep};
 use crate::map::{FastMap, fast_map};
 use crate::platform::{Errno, Host, HostFd, SysResult};
@@ -47,6 +49,61 @@ pub enum Source {
     Tree { tree: Tree, inner: Arc<[u8]> },
 }
 
+/// A guest mount the sentry made below its scratch tmpfs (a copy of a mount, a tenant `tmpfs`) or
+/// a scratch directory (a tenant `ramfs`): its last drop puts its scratch name in the host's
+/// trash, which the host empties at the end of each mount call and before each copy.
+pub struct Guest {
+    token: u64,
+    host: Arc<dyn Host>,
+}
+
+impl Guest {
+    /// Holds the guest mount or directory `token` names until the last drop.
+    pub fn new(token: u64, host: Arc<dyn Host>) -> Arc<Guest> {
+        Arc::new(Guest { token, host })
+    }
+
+    /// The token the host knows the mount by.
+    pub fn token(&self) -> u64 {
+        self.token
+    }
+}
+
+impl fmt::Debug for Guest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Guest").field("token", &self.token).finish()
+    }
+}
+
+impl Drop for Guest {
+    fn drop(&mut self) {
+        self.host.mount_release(self.token);
+    }
+}
+
+/// The kind of a filesystem a tenant made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MadeKind {
+    /// A real tmpfs the broker mounts: the guest enforces its size.
+    Tmpfs,
+    /// A directory of the scratch tmpfs.
+    Ramfs,
+}
+
+/// A filesystem a tenant made, shared by every mount of it.
+#[derive(Debug)]
+pub struct MadeFs {
+    pub kind: MadeKind,
+    /// The scratch name that holds it: the mount point of a `tmpfs`, the directory of a `ramfs`.
+    pub scratch: Arc<Guest>,
+    /// The user namespace that made it.
+    pub userns: u64,
+    /// The superblock is read-only: every mount of it is read-only whatever its own flag. A
+    /// `tmpfs` alone changes it after its mount (a `ramfs` keeps the mark of its mount on each
+    /// mount of it).
+    pub sb_rdonly: AtomicBool,
+}
+
 /// One mount of a view.
 #[derive(Clone, Debug)]
 pub struct Mount {
@@ -63,12 +120,48 @@ pub struct Mount {
     pub fs_type: Arc<[u8]>,
     /// The source `mountinfo` shows.
     pub src: Arc<[u8]>,
+    /// The guest mount of its own this view mount holds alive (a copy, or a tenant `tmpfs`).
+    pub own: Option<Arc<Guest>>,
+    /// The filesystem a tenant made, for a mount of one.
+    pub made: Option<Arc<MadeFs>>,
+    /// A mount the launcher binds while the sentry runs, or a bind or copy of one: it stays the
+    /// launcher's own guest mount in every view.
+    pub held: bool,
+    /// For a bind of a namespace's file: the namespace file it holds alive while it is mounted.
+    pub holds: Option<Arc<super::fd::OpenFile>>,
 }
 
 impl Mount {
+    /// A mount with no guest mount of its own, of no filesystem a tenant made.
+    pub fn plain(path: &[u8], source: Source, flags: u32, fs_type: &[u8], src: &[u8]) -> Mount {
+        Mount {
+            id: 0,
+            parent: 0,
+            path: path.into(),
+            source,
+            flags,
+            locked: 0,
+            fs_type: fs_type.into(),
+            src: src.into(),
+            own: None,
+            made: None,
+            held: false,
+            holds: None,
+        }
+    }
+
     /// Whether the mount is read-only: its own flag or its superblock's mark.
     pub fn read_only(&self) -> bool {
         self.flags & (MNT_RDONLY | MNT_SB_RDONLY) != 0
+            || self
+                .made
+                .as_ref()
+                .is_some_and(|m| m.sb_rdonly.load(Ordering::Acquire))
+    }
+
+    /// Whether the mount lies in a detached place.
+    pub fn detached(&self) -> bool {
+        is_detached(&self.path)
     }
 
     pub fn has(&self, flag: u32) -> bool {
@@ -168,9 +261,40 @@ impl MountTable {
     }
 }
 
-/// `path` below `place`, without its leading `/`; `None` when `place` does not hold `path`.
+/// The ID of the first user namespace, which owns the first view.
+pub const FIRST_USERNS: u64 = crate::task::userns::FIRST_USERNS_ID;
+
+/// The detached place of a tree: `"/\0<id>"`, a path no process can name.
+pub fn detached_place(id: u64) -> Vec<u8> {
+    let mut p = b"/\0".to_vec();
+    p.extend_from_slice(id.to_string().as_bytes());
+    p
+}
+
+/// Whether a view path lies in a detached place.
+pub fn is_detached(path: &[u8]) -> bool {
+    path.starts_with(b"/\0")
+}
+
+/// The detached place a path lies in: its first name with the leading `/`.
+pub fn place_of(path: &[u8]) -> Option<&[u8]> {
+    if !is_detached(path) {
+        return None;
+    }
+    let end = path[1..]
+        .iter()
+        .position(|&b| b == b'/')
+        .map_or(path.len(), |i| i + 1);
+    Some(&path[..end])
+}
+
+/// `path` below `place`, without its leading `/`; `None` when `place` does not hold `path`. The
+/// root holds no path of a detached place.
 pub fn below<'a>(place: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
     if place == b"/" {
+        if is_detached(path) {
+            return None;
+        }
         return path.strip_prefix(b"/".as_slice());
     }
     let rest = path.strip_prefix(place)?;
@@ -179,6 +303,34 @@ pub fn below<'a>(place: &[u8], path: &'a [u8]) -> Option<&'a [u8]> {
     } else {
         rest.strip_prefix(b"/".as_slice())
     }
+}
+
+/// The lockable flags: read-only, nosuid, nodev, noexec.
+pub const LOCKABLE: u32 = 0xF;
+/// The mark of a locked mount, beside its locked flags: it may not be unmounted, moved or
+/// pivoted onto, and what it covers stays hidden.
+pub const LOCKED_MOUNT: u32 = 1 << 31;
+
+/// Whether `path` lies strictly below the detached place `place`.
+fn below_detached(place: &[u8], path: &[u8]) -> bool {
+    path.strip_prefix(place)
+        .is_some_and(|rest| rest.first() == Some(&b'/'))
+}
+
+/// The mount of `id` and every mount on it, each parent before its children.
+pub fn subtree_of(mounts: &[Arc<Mount>], id: u64) -> Vec<Arc<Mount>> {
+    let mut out: Vec<Arc<Mount>> = mounts.iter().filter(|m| m.id == id).cloned().collect();
+    let mut i = 0;
+    while i < out.len() {
+        let parent = out[i].id;
+        for m in mounts {
+            if m.parent == parent && m.id != parent && !out.iter().any(|o| o.id == m.id) {
+                out.push(Arc::clone(m));
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 /// `a` and `b` joined by one `/`; an empty `b` is `a`.
@@ -251,9 +403,137 @@ fn visible_of(mounts: &[Arc<Mount>]) -> Vec<Arc<Mount>> {
     visible
 }
 
+/// The top-link hints of a view: up to four names of at most 8 bytes right below `/` that are
+/// links (such as `/lib` of a merged `/usr`), each a word of its bytes. A hint holds no target and
+/// is never trusted for safety: the guest kernel's bound still applies.
+#[derive(Debug, Default)]
+pub struct TopLinks {
+    words: [AtomicU64; 4],
+}
+
+/// The word of a name of 1 to 8 bytes: its bytes, little-endian, zero-padded.
+fn top_word(name: &[u8]) -> Option<u64> {
+    if name.is_empty() || name.len() > 8 || name.contains(&0) {
+        return None;
+    }
+    let mut b = [0u8; 8];
+    b[..name.len()].copy_from_slice(name);
+    Some(u64::from_le_bytes(b))
+}
+
+impl TopLinks {
+    /// The length of the first name of absolute path `path` when it is a hint and a name follows
+    /// it: the word of the path's first 8 bytes, masked to the name, plus a `/` after it.
+    pub fn find(&self, path: &[u8]) -> Option<usize> {
+        let rest = path.strip_prefix(b"/")?;
+        let n = rest.iter().take(9).position(|&b| b == b'/')?;
+        if n == 0 || rest.len() <= n + 1 {
+            return None;
+        }
+        let w = top_word(&rest[..n])?;
+        self.words
+            .iter()
+            .any(|x| x.load(Ordering::Relaxed) == w)
+            .then_some(n)
+    }
+
+    /// Notes `name` (right below `/`) as a link: a free word, else the word its value picks.
+    pub fn note(&self, name: &[u8]) {
+        let Some(w) = top_word(name) else {
+            return;
+        };
+        if self.words.iter().any(|x| x.load(Ordering::Relaxed) == w) {
+            return;
+        }
+        for x in &self.words {
+            if x.compare_exchange(0, w, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
+        self.words[(w % 4) as usize].store(w, Ordering::Relaxed);
+    }
+
+    /// Forgets `name`: a read found no link there.
+    pub fn forget(&self, name: &[u8]) {
+        let Some(w) = top_word(name) else {
+            return;
+        };
+        for x in &self.words {
+            let _ = x.compare_exchange(w, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A detached place that a detaching unmount left while files and contexts held it: each holder
+/// keeps a pin, and the last pin's drop removes the place's tree from its view.
+pub struct Pin {
+    view: Weak<View>,
+    place: Arc<[u8]>,
+    /// A tree of the descriptor mount API, held by the file `fsmount` or `open_tree` answered,
+    /// which `move_mount` may attach; else a place a detaching unmount left.
+    tree: bool,
+}
+
+impl Pin {
+    pub fn new(view: &Arc<View>, place: &[u8]) -> Arc<Pin> {
+        Arc::new(Pin {
+            view: Arc::downgrade(view),
+            place: place.into(),
+            tree: false,
+        })
+    }
+
+    /// The pin of a detached tree a descriptor holds.
+    pub fn tree(view: &Arc<View>, place: &[u8]) -> Arc<Pin> {
+        Arc::new(Pin {
+            view: Arc::downgrade(view),
+            place: place.into(),
+            tree: true,
+        })
+    }
+
+    /// Whether this is a tree a descriptor holds.
+    pub fn is_tree(&self) -> bool {
+        self.tree
+    }
+
+    /// The view the place lies in, while it lives.
+    pub fn view(&self) -> Option<Arc<View>> {
+        self.view.upgrade()
+    }
+
+    /// The place: `"/\0<id>"`.
+    pub fn place(&self) -> &[u8] {
+        &self.place
+    }
+}
+
+impl fmt::Debug for Pin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pin")
+            .field("place", &String::from_utf8_lossy(&self.place[2..]))
+            .finish()
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        if let Some(view) = self.view.upgrade() {
+            view.remove_place(&self.place);
+        }
+    }
+}
+
 /// A view (a mount namespace).
 pub struct View {
     id: u64,
+    /// The user namespace whose `CAP_SYS_ADMIN` changes the table.
+    owner: u64,
+    /// The top-link hints, an allocation of their own so no write of another field shares a
+    /// cache line with them.
+    top: Box<TopLinks>,
     table: RwLock<MountTable>,
     generation: AtomicU64,
     /// What the view keeps while it lives: a copy's place among the live copies.
@@ -290,6 +570,8 @@ impl View {
         table.recompute();
         View {
             id,
+            owner: FIRST_USERNS,
+            top: Box::default(),
             table: RwLock::new(table),
             generation: AtomicU64::new(GENERATION.fetch_add(1, Ordering::Relaxed)),
             kept: std::sync::OnceLock::new(),
@@ -303,6 +585,22 @@ impl View {
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The top-link hints.
+    pub fn top(&self) -> &TopLinks {
+        &self.top
+    }
+
+    /// The user namespace that owns the view.
+    pub fn owner(&self) -> u64 {
+        self.owner
+    }
+
+    /// The view, owned by `owner`.
+    pub fn with_owner(mut self, owner: u64) -> View {
+        self.owner = owner;
+        self
     }
 
     /// The generation of the table's current state.
@@ -353,6 +651,54 @@ impl View {
             .any(|m| below(path, &m.path).is_some())
     }
 
+    /// The mounts of the namespace (no detached one), in mount order.
+    pub fn attached(&self) -> Vec<Arc<Mount>> {
+        self.read()
+            .mounts
+            .iter()
+            .filter(|m| !m.detached())
+            .cloned()
+            .collect()
+    }
+
+    /// The counts of the attached mounts and of the detached ones.
+    pub fn counts(&self) -> (usize, usize) {
+        let t = self.read();
+        let detached = t.mounts.iter().filter(|m| m.detached()).count();
+        (t.mounts.len() - detached, detached)
+    }
+
+    /// The mount of `id` and every mount on it, by the parent links, the mount first and each
+    /// parent before its children.
+    pub fn subtree(&self, id: u64) -> Vec<Arc<Mount>> {
+        subtree_of(&self.read().mounts, id)
+    }
+
+    /// Changes the table in one step: `change` edits the mounts in mount order; the visible set
+    /// is recomputed and the generation raised. Whatever `change` answers is dropped after the
+    /// lock is released.
+    pub fn change<T>(&self, change: impl FnOnce(&mut Vec<Arc<Mount>>) -> T) -> T {
+        let mut t = self.write();
+        let out = change(&mut t.mounts);
+        t.recompute();
+        drop(t);
+        self.bump();
+        out
+    }
+
+    /// Removes every mount at or below `place` (a detached place); the removed mounts drop with
+    /// no lock held.
+    pub fn remove_place(&self, place: &[u8]) {
+        let gone: Vec<Arc<Mount>> = self.change(|mounts| {
+            let (gone, keep): (Vec<_>, Vec<_>) = std::mem::take(mounts)
+                .into_iter()
+                .partition(|m| m.path.as_ref() == place || below_detached(place, &m.path));
+            *mounts = keep;
+            gone
+        });
+        drop(gone);
+    }
+
     /// Every mount, in mount order.
     pub fn mounts(&self) -> Vec<Arc<Mount>> {
         self.read().mounts.clone()
@@ -397,28 +743,37 @@ impl View {
         Some(old)
     }
 
-    /// A copy for a new mount namespace, with a new ID: each mount takes a new mount ID, and
-    /// each real directory mount a guest mount of its own (the broker's copy, with the mount's
-    /// read-only and no-exec flags); where the broker makes none (`ENODEV`) the copy shares the
-    /// root. Answers the copy and the map from each old mount ID to its copy's.
-    pub fn copy(&self, host: &dyn Host) -> SysResult<(View, FastMap<u64, u64>)> {
+    /// A copy for a new mount namespace, with a new ID, owned by `owner`. Each mount keeps its ID;
+    /// detached trees and each bind of a mount namespace's file are left out; the unbindable mark
+    /// is cleared; where the owner differs from this view's every mount is locked. Each real
+    /// directory mount but a launcher-held one takes a guest mount of its own (the broker's copy,
+    /// with the mount's read-only and noexec flags); where the broker makes none (`ENODEV`) the
+    /// copy shares the root. Answers the copy and the map from each old mount ID to its copy's.
+    pub fn copy(&self, host: &Arc<dyn Host>, owner: u64) -> SysResult<(View, FastMap<u64, u64>)> {
         let mounts = self.mounts();
+        let lock_all = owner != self.owner;
         let mut ids: FastMap<u64, u64> = fast_map();
-        for m in &mounts {
-            ids.insert(m.id, new_mount_id());
-        }
         let mut copies = Vec::with_capacity(mounts.len());
         for m in &mounts {
+            if m.detached() || m.tree() == Some(Tree::Namespace) {
+                continue;
+            }
+            ids.insert(m.id, m.id);
             let mut c = Mount::clone(m);
-            c.id = ids.get(&m.id).copied().unwrap_or(m.id);
-            c.parent = ids.get(&m.parent).copied().unwrap_or(0);
-            if let Source::Real { root, file: None } = &m.source {
-                match host.mount_copy(root.raw(), m.read_only(), m.has(super::types::MNT_NOEXEC)) {
-                    Ok(fd) => {
+            c.flags &= !MNT_UNBINDABLE;
+            if lock_all {
+                c.locked |= LOCKED_MOUNT | (c.flags & LOCKABLE);
+            }
+            if let Source::Real { root, file: None } = &m.source
+                && !m.held
+            {
+                match host.mount_copy(root.raw(), m.read_only(), m.has(MNT_NOEXEC)) {
+                    Ok(made) => {
                         c.source = Source::Real {
-                            root: HostFd::new(fd, Arc::clone(root.number().host())),
+                            root: HostFd::new(made.root, Arc::clone(host)),
                             file: None,
                         };
+                        c.own = Some(Guest::new(made.token, Arc::clone(host)));
                     }
                     Err(e) if e == Errno::ENODEV => {}
                     Err(e) => return Err(e),
@@ -426,7 +781,7 @@ impl View {
             }
             copies.push(c);
         }
-        Ok((View::new(new_view_id(), copies), ids))
+        Ok((View::new(new_view_id(), copies).with_owner(owner), ids))
     }
 
     fn bump(&self) {

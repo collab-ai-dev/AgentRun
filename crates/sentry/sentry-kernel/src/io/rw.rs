@@ -303,6 +303,16 @@ pub fn read_file(
 ) -> SysResult<u64> {
     match file.kind {
         FileKind::Directory => Err(Errno::EISDIR),
+        // A message that one request of the guest would cut.
+        FileKind::Socket
+            if crate::net::calls::write_is_one_message(
+                file,
+                vectors.total,
+                vectors.ranges.len(),
+            ) =>
+        {
+            crate::net::calls::read_as_recv(ctx, file, &vectors.ranges, vectors.total)
+        }
         k if direct_kind(k) => direct(ctx, file, Dir::Read, vectors, offset),
         FileKind::EventFd | FileKind::TimerFd => counter_read(ctx, file, vectors),
         _ if file.real.is_some() => real_copy_read(ctx, file, vectors, offset),
@@ -319,6 +329,18 @@ pub fn write_file(
 ) -> SysResult<u64> {
     match file.kind {
         FileKind::Directory => Err(Errno::EISDIR),
+        // A socket the sentry must see the bytes of (a netlink rewrite, a credential token), or a
+        // message that one request of the guest would split.
+        FileKind::Socket
+            if crate::net::calls::write_needs_send(file)
+                || crate::net::calls::write_is_one_message(
+                    file,
+                    vectors.total,
+                    vectors.ranges.len(),
+                ) =>
+        {
+            crate::net::calls::write_as_send(ctx, file, vectors.ranges.clone())
+        }
         k if direct_kind(k) => direct(ctx, file, Dir::Write, vectors, offset),
         FileKind::EventFd => counter_write(ctx, file, vectors),
         _ if file.real.is_some() => real_copy_write(ctx, file, vectors, offset),
@@ -413,6 +435,11 @@ fn direct(
                 if ends || fatal_pending(ctx) {
                     break;
                 }
+                // A socket write that moved bytes looks at its socket before it goes on: an
+                // error there stays for the next call.
+                if kind == FileKind::Socket && dir == Dir::Write && socket_failed(ctx, fd) {
+                    break;
+                }
             }
             Err(e) if e == Errno::EAGAIN && !nonblocking => {
                 if done > 0 && dir == Dir::Read {
@@ -436,6 +463,16 @@ fn direct(
         }
     }
     Ok(done)
+}
+
+/// Whether a socket reports an error now: one poll that does not wait.
+fn socket_failed(ctx: &ThreadContext, fd: i32) -> bool {
+    let mut e = [crate::platform::PollEntry {
+        fd,
+        events: POLLOUT,
+        revents: 0,
+    }];
+    ctx.kernel.host().poll(&mut e, Some(0)).is_ok() && e[0].revents & crate::platform::POLLERR != 0
 }
 
 /// An eventfd's or a timerfd's 8-byte count, through the sentry: a buffer below 8 bytes is the

@@ -24,7 +24,7 @@ use super::types::{
     RESOLVE_IN_ROOT, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_NO_XDEV, S_IFDIR, S_IFLNK,
     Stat, VIEW_SCOPE, X_OK,
 };
-use super::view::{Mount, Source, View, below, join};
+use super::view::{Mount, Source, View, below, join, place_of};
 use super::{FsState, fd, fs_state};
 use crate::context::ThreadContext;
 use crate::platform::{Errno, HostFd, SysResult};
@@ -171,7 +171,7 @@ pub fn dir_base(file: &OpenFile) -> SysResult<Base> {
     if !matches!(file.kind, FileKind::Directory | FileKind::PseudoDir) {
         return Err(Errno::ENOTDIR);
     }
-    let path = file.path.clone().ok_or(Errno::ENOTDIR)?;
+    let path = file.view_path().ok_or(Errno::ENOTDIR)?;
     Ok(Base {
         path,
         anchor: file.real.clone().map(|fd| (fd, file.mount)),
@@ -465,7 +465,7 @@ pub fn walk_scoped(
                 }
                 search_target(ctx, &t)?;
             }
-            if cur.as_slice() == floor {
+            if cur.as_slice() == floor || place_of(&cur) == Some(cur.as_slice()) {
                 if r & RESOLVE_BENEATH != 0 {
                     return Err(Errno::EXDEV);
                 }
@@ -541,6 +541,10 @@ pub fn walk_scoped(
         if kind == Kind::Link && (!last || follow) {
             if r & RESOLVE_NO_SYMLINKS != 0 {
                 return Err(Errno::ELOOP);
+            }
+            // A link right below the root is noted as a top link.
+            if cur.as_slice() == b"/" && floor == b"/" {
+                view.top().note(&name);
             }
             links += 1;
             if links > MAX_LINKS {
@@ -624,6 +628,11 @@ pub fn resolve<T>(
         return op(ctx, &t);
     }
     let lex = lexical(start, path);
+    let lex = if path.starts_with(b"/") {
+        splice_top(ctx, &state.view, lex)
+    } else {
+        lex
+    };
     let anchor = base
         .as_ref()
         .and_then(|b| b.anchor.as_ref().map(|(fd, m)| (fd, *m, &*b.path)));
@@ -635,6 +644,30 @@ pub fn resolve<T>(
     let walked = walk(ctx, &state.view, floor, start, path, follow)?;
     let t = target_of(&state.view, &walked.path, None)?;
     op(ctx, &t)
+}
+
+/// The fast attempt's top link: an absolute path whose first name is a top-link hint takes the
+/// link's text, read with one request, in that name's place. A read that finds no link forgets
+/// the hint; a target with `..`, or any other error, leaves the path as it is.
+fn splice_top(ctx: &ThreadContext, view: &View, lex: Vec<u8>) -> Vec<u8> {
+    let Some(n) = view.top().find(&lex) else {
+        return lex;
+    };
+    let name = &lex[1..=n];
+    let Ok(t) = target_of(view, &lex[..=n], None) else {
+        return lex;
+    };
+    match readlink_target(ctx, &t) {
+        Ok(text) if !text.is_empty() && !has_dotdot(&text) => {
+            let spliced = join(&text, &lex[n + 2..]);
+            lexical(b"/", &spliced)
+        }
+        Err(e) if e == Errno::EINVAL => {
+            view.top().forget(name);
+            lex
+        }
+        _ => lex,
+    }
 }
 
 /// Resolves a path to its target, every link of its way resolved and its last name followed
