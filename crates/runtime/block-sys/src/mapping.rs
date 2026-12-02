@@ -51,7 +51,10 @@ impl FileMapping {
         if !platform::FIEMAP {
             return Ok(());
         }
-        let probe = dir.join(format!(".extent-probe-{}", std::process::id()));
+        // A name of its own for each probe: tests of one process probe at once.
+        static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let probe = dir.join(format!(".extent-probe-{}-{n}", std::process::id()));
         let made = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
