@@ -6,8 +6,9 @@
 //! against its bound and its digest, kept under the artifact root's `toolkits/` and stored in the
 //! durable origin as a new physical copy through the remote process.
 //!
-//! A source of the `directory` format (an S3 prefix listed as a tar stream) and of the `zip`
-//! format is refused: this build lists no prefix and reads no zip archive.
+//! A `zip` source is read through its central directory into the tar stream. A source of the
+//! `directory` format (an S3 prefix listed as a tar stream) is refused: this build lists no
+//! prefix.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, ToSocketAddrs};
@@ -126,8 +127,8 @@ pub fn address_allowed(address: IpAddr) -> bool {
     }
 }
 
-/// The source's bytes as one tar stream, by its format: a tar as it is, a gzipped tar
-/// unpacked, a file (or an archive not extracted) as the one entry `name`, mode 0644.
+/// The source's bytes as one tar stream, by its format: a tar as it is, a gzipped tar or a zip
+/// archive unpacked, a file (or an archive not extracted) as the one entry `name`, mode 0644.
 pub fn tar_of(
     bytes: Vec<u8>,
     format: internal::NodeToolkitFormat,
@@ -160,7 +161,9 @@ pub fn tar_of(
                 .map_err(|error| format!("the source does not gunzip: {error}"))?;
             Ok(out)
         }
-        (F::Zip, true) => Err("a zip source is not read by this build".to_owned()),
+        (F::Zip, true) => {
+            crate::toolkit_zip::tar_of_zip(&bytes, MAX_SOURCE_BYTES.saturating_mul(4))
+        }
         (F::Directory, _) => {
             Err("a directory source (an S3 prefix) is not listed by this build".to_owned())
         }

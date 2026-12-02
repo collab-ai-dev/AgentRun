@@ -60,10 +60,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
 use crate::subsystems::assembly::{
-    LaidOutRestore, LayeredMemory, PublishedDisk, ResolvedTemplate, RestoreMemory, StartAssembly,
-    TemplateHooks,
+    LaidOutRestore, LayeredMemory, PublishedDisk, ResolvedTemplate, RestoreMemory, ServedClosure,
+    StartAssembly, TemplateHooks,
 };
+use crate::subsystems::backings::ServedBackings;
 use crate::subsystems::runs;
+use crate::subsystems::served::ServedRuns;
 
 /// The name of a layered guest's memory writer in its chain directory.
 pub const MEMORY_WRITER: &str = "memory.cow";
@@ -189,6 +191,7 @@ pub struct LocalAssembly {
     templates: RwLock<AHashMap<String, Arc<TemplateRecord>>>,
     layered: Mutex<AHashMap<(SandboxId, u64), LayeredMemory>>,
     folds: MemoryFolds,
+    served: Option<ServedRuns>,
 }
 
 /// A restore's memory chain holding this many local layers or more is folded while its guest
@@ -546,7 +549,14 @@ impl LocalAssembly {
             templates: RwLock::new(AHashMap::new()),
             layered: Mutex::new(AHashMap::new()),
             folds: MemoryFolds::default(),
+            served: None,
         })
+    }
+
+    /// The same assembly serving published closures it does not hold whole from `backings`.
+    pub fn with_backings(mut self, backings: Arc<dyn ServedBackings>) -> Self {
+        self.served = Some(ServedRuns::new(backings));
+        self
     }
 
     /// The delta root.
@@ -557,6 +567,24 @@ impl LocalAssembly {
     /// The chain directory of a run of `sandbox` at `generation`.
     pub fn run_dir(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> PathBuf {
         self.root.vms().join(run_dir_name(sandbox, generation))
+    }
+
+    /// The served runs; a node with no backings serves no closure.
+    fn served_runs(&self) -> Result<&ServedRuns, BoxError> {
+        self.served.as_ref().ok_or_else(|| {
+            boxed(EngineError::Unsupported {
+                what: "a closure the remote process serves, on a node that opens no backing"
+                    .to_owned(),
+                location: snafu::location!(),
+            })
+        })
+    }
+
+    /// Whether a backing of the run of `sandbox` at `generation` ended.
+    pub fn backing_ended(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> bool {
+        self.served
+            .as_ref()
+            .is_some_and(|served| served.ended(sandbox, generation))
     }
 
     /// Holds a template: writes its record (whole, by rename) and keeps it.
@@ -731,7 +759,17 @@ impl LocalAssembly {
         checkpoint: &Path,
         saved: &VmDescription,
     ) -> Result<LaidOutRestore, BoxError> {
-        let spec = self.lay_out_disks(vm, checkpoint, saved)?;
+        let served = ServedClosure::read(checkpoint)?;
+        let spec = self.lay_out_disks(
+            vm,
+            checkpoint,
+            saved,
+            served.as_ref().map(|closure| (closure, sandbox, generation)),
+        )?;
+        if let Some(closure) = &served {
+            self.served_runs()?
+                .open_memory(sandbox, generation, closure)?;
+        }
         let name = hold_name(checkpoint)?;
         let hold = Hold::open(&self.root, &name).ok();
         let image = checkpoint.join(&self.settings.memory_file);
@@ -760,12 +798,32 @@ impl LocalAssembly {
         vm: &VmDir,
         checkpoint: &Path,
         saved: &VmDescription,
+        served: Option<(&ServedClosure, SandboxId, ExecutionGeneration)>,
     ) -> Result<VmSpec, BoxError> {
         let name = hold_name(checkpoint)?;
         let slots = saved_slots(saved);
         let hold = Hold::open(&self.root, &name).ok();
         let mut spec = saved.spec().clone();
         for slot in &slots {
+            let size = saved
+                .layout()
+                .drives()
+                .iter()
+                .find(|drive| u32::try_from(drive.index).ok() == Some(slot.index))
+                .map_or(0, |drive| drive.size_bytes);
+            // A disk a backing serves: a writer of its own over the served device.
+            if let Some((closure, sandbox, generation)) = served
+                && let Some(disk) = closure.disk(slot.index)
+            {
+                let base = self
+                    .served_runs()?
+                    .open_disk(vm, sandbox, generation, closure, disk)?;
+                let writer = drive_of(vm, slot.index)
+                    .create(BaseSource::Device(&base), size, self.settings.writer)
+                    .map_err(chain_error("create a writer over a served disk"))?;
+                name_writer(&mut spec, slot, &writer.path)?;
+                continue;
+            }
             let image = checkpoint.join(image_name(slot.index));
             let held = hold.as_ref().filter(|hold| {
                 fs::symlink_metadata(hold.dir().join(sealed_name(&name, slot.index, None))).is_ok()
@@ -775,12 +833,6 @@ impl LocalAssembly {
                 // writer over.
                 let linked = vm.file(&format!("drive-{}.image", slot.index));
                 link_file(&image, &linked)?;
-                let size = saved
-                    .layout()
-                    .drives()
-                    .iter()
-                    .find(|drive| u32::try_from(drive.index).ok() == Some(slot.index))
-                    .map_or(0, |drive| drive.size_bytes);
                 let writer = drive_of(vm, slot.index)
                     .create(BaseSource::File(&linked), size, self.settings.writer)
                     .map_err(chain_error("create a writer over a flat closure"))?;
@@ -1469,6 +1521,9 @@ impl StartAssembly for LocalAssembly {
         let laid = self.lay_out_restore_in(&vm, sandbox, generation, checkpoint, saved);
         if laid.is_err() {
             self.layered.lock().remove(&(sandbox, generation.0));
+            if let Some(served) = &self.served {
+                served.close_run(sandbox, generation.0);
+            }
             self.discard_run(vm.path());
         }
         laid
@@ -1482,7 +1537,7 @@ impl StartAssembly for LocalAssembly {
         saved: &VmDescription,
     ) -> Result<VmSpec, BoxError> {
         let vm = self.fresh_run(sandbox, generation)?;
-        let laid = self.lay_out_disks(&vm, checkpoint, saved).and_then(|spec| {
+        let laid = self.lay_out_disks(&vm, checkpoint, saved, None).and_then(|spec| {
             VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
             Ok(spec)
         });
@@ -1510,10 +1565,16 @@ impl StartAssembly for LocalAssembly {
     }
 
     fn release(&self, _sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
+        if let Some(served) = &self.served {
+            served.release(backend_id);
+        }
         self.release_backend(backend_id)
     }
 
     fn launched(&self, sandbox: SandboxId, generation: ExecutionGeneration, backend_id: BackendId) {
+        if let Some(served) = &self.served {
+            served.launched(sandbox, generation, backend_id);
+        }
         let target = run_dir_name(sandbox, generation);
         if fs::symlink_metadata(self.root.vms().join(&target)).is_err() {
             return;
@@ -1529,6 +1590,9 @@ impl StartAssembly for LocalAssembly {
 
     fn unwind(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> Result<(), BoxError> {
         self.layered.lock().remove(&(sandbox, generation.0));
+        if let Some(served) = &self.served {
+            served.close_run(sandbox, generation.0);
+        }
         let path = self.run_dir(sandbox, generation);
         VmDir::at(&path)
             .remove()
@@ -1541,6 +1605,20 @@ impl StartAssembly for LocalAssembly {
         generation: ExecutionGeneration,
     ) -> Option<LayeredMemory> {
         self.layered.lock().remove(&(sandbox, generation.0))
+    }
+
+    fn serves_remote(&self) -> bool {
+        self.served.as_ref().is_some_and(ServedRuns::serves)
+    }
+
+    fn memory_device(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+    ) -> Option<PathBuf> {
+        self.served
+            .as_ref()
+            .and_then(|served| served.memory_node(sandbox, generation))
     }
 
     fn release_checkpoint(&self, directory: &Path) -> Result<(), BoxError> {

@@ -57,6 +57,8 @@ pub struct Registration {
     pub root: ObjectCopy,
     /// Every object the manifests name, with its copy, by name.
     pub copies: Vec<ObjectCopy>,
+    /// The root disk's size in bytes.
+    pub virtual_size: u64,
 }
 
 /// One image of the template: its manifest and its disk chain document.
@@ -188,6 +190,7 @@ pub async fn publish(request: &PublishRequest) -> Result<Registration> {
         origin: origin.id().to_owned(),
         root,
         copies: copies.into_values().collect(),
+        virtual_size: top.document.virtual_size,
     })
 }
 

@@ -71,6 +71,9 @@ fn e2b_sdk() -> Outcome {
         return Err("the pinned E2B SDK is not installed: set AGENTRUN_E2B_SDK_PYTHON (the verification script's e2b-conformance gate builds it)".to_owned());
     };
     let cell = cell(1, 1)?;
+    // The facade starts only a registered template whose start runs the SDK daemon, on the
+    // tools release's image that names its version.
+    cell.register_envd_template("base", "0.2.0")?;
     let script = cell.root.join("e2b_flow.py");
     std::fs::write(&script, E2B_FLOW).ctx("write the E2B flow")?;
     let output = std::process::Command::new(python)

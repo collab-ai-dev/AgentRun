@@ -10,6 +10,7 @@
 //! does nothing, which is what a node without that plane runs.
 
 mod assembly;
+mod backings;
 mod guest;
 mod link;
 mod local;
@@ -19,10 +20,15 @@ mod planes;
 mod published;
 mod remote;
 mod runs;
+mod served;
 
 pub use assembly::{
-    LaidOutRestore, LayeredMemory, PublishedDisk, ResolvedTemplate, RestoreMemory, StartAssembly,
-    TemplateHooks,
+    LaidOutRestore, LayeredMemory, PublishedDisk, ResolvedTemplate, RestoreMemory, SERVED_CLOSURE,
+    ServedChain, ServedClosure, ServedDisk, StartAssembly, TemplateHooks,
+};
+pub use backings::{
+    BackingConnection, BackingHold, BackingKind, DeviceIncarnation, ExpectedVmm, OpenedMemory,
+    OpenedRoot, RemoteBackings, ServedBackings, ServedMemory, ServedRoot, records_dir,
 };
 pub use guest::{
     ApplicationRestart, CancelFlag, EnvironmentDelivery, EnvironmentMode, GuestAgent,
@@ -42,9 +48,15 @@ pub use planes::{
     MountPlane, MountRefusal, MountedLive, NetworkPlane, NoArchives, NoMounts, NoNetwork,
     NoPublication, NoSessions, Publication, ReplicaAnswer, ReplicaRound, SessionActivity,
 };
-pub use published::{KEPT_ROOT_BYTES, PublicationReads, PublishedCheckpoint, PublishedReader};
+/// The records of reads from named peers the node sends.
+pub use agentrun_node_channel::records::peer::{PeerSeed, SeedPeer};
+pub use published::{
+    KEPT_ROOT_BYTES, PublicationReads, PublishedCheckpoint, PublishedReader, SEED_LIFE_SECS,
+    seed_of,
+};
 pub use remote::{
-    ANSWER_BOUND, CANCEL_BOUND, NoRemote, RemoteChannel, RemoteFile, RemotePublication,
+    ANSWER_BOUND, BACKGROUND_BOUND, CANCEL_BOUND, FillTarget, Forgotten, NoRemote, OPEN_BOUND,
+    RELEASE_BOUND, RemoteChannel, RemoteFile, RemotePublication, RemoteWatch, StoredObjects,
     RemoteStore, RootRead,
 };
 pub use runs::derive as derive_run_table;

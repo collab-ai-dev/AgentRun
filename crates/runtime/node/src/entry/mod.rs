@@ -23,6 +23,7 @@ pub(crate) mod pull;
 mod reads;
 mod register;
 pub(crate) mod registered;
+mod slots;
 pub(crate) mod remote;
 pub(crate) mod replica;
 mod resize;

@@ -225,6 +225,10 @@ pub trait BackingDriver: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Ends every shared device that failed, telling its members. Called by the process's
+    /// probe and on each look at a backing.
+    fn check_devices(&self) {}
+
     /// Whether a start that adds a device would take one of the host's last.
     fn device_room_low(&self) -> bool {
         false

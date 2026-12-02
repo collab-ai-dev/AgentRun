@@ -18,7 +18,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use agentrun_node_channel::ContractVersion;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
@@ -29,35 +28,7 @@ use crate::error::{IoSnafu, JsonSnafu, Result};
 /// The largest record a reader takes.
 pub const MAX_RECORD_BYTES: u64 = 16 << 20;
 
-/// The channel version a record names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct RecordVersion {
-    pub major: u32,
-    pub minor: u32,
-}
-
-impl RecordVersion {
-    /// The version this build writes.
-    pub const CURRENT: RecordVersion = RecordVersion {
-        major: ContractVersion::REMOTE.major,
-        minor: ContractVersion::REMOTE.minor,
-    };
-}
-
-impl Default for RecordVersion {
-    fn default() -> Self {
-        RecordVersion::CURRENT
-    }
-}
-
-impl From<RecordVersion> for ContractVersion {
-    fn from(version: RecordVersion) -> Self {
-        ContractVersion {
-            major: version.major,
-            minor: version.minor,
-        }
-    }
-}
+pub use agentrun_node_channel::records::RecordVersion;
 
 /// What a read of a record found.
 #[derive(Debug)]

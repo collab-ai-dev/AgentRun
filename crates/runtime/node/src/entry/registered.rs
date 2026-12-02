@@ -246,18 +246,16 @@ fn read_chain(
 /// The manifest among `manifests` whose digest is `digest`.
 fn manifest_of(manifests: &[serde_json::Value], digest: &ContentDigest) -> Result<Manifest> {
     for value in manifests {
-        let Ok(bytes) = agentrun_identity::canon(value) else {
+        let Ok(frozen) = Manifest::from_json(value) else {
             continue;
         };
-        if ContentDigest::of_bytes(&bytes) != *digest {
-            continue;
+        if frozen.digest() == *digest {
+            return Ok(frozen.document().clone());
         }
-        let frozen = Manifest::decode(&bytes)
-            .map_err(|error| unavailable(format!("the manifest {digest}: {error}")))?;
-        return Ok(frozen.document().clone());
     }
     Err(unavailable(format!(
-        "the root names image {digest}, which the reference's manifests do not hold"
+        "the root names image {digest}, which the reference's {} manifests do not hold",
+        manifests.len()
     )))
 }
 
@@ -380,7 +378,9 @@ impl<D: Driver + 'static> Engine<D> {
                     }
                 };
                 if tools.agent_disk {
-                    return Err(invalid("an overlay root boots a tools drive, not an agent disk"));
+                    return Err(invalid(
+                        "an overlay root boots a tools drive, not an agent disk",
+                    ));
                 }
                 let images = root
                     .images
@@ -407,7 +407,9 @@ impl<D: Driver + 'static> Engine<D> {
             }
             RootRole::WholeDisk { runtime } => {
                 if !tools.agent_disk {
-                    return Err(invalid("a whole disk boots an agent disk, not a tools drive"));
+                    return Err(invalid(
+                        "a whole disk boots an agent disk, not a tools drive",
+                    ));
                 }
                 let runtime = GuestRuntime {
                     os: runtime.platform.os.into(),

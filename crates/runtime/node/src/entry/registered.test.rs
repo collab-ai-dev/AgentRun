@@ -60,7 +60,10 @@ fn node() -> FakeNode {
 
 /// The copy every object of a test origin is stored under.
 fn copy_of(index: usize) -> String {
-    format!("{:032x}", 0x0190_0000_0000_7000_8000_0000_0000_0000u128 + index as u128)
+    format!(
+        "{:032x}",
+        0x0190_0000_0000_7000_8000_0000_0000_0000u128 + index as u128
+    )
 }
 
 /// A file of `size` bytes and its digest.
@@ -91,10 +94,11 @@ fn publish(node: &FakeNode, layers: usize) -> Published {
         .document()
         .clone();
     let chain = upper.blobs.iter().find(|b| b.name == "chain").unwrap();
-    let document = DiskChainDocument::decode(&fs::read(out.join(chain.digest.to_string())).unwrap())
-        .unwrap()
-        .into_parts()
-        .0;
+    let document =
+        DiskChainDocument::decode(&fs::read(out.join(chain.digest.to_string())).unwrap())
+            .unwrap()
+            .into_parts()
+            .0;
     let RootRole::OverlayUpper {
         layers: lowers,
         metadata,
@@ -135,10 +139,10 @@ fn publish(node: &FakeNode, layers: usize) -> Published {
     let tools_path = node.dir.path().join("tools.erofs");
     let tools_digest = pinned_file(&tools_path, 2 * MIB, 0x7e);
     let tools_copy = copy_of(900);
-    node.remote.objects.lock().insert(
-        format!("objects/{tools_digest}.{tools_copy}"),
-        tools_path,
-    );
+    node.remote
+        .objects
+        .lock()
+        .insert(format!("objects/{tools_digest}.{tools_copy}"), tools_path);
     let mut tools = internal::ToolsImage::new(
         internal::tools_image::System::Linux,
         internal::tools_image::Architecture::X8664,
@@ -227,11 +231,24 @@ fn the_root_and_each_image_are_read_at_their_copies_in_attach_order() {
     let roles: Vec<&'static str> = root
         .images
         .iter()
-        .map(|bytes| DiskChainDocument::decode(bytes).unwrap().document().root.kind())
+        .map(|bytes| {
+            DiskChainDocument::decode(bytes)
+                .unwrap()
+                .document()
+                .root
+                .kind()
+        })
         .collect();
-    assert_eq!(roles, ["overlay_metadata", "overlay_lower", "overlay_lower"]);
     assert_eq!(
-        DiskChainDocument::decode(&root.root).unwrap().document().root.kind(),
+        roles,
+        ["overlay_metadata", "overlay_lower", "overlay_lower"]
+    );
+    assert_eq!(
+        DiskChainDocument::decode(&root.root)
+            .unwrap()
+            .document()
+            .root
+            .kind(),
         "overlay_upper"
     );
     assert!(published.out.is_dir());
@@ -314,7 +331,11 @@ fn a_registered_template_is_pulled_its_vm_built_from_the_pinned_tools_and_booted
     // The root and every image decoded, the pinned files held read-only in the pool.
     assert!(writer.as_path().exists());
     for image in &overlay.images {
-        assert!(image.path.as_path().exists(), "{}", image.path.as_path().display());
+        assert!(
+            image.path.as_path().exists(),
+            "{}",
+            image.path.as_path().display()
+        );
     }
     let pooled = tools.file.path(data);
     let mode = fs::metadata(&pooled).unwrap().permissions().mode();
@@ -376,7 +397,10 @@ fn the_decoded_path_is_named_by_the_assembly() {
     let published = publish(&node, 1);
     let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
     let root = read_registered(&reads(&node), template, u64::MAX).unwrap();
-    let document = DiskChainDocument::decode(&root.root).unwrap().into_parts().0;
+    let document = DiskChainDocument::decode(&root.root)
+        .unwrap()
+        .into_parts()
+        .0;
     let path = decoded_path(Path::new("/data"), &document);
     assert!(path.starts_with("/data/decoded"));
     assert!(!path.to_string_lossy().contains(':'));

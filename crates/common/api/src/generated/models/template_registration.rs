@@ -23,6 +23,9 @@ pub struct TemplateRegistration {
     /// The copy of every object the manifests name; a longer list is indexed first.
     #[serde(rename = "copies")]
     pub copies: Vec<models::ObjectCopy>,
+    /// The root disk's size in bytes, as its disk chain document states it: what each start of the version is charged at least. The publishing tool reports it.
+    #[serde(rename = "virtual_size", skip_serializing_if = "Option::is_none")]
+    pub virtual_size: Option<u64>,
     #[serde(rename = "start", skip_serializing_if = "Option::is_none")]
     pub start: Option<models::TemplateStart>,
     #[serde(rename = "mount_slots", skip_serializing_if = "Option::is_none")]
@@ -53,6 +56,7 @@ impl TemplateRegistration {
             origin,
             root,
             copies,
+            virtual_size: None,
             start: None,
             mount_slots: None,
             published: None,

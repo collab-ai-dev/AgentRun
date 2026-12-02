@@ -693,24 +693,31 @@ async fn warm_kill(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Res
 async fn start_migration(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
     internal_respond(
         async {
-            s.auth.role(&headers, &[Role::Migrator])?;
-            let request: internal::MigrationRequest = decode_internal("migration", &body)?;
-            let key = headers
-                .get(crate::answer::IDEMPOTENCY_KEY)
-                .and_then(|value| value.to_str().ok())
-                .filter(|key| !key.is_empty() && key.len() <= 256)
-                .ok_or_else(|| {
-                    ApiError::refused(
-                        PublicCode::InvalidRequest,
-                        "a migration names its idempotency key",
-                    )
-                })?
-                .to_owned();
-            let sandbox = SandboxId::parse(&request.sandbox_id)
-                .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
-            let caller = warm_tenant(&s, sandbox.tenant().as_str())?;
-            let view = s.service.start_migration(caller, &request, &key).await?;
-            Answer::json(StatusCode::ACCEPTED, &view)
+            let answered: Result<Answer> = async {
+                s.auth.role(&headers, &[Role::Migrator])?;
+                let request: internal::MigrationRequest = decode_internal("migration", &body)?;
+                let key = headers
+                    .get(crate::answer::IDEMPOTENCY_KEY)
+                    .and_then(|value| value.to_str().ok())
+                    .filter(|key| !key.is_empty() && key.len() <= 256)
+                    .ok_or_else(|| {
+                        ApiError::refused(
+                            PublicCode::InvalidRequest,
+                            "a migration names its idempotency key",
+                        )
+                    })?
+                    .to_owned();
+                let sandbox = SandboxId::parse(&request.sandbox_id)
+                    .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
+                let caller = warm_tenant(&s, sandbox.tenant().as_str())?;
+                let view = s.service.start_migration(caller, &request, &key).await?;
+                Answer::json(StatusCode::ACCEPTED, &view)
+            }
+            .await;
+            if let Err(error) = &answered {
+                tracing::debug!(error = %error, "a migration was refused");
+            }
+            answered
         }
         .await,
     )
@@ -755,7 +762,11 @@ async fn migration_verb(
     )
 }
 
-async fn recover(Axum(s): Axum<State>, headers: HeaderMap, Path(segment): Path<String>) -> Response {
+async fn recover(
+    Axum(s): Axum<State>,
+    headers: HeaderMap,
+    Path(segment): Path<String>,
+) -> Response {
     internal_respond(
         async {
             s.auth.role(&headers, &[Role::Migrator])?;
@@ -780,7 +791,9 @@ async fn start_evacuation(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes)
             let node = NodeId::parse(&request.node_id)
                 .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
             if s.service.migration_settings().is_none() {
-                return Err(not_offered("an evacuation (the cell states no migration settings)"));
+                return Err(not_offered(
+                    "an evacuation (the cell states no migration settings)",
+                ));
             }
             let entry =
                 s.nodes.view().get(&node).cloned().ok_or_else(|| {

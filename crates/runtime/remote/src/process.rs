@@ -500,8 +500,10 @@ async fn probe(service: Arc<RemoteService>, stop: CancellationToken) {
             _ = every.tick() => {}
             () = stop.cancelled() => return,
         }
-        // The probe takes the shared state's locks as a request would.
+        // The probe takes the shared state's locks as a request would, and ends every shared
+        // device that failed: its members are told before it stops.
         let _ = service.backings().serving();
+        service.backings().driver().check_devices();
         let _ = service.held_manifests().len();
         service.probe_answered(unix_millis());
     }

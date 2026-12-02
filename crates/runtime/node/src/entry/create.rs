@@ -484,6 +484,10 @@ impl<D: Driver + 'static> Engine<D> {
             Some(_) => agentrun_mounts::StartKind::WarmStockBuild,
             None => agentrun_mounts::StartKind::Boot,
         };
+        // A node-configured template's slots bind the create's live mounts; stock binds none.
+        if warm.is_none() {
+            super::slots::bind_slots(&self.template_slots(reference), &options.mounts.mounts)?;
+        }
         self.admit_mounts(sandbox, start, options)?;
 
         let now = core.now_ms();
@@ -707,6 +711,7 @@ impl<D: Driver + 'static> Engine<D> {
             before_checkpoint: checkpoint.before_checkpoint,
             after_restore: checkpoint.after_restore,
             agent_wire: checkpoint.agent_wire,
+            tools_image: None,
         };
         let mut record = new_record(
             core,
@@ -1383,6 +1388,8 @@ struct TemplateFacts {
     before_checkpoint: bool,
     after_restore: bool,
     agent_wire: u32,
+    /// The tools image a boot runs, by digest: a sandbox runs one for its life.
+    tools_image: Option<String>,
 }
 
 fn template_facts(template: &ResolvedTemplate) -> TemplateFacts {
@@ -1391,6 +1398,7 @@ fn template_facts(template: &ResolvedTemplate) -> TemplateFacts {
         before_checkpoint: template.hooks.before_checkpoint,
         after_restore: template.hooks.after_restore,
         agent_wire: template.agent_wire,
+        tools_image: Some(template.spec.tools.image.digest.to_string()),
     }
 }
 
@@ -1467,7 +1475,7 @@ fn new_record<D: Driver + 'static>(
         after_restore: facts.after_restore,
         after_restore_owed: false,
         cpu_template: core.cpu_templates.pinned.to_string(),
-        tools_image: None,
+        tools_image: facts.tools_image.clone(),
         vcpus_max: boot.resizable().then_some(boot.vcpus_max()),
         mem_resize: boot.mem_resize(),
     })

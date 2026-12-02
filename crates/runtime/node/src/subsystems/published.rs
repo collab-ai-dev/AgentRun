@@ -6,15 +6,18 @@
 //!
 //! The root anchors the restore: it must bind the artifact and the manifest the descriptor
 //! names, and name the same disk and memory chains. A blob is read from the copy the root binds,
-//! never through the store. The closure's memory is restored from a file: a checkpoint whose
-//! publication stores its memory as a chain is refused as unsupported here.
+//! never through the store. Memory the publication stores as a chain is served by the remote
+//! process's memory device: the closure names the chain and its memory file is a hole.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
 use agentrun_artifact_format::{
-    ChainedFile, Closure, CopyEntry, DiskChainDocument, ObjectName, PublicationRoot,
+    ChainedFile, Closure, CopyEntry, DiskChainDocument, MemoryChainDocument, ObjectName,
+    PublicationRoot,
 };
+use agentrun_node_channel::records::backing::Grant;
+use agentrun_node_channel::records::peer::{PeerSeed, SeedPeer};
 use agentrun_domain::{BootShape, Size};
 use agentrun_error::BoxError;
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, SandboxId, TenantId};
@@ -23,6 +26,7 @@ use parking_lot::Mutex;
 
 use crate::entry::{CarriedFile, RemoteCheckpoint, RemoteDisk};
 use crate::error::EngineError;
+use crate::subsystems::assembly::{ServedChain, ServedClosure};
 use crate::subsystems::remote::{RemoteChannel, RemoteFile, RootRead};
 
 /// The most bytes of roots the reader keeps.
@@ -34,9 +38,18 @@ pub trait PublicationReads: Send + Sync {
     fn read_root(&self, read: RootRead<'_>) -> Result<Vec<u8>, BoxError>;
     /// The document at `key` of the durable origin, whole.
     fn fetch_document(&self, key: &str, deadline_unix_ms: u64) -> Result<Vec<u8>, BoxError>;
+
+    /// Names the peers that hold what a restore is about to read, until the seed expires.
+    fn seed_peers(&self, _seed: &PeerSeed) -> Result<(), BoxError> {
+        Ok(())
+    }
 }
 
 impl PublicationReads for RemoteChannel {
+    fn seed_peers(&self, seed: &PeerSeed) -> Result<(), BoxError> {
+        RemoteChannel::seed_peers(self, seed).map_err(BoxError::new)
+    }
+
     fn read_root(&self, read: RootRead<'_>) -> Result<Vec<u8>, BoxError> {
         RemoteChannel::read_root(self, read).map_err(BoxError::new)
     }
@@ -72,6 +85,32 @@ pub struct PublishedCheckpoint<'a> {
     pub disk_mib: Option<u64>,
     /// When the reads give up, Unix milliseconds.
     pub deadline_unix_ms: u64,
+    /// The nodes the descriptor names as holders of the checkpoint: a restore reads from them
+    /// from its first read.
+    pub holders: &'a [SeedPeer],
+}
+
+/// The most digests and the most peers one seed names.
+pub const SEED_MOST: usize = 8;
+/// How long a seed is good for.
+pub const SEED_LIFE_SECS: u64 = 120;
+
+/// The seed a restore of `asked` tells the remote process before it reads anything: the
+/// holders, the manifest's digest and each chain document's, for 120 s. None where the
+/// descriptor names no holder.
+pub fn seed_of(asked: &PublishedCheckpoint<'_>, now_unix_secs: u64) -> Option<PeerSeed> {
+    if asked.holders.is_empty() {
+        return None;
+    }
+    let mut digests = vec![ObjectDigest::from_bytes(*asked.manifest.as_bytes())];
+    digests.extend(asked.rootfs_chain);
+    digests.extend(asked.memory_chain);
+    digests.truncate(SEED_MOST);
+    Some(PeerSeed {
+        digests,
+        peers: asked.holders.iter().take(SEED_MOST).cloned().collect(),
+        expires_at: now_unix_secs + SEED_LIFE_SECS,
+    })
 }
 
 /// The roots read, kept by location, oldest first out.
@@ -219,6 +258,15 @@ impl PublishedReader {
         &self,
         asked: &PublishedCheckpoint<'_>,
     ) -> Result<(RemoteCheckpoint, Vec<RemoteDisk>), EngineError> {
+        // A seed is a hint: one the remote process refuses costs the restore nothing.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        if let Some(seed) = seed_of(asked, now)
+            && let Err(error) = self.reads.seed_peers(&seed)
+        {
+            tracing::warn!(artifact = %asked.artifact, %error, "the holders were not seeded");
+        }
         let stored = self.root(asked)?;
         let decoded = PublicationRoot::decode(&stored).map_err(|error| {
             unavailable(format!(
@@ -267,15 +315,64 @@ impl PublishedReader {
                 "a checkpoint whose closure is a descriptor: this node lays out directories",
             ));
         };
-        if memory_image.is_some() || root.memory_chain.is_some() {
-            return Err(unsupported(
-                "a checkpoint whose memory its publication stores as a chain: this node restores memory from a file",
+        if memory_image.is_some() != root.memory_chain.is_some() {
+            return Err(unavailable(
+                "the root names a chained memory file and no memory chain, or the reverse",
             ));
         }
         let carried: AHashMap<ObjectName, &[u8]> = decoded
             .carried()
             .map(|(object, bytes)| (object.name, bytes))
             .collect();
+        // A chain document: carried by the root, else fetched; checked against its digest.
+        let document_of = |digest: ObjectDigest, what: &'static str| -> Result<Vec<u8>, EngineError> {
+            let name = ObjectName::Content(digest);
+            let document = match carried.get(&name) {
+                Some(bytes) => bytes.to_vec(),
+                None => self
+                    .reads
+                    .fetch_document(&object_key(root, name), asked.deadline_unix_ms)
+                    .map_err(|error| EngineError::Subsystem {
+                        subsystem: "remote process",
+                        what,
+                        error,
+                        location: snafu::location!(),
+                    })?,
+            };
+            if ObjectDigest::of_bytes(&document) != digest {
+                return Err(unavailable(format!(
+                    "a chain document of {} is not {digest}",
+                    asked.artifact
+                )));
+            }
+            Ok(document)
+        };
+
+        // The memory a publication stores as a chain is served by the remote process: the
+        // closure's memory file is a hole of its size.
+        let mut holes = Vec::new();
+        let mut served_memory = None;
+        if let (Some(file), Some(chain)) = (memory_image, &root.memory_chain) {
+            let digest = ObjectDigest::from_bytes(*chain.document.as_bytes());
+            let document = document_of(digest, "fetch a memory chain document")?;
+            MemoryChainDocument::decode(&document).map_err(|error| {
+                unavailable(format!(
+                    "the memory chain of {} does not decode: {error}",
+                    asked.artifact
+                ))
+            })?;
+            let manifest = String::from_utf8(document).map_err(|_| {
+                unavailable(format!(
+                    "the memory chain of {} is not text",
+                    asked.artifact
+                ))
+            })?;
+            served_memory = Some(ServedChain {
+                manifest,
+                document: digest,
+            });
+            holes.push((file.name.clone(), file.size));
+        }
 
         // Each blob: from the bytes the root carries, else from the copy it binds.
         let mut files = Vec::new();
@@ -310,25 +407,7 @@ impl PublishedReader {
                 )));
             };
             let digest = ObjectDigest::from_bytes(*chain.document.as_bytes());
-            let name = ObjectName::Content(digest);
-            let document = match carried.get(&name) {
-                Some(bytes) => bytes.to_vec(),
-                None => self
-                    .reads
-                    .fetch_document(&object_key(root, name), asked.deadline_unix_ms)
-                    .map_err(|error| EngineError::Subsystem {
-                        subsystem: "remote process",
-                        what: "fetch a disk chain document",
-                        error,
-                        location: snafu::location!(),
-                    })?,
-            };
-            if ObjectDigest::of_bytes(&document) != digest {
-                return Err(unavailable(format!(
-                    "the disk chain document of {} is not {digest}",
-                    asked.artifact
-                )));
-            }
+            let document = document_of(digest, "fetch a disk chain document")?;
             let decoded = DiskChainDocument::decode(&document).map_err(|error| {
                 unavailable(format!(
                     "the disk chain of {} does not decode: {error}",
@@ -386,6 +465,20 @@ impl PublishedReader {
                 cpu_template: asked.cpu_template.to_owned(),
                 carried: held,
                 manifest_file: Some(manifest_file.clone()),
+                served: (served_memory.is_some() || !disks.is_empty()).then(|| ServedClosure {
+                    source: asked.manifest.to_string(),
+                    grants: root
+                        .copies
+                        .iter()
+                        .map(|entry| Grant {
+                            blob: entry.name.to_string(),
+                            copy: entry.copy,
+                        })
+                        .collect(),
+                    memory: served_memory,
+                    disks: Vec::new(),
+                }),
+                holes,
             },
             disks,
         ))

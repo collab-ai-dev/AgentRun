@@ -20,6 +20,8 @@ pub struct Link {
     carried: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
     /// Until when a connection waits before it is relayed, as `tc` delays a path.
     held_until: Arc<Mutex<Option<tokio::time::Instant>>>,
+    /// Requests are relayed and their answers dropped, as `tc` drops a path's way back.
+    drop_answers: Arc<AtomicBool>,
 }
 
 impl Link {
@@ -35,6 +37,7 @@ impl Link {
             cut: Arc::new(AtomicBool::new(false)),
             carried: Arc::new(Mutex::new(Vec::new())),
             held_until: Arc::new(Mutex::new(None)),
+            drop_answers: Arc::new(AtomicBool::new(false)),
         };
         let serving = link.clone();
         runtime.spawn(async move {
@@ -45,9 +48,22 @@ impl Link {
                 }
                 let target = *serving.target.lock();
                 let held_until = *serving.held_until.lock();
+                let drop_answers = serving.drop_answers.load(Ordering::SeqCst);
                 let relay = tokio::spawn(async move {
                     if let Some(until) = held_until {
                         tokio::time::sleep_until(until).await;
+                    }
+                    if drop_answers {
+                        if let Ok(outbound) = tokio::net::TcpStream::connect(target).await {
+                            let (mut from, _to_client) = inbound.into_split();
+                            let (mut answers, mut to) = outbound.into_split();
+                            let sink = tokio::spawn(async move {
+                                let _ = tokio::io::copy(&mut answers, &mut tokio::io::sink()).await;
+                            });
+                            let _ = tokio::io::copy(&mut from, &mut to).await;
+                            sink.abort();
+                        }
+                        return;
                     }
                     if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
                         let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
@@ -78,6 +94,15 @@ impl Link {
     /// then waits that long before anything it sent is relayed.
     pub fn delay(&self, delay: std::time::Duration) {
         *self.held_until.lock() = Some(tokio::time::Instant::now() + delay);
+        for handle in self.carried.lock().drain(..) {
+            handle.abort();
+        }
+    }
+
+    /// Relays requests and drops their answers, or stops doing so; what the link carries
+    /// closes either way.
+    pub fn drop_answers(&self, drop: bool) {
+        self.drop_answers.store(drop, Ordering::SeqCst);
         for handle in self.carried.lock().drain(..) {
             handle.abort();
         }

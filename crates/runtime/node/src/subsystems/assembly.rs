@@ -94,6 +94,76 @@ pub struct PublishedDisk {
     pub base: Option<(PathBuf, usize)>,
 }
 
+/// The record a published closure keeps of what the remote process serves it from, beside its
+/// files: the source its objects are found by, the copies the publication root binds, the
+/// memory chain and each disk's chain. Written once at the closure's fetch, read by each
+/// restore's layout, which opens a backing of each for its run.
+pub const SERVED_CLOSURE: &str = "served.json";
+
+/// What a published closure is served from.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ServedClosure {
+    /// The digest a holder of the closure's objects is found by: its manifest's.
+    pub source: String,
+    /// The physical copy of every object the publication root references.
+    pub grants: Vec<agentrun_node_channel::records::backing::Grant>,
+    /// The memory chain, served by a memory device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<ServedChain>,
+    /// Each disk a root backing serves.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<ServedDisk>,
+}
+
+/// A chain a backing serves: its document's canonical text and the document's digest.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ServedChain {
+    /// The frozen chain document, as its canonical text.
+    pub manifest: String,
+    /// The document's digest, the content identity of what the device serves.
+    pub document: ObjectDigest,
+}
+
+/// A disk of a published closure a root backing serves.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ServedDisk {
+    /// The drive's index in the device layout.
+    pub drive: u32,
+    /// The disk's chain.
+    pub chain: ServedChain,
+}
+
+impl ServedClosure {
+    /// The record in the closure `directory`, where it has one.
+    pub fn read(directory: &Path) -> Result<Option<ServedClosure>, BoxError> {
+        let path = directory.join(SERVED_CLOSURE);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(BoxError::new(crate::error::EngineError::Io {
+                    what: "read a closure's served record",
+                    path,
+                    error,
+                    location: snafu::location!(),
+                }));
+            }
+        };
+        serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+            BoxError::new(crate::error::EngineError::Record {
+                what: "a closure's served record",
+                error,
+                location: snafu::location!(),
+            })
+        })
+    }
+
+    /// The disk this record serves as drive `drive`.
+    pub fn disk(&self, drive: u32) -> Option<&ServedDisk> {
+        self.disks.iter().find(|disk| disk.drive == drive)
+    }
+}
+
 /// The realization of starts.
 pub trait StartAssembly: Send + Sync {
     /// Resolves a template reference, from local state, before anything is admitted.
@@ -174,6 +244,22 @@ pub trait StartAssembly: Send + Sync {
         _sandbox: SandboxId,
         _generation: ExecutionGeneration,
     ) -> Option<LayeredMemory> {
+        None
+    }
+
+    /// Whether this node serves a published closure's memory and disks from the remote
+    /// process's devices ([`ServedClosure`]), so a fetch lays none of them out.
+    fn serves_remote(&self) -> bool {
+        false
+    }
+
+    /// The memory device the restore laid out for the run of `sandbox` at `generation` maps,
+    /// where its closure's memory is served; none maps the image.
+    fn memory_device(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+    ) -> Option<PathBuf> {
         None
     }
 

@@ -91,7 +91,10 @@ fn each_format_becomes_one_tar_stream() {
         entries(&tar_of(b"data".to_vec(), F::File, true, "tool").unwrap()),
         vec![("tool".to_owned(), b"data".to_vec())]
     );
-    assert!(tar_of(Vec::new(), F::Zip, true, "x").is_err());
+    assert!(
+        tar_of(Vec::new(), F::Zip, true, "x").is_err(),
+        "an empty zip archive"
+    );
     assert!(tar_of(Vec::new(), F::Directory, true, "x").is_err());
 }
 

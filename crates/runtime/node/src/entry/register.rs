@@ -523,6 +523,13 @@ struct RegisteredRow {
     manifest: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     start: Option<serde_json::Value>,
+    /// The live mounts each create of the template binds.
+    #[serde(default, skip_serializing_if = "is_unslotted")]
+    slots: agentrun_domain::MountSlots,
+}
+
+fn is_unslotted(slots: &agentrun_domain::MountSlots) -> bool {
+    slots.as_slice().is_empty()
 }
 
 /// One image of the root, decoded into the decoded store.
@@ -910,6 +917,20 @@ impl<D: Driver + 'static> Engine<D> {
         held
     }
 
+    /// The mount slots a node-configured template's registration kept: none for another
+    /// template.
+    pub(crate) fn template_slots(&self, name: &str) -> agentrun_domain::MountSlots {
+        self.core
+            .store
+            .node()
+            .read(|view| view.template(name))
+            .ok()
+            .flatten()
+            .and_then(|row| row.body.decode::<RegisteredRow>("templates").ok())
+            .map(|saved| saved.slots)
+            .unwrap_or_default()
+    }
+
     /// The start a node-configured template's registration kept, where it kept one.
     pub(crate) fn template_start(&self, name: &str) -> Option<serde_json::Value> {
         let row = self
@@ -941,11 +962,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         check_start(registration.start.as_ref())?;
         let sentry = sentry_of(registration.start.as_ref())?;
-        if !registration.mounts.is_empty() {
-            return Err(unsupported(
-                "mount slots of a node-configured template: a live mount is never declared, and this node prepares no scratch base",
-            ));
-        }
+        let slots = super::slots::check_slots(&registration.mounts)?;
         if !registration.manifest.is_absolute() {
             return Err(invalid("a template's manifest path is absolute"));
         }
@@ -1067,6 +1084,7 @@ impl<D: Driver + 'static> Engine<D> {
                     identity: identity.clone(),
                     manifest: registration.manifest.clone(),
                     start: registration.start.clone(),
+                    slots,
                 },
             )
             .context(StoreSnafu)?,

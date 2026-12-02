@@ -29,6 +29,8 @@ harness = false
 
 [dev-dependencies]
 agentrun-agent-core.workspace = true
+agentrun-artifact-format.workspace = true
+agentrun-image-builder.workspace = true
 agentrun-agent-state.workspace = true
 agentrun-cp-admin.workspace = true
 agentrun-cp-api.workspace = true

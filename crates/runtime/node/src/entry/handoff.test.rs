@@ -11,7 +11,7 @@ use crate::engine::HandoffRecord;
 use crate::kp::{Crash, Point, hook};
 use crate::subsystems::ArchiveAnswer;
 use crate::testing::{FakeNode, mutation};
-use crate::{Clock, FenceReason, HandoffOutcome, KillOutcome};
+use crate::{FenceReason, HandoffOutcome, KillOutcome};
 
 fn record(running: bool) -> HandoffRecord {
     HandoffRecord {

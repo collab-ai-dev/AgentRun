@@ -11,7 +11,7 @@
 
 | Route | Body or query | Answer |
 |---|---|---|
-| `PUT /v1/templates/{owner}/{name}` | `backend`, `manifest_digest`, `manifest`, `lower_manifests?`, `origin`, `root` (the root's key with its copy), `copies` (the copy of every object the manifests name; at most 4,096 inline, a longer list indexed first), `start?`, `mount_slots?`, `published?`, `grants?`, `tools_release?` | `201` with the next version, or `200` with the version that already holds the same content (content-idempotent; no key needed) |
+| `PUT /v1/templates/{owner}/{name}` | `backend`, `manifest_digest`, `manifest`, `lower_manifests?`, `origin`, `root` (the root's key with its copy), `copies` (the copy of every object the manifests name; at most 4,096 inline, a longer list indexed first), `virtual_size?` (the root disk's bytes), `start?`, `mount_slots?`, `published?`, `grants?`, `tools_release?` | `201` with the next version, or `200` with the version that already holds the same content (content-idempotent; no key needed) |
 | `GET /v1/templates/{owner}/{name}` | `version?` | `200` with one version the caller may read, else the latest: its start, slots, tools release and image digest, startup checkpoints and coverage |
 | `GET /v1/templates/{owner}/{name}/versions` | `cursor`, `limit` | The versions the caller may read, oldest first |
 | `GET /v1/templates` | `cursor`, `limit` | The caller's own names, each at its latest version |

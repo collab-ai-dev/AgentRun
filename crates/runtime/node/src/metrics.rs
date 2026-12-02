@@ -24,6 +24,8 @@ pub enum DeathReason {
     OomKilled,
     /// The VMM exited on its own.
     VmmExited,
+    /// A keeper ended it: the backing it read through ended or stopped answering.
+    BackingLost,
 }
 
 /// What one probe of a guest agent found.

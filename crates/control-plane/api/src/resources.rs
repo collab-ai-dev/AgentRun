@@ -57,7 +57,8 @@ fn check_key<T: serde::Serialize>(
 /// The most images a root names besides its upper: 4 layers and an image of metadata.
 const MAX_LOWER_MANIFESTS: usize = 5;
 
-/// Checks an inline manifest against its digest: SHA-256 over the manifest's canonical JSON.
+/// Checks an inline manifest against its digest: SHA-256 over an artifact manifest's one
+/// encoding, or, for a value that is no artifact manifest, over its canonical JSON.
 fn check_manifest(manifest: &serde_json::Value, digest: &str) -> Result<()> {
     if !manifest.is_object() {
         return Err(ApiError::refused(
@@ -65,9 +66,16 @@ fn check_manifest(manifest: &serde_json::Value, digest: &str) -> Result<()> {
             "the manifest is not an object",
         ));
     }
-    let bytes = agentrun_identity::canon(manifest)
-        .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, format!("the manifest: {e}")))?;
-    let computed = agentrun_identity::ContentDigest::of_bytes(&bytes).to_string();
+    let computed = match agentrun_artifact_format::Manifest::from_json(manifest) {
+        Ok(frozen) => frozen.digest(),
+        Err(_) => {
+            let bytes = agentrun_identity::canon(manifest).map_err(|e| {
+                ApiError::refused(PublicCode::InvalidRequest, format!("the manifest: {e}"))
+            })?;
+            agentrun_identity::ContentDigest::of_bytes(&bytes)
+        }
+    }
+    .to_string();
     if computed != digest {
         return Err(ApiError::refused(
             PublicCode::InvalidRequest,
@@ -860,7 +868,7 @@ impl Resources {
             let Some(object) = lower.as_object() else {
                 return Err(invalid(format!("lower_manifests[{n}] is not a manifest")));
             };
-            agentrun_identity::canon(lower)
+            agentrun_artifact_format::Manifest::from_json(lower)
                 .map_err(|e| invalid(format!("lower_manifests[{n}]: {e}")))?;
             lower_manifests.push(object.clone().into_iter().collect());
         }
@@ -892,11 +900,13 @@ impl Resources {
             object_digests,
             copies: Some(copies),
             lower_manifests: (!lower_manifests.is_empty()).then_some(lower_manifests),
-            virtual_size: request
-                .manifest
-                .get("virtual_size")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0),
+            virtual_size: request.virtual_size.unwrap_or_else(|| {
+                request
+                    .manifest
+                    .get("virtual_size")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            }),
             grants: request.grants.clone(),
             start: request
                 .start

@@ -562,3 +562,33 @@ fn a_kernel_s_attestation_names_its_switcher_and_must_hash_to_it() {
         "another kernel's digest"
     );
 }
+
+#[test]
+fn a_registration_keeps_its_mount_slots_and_a_create_binds_them() {
+    let node = node();
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = overlay_root(dir.path(), &dir.path().join("out"), 1, 0x51);
+    let mut registration = registration(&node, "slotted", manifest);
+    registration.mounts = vec![serde_json::json!({
+        "name": "home", "provider": "s3", "access": "shared_write", "guest_path": "/home/user/data"
+    })];
+    node.engine().register_template(&registration).unwrap();
+    let slots = node.engine().template_slots("slotted");
+    assert_eq!(slots.as_slice().len(), 1);
+    // The required slot is unbound: the create is refused before anything is admitted.
+    let mut request = node.boot_request(sandbox());
+    request.source = crate::StartSource::Template {
+        reference: "slotted".to_owned(),
+    };
+    let error = node
+        .engine()
+        .create_with_options(request, crate::StartOptions::default())
+        .unwrap_err();
+    assert!(error.to_string().contains("required slot"), "{error}");
+    // Slots that do not check together are refused at registration.
+    registration.name = "badly-slotted".to_owned();
+    registration.mounts = vec![
+        serde_json::json!({"name": "a", "provider": "s3", "access": "read_only", "guest_path": "/proc"}),
+    ];
+    assert!(node.engine().register_template(&registration).is_err());
+}

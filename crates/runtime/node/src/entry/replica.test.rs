@@ -198,8 +198,7 @@ fn round_points() -> Vec<Point> {
     turn(&node);
     hook::disarm();
     let _ = id;
-    let points = seen.lock().clone();
-    points
+    seen.lock().clone()
 }
 
 #[test]

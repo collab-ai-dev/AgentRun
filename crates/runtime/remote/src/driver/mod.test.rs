@@ -27,6 +27,8 @@ use crate::testkit::{memory_chain, memory_spec};
 struct Kernel {
     devices: Mutex<HashMap<u32, UblkDeviceInfo>>,
     next: AtomicU32,
+    /// Devices whose queue failed.
+    failed: Mutex<std::collections::HashSet<u32>>,
 }
 
 impl Kernel {
@@ -113,7 +115,7 @@ impl PlaneDevice for Device {
         self.path.clone()
     }
     fn failed(&self) -> bool {
-        false
+        self.kernel.failed.lock().contains(&self.dev_id)
     }
     fn in_flight(&self) -> u64 {
         0
@@ -193,10 +195,18 @@ fn context(
     dir: &std::path::Path,
     resume: Option<crate::records::backing::DeviceRecord>,
 ) -> OpenContext {
+    member(dir, resume, 1)
+}
+
+fn member(
+    dir: &std::path::Path,
+    resume: Option<crate::records::backing::DeviceRecord>,
+    backing: u64,
+) -> OpenContext {
     let (waker, _) = RecordWaker::new();
     let (events, _) = BackingEvents::new();
     OpenContext {
-        backing: 1,
+        backing,
         records: RecordDir::new(dir.to_path_buf(), waker),
         liveness: Liveness::new(),
         events,
@@ -383,4 +393,106 @@ async fn a_pager_or_an_overlay_root_is_refused() {
         off_runtime(move || driver.open_rootfs(&root, ctx))
     };
     assert!(refused.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn opens_of_one_set_of_generations_share_a_device_until_the_last_leaves() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    chain.write_to(&dir.path().join("store"));
+    let kernel = Arc::new(Kernel::default());
+    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
+    let driver = Arc::new(driver);
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.manifest = chain.text.clone();
+    let open = |backing: u64, execution: u64| {
+        let driver = Arc::clone(&driver);
+        let mut spec = spec.clone();
+        spec.execution = execution;
+        let ctx = member(dir.path(), None, backing);
+        off_runtime(move || driver.open_memory(&spec, ctx))
+    };
+    let first = open(1, 1).unwrap();
+    let second = open(2, 2).unwrap();
+    let a = first.device().unwrap().record;
+    let b = second.device().unwrap().record;
+    assert_eq!(a.device_id, b.device_id, "the second start joins the first's device");
+    assert_eq!(kernel.devices.lock().len(), 1);
+    let standing = driver.shared().standing();
+    assert_eq!(standing.len(), 1);
+    assert_eq!(standing[0].members(), vec![1, 2]);
+    first.close().unwrap();
+    assert_eq!(kernel.devices.lock().len(), 1, "a member remains");
+    second.close().unwrap();
+    assert!(kernel.devices.lock().is_empty(), "the last member's leave deletes it");
+    assert!(driver.shared().standing().is_empty());
+    // Another shape of device is another set: its own device.
+    let third = open(3, 3).unwrap();
+    let mut other = spec.clone();
+    other.execution = 4;
+    if let Some(device) = other.device.as_mut() {
+        device.queue_depth = 32;
+    }
+    let fourth = {
+        let driver = Arc::clone(&driver);
+        let ctx = member(dir.path(), None, 4);
+        off_runtime(move || driver.open_memory(&other, ctx))
+    }
+    .unwrap();
+    assert_ne!(
+        third.device().unwrap().record.device_id,
+        fourth.device().unwrap().record.device_id
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_shared_device_ends_its_members_and_the_next_open_founds_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = memory_chain(32);
+    chain.write_to(&dir.path().join("store"));
+    let kernel = Arc::new(Kernel::default());
+    let (driver, _) = driver(dir.path(), Arc::clone(&kernel));
+    let driver = Arc::new(driver);
+    let mut spec = memory_spec(dir.path(), 1, "i");
+    spec.manifest = chain.text.clone();
+    let open = |backing: u64| {
+        let driver = Arc::clone(&driver);
+        let mut spec = spec.clone();
+        spec.execution = backing;
+        let ctx = member(dir.path(), None, backing);
+        let events = ctx.events.clone();
+        (off_runtime(move || driver.open_memory(&spec, ctx)), events)
+    };
+    let (first, first_events) = open(1);
+    let (second, second_events) = open(2);
+    let (first, second) = (first.unwrap(), second.unwrap());
+    let failed = first.device().unwrap().record.device_id;
+    // The queue's ring fails: the probe's check tells every member before the device stops.
+    kernel.failed.lock().insert(failed);
+    driver.check_devices();
+    assert!(first_events.ended().is_some());
+    assert!(second_events.ended().is_some());
+    assert_eq!(
+        first_events.ended().as_deref(),
+        Some(super::shared::DEVICE_FAILED)
+    );
+    // No start joins it: the next open founds another device.
+    let (third, third_events) = open(3);
+    let third = third.unwrap();
+    let founded = third.device().unwrap().record.device_id;
+    assert_ne!(founded, failed);
+    assert!(third_events.ended().is_none());
+    // The ended device is taken down on a thread of its own.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while kernel.devices.lock().contains_key(&failed) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!kernel.devices.lock().contains_key(&failed));
+    // A second check tells nobody again; the members' closes are clean.
+    driver.check_devices();
+    first.close().unwrap();
+    second.close().unwrap();
+    assert!(kernel.devices.lock().contains_key(&founded));
+    third.close().unwrap();
+    assert!(kernel.devices.lock().is_empty());
 }

@@ -37,6 +37,9 @@ use rcgen::{
 };
 use tokio_util::sync::CancellationToken;
 
+use serde_json::json;
+
+use crate::ensure;
 use crate::node::{Managed, Node, NodeSetup, free_port, secret, until};
 use crate::runner::Outcome;
 use crate::steps::Ctx;
@@ -455,6 +458,181 @@ impl Cell {
         Ok(cell)
     }
 
+    /// Publishes a registered template `name` of the tenant `acme` to the cell's origin and
+    /// registers it: an overlay root of one layer, each object under a copy of its own, its start
+    /// running the SDK daemon; and stages and activates a tools release whose one image (the
+    /// host's architecture, with the SDK daemon `envd_version`) the version pins.
+    pub fn register_envd_template(&self, name: &str, envd_version: &str) -> Outcome {
+        use agentrun_artifact_format::{FilesystemProfile, RootRole};
+        use agentrun_image_builder::{EncodeOptions, RemoteImage};
+        const MIB: u64 = 1 << 20;
+        let tenant = self.tenant.ok_or("the cell names no tenant `acme`")?;
+        let work = self.root.join(format!("publish-{name}"));
+        let out = work.join("out");
+        std::fs::create_dir_all(&out).ctx("the publication's directory")?;
+        let image = |file: &str, size: u64, fill: u8| -> Result<PathBuf, String> {
+            let path = work.join(file);
+            let handle = std::fs::File::create(&path).ctx("an image")?;
+            handle.set_len(size).ctx("size an image")?;
+            std::os::unix::fs::FileExt::write_all_at(&handle, &[fill; 4096], 0)
+                .ctx("fill an image")?;
+            Ok(path)
+        };
+        let encode = |path: &Path, role: RootRole, filesystem: FilesystemProfile| {
+            let encoded = RemoteImage::encode(
+                path,
+                role,
+                filesystem,
+                None,
+                agentrun_identity::ArtifactId::new_v7(false, tenant),
+                &out,
+                &EncodeOptions::default(),
+            )
+            .ctx("encode an image")?;
+            Ok::<_, String>(encoded.manifest)
+        };
+        let layer = encode(
+            &image("layer.erofs", 2 * MIB, 0x10)?,
+            RootRole::OverlayLower,
+            FilesystemProfile::Erofs {
+                block_size: 4096,
+                inline_data: false,
+                incompat_features: 0,
+                extra_devices: 0,
+            },
+        )?;
+        let upper = encode(
+            &image("upper.ext4", 8 * MIB, 0x20)?,
+            RootRole::OverlayUpper {
+                layers: vec![layer.digest()],
+                metadata: None,
+                direct: Vec::new(),
+                runtime: None,
+            },
+            FilesystemProfile::Ext4 {
+                block_size: 4096,
+                incompat_features: 0x2c2,
+                ro_compat_features: 0,
+            },
+        )?;
+        // Every object under a copy of its own, as an operator's tool uploads it.
+        let objects = self.root.join("origin").join("objects");
+        std::fs::create_dir_all(&objects).ctx("the origin's objects")?;
+        let mut copies = Vec::new();
+        for entry in std::fs::read_dir(&out)
+            .ctx("the encoded objects")?
+            .flatten()
+        {
+            let object = entry.file_name().to_string_lossy().into_owned();
+            let copy = agentrun_identity::CopyId::new_v7().to_string();
+            std::fs::copy(entry.path(), objects.join(format!("{object}.{copy}")))
+                .ctx("upload an object")?;
+            copies.push(json!({"name": object, "copy": copy}));
+        }
+        let chain = upper
+            .blobs
+            .iter()
+            .find(|blob| blob.name == "chain")
+            .ok_or("the upper names no chain")?
+            .digest
+            .to_string();
+        let root = copies
+            .iter()
+            .find(|copy| copy["name"] == chain.as_str())
+            .cloned()
+            .ok_or("the chain has no copy")?;
+        let tools_bytes = vec![0x7e_u8; usize::try_from(2 * MIB).unwrap_or(0)];
+        let tools_digest = agentrun_identity::ObjectDigest::of_bytes(&tools_bytes).to_string();
+        let tools_copy = agentrun_identity::CopyId::new_v7().to_string();
+        std::fs::write(
+            objects.join(format!("{tools_digest}.{tools_copy}")),
+            &tools_bytes,
+        )
+        .ctx("upload the tools image")?;
+        let architecture = if cfg!(target_arch = "aarch64") {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        let release = format!("acceptance-{name}");
+        let stage = json!({"images": [{
+            "system": "linux", "architecture": architecture, "flavor": "envd",
+            "digest": tools_digest, "size_bytes": 2 * MIB, "format": "tools-erofs",
+            "tools_version": "2.0.0", "agent_wire": "1.0", "envd_version": envd_version,
+            "copy": tools_copy
+        }]});
+        for (method, path, body) in [
+            (
+                "PUT",
+                format!("/internal/v1/tools-releases/{release}"),
+                Some(&stage),
+            ),
+            (
+                "POST",
+                format!("/internal/v1/tools-releases/{release}:activate"),
+                None,
+            ),
+        ] {
+            let answer = crate::raw::call(
+                self.store.address,
+                method,
+                &path,
+                STORE_ADMIN_TOKEN,
+                &[],
+                body,
+            )?;
+            ensure!(
+                answer.status == 200,
+                "{method} {path} answered {}: {}",
+                answer.status,
+                answer.body
+            );
+        }
+        let manifest_json = |manifest: &agentrun_artifact_format::Frozen<
+            agentrun_artifact_format::Manifest,
+        >| {
+            serde_json::from_slice::<serde_json::Value>(manifest.bytes()).ctx("a manifest's JSON")
+        };
+        let registration: agentrun_sdk::models::TemplateRegistration = crate::steps::model(
+            json!({
+                "backend": "simulated",
+                "manifest_digest": upper.digest().to_string(),
+                "manifest": manifest_json(&upper)?,
+                "lower_manifests": [manifest_json(&layer)?],
+                "origin": "origin-a",
+                "root": root,
+                "copies": copies,
+                "virtual_size": 8 * MIB,
+                "tools_release": release,
+                "start": {
+                    "argv": ["/usr/local/bin/app"],
+                    "env": {},
+                    "readiness": {"probe": {"kind": "tcp", "port": 8080}, "period_ms": 100, "timeout_secs": 30},
+                    "envd": true
+                }
+            }),
+        )?;
+        let template = agentrun_sdk::TemplateName::new(tenant, name).ctx("template name")?;
+        let client = self.client(0)?;
+        self.block_on(async {
+            // Each replica reads the new release at its next policy poll; poll now, so its
+            // tools catalog names the image's SDK daemon before the first create.
+            for replica in &self.replicas {
+                if let Some(server) = &replica.server {
+                    server
+                        .refresh_policies()
+                        .await
+                        .ctx("a replica's policy poll")?;
+                }
+            }
+            client
+                .register_template(&template, &registration)
+                .await
+                .ctx("register the template")
+                .map(drop)
+        })
+    }
+
     /// The identity the cell's CA issued to `name`.
     pub fn identity(&self, name: &str) -> Result<HopIdentity, String> {
         HopIdentity::load(&IdentityFiles {
@@ -730,6 +908,27 @@ impl Cell {
             ));
         }
         Ok(())
+    }
+
+    /// Starts a migration of `sandbox` to `target` through replica 0, as the migrator does.
+    pub fn migrate(
+        &self,
+        sandbox: &str,
+        target: &str,
+        key: &str,
+    ) -> Result<crate::raw::Answer, String> {
+        crate::raw::call(
+            self.replicas[0].address,
+            "POST",
+            "/internal/v1/migrations",
+            MIGRATOR_TOKEN,
+            &[("idempotency-key", key)],
+            Some(&serde_json::json!({
+                "sandbox_id": sandbox,
+                "target_node_id": target,
+                "source_node_id": null
+            })),
+        )
     }
 
     /// The anchor of sandbox `id` as the control store holds it.

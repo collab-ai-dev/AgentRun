@@ -432,7 +432,14 @@ impl<D: Driver + 'static> Engine<D> {
         core.with_book(|book| {
             book.release_exited(backend);
         });
-        core.commit(&operation, WriterUse::Step, sandbox, Some(running), &[], None)?;
+        core.commit(
+            &operation,
+            WriterUse::Step,
+            sandbox,
+            Some(running),
+            &[],
+            None,
+        )?;
         core.live.file(sandbox, held.live);
         // Only then the checkpoint's record goes; a failure is left to the sweep.
         if let Some(artifact) = artifact

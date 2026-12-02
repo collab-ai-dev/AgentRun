@@ -390,12 +390,16 @@ fn registered_pull<D: Driver + 'static>(
     if engine.holds_template(reference) {
         return Ok(None);
     }
-    let root = resolver_of(resolver)?
+    let pulled = resolver_of(resolver)?
         .template(template, reference, deadline_of(budget))
         .context(crate::error::ResolveSnafu {
             what: "a registered template",
-        })?;
-    Ok(Some(engine.registered_pull(root)?))
+        })
+        .and_then(|root| Ok(engine.registered_pull(root)?));
+    if let Err(error) = &pulled {
+        tracing::warn!(template = %reference, %error, "a registered template's pull is refused");
+    }
+    pulled.map(Some)
 }
 
 /// The Unix milliseconds at which a start of `budget` from now gives up.

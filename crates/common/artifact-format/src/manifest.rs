@@ -126,6 +126,77 @@ impl Manifest {
         Ok(Frozen::new(manifest, bytes.to_vec()))
     }
 
+    /// The manifest a JSON value spells, its members in any order (as a JSON body carries it):
+    /// its one encoding is rebuilt from the value and decoded, so a value with an unknown
+    /// member, a missing one or another spelling of one is refused. An absent `parent` is its
+    /// `null`, as canonical JSON drops a null member.
+    pub fn from_json(value: &serde_json::Value) -> Result<Frozen<Manifest>> {
+        const MEMBERS: [&str; 6] = [
+            "version",
+            "artifact_id",
+            "kind",
+            "tenant_id",
+            "parent",
+            "blobs",
+        ];
+        const BLOB: [&str; 4] = ["name", "digest", "size", "media_type"];
+        fn object<'a>(
+            value: &'a serde_json::Value,
+            members: &[&str],
+        ) -> Result<&'a serde_json::Map<String, serde_json::Value>> {
+            let Some(object) = value.as_object() else {
+                return invalid("a manifest", "a member that is not an object");
+            };
+            if let Some(unknown) = object.keys().find(|key| !members.contains(&key.as_str())) {
+                return invalid("a manifest", format!("an unknown member `{unknown}`"));
+            }
+            Ok(object)
+        }
+        fn scalar(w: &mut Writer, value: Option<&serde_json::Value>) -> Result<()> {
+            match value {
+                Some(serde_json::Value::String(text)) => w.str(text),
+                Some(serde_json::Value::Null) => w.null(),
+                Some(serde_json::Value::Number(number)) => match number.as_u64() {
+                    Some(number) => w.u64(number),
+                    None => return invalid("a manifest", "a number that is not a whole one"),
+                },
+                _ => return invalid("a manifest", "a missing or misshapen member"),
+            }
+            Ok(())
+        }
+        let manifest = object(value, &MEMBERS)?;
+        let mut w = Writer::with_capacity(512);
+        w.begin_object();
+        for member in MEMBERS {
+            w.key(member);
+            if member == "parent" && manifest.get(member).is_none() {
+                w.null();
+                continue;
+            }
+            if member != "blobs" {
+                scalar(&mut w, manifest.get(member))?;
+                continue;
+            }
+            let Some(serde_json::Value::Array(blobs)) = manifest.get(member) else {
+                return invalid("a manifest", "no blobs");
+            };
+            w.begin_array();
+            for blob in blobs {
+                let blob = object(blob, &BLOB)?;
+                w.element();
+                w.begin_object();
+                for field in BLOB {
+                    w.key(field);
+                    scalar(&mut w, blob.get(field))?;
+                }
+                w.end_object();
+            }
+            w.end_array();
+        }
+        w.end_object();
+        Manifest::decode(w.as_bytes())
+    }
+
     /// Checks every rule a frozen manifest keeps.
     pub fn validate(&self) -> Result<()> {
         let count = self.blobs.len();

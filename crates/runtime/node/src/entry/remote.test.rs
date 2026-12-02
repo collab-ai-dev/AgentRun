@@ -288,3 +288,173 @@ fn a_published_manifest_names_the_placed_directory_again() {
     let mut plain = serde_json::json!({"a": "b"});
     assert!(!super::localize(&mut plain, "/d"));
 }
+
+// ---------------------------------------------------------------- served closures
+
+use crate::subsystems::{BackingKind, ServedChain, ServedClosure};
+
+/// A checkpoint published with its memory stored as a chain and its template disk as a chain:
+/// both are served, and the closure holds holes for them.
+fn published_served(node: &FakeNode) -> (RemoteCheckpoint, RemoteDisk, u32) {
+    let (mut remote, disk, _, drive) = published_chain(node, false);
+    remote
+        .files
+        .retain(|file| file.name != crate::testing::MEMORY_FILE);
+    let manifest = "{\"memory chain\":1}".to_owned();
+    remote.served = Some(ServedClosure {
+        source: "sha256:0123".to_owned(),
+        grants: Vec::new(),
+        memory: Some(ServedChain {
+            document: agentrun_identity::ObjectDigest::of_bytes(manifest.as_bytes()),
+            manifest,
+        }),
+        disks: Vec::new(),
+    });
+    remote.holes = vec![(crate::testing::MEMORY_FILE.to_owned(), 1 << 20)];
+    (remote, disk, drive)
+}
+
+#[test]
+fn a_served_closure_restores_over_the_remote_process_devices() {
+    let node = FakeNode::served();
+    let (remote, disk, drive) = published_served(&node);
+    let id = sandbox();
+    let created = node
+        .engine()
+        .create_from_published(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk.clone()],
+        )
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    // Only the closure's own files were fetched: no layer of the disk, no memory.
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    assert!(
+        node.host
+            .calls()
+            .contains(&"restore over a memory device"),
+        "{:?}",
+        node.host.calls()
+    );
+    let memory = node.backings.memory.lock().clone();
+    assert_eq!(memory.len(), 1);
+    assert_eq!(memory[0].sandbox, id);
+    assert_eq!(memory[0].tenant_id, id.tenant());
+    assert_eq!(memory[0].manifest, "{\"memory chain\":1}");
+    let roots = node.backings.roots.lock().clone();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].manifest.as_bytes(), disk.document.as_slice());
+    assert_eq!(roots[0].execution, memory[0].execution);
+
+    // The closure holds holes and its served record; nothing of the disk is laid out.
+    let record =
+        crate::entry::create::load_checkpoint(&node.engine().core, &remote.artifact_id).unwrap();
+    let closure = PathBuf::from(&record.directory);
+    assert_eq!(
+        std::fs::metadata(closure.join(crate::testing::MEMORY_FILE))
+            .unwrap()
+            .len(),
+        1 << 20
+    );
+    let served = crate::subsystems::ServedClosure::read(&closure)
+        .unwrap()
+        .unwrap();
+    assert_eq!(served.disks.len(), 1);
+    assert_eq!(served.disks[0].drive, drive);
+    assert!(
+        std::fs::read_dir(node.dir.path().join("published"))
+            .map(|dir| dir.count() == 0)
+            .unwrap_or(true)
+    );
+
+    // The run's writer stands on the device's descriptor.
+    let view = node.engine().get(id).unwrap();
+    let run = node.local.as_ref().unwrap().run_dir(id, view.generation());
+    let descriptor = std::fs::read(run.join(agentrun_chains::device_descriptor_name(drive))).unwrap();
+    let descriptor = agentrun_cow::DeviceDescriptor::decode(&descriptor).unwrap();
+    assert_eq!(descriptor.name, agentrun_chains::device_alias(drive));
+    assert_eq!(descriptor.disk_sequence, 7);
+    let header = std::fs::read(run.join(writer_name(drive))).unwrap();
+    let header = agentrun_cow::DeltaHeader::decode(&header[..4096]).unwrap();
+    assert_eq!(
+        header.parent_kind,
+        agentrun_cow::delta::ParentKind::DeviceDescriptor
+    );
+
+    // The kill's VMM exit closes the run's backings.
+    node.engine().kill(id, crate::testing::mutation()).unwrap();
+    node.engine().run_chores();
+    let closed = node.backings.closed.lock().clone();
+    assert!(closed.iter().any(|(kind, _, _)| *kind == BackingKind::Memory));
+    assert!(closed.iter().any(|(kind, _, _)| *kind == BackingKind::Rootfs));
+
+    // A second restore of the held closure opens backings of its own and fetches nothing.
+    let again = sandbox();
+    node.engine()
+        .create_from_published(
+            remote_request(&node, again, &remote),
+            remote.clone(),
+            Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    assert_eq!(node.backings.memory.lock().len(), 2);
+}
+
+#[test]
+fn a_backing_that_cannot_open_unwinds_the_start() {
+    let node = FakeNode::served();
+    let (remote, disk, _) = published_served(&node);
+    node.backings.refuse.store(true, Ordering::SeqCst);
+    let live = node.host.live().len();
+    let id = sandbox();
+    let error = node
+        .engine()
+        .create_from_published(remote_request(&node, id, &remote), remote, vec![disk])
+        .unwrap_err();
+    assert!(matches!(error, EngineError::Subsystem { .. }), "{error}");
+    assert!(
+        node.engine()
+            .get(id)
+            .is_ok_and(|view| view.state() != NodeState::Running)
+            || node.engine().get(id).is_err()
+    );
+    assert_eq!(node.host.live().len(), live);
+    assert!(!node.host.calls().contains(&"restore over a memory device"));
+}
+
+#[test]
+fn a_node_that_serves_no_memory_refuses_a_chained_memory() {
+    let node = FakeNode::local();
+    let (remote, disk, _) = published_served(&node);
+    let error = node
+        .engine()
+        .create_from_published(remote_request(&node, sandbox(), &remote), remote, vec![disk])
+        .unwrap_err();
+    assert!(matches!(error, EngineError::Unsupported { .. }), "{error}");
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_lost_backing_ends_its_run_and_only_its_run() {
+    let node = FakeNode::served();
+    let (remote, disk, _) = published_served(&node);
+    let id = sandbox();
+    node.engine()
+        .create_from_published(remote_request(&node, id, &remote), remote, vec![disk])
+        .unwrap();
+    let generation = node.engine().get(id).unwrap().generation().0;
+    // Another run's verdict, and a sandbox the node does not hold, end nothing.
+    assert!(!node.engine().end_lost_backing(id, generation + 1).unwrap());
+    assert!(!node.engine().end_lost_backing(sandbox(), 1).unwrap());
+    assert!(node.engine().end_lost_backing(id, generation).unwrap());
+    let view = node.engine().get(id).unwrap();
+    assert_eq!(view.state(), NodeState::Ended);
+    assert_eq!(view.end_reason(), Some("backing_lost"));
+    // The run's backings close once its VMM exited.
+    node.engine().run_chores();
+    assert!(!node.backings.closed.lock().is_empty());
+    // A second verdict finds the run ended.
+    assert!(!node.engine().end_lost_backing(id, generation).unwrap());
+}

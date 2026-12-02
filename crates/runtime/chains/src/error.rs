@@ -41,6 +41,12 @@ pub enum ChainError {
         #[snafu(implicit)]
         location: Location,
     },
+    #[snafu(display("the served device is not the one its descriptor names"))]
+    Device {
+        source: BlockError,
+        #[snafu(implicit)]
+        location: Location,
+    },
     #[snafu(display(
         "the chain holds {sealed} sealed deltas and its writer: a cut passes the depth limit"
     ))]
@@ -88,7 +94,9 @@ impl ChainError {
         match self {
             ChainError::Io { error, .. } => error.raw_os_error(),
             ChainError::Delta { source, .. } => source.raw_os_error(),
-            ChainError::Copy { source, .. } => source.raw_os_error(),
+            ChainError::Copy { source, .. } | ChainError::Device { source, .. } => {
+                source.raw_os_error()
+            }
             _ => None,
         }
     }
@@ -106,7 +114,9 @@ impl ErrorExt for ChainError {
         match self {
             ChainError::Delta { source, .. } => source.status_code(),
             ChainError::Format { source, .. } => source.status_code(),
-            ChainError::Copy { source, .. } => source.status_code(),
+            ChainError::Copy { source, .. } | ChainError::Device { source, .. } => {
+                source.status_code()
+            }
             ChainError::Update { source, .. } => source.status_code(),
             ChainError::Io { .. } if self.is_no_space() => {
                 StatusCode::Internal(InternalCode::RootFull)

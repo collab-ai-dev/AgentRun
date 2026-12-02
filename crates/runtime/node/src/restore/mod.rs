@@ -16,7 +16,8 @@ use agentrun_identity::{
     ExecutionGeneration, ExecutionId, OperationId, SandboxId, Tenancy, TenantId,
 };
 use agentrun_vmm_driver::{
-    Driver, MemorySource, NetworkAttachment, RestoreRequest, StartRequest, Vm,
+    Driver, EndpointKind, EndpointOwner, MemorySource, NetworkAttachment, RestoreRequest,
+    StartRequest, Vm,
 };
 use agentrun_vmm_ir::VmDescription;
 
@@ -163,13 +164,40 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         }
     };
     let layered = core.assembly.memory_layers(input.sandbox, input.generation);
-    let memory = match &layered {
-        Some(layered) => MemorySource::Layers {
+    // A served closure's memory is the remote process's memory device, which the VMM maps.
+    let device = match core.assembly.memory_device(input.sandbox, input.generation) {
+        Some(node) => Some(
+            EndpointOwner::from_path("memory device", EndpointKind::Device, &node).map_err(
+                |error| {
+                    unwind(EngineError::Io {
+                        what: "observe a memory device",
+                        path: node.clone(),
+                        error,
+                        location: snafu::location!(),
+                    })
+                },
+            )?,
+        ),
+        None => None,
+    };
+    let lent_device = match &device {
+        Some(owner) => Some(owner.lend(core.identity.process_epoch()).map_err(|error| {
+            unwind(EngineError::Driver {
+                operation: "lend the memory device",
+                source: error,
+                location: snafu::location!(),
+            })
+        })?),
+        None => None,
+    };
+    let memory = match (&layered, lent_device) {
+        (_, Some(device)) => MemorySource::Device { device },
+        (Some(layered), None) => MemorySource::Layers {
             base: &layered.base,
             layers: &layered.layers,
             runs: layered.runs.as_deref(),
         },
-        None => MemorySource::LocalImage {
+        (None, None) => MemorySource::LocalImage {
             path: &laid.memory.image,
             lineage: &laid.memory.lineage,
         },

@@ -7291,6 +7291,10 @@ fn check_template_registration(v: &Value, at: &At<'_>) -> R {
                     check_object_copy(x409, at410)?;
                 }
             }
+            "virtual_size" => {
+                refuse(!(is_integer(x405)), at406, "not integer")?;
+                refuse(below(x405, 0), at406, "below 0")?;
+            }
             "start" => {
                 check_template_start(x405, at406)?;
             }

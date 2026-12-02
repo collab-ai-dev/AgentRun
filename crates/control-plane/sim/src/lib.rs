@@ -35,6 +35,7 @@ pub mod exec;
 pub mod facts;
 pub mod interleaving;
 pub mod invariants;
+pub mod mobility;
 pub mod net;
 pub mod node;
 pub mod quota;

@@ -1,0 +1,537 @@
+//! Backings: what the remote process serves one execution from, a root's disk as a read-only
+//! block device and a memory chain as a memory device, opened over the remote channel.
+//!
+//! An open keeps its connection as the backing's handoff: the control process sends the
+//! expected VMM on it, and the remote process writes one byte each time it publishes a record
+//! the control process waits on. The connection closing is the first sign the backing ended;
+//! the control process closing its end ends nothing. A root's open hands the block device's
+//! descriptor over with its answer; a memory open answers its owner record, and the device it
+//! presents is in its records' directory.
+//!
+//! A start asks for backings through [`ServedBackings`]: [`RemoteBackings`] over the remote
+//! channel fills in what the remote process requires of the node (the records' paths under the
+//! system directory, the control incarnation), so a specification names only what it reads.
+
+use std::io::{ErrorKind, Read as _};
+use std::os::fd::{AsFd as _, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+
+use agentrun_error::BoxError;
+use agentrun_identity::SandboxId;
+use agentrun_net::channel::frames::{FrameReader, send_frame};
+use agentrun_node_channel::records::backing::{
+    MEMORY_DEVICE, MemoryBackingOwner, MemoryBackingSpec, PresentedMemoryDevice,
+    ROOT_OWNER, RootfsBackingOwner, RootfsBackingSpec,
+};
+use agentrun_node_channel::remote::v1 as wire;
+use agentrun_node_channel::{ContractVersion, encode_frame};
+use parking_lot::Mutex;
+use prost::Message as _;
+
+use crate::error::EngineError;
+use crate::subsystems::remote::{OPEN_BOUND, RemoteChannel};
+
+/// What a backing serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BackingKind {
+    /// One execution's memory, from a memory device.
+    Memory,
+    /// One execution's root disk, from a read-only block device.
+    Rootfs,
+}
+
+impl BackingKind {
+    /// The directory of its records under the system directory.
+    pub fn dir_name(self) -> &'static str {
+        match self {
+            BackingKind::Memory => "memory-backings",
+            BackingKind::Rootfs => "root-backings",
+        }
+    }
+
+    fn wire(self) -> wire::BackingKind {
+        match self {
+            BackingKind::Memory => wire::BackingKind::Memory,
+            BackingKind::Rootfs => wire::BackingKind::Rootfs,
+        }
+    }
+}
+
+/// The records' directory of one execution's backing of `kind` under `system_dir`.
+pub fn records_dir(
+    system_dir: &Path,
+    kind: BackingKind,
+    sandbox: SandboxId,
+    execution: u64,
+) -> PathBuf {
+    system_dir
+        .join(kind.dir_name())
+        .join(format!("{sandbox}-{execution}"))
+}
+
+/// The VMM a backing's guest runs in, as the remote process checks it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpectedVmm {
+    /// Its process.
+    pub pid: i32,
+    /// Its start time, in clock ticks since boot.
+    pub start_time: u64,
+    /// The uid it runs as.
+    pub uid: u32,
+}
+
+/// The handoff of one open backing: the open's connection, kept for the backing's life.
+#[derive(Debug)]
+pub struct BackingConnection {
+    stream: Mutex<UnixStream>,
+}
+
+fn refused(what: &str, reason: impl Into<String>, retryable: bool) -> EngineError {
+    EngineError::RemoteRefused {
+        what: what.to_owned(),
+        reason: reason.into(),
+        retryable,
+        location: snafu::location!(),
+    }
+}
+
+impl BackingConnection {
+    fn new(stream: UnixStream) -> Self {
+        BackingConnection {
+            stream: Mutex::new(stream),
+        }
+    }
+
+    /// Tells the backing the VMM its guest runs in.
+    pub fn expect_vmm(&self, vmm: ExpectedVmm) -> Result<(), EngineError> {
+        let message = wire::BackingMessage {
+            version: Some(ContractVersion::REMOTE.into()),
+            message: Some(wire::backing_message::Message::ExpectedVmm(
+                wire::ExpectedVmm {
+                    pid: vmm.pid,
+                    start_time: vmm.start_time,
+                    uid: vmm.uid,
+                },
+            )),
+        };
+        let mut stream = self.stream.lock();
+        send_frame(&mut stream, &message, None)
+            .map_err(|error| refused("an expected VMM", error.to_string(), true))
+    }
+
+    /// Whether the remote process closed its end: the backing ended, or its process did.
+    /// Reads the wake bytes it finds and never waits.
+    pub fn ended(&self) -> bool {
+        let mut stream = self.stream.lock();
+        if stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut bytes = [0u8; 256];
+        let ended = loop {
+            match stream.read(&mut bytes) {
+                Ok(0) => break true,
+                Ok(_) => continue,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => break false,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => break true,
+            }
+        };
+        let _ = stream.set_nonblocking(false);
+        ended
+    }
+}
+
+/// A root backing the remote process opened: its device's descriptor and the records it wrote.
+#[derive(Debug)]
+pub struct OpenedRoot {
+    /// The backing's number, which a close names.
+    pub backing: u64,
+    /// The serving process.
+    pub pid: i32,
+    /// Its start time.
+    pub start_time: u64,
+    /// The block device, open read-only.
+    pub device: OwnedFd,
+    /// The owner record, which names the device's node.
+    pub owner: RootfsBackingOwner,
+    /// The handoff.
+    pub connection: BackingConnection,
+}
+
+/// A memory backing the remote process opened: its owner and the device it presents.
+#[derive(Debug)]
+pub struct OpenedMemory {
+    /// The owner record.
+    pub owner: MemoryBackingOwner,
+    /// The memory device it presents; none for a pager.
+    pub device: Option<PresentedMemoryDevice>,
+    /// The handoff.
+    pub connection: BackingConnection,
+}
+
+fn read_record<T: serde::de::DeserializeOwned>(path: &Path, what: &str) -> Result<T, EngineError> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| refused(what, format!("{} is not read: {error}", path.display()), true))?;
+    serde_json::from_slice(&bytes).map_err(|error| {
+        refused(
+            what,
+            format!("{} does not decode: {error}", path.display()),
+            false,
+        )
+    })
+}
+
+impl RemoteChannel {
+    /// Sends an open and reads its answer with the descriptors it carries.
+    fn open(
+        &self,
+        what: &str,
+        request: wire::request::Request,
+    ) -> Result<(wire::answer::Answer, FrameReader, UnixStream), EngineError> {
+        let mut stream = UnixStream::connect(self.socket())
+            .map_err(|error| refused(what, format!("the remote process is down: {error}"), true))?;
+        let frame = encode_frame(&wire::Request {
+            version: Some(ContractVersion::REMOTE.into()),
+            request: Some(request),
+        })
+        .map_err(|error| refused(what, error.to_string(), false))?;
+        stream
+            .set_write_timeout(Some(OPEN_BOUND))
+            .and_then(|()| stream.set_read_timeout(Some(OPEN_BOUND)))
+            .map_err(|error| refused(what, error.to_string(), true))?;
+        std::io::Write::write_all(&mut stream, &frame)
+            .map_err(|error| refused(what, format!("the request was not sent: {error}"), true))?;
+        let mut reader = FrameReader::new();
+        let body = reader
+            .read_frame(&stream)
+            .map_err(|error| refused(what, format!("the remote process did not answer: {error}"), true))?
+            .ok_or_else(|| refused(what, "the remote process closed before it answered", true))?;
+        let answer = wire::Answer::decode(body.as_slice()).map_err(|error| {
+            refused(what, format!("an answer that does not decode: {error}"), false)
+        })?;
+        ContractVersion::REMOTE
+            .admit(answer.version.map(ContractVersion::from))
+            .map_err(|error| refused(what, error.to_string(), false))?;
+        let _ = stream.set_read_timeout(None);
+        match answer.answer {
+            Some(wire::answer::Answer::Refused(refusal)) => {
+                Err(refused(what, refusal.reason, refusal.retryable))
+            }
+            Some(wire::answer::Answer::Unsupported(unsupported)) => {
+                Err(refused(what, unsupported.reason, false))
+            }
+            Some(answer) => Ok((answer, reader, stream)),
+            None => Err(refused(what, "an answer with no member", false)),
+        }
+    }
+
+    /// Opens one execution's root backing: the remote process joins or starts the device of
+    /// the chain `spec` names and hands its descriptor over.
+    pub fn open_rootfs(&self, spec: &RootfsBackingSpec) -> Result<OpenedRoot, EngineError> {
+        const WHAT: &str = "a root backing's open";
+        let bytes = serde_json::to_vec(spec).map_err(|error| refused(WHAT, error.to_string(), false))?;
+        let (answer, mut reader, stream) = self.open(
+            WHAT,
+            wire::request::Request::OpenRootfs(wire::OpenRootfs { spec: bytes }),
+        )?;
+        let wire::answer::Answer::OpenedRootfs(opened) = answer else {
+            return Err(refused(WHAT, format!("answered {answer:?}"), false));
+        };
+        let device = reader
+            .take_descriptor()
+            .ok_or_else(|| refused(WHAT, "the answer carries no device", false))?;
+        let owner: RootfsBackingOwner = read_record(&spec.owner_path, WHAT)?;
+        if owner.backing != opened.backing {
+            return Err(refused(
+                WHAT,
+                format!(
+                    "the owner record names backing {}, not {}",
+                    owner.backing, opened.backing
+                ),
+                true,
+            ));
+        }
+        Ok(OpenedRoot {
+            backing: opened.backing,
+            pid: opened.pid,
+            start_time: opened.start_time,
+            device,
+            owner,
+            connection: BackingConnection::new(stream),
+        })
+    }
+
+    /// Opens one execution's memory backing: the remote process joins or starts the memory
+    /// device of the chain `spec` names; its records name the device.
+    pub fn open_memory(&self, spec: &MemoryBackingSpec) -> Result<OpenedMemory, EngineError> {
+        const WHAT: &str = "a memory backing's open";
+        let bytes = serde_json::to_vec(spec).map_err(|error| refused(WHAT, error.to_string(), false))?;
+        let (answer, _reader, stream) = self.open(
+            WHAT,
+            wire::request::Request::OpenMemory(wire::OpenMemory { spec: bytes }),
+        )?;
+        let wire::answer::Answer::Opened(record) = answer else {
+            return Err(refused(WHAT, format!("answered {answer:?}"), false));
+        };
+        let owner: MemoryBackingOwner = serde_json::from_slice(&record.json)
+            .map_err(|error| refused(WHAT, format!("an owner that does not decode: {error}"), false))?;
+        let device_path = spec.state_dir.join(MEMORY_DEVICE);
+        let device = match std::fs::symlink_metadata(&device_path) {
+            Ok(_) => Some(read_record::<PresentedMemoryDevice>(&device_path, WHAT)?),
+            Err(_) => None,
+        };
+        if let Some(device) = &device
+            && device.backing != owner.backing
+        {
+            return Err(refused(
+                WHAT,
+                format!(
+                    "the device record names backing {}, not {}",
+                    device.backing, owner.backing
+                ),
+                true,
+            ));
+        }
+        Ok(OpenedMemory {
+            owner,
+            device,
+            connection: BackingConnection::new(stream),
+        })
+    }
+}
+
+/// The incarnation of a read-only block device, as a writer's descriptor binds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceIncarnation {
+    /// The block device's `dev_t`.
+    pub device_number: u64,
+    /// Its size in bytes.
+    pub size: u64,
+    /// The kernel's disk sequence number.
+    pub disk_sequence: u64,
+}
+
+/// What a served backing keeps open for its run: the handoff, and the device's descriptor.
+pub trait BackingHold: Send + Sync + std::fmt::Debug {
+    /// Whether the backing ended.
+    fn ended(&self) -> bool;
+
+    /// Tells the backing the VMM its guest runs in.
+    fn expect_vmm(&self, vmm: ExpectedVmm) -> Result<(), BoxError>;
+}
+
+/// A root's disk a backing serves.
+#[derive(Debug)]
+pub struct ServedRoot {
+    /// The backing's number.
+    pub backing: u64,
+    /// The block device's node.
+    pub node: PathBuf,
+    /// The incarnation the node opened.
+    pub device: DeviceIncarnation,
+    /// What the run keeps open.
+    pub hold: Box<dyn BackingHold>,
+}
+
+/// Memory a backing serves.
+#[derive(Debug)]
+pub struct ServedMemory {
+    /// The backing's number.
+    pub backing: u64,
+    /// The memory device's node.
+    pub node: PathBuf,
+    /// What the run keeps open.
+    pub hold: Box<dyn BackingHold>,
+}
+
+/// Where a start's backings come from: the remote process.
+pub trait ServedBackings: Send + Sync + std::fmt::Debug {
+    /// Whether backings serve now: the remote process serves and presents devices. A node
+    /// whose remote process presents none lays every published disk out and refuses served
+    /// memory.
+    fn serves(&self) -> bool {
+        true
+    }
+
+    /// Opens the root backing `spec` names. The paths and the incarnation are filled in here.
+    fn open_root(&self, spec: RootfsBackingSpec) -> Result<ServedRoot, BoxError>;
+
+    /// Opens the memory backing `spec` names. The paths and the incarnation are filled in here.
+    fn open_memory(&self, spec: MemoryBackingSpec) -> Result<ServedMemory, BoxError>;
+
+    /// Closes one execution's backing of `kind`; `backing` names the one the caller means.
+    fn close(
+        &self,
+        kind: BackingKind,
+        sandbox: SandboxId,
+        execution: u64,
+        backing: Option<u64>,
+    ) -> Result<(), BoxError>;
+}
+
+/// How long the answer to whether the remote process presents devices is kept.
+pub const SERVES_KEPT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The node's backings: the remote process's, over its channel.
+#[derive(Debug)]
+pub struct RemoteBackings {
+    channel: RemoteChannel,
+    system_dir: PathBuf,
+    incarnation: String,
+    serves: Mutex<Option<(std::time::Instant, bool)>>,
+}
+
+#[derive(Debug)]
+struct RemoteHold {
+    connection: BackingConnection,
+    // The device stays open while the run holds it: its descriptor is the node's own lease.
+    _device: Option<OwnedFd>,
+}
+
+impl BackingHold for RemoteHold {
+    fn ended(&self) -> bool {
+        self.connection.ended()
+    }
+
+    fn expect_vmm(&self, vmm: ExpectedVmm) -> Result<(), BoxError> {
+        self.connection.expect_vmm(vmm).map_err(BoxError::new)
+    }
+}
+
+impl RemoteBackings {
+    /// The backings of the remote process at `channel`, whose records live under
+    /// `system_dir`, opened by the control incarnation `incarnation`.
+    pub fn new(channel: RemoteChannel, system_dir: &Path, incarnation: impl Into<String>) -> Self {
+        RemoteBackings {
+            channel,
+            system_dir: system_dir.to_path_buf(),
+            incarnation: incarnation.into(),
+            serves: Mutex::new(None),
+        }
+    }
+
+    /// The channel.
+    pub fn channel(&self) -> &RemoteChannel {
+        &self.channel
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn incarnation_of(device: &OwnedFd) -> Result<DeviceIncarnation, BoxError> {
+    let identity = agentrun_chains::identify_device(&device.as_fd()).map_err(BoxError::new)?;
+    Ok(DeviceIncarnation {
+        device_number: identity.device_number,
+        size: identity.size,
+        disk_sequence: identity.disk_sequence,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn incarnation_of(device: &OwnedFd) -> Result<DeviceIncarnation, BoxError> {
+    // A block device's identity is read with Linux's block ioctls alone.
+    let _ = device.as_fd();
+    Err(BoxError::new(EngineError::Unsupported {
+        what: "a served device on a host without Linux's block ioctls".to_owned(),
+        location: snafu::location!(),
+    }))
+}
+
+impl ServedBackings for RemoteBackings {
+    fn serves(&self) -> bool {
+        if let Some((at, serves)) = *self.serves.lock()
+            && at.elapsed() < SERVES_KEPT
+        {
+            return serves;
+        }
+        // A process that does not answer, recovers or presents no device serves nothing now.
+        let serves = self.channel.hello().is_ok_and(|status| {
+            status.phase == wire::Phase::Serving as i32 && status.devices.is_some()
+        });
+        *self.serves.lock() = Some((std::time::Instant::now(), serves));
+        serves
+    }
+
+    fn open_root(&self, mut spec: RootfsBackingSpec) -> Result<ServedRoot, BoxError> {
+        let dir = records_dir(
+            &self.system_dir,
+            BackingKind::Rootfs,
+            spec.sandbox,
+            spec.execution,
+        );
+        spec.owner_path = dir.join(ROOT_OWNER);
+        spec.incarnation.clone_from(&self.incarnation);
+        let opened = self.channel.open_rootfs(&spec).map_err(BoxError::new)?;
+        let device = match incarnation_of(&opened.device) {
+            Ok(device) => device,
+            Err(error) => {
+                let _ = self.close(
+                    BackingKind::Rootfs,
+                    spec.sandbox,
+                    spec.execution,
+                    Some(opened.backing),
+                );
+                return Err(error);
+            }
+        };
+        Ok(ServedRoot {
+            backing: opened.backing,
+            node: opened.owner.block_device.clone(),
+            device,
+            hold: Box::new(RemoteHold {
+                connection: opened.connection,
+                _device: Some(opened.device),
+            }),
+        })
+    }
+
+    fn open_memory(&self, mut spec: MemoryBackingSpec) -> Result<ServedMemory, BoxError> {
+        let dir = records_dir(
+            &self.system_dir,
+            BackingKind::Memory,
+            spec.sandbox,
+            spec.execution,
+        );
+        spec.listener_path = dir.join("pager.sock");
+        spec.state_dir = dir;
+        spec.incarnation.clone_from(&self.incarnation);
+        let opened = self.channel.open_memory(&spec).map_err(BoxError::new)?;
+        let Some(device) = opened.device else {
+            let _ = self.close(
+                BackingKind::Memory,
+                spec.sandbox,
+                spec.execution,
+                Some(opened.owner.backing),
+            );
+            return Err(BoxError::new(refused(
+                "a memory backing's open",
+                "the backing presents no memory device",
+                false,
+            )));
+        };
+        Ok(ServedMemory {
+            backing: opened.owner.backing,
+            node: device.block_device,
+            hold: Box::new(RemoteHold {
+                connection: opened.connection,
+                _device: None,
+            }),
+        })
+    }
+
+    fn close(
+        &self,
+        kind: BackingKind,
+        sandbox: SandboxId,
+        execution: u64,
+        backing: Option<u64>,
+    ) -> Result<(), BoxError> {
+        self.channel
+            .close(kind.wire(), sandbox, execution, backing)
+            .map_err(BoxError::new)
+    }
+}
+
+#[cfg(test)]
+#[path = "backings.test.rs"]
+mod tests;

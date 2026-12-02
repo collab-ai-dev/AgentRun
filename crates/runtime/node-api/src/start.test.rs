@@ -455,14 +455,16 @@ fn a_native_start_binds_its_network_in_the_catalog_under_its_effective_digest() 
 
 #[test]
 fn a_replica_period_protects_the_run() {
-    let start = workload_create(
+    let start = workload_start(
         &workload(|w| w["replica_period_secs"] = json!(60)),
         Some(&resources()),
         attempt(),
         MAX,
+        false,
     )
     .unwrap();
     assert_eq!(start.options.replica_period_secs, Some(60));
-    let unprotected = workload_create(&workload(|_| {}), Some(&resources()), attempt(), MAX).unwrap();
+    let unprotected =
+        workload_start(&workload(|_| {}), Some(&resources()), attempt(), MAX, false).unwrap();
     assert_eq!(unprotected.options.replica_period_secs, None);
 }

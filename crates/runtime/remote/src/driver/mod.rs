@@ -8,6 +8,7 @@
 //! hydration store, the sparse cache, the durable origin and the peers. Every request the
 //! device answers moves its backing's liveness count.
 
+pub mod shared;
 #[cfg(target_os = "linux")]
 pub mod ublk;
 
@@ -133,6 +134,7 @@ pub struct DeviceDriver<P> {
     complete: Vec<PathBuf>,
     settings: DriverSettings,
     runtime: Handle,
+    shared: Arc<shared::SharedDevices>,
 }
 
 impl<P: fmt::Debug> fmt::Debug for DeviceDriver<P> {
@@ -180,12 +182,18 @@ impl<P: DevicePlane> DeviceDriver<P> {
             complete,
             settings,
             runtime,
+            shared: Arc::new(shared::SharedDevices::default()),
         }
     }
 
     /// The plane.
     pub fn plane(&self) -> &P {
         &self.plane
+    }
+
+    /// The shared memory devices.
+    pub fn shared(&self) -> &Arc<shared::SharedDevices> {
+        &self.shared
     }
 
     fn broker(&self, kind: BrokerKind) -> Result<RangeBroker> {
@@ -220,6 +228,22 @@ impl<P: DevicePlane> DeviceDriver<P> {
         shape: DeviceShape,
         ctx: OpenContext,
     ) -> Result<Box<dyn ServedBacking>> {
+        let (device, record) = self.bring(backing, shape, &ctx)?;
+        Ok(Box::new(DeviceBacking {
+            device: Some(device),
+            record,
+            events: ctx.events,
+            liveness: ctx.liveness,
+        }))
+    }
+
+    /// Brings a device of `shape` serving `backing` up, or takes the one `ctx` resumes back.
+    fn bring(
+        &self,
+        backing: Box<dyn BlockBacking>,
+        shape: DeviceShape,
+        ctx: &OpenContext,
+    ) -> Result<(Box<dyn PlaneDevice>, DeviceRecord)> {
         let size = backing.size();
         let counted: Box<dyn BlockBacking> = Box::new(Counted {
             inner: backing,
@@ -255,12 +279,7 @@ impl<P: DevicePlane> DeviceDriver<P> {
             size,
             mark: ctx.resume.as_ref().map_or(self.plane.mark(), |r| r.mark),
         };
-        Ok(Box::new(DeviceBacking {
-            device: Some(device),
-            record,
-            events: ctx.events,
-            liveness: ctx.liveness,
-        }))
+        Ok((device, record))
     }
 }
 
@@ -285,6 +304,60 @@ impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
             source,
             location: snafu::location!(),
         })?;
+        // A start of a set of generations a presented device serves joins it.
+        let document =
+            agentrun_artifact_format::MemoryChainDocument::decode(spec.manifest.as_bytes())
+                .map_err(|error| {
+                    RemoteError::refused(format!("the memory chain does not decode: {error}"), false)
+                })?;
+        let key = shared::device_key(&document, device.part.as_ref(), shape);
+        let resumed = ctx.resume.as_ref().map(|record| record.device_id);
+        let member = ctx.backing;
+        let (events, liveness) = (ctx.events.clone(), Arc::clone(&ctx.liveness));
+        let shared = Arc::clone(&self.shared);
+        shared.found_or_join(&key, member, events, liveness, resumed, || {
+            self.found_memory(spec, device, shape, &ctx)
+        })
+    }
+
+    fn open_rootfs(
+        &self,
+        spec: &RootfsBackingSpec,
+        ctx: OpenContext,
+    ) -> Result<Box<dyn ServedBacking>> {
+        if !spec.lowers.is_empty() {
+            return Err(RemoteError::refused(
+                "an overlay root's lower images are not served by this remote process",
+                false,
+            ));
+        }
+        let broker = self.broker(BrokerKind::Disk)?;
+        let copies = copies(&spec.grants);
+        let (_, reader) = open_disk(&spec.manifest, |object| {
+            broker.byte_source(granted(object, &copies), ReadKind::Guest)
+        })?;
+        self.serve(Box::new(ChainBacking::new(reader)), self.settings.disk, ctx)
+    }
+
+    fn device_recovery(&self) -> Option<agentrun_node_channel::remote::v1::DeviceRecovery> {
+        Some(self.plane.recovery())
+    }
+
+    fn check_devices(&self) {
+        self.shared.check();
+    }
+}
+
+impl<P: DevicePlane> DeviceDriver<P> {
+    /// Founds the memory device `spec` names: its chain opened under the founder's grants and
+    /// tenant, its device brought up (or taken back).
+    fn found_memory(
+        &self,
+        spec: &MemoryBackingSpec,
+        device: &crate::records::backing::MemoryDeviceSpec,
+        shape: DeviceShape,
+        ctx: &OpenContext,
+    ) -> Result<(Box<dyn PlaneDevice>, DeviceRecord)> {
         let broker = self.broker(BrokerKind::Memory)?;
         let copies = copies(&spec.grants);
         let opened = open_memory(&spec.manifest, |object| {
@@ -311,30 +384,7 @@ impl<P: DevicePlane> BackingDriver for DeviceDriver<P> {
         if source.is_empty() {
             return Err(RemoteError::refused("a memory device of no page", false));
         }
-        self.serve(Box::new(SourceBacking::new(source)), shape, ctx)
-    }
-
-    fn open_rootfs(
-        &self,
-        spec: &RootfsBackingSpec,
-        ctx: OpenContext,
-    ) -> Result<Box<dyn ServedBacking>> {
-        if !spec.lowers.is_empty() {
-            return Err(RemoteError::refused(
-                "an overlay root's lower images are not served by this remote process",
-                false,
-            ));
-        }
-        let broker = self.broker(BrokerKind::Disk)?;
-        let copies = copies(&spec.grants);
-        let (_, reader) = open_disk(&spec.manifest, |object| {
-            broker.byte_source(granted(object, &copies), ReadKind::Guest)
-        })?;
-        self.serve(Box::new(ChainBacking::new(reader)), self.settings.disk, ctx)
-    }
-
-    fn device_recovery(&self) -> Option<agentrun_node_channel::remote::v1::DeviceRecovery> {
-        Some(self.plane.recovery())
+        self.bring(Box::new(SourceBacking::new(source)), shape, ctx)
     }
 }
 

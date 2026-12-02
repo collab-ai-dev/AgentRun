@@ -564,23 +564,25 @@ impl ApiServer {
                 client: Arc::clone(&client),
             }),
         );
-        let service = Arc::new(ApiService::new(
-            Arc::clone(&owner),
-            Arc::clone(&nodes),
-            Arc::clone(&client),
-            Arc::clone(&store),
-            create,
-            tickets,
-            Arc::clone(&parts.clock),
-            ListSettings {
-                concurrency: config.api_server.list_concurrency,
-                deadline: Duration::from_millis(config.api_server.list_deadline_ms),
-            },
-        )
-        .with_migration(match &config.migration {
-            Some(section) => section.settings()?,
-            None => None,
-        }));
+        let service = Arc::new(
+            ApiService::new(
+                Arc::clone(&owner),
+                Arc::clone(&nodes),
+                Arc::clone(&client),
+                Arc::clone(&store),
+                create,
+                tickets,
+                Arc::clone(&parts.clock),
+                ListSettings {
+                    concurrency: config.api_server.list_concurrency,
+                    deadline: Duration::from_millis(config.api_server.list_deadline_ms),
+                },
+            )
+            .with_migration(match &config.migration {
+                Some(section) => section.settings()?,
+                None => None,
+            }),
+        );
         let state = Arc::new(Shared {
             resources: Arc::new(Resources::new(Arc::clone(&store), Arc::clone(&policies))),
             service,

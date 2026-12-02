@@ -67,3 +67,33 @@ fn a_size_past_a_terabyte_is_refused() {
         Refusal::Size
     );
 }
+
+#[test]
+fn a_manifest_spelled_as_a_json_value_in_any_member_order_is_its_one_encoding() {
+    let frozen = manifest(vec![blob("chain", b"1"), blob("layer", b"2")])
+        .freeze()
+        .unwrap();
+    // A JSON body's value: members re-ordered by the map it is parsed into.
+    let value: serde_json::Value = serde_json::from_slice(frozen.bytes()).unwrap();
+    let again = Manifest::from_json(&value).unwrap();
+    assert_eq!(again.bytes(), frozen.bytes());
+    assert_eq!(again.digest(), frozen.digest());
+
+    let mut unknown = value.clone();
+    unknown["extra"] = serde_json::json!(1);
+    assert!(Manifest::from_json(&unknown).is_err());
+    let mut missing = value.clone();
+    missing.as_object_mut().unwrap().remove("kind");
+    assert!(Manifest::from_json(&missing).is_err());
+    // Canonical JSON drops the null parent: its absence is the null.
+    let mut canonical = value.clone();
+    canonical.as_object_mut().unwrap().remove("parent");
+    assert_eq!(
+        Manifest::from_json(&canonical).unwrap().bytes(),
+        frozen.bytes()
+    );
+    let mut misspelt = value;
+    misspelt["blobs"][0]["size"] = serde_json::json!("4096");
+    assert!(Manifest::from_json(&misspelt).is_err());
+    assert!(Manifest::from_json(&serde_json::json!({"kind": "acceptance"})).is_err());
+}

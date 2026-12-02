@@ -3311,6 +3311,7 @@ components:
           maxItems: 4096
           description: The copy of every object the manifests name; a longer list is indexed first.
           items: {$ref: "#/components/schemas/ObjectCopy"}
+        virtual_size: {type: integer, format: int64, minimum: 0, description: "The root disk's size in bytes, as its disk chain document states it: what each start of the version is charged at least. The publishing tool reports it."}
         start: {$ref: "#/components/schemas/TemplateStart"}
         mount_slots:
           type: array

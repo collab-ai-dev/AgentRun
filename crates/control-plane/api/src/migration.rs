@@ -108,10 +108,14 @@ pub fn view_of(view: &internal::InternalOperationView) -> internal::MigrationVie
         }),
         _ => None,
     };
-    let stop = result.and_then(|r| r.get("stop")).map(|stop| internal::MigrationStop {
-        source_ms: stop.get("source_ms").and_then(serde_json::Value::as_u64),
-        after_commit_ms: stop.get("after_commit_ms").and_then(serde_json::Value::as_u64),
-    });
+    let stop = result
+        .and_then(|r| r.get("stop"))
+        .map(|stop| internal::MigrationStop {
+            source_ms: stop.get("source_ms").and_then(serde_json::Value::as_u64),
+            after_commit_ms: stop
+                .get("after_commit_ms")
+                .and_then(serde_json::Value::as_u64),
+        });
     let step = match view.status {
         internal::OperationStatus::Completed | internal::OperationStatus::Failed => {
             Some(internal::MigrationStep::Done)
@@ -173,13 +177,13 @@ impl ApiService {
             ));
         }
         let operation = OperationId::mutation(caller.tenant, "migrations", key);
-        let digest = SemanticDigest::of_bytes(
-            &serde_json::to_vec(request).map_err(|error| ApiError::Encode {
+        let digest = SemanticDigest::of_bytes(&serde_json::to_vec(request).map_err(|error| {
+            ApiError::Encode {
                 what: "migration",
                 error,
                 location: snafu::location!(),
-            })?,
-        )
+            }
+        })?)
         .to_string();
         if let Some(existing) = self.store().operation(operation.uuid()).await? {
             if existing.request_digest != digest {
@@ -193,7 +197,9 @@ impl ApiService {
         let (source, record) = match self.owner().resolve(caller.tenant, sandbox).await? {
             Resolved::Node { node, record } => (node, record),
             Resolved::Archived(_) => {
-                return Err(conflict("the sandbox is archived: it has no node to move from"));
+                return Err(conflict(
+                    "the sandbox is archived: it has no node to move from",
+                ));
             }
         };
         if request
@@ -231,7 +237,9 @@ impl ApiService {
         let deadline = now.saturating_add(
             i64::try_from(settings.deadline_secs.saturating_mul(1_000)).unwrap_or(i64::MAX),
         );
-        let on_timeout = request.on_timeout.unwrap_or(internal::HandoffOnTimeout::Abort);
+        let on_timeout = request
+            .on_timeout
+            .unwrap_or(internal::HandoffOnTimeout::Abort);
         let create = internal::OperationCreateRequest {
             operation_id: operation.uuid(),
             tenant_id: caller.tenant.to_string(),
@@ -319,7 +327,7 @@ impl ApiService {
                 NODE_CALL,
             )
             .await;
-        tracing::info!(sandbox = %p.sandbox, target = %p.target.node_id, held = held.is_ok(), "a migration's target was asked to hold room");
+        tracing::debug!(sandbox = %p.sandbox, target = %p.target.node_id, held = held.is_ok(), "a migration's target was asked to hold room");
         if let Err(error) = held {
             self.fail_migration(
                 p.operation,
@@ -367,7 +375,8 @@ impl ApiService {
                 remote_memory: policy.remote_memory.clone(),
                 rootfs: policy.rootfs.clone(),
                 network_authority,
-                archive_after_secs: (policy.archive_after_secs > 0).then_some(policy.archive_after_secs),
+                archive_after_secs: (policy.archive_after_secs > 0)
+                    .then_some(policy.archive_after_secs),
                 archive_target: policy.archive_target,
                 replica_period_secs: policy.replica_period_secs,
                 diagnostics: None,
@@ -400,10 +409,10 @@ impl ApiService {
                 nodes::pause_deadline(None).max(NODE_CALL),
             )
             .await;
-        tracing::info!(
+        tracing::debug!(
             sandbox = %p.sandbox,
             source = %p.source.node_id,
-            answered = ?paused.as_ref().map(|reply| (reply.status, String::from_utf8_lossy(&reply.body).into_owned())),
+            answered = ?paused.as_ref().map(|reply| reply.status),
             "a migration's source was sent its handoff"
         );
         let refused = match paused {
@@ -429,14 +438,20 @@ impl ApiService {
             Err(error) => Some((internal::MigrationReason::SourceFailed, error.to_string())),
         };
         if let Some((reason, message)) = refused {
-            self.release_inbound(&p.target, p.sandbox, p.operation).await;
+            self.release_inbound(&p.target, p.sandbox, p.operation)
+                .await;
             self.fail_migration(p.operation, reason, Some(outcome_here), &message)
                 .await?;
         }
         Ok(())
     }
 
-    async fn release_inbound(&self, target: &NodeEntry, sandbox: SandboxId, migration: OperationId) {
+    async fn release_inbound(
+        &self,
+        target: &NodeEntry,
+        sandbox: SandboxId,
+        migration: OperationId,
+    ) {
         let body = internal::NodeInboundReleaseRequest {
             migration_id: migration.uuid(),
         };
@@ -575,15 +590,25 @@ impl ApiService {
             },
             deadline_at: u64::try_from(commit.commit_not_after).unwrap_or(0),
         };
+        // A commit sent again after a lost answer is the store's to replay by its attempt: the
+        // closure is held already.
+        let committed_before = self
+            .store()
+            .find::<internal::HandoffRecovery>(&format!(
+                "/internal/v1/handoffs/{}",
+                commit.sandbox_id
+            ))
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|recovery| recovery.migration_id == plan.migration_id);
         let body = encode("closure hold", &hold)?;
-        let path = format!(
-            "/internal/v1/artifacts/{}:hold",
-            artifact.artifact_id
-        );
+        let path = format!("/internal/v1/artifacts/{}:hold", artifact.artifact_id);
         let stopped = Duration::from_millis(request.source_ms.unwrap_or(0));
         let window = HOLD_RETRY_WINDOW.saturating_sub(stopped);
         let started = tokio::time::Instant::now();
-        loop {
+        let mut held = committed_before;
+        while !held {
             match self
                 .client()
                 .verb::<internal::NodeArtifactHoldResult>(
@@ -595,7 +620,7 @@ impl ApiService {
                 )
                 .await
             {
-                Ok(_) => break,
+                Ok(_) => held = true,
                 Err(error) if error.peer_code().is_some() => {
                     tracing::info!(target = %target.node_id, error = %error, "the target refused to hold a handoff's closure");
                     return Ok(refused());
@@ -610,7 +635,7 @@ impl ApiService {
             }
         }
         let migration = plan.migration_id;
-        tracing::info!(%migration, target = %target.node_id, "a handoff's target holds its closure");
+        tracing::debug!(%migration, target = %target.node_id, "a handoff's target holds its closure");
         let wrapped = internal::StoreHandoffCommit { caller, request };
         let (_, answer) = self
             .store()
@@ -659,14 +684,12 @@ impl ApiService {
                 return Ok(view_of(&view));
             };
             let step = self.advance_once(&recovery).await;
-            tracing::info!(%id, step = ?step.as_ref().map_err(ToString::to_string), "a handoff advanced");
+            tracing::debug!(%id, step = ?step.as_ref().map_err(ToString::to_string), "a handoff advanced");
             match step? {
                 Step::Settled | Step::Wait => {
-                    let view = self
-                        .store()
-                        .operation(id)
-                        .await?
-                        .ok_or_else(|| ApiError::refused(PublicCode::NotFound, "no such migration"))?;
+                    let view = self.store().operation(id).await?.ok_or_else(|| {
+                        ApiError::refused(PublicCode::NotFound, "no such migration")
+                    })?;
                     return Ok(view_of(&view));
                 }
                 Step::Next => {}
@@ -724,7 +747,10 @@ impl ApiService {
                             self.revert(sandbox, &attempt).await?;
                             return Ok(Step::Next);
                         }
-                        match self.restore_handoff(&target, sandbox, recovery, &attempt).await {
+                        match self
+                            .restore_handoff(&target, sandbox, recovery, &attempt)
+                            .await
+                        {
                             Ok(()) => {
                                 self.confirm(sandbox, recovery, &attempt).await?;
                                 Ok(Step::Settled)
@@ -762,7 +788,8 @@ impl ApiService {
                     view.nodes()
                         .filter(|node| {
                             !tried.iter().any(|t| {
-                                t.node_id == node.node_id.as_str() && t.instance_uid == node.instance
+                                t.node_id == node.node_id.as_str()
+                                    && t.instance_uid == node.instance
                             }) && !(node.node_id.as_str() == recovery.source.node_id
                                 && node.instance == recovery.source.instance_uid)
                         })
@@ -837,13 +864,12 @@ impl ApiService {
             return Err(crate::store::refusal_of(target.peer(), &reply));
         }
         // The state alone decides the step: the run's record is read by the confirm.
-        let value: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|error| {
-            ApiError::Encode {
+        let value: serde_json::Value =
+            serde_json::from_slice(&reply.body).map_err(|error| ApiError::Encode {
                 what: "restore status",
                 error,
                 location: snafu::location!(),
-            }
-        })?;
+            })?;
         serde_json::from_value(value.get("state").cloned().unwrap_or_default()).map_err(|error| {
             tracing::info!(body = %String::from_utf8_lossy(&reply.body), "a restore status");
             ApiError::Encode {
@@ -862,8 +888,12 @@ impl ApiService {
         attempt: &internal::HandoffAttempt,
     ) -> Result<()> {
         // The room the target held is given back under the restore's own admission.
-        self.release_inbound(target, sandbox, OperationId::from_uuid(recovery.migration_id))
-            .await;
+        self.release_inbound(
+            target,
+            sandbox,
+            OperationId::from_uuid(recovery.migration_id),
+        )
+        .await;
         let source = self
             .ready_source(&recovery.artifact_id, sandbox, Some(&recovery.peers))
             .await?;
@@ -1118,7 +1148,8 @@ impl ApiService {
                 rootfs: policy.rootfs.clone(),
                 lease_expires_at: lease_until,
                 expires_at: active.expires_at,
-                archive_after_secs: (policy.archive_after_secs > 0).then_some(policy.archive_after_secs),
+                archive_after_secs: (policy.archive_after_secs > 0)
+                    .then_some(policy.archive_after_secs),
                 network_authority: network_authority.clone(),
                 archive_target: policy.archive_target,
                 replica_period_secs: policy.replica_period_secs,
@@ -1160,13 +1191,14 @@ impl ApiService {
                     return Ok(());
                 }
                 Err(error) if refused_for_good(&error) => {
-                    let revert =
-                        internal::AnchorCommand::RevertAnchorCommand(internal::RevertAnchorCommand {
+                    let revert = internal::AnchorCommand::RevertAnchorCommand(
+                        internal::RevertAnchorCommand {
                             command: internal::revert_anchor_command::Command::Revert,
                             owner: target_key,
                             tenancy: tenancy.to_string(),
                             operation_id: attempt.uuid(),
-                        });
+                        },
+                    );
                     let (_, reverted) = self
                         .store()
                         .call::<internal::AnchorWrite>(

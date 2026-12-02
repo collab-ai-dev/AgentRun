@@ -10,6 +10,7 @@
 
 mod error;
 mod frame;
+pub mod records;
 mod version;
 
 pub use error::Error;

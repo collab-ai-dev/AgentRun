@@ -23,9 +23,18 @@ struct FakeReads {
     documents: Mutex<Vec<(String, Vec<u8>)>>,
     roots_read: AtomicU64,
     documents_read: AtomicU64,
+    seeds: Mutex<Vec<agentrun_node_channel::records::peer::PeerSeed>>,
 }
 
 impl PublicationReads for FakeReads {
+    fn seed_peers(
+        &self,
+        seed: &agentrun_node_channel::records::peer::PeerSeed,
+    ) -> Result<(), BoxError> {
+        self.seeds.lock().push(seed.clone());
+        Ok(())
+    }
+
     fn read_root(&self, _read: RootRead<'_>) -> Result<Vec<u8>, BoxError> {
         self.roots_read.fetch_add(1, Ordering::SeqCst);
         Ok(self.root.lock().clone())
@@ -140,6 +149,7 @@ fn asked(artifact: ArtifactId, root: &PublicationRoot) -> PublishedCheckpoint<'s
         size: None,
         disk_mib: Some(64),
         deadline_unix_ms: u64::MAX,
+        holders: &[],
     }
 }
 
@@ -216,8 +226,94 @@ fn a_root_that_names_another_disk_chain_than_the_descriptor_is_refused() {
     assert!(reader.checkpoint(&wrong).is_err());
 }
 
+/// A memory chain seeded from a small image: its document's canonical bytes.
+fn memory_document(artifact: ArtifactId) -> Vec<u8> {
+    use agentrun_artifact_format::{Region, VmmIdentity};
+    use agentrun_publication::memory::{SeedInput, encode_seed};
+    use agentrun_publication::store::PublicationStore;
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("memory.bin");
+    let state = dir.path().join("vmstate.bin");
+    std::fs::write(&image, vec![7u8; 4 * 4096]).unwrap();
+    std::fs::write(&state, b"state").unwrap();
+    let store = PublicationStore::open(&dir.path().join("store")).unwrap();
+    let encoded = encode_seed(
+        &store,
+        &SeedInput {
+            image: &image,
+            state: &state,
+            regions: &[Region {
+                guest_base: 0,
+                len: 4 * 4096,
+            }],
+            vmm: VmmIdentity {
+                backend: "firecracker".to_owned(),
+                snapshot_format: "firecracker-14".to_owned(),
+                cpu_template: "T2".to_owned(),
+            },
+            compression: agentrun_publication::Compression::None,
+            subject: artifact,
+            producer: "agentrun-test 1",
+        },
+        &agentrun_publication::Stop::new(),
+    )
+    .unwrap();
+    encoded.document.bytes().to_vec()
+}
+
 #[test]
-fn memory_stored_as_a_chain_is_refused_as_unsupported() {
+fn memory_stored_as_a_chain_is_served_and_its_file_is_a_hole() {
+    let artifact = ArtifactId::new_v7(false, tenant());
+    let files: &[(&str, &[u8])] = &[("manifest.json", b"{}")];
+    let (mut root, _) = root_of(artifact, files, &[], None);
+    let document = memory_document(artifact);
+    let identity = ChainIdentity::of_bytes(&document);
+    let document_name = ObjectName::Content(ObjectDigest::from_bytes(*identity.as_bytes()));
+    root.closure = Closure::Directory {
+        manifest: "manifest.json".to_owned(),
+        memory_image: Some(ChainedFile {
+            name: "memory.img".to_owned(),
+            size: 4 * 4096,
+        }),
+        rootfs: None,
+    };
+    root.memory_chain = Some(ChainRef {
+        document: identity,
+        objects: Vec::new(),
+    });
+    root.copies.push(CopyEntry {
+        name: document_name,
+        copy: copy(),
+    });
+    root.copies.sort_by_key(|entry| entry.name);
+    root.bundle.push(SizedObject {
+        name: document_name,
+        size: document.len() as u64,
+    });
+    let stored = root.encode(&[&document]).unwrap();
+    let (reads, reader) = reader_of(stored);
+    let (checkpoint, disks) = reader.checkpoint(&asked(artifact, &root)).unwrap();
+    assert!(disks.is_empty());
+    // The root carries the document: nothing more is fetched.
+    assert_eq!(reads.documents_read.load(Ordering::SeqCst), 0);
+    assert_eq!(checkpoint.holes, vec![("memory.img".to_owned(), 4 * 4096)]);
+    let served = checkpoint.served.unwrap();
+    assert_eq!(served.source, root.manifest_digest().to_string());
+    let memory = served.memory.unwrap();
+    assert_eq!(memory.manifest.as_bytes(), document.as_slice());
+    assert_eq!(memory.document, ObjectDigest::from_bytes(*identity.as_bytes()));
+    // Every copy the root binds is granted, the document's among them.
+    assert_eq!(served.grants.len(), root.copies.len());
+    assert!(
+        served
+            .grants
+            .iter()
+            .any(|grant| grant.blob == document_name.to_string())
+    );
+}
+
+#[test]
+fn a_chained_memory_file_with_no_chain_is_unavailable() {
     let artifact = ArtifactId::new_v7(false, tenant());
     let files: &[(&str, &[u8])] = &[("manifest.json", b"{}")];
     let (mut root, _) = root_of(artifact, files, &[], None);
@@ -234,7 +330,7 @@ fn memory_stored_as_a_chain_is_refused_as_unsupported() {
     let error = reader.checkpoint(&asked(artifact, &root)).unwrap_err();
     assert_eq!(
         error.status_code(),
-        agentrun_error::StatusCode::Internal(agentrun_error::InternalCode::Unsupported)
+        agentrun_error::StatusCode::Internal(agentrun_error::InternalCode::ArtifactUnavailable)
     );
 }
 
@@ -346,4 +442,37 @@ fn a_published_checkpoint_restores_through_the_reader() {
     assert_eq!(record.size, published.size);
     assert_eq!(record.boot_shape, published.boot_shape);
     assert_eq!(record.sandbox_id, id);
+}
+
+#[test]
+fn holders_are_seeded_before_the_root_is_read() {
+    use agentrun_node_channel::records::peer::SeedPeer;
+    let artifact = ArtifactId::new_v7(false, tenant());
+    let files: &[(&str, &[u8])] = &[("manifest.json", b"{}")];
+    let (root, stored) = root_of(artifact, files, &[], None);
+    let (reads, reader) = reader_of(stored);
+    let holders = vec![SeedPeer {
+        endpoint: "ab".repeat(32),
+        node_instance: "node-a/0190f1e2-d3c4-7a5b-8c6d-7e8f90a1b2c3".to_owned(),
+        direct_addresses: vec!["10.0.0.1:7443".parse().unwrap()],
+    }];
+    let mut asked = asked(artifact, &root);
+    asked.holders = &holders;
+    asked.memory_chain = None;
+    reader.checkpoint(&asked).unwrap();
+    let seeds = reads.seeds.lock().clone();
+    assert_eq!(seeds.len(), 1);
+    assert_eq!(seeds[0].peers, holders);
+    assert_eq!(
+        seeds[0].digests,
+        vec![ObjectDigest::from_bytes(*root.manifest_digest().as_bytes())]
+    );
+    // A descriptor that names no holder seeds nothing.
+    let (reads, reader) = reader_of(root.encode(&[]).unwrap());
+    reader.checkpoint(&asked_plain(artifact, &root)).unwrap();
+    assert!(reads.seeds.lock().is_empty());
+}
+
+fn asked_plain(artifact: ArtifactId, root: &PublicationRoot) -> PublishedCheckpoint<'static> {
+    asked(artifact, root)
 }

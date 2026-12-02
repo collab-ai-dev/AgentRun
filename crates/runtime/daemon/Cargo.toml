@@ -65,6 +65,11 @@ tar.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+agentrun-artifact-format.workspace = true
+agentrun-cow.workspace = true
+agentrun-publication.workspace = true
+agentrun-ublk.workspace = true
+agentrun-ublk-sys.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 

@@ -1396,3 +1396,61 @@ own memory file; where it does (a Firecracker checkpoint of the `image` form, wh
 lay back to back to the file's size), the memory is encoded as a seed under `snapshot.memory_object_compression`. **Meanwhile**: the
 memory of a `diff` or `layered` checkpoint is still published as a blob of the closure; the control process's encode of a lineage into
 the publication store is not built.
+
+## Found while building registered starts, mount slots and zip toolkits
+
+### A registered template's image manifests and the copies of its pinned tools
+
+[artifacts/template-images.md](../artifacts/template-images.md#root-layouts) has an upper's chain name its layers and image of metadata by
+manifest digest, and `agentrun-remote-image publish` uploads only blobs, so a node that pulls a registered template could find the root's
+chain document (its durable location) but not the manifests that name the images' chain documents. Likewise
+[guest/boot-contract.md](../guest/boot-contract.md#tools-releases-and-pins) has the node fetch a pinned tools image or kernel "from its durable
+origin by digest", while an origin is read only at a physical copy and a release names none. **Resolved in `specs/`**: the registration's
+`lower_manifests` are kept on the version (`StoreTemplateRegistration`, `StoreTemplateRecord`) and handed to each start
+(`RegisteredTemplateRef.lower_manifests`, at most 5); a node takes each image's manifest by the digest the root's chain names and checks
+each chain document against its name. `ToolsImage` and `ToolsKernel` carry the `copy` the release's upload wrote, which `publish-tools`
+now fills; a pin without one is booted only from the pool.
+
+### A manifest's digest at a registration, and a version's disk size
+
+[artifacts/README.md](../artifacts/README.md#the-manifest-and-content-identity) makes a manifest's digest the SHA-256 of its frozen
+encoding (keys in table order, `parent` kept as `null`), while the API server checked a registration's manifest against its sorted
+canonical JSON, which no real manifest passes, and took the version's disk size from a `virtual_size` member no manifest has. **Reading
+taken**: a registration's value that is an artifact manifest is rebuilt into its one encoding (`Manifest::from_json`: members in any order,
+an absent `parent` read as its `null`, as canonical JSON drops it); a value that is no artifact manifest keeps the canonical-JSON check.
+Each of `lower_manifests` must be an artifact manifest. **Resolved in `specs/`**: `TemplateRegistration.virtual_size` (the root disk's
+bytes, which `publish` reports from the chain document) is what each start of the version is charged at least; a registration without it
+falls back to the manifest's member, else 0, and a node refuses a start below its template's disk.
+
+### The VM of a registered template, and the tools pool
+
+[guest/boot-contract.md](../guest/boot-contract.md#tools-releases-and-pins) has every boot of a registered version take its pinned image
+and kernel, and the node build the VM. **Reading taken**: the node keeps a guest base from its file (the backend's kernel and base command
+line, the machine's default size, the disks' access-time mode), built whether or not `vmm.tools_drive` is named. An overlay root boots a
+guest of the root's runtime (else the node's Linux runtime) on the pinned tools drive and, where the version pins one, its kernel (else the
+node's); a guest of another architecture than the node's is `node_infeasible`. A whole disk boots its runtime's firmware on the pinned agent
+disk with no kernel; the driver's description check refuses a backend that boots none. The root and each image are decoded into the
+decoded store by their assembly; the pool keeps each pinned file as `<data dir>/tools/<hex>.img`, fetched at its copy, hashed before it is
+placed and made `0444`; a held template's start reads no document. Every boot records its tools image's digest on the row, which the
+facade reads. **Meanwhile**: the pool evicts nothing and the push owner does not hold the images of staged and active releases ahead of
+starts; a registered start carries no application, no sentry and no hooks (the cell sends none of the version's start yet); a replica
+learns a new release at its next policy poll, not at the registration's read-back.
+
+### Mount slots and scratch bases of a node-configured template
+
+[node/control-process.md](../node/control-process.md#templates-on-the-node) has a registration take no live mount yet prepare the scratch
+bases, and [control-plane/templates.md](../control-plane/templates.md#mount-slots) gives a version slots each create binds. **Reading
+taken**: a node file's template declares slots (the domain's `MountSlot`, checked together at registration and kept in the row); each
+create of the template binds its provider mounts to them before anything is admitted (a mount of no slot, a changed fixed field, more access
+and an unbound required slot are `invalid_request`); warm stock binds none. **Meanwhile**: no boot places the read-only placeholders (the
+Linux agent runs no `place_nfs_placeholders`), and a registration prepares no scratch base, since a template names no scratch disk shape:
+a base is built at the first start of its shape.
+
+### A toolkit's zip source
+
+[node/toolkits-and-exports.md](../node/toolkits-and-exports.md#build) lists `zip` among a build's formats without the archive's rules.
+**Reading taken**: the archive is read in memory through its central directory; each entry stored or deflated is checked against its size
+and CRC; a Unix archiver's mode, directories and symbolic links are kept, another host's entries become files of mode 0644 and directories
+of 0755; zip64, encryption, another method, a device node, an absolute, empty-component or `..` name, and more than four times the source
+bound unpacked are refused. The tar stream then passes the child's filter as any other. **Meanwhile**: a `directory` source (an S3 prefix)
+is still refused.

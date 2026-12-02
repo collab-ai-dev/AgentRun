@@ -265,7 +265,8 @@ fn vectors() -> Vec<Scenario> {
             "R3",
             "An unknown transfer commit, and a late target execution",
             v18,
-        ),
+        )
+        .within(Duration::from_secs(300)),
         Scenario::run(
             "v21.physical-release",
             "R1",
@@ -1122,7 +1123,9 @@ fn v16() -> Outcome {
         Duration::from_secs(90),
         || replica_stage(&cell, 0, &id).is_none(),
     )?;
-    let anchor = cell.anchor(&id.to_string()).unwrap_or(serde_json::Value::Null);
+    let anchor = cell
+        .anchor(&id.to_string())
+        .unwrap_or(serde_json::Value::Null);
     ensure!(
         anchor.get("replica").is_none_or(serde_json::Value::is_null),
         "an anchor names a replica of the ended run: {anchor}"
@@ -1195,18 +1198,75 @@ fn v17() -> Outcome {
 }
 
 fn v18() -> Outcome {
-    let cell = cell(2, 1)?;
+    let cell = Cell::new(&CellSetup {
+        nodes: 3,
+        replicas: 1,
+        links: true,
+        ..CellSetup::default()
+    })?;
     let client = cell.client(0)?;
-    cell.block_on(create_running(&client))?;
+    let id = cell.block_on(async { id_of(&create_running(&client).await?) })?;
     let source = busy_node(&cell).ok_or("no node runs the sandbox")?;
-    let answer = evacuate(&cell, &cell.nodes[source].setup.name, 60)?;
+    let target = (source + 1) % 3;
+    let next = (source + 2) % 3;
+    // The source stops at its held capture; meanwhile its answers from the cell are dropped.
+    let held = cell.nodes[source]
+        .host
+        .break_at("checkpoint_held", Edge::Return, None);
+    // Target B fails its restore after the commit.
+    cell.nodes[target]
+        .host
+        .inject(agentrun_vmm_simulated::Fault::SpawnFails);
+    let answer = cell.migrate(&id.to_string(), &cell.nodes[target].setup.name, "m-1")?;
     ensure!(
         answer.status < 300,
         "a running migration is refused: {} {}",
         answer.status,
         answer.body
     );
-    Err("harness: the lost commit answer needs a drop on the source's link to the store".to_owned())
+    ensure!(
+        held.wait_held(SETTLE),
+        "the migration never held the source's VM"
+    );
+    cell.links[source].to_cell.drop_answers(true);
+    held.release();
+    // The commit applies; its answer is lost, and the source sends it again every second.
+    crate::node::until("the commit applies", SETTLE, || {
+        cell.anchor(&id.to_string())
+            .is_ok_and(|anchor| anchor["tenancy"] != serde_json::json!("0"))
+    })?;
+    ensure!(
+        cell.nodes[source].live_vmms() == 1,
+        "the source's held VM ended before a decoded answer"
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    ensure!(
+        cell.nodes[source].live_vmms() == 1,
+        "the source ran on or ended without the store's answer"
+    );
+    cell.links[source].to_cell.drop_answers(false);
+    // Target B fails and is reverted; the next candidate (the source's own) restores at
+    // tenancy 2, and B holds no run of the sandbox.
+    cell.block_on(async {
+        until_state(&client, &id, &["running"], Duration::from_secs(90)).await?;
+        Ok::<_, String>(())
+    })?;
+    crate::node::until("one run of the sandbox", SETTLE, || cell.live_vmms() == 1)?;
+    ensure!(
+        cell.nodes[target].live_vmms() == 0,
+        "the reverted target runs the sandbox"
+    );
+    ensure!(
+        cell.nodes[next].live_vmms() == 1,
+        "the next candidate does not run the sandbox"
+    );
+    let anchor = cell.anchor(&id.to_string())?;
+    ensure!(
+        anchor["tenancy"] == serde_json::json!("2"),
+        "the sandbox runs at tenancy {} after the revert, not 2",
+        anchor["tenancy"]
+    );
+    Ok(())
 }
 
 fn v21() -> Outcome {

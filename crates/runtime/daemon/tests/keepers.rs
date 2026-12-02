@@ -1,0 +1,136 @@
+//! The keepers of the remote process's backings, over the simulated backend and a remote
+//! process that answers what the test says: a backing that ended ends its run with
+//! `backing_lost`; a backing no running execution holds is closed; a remote process that does
+//! not serve has nothing judged.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod support;
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use agentrun_daemon::keepers::BackingKeepers;
+use agentrun_node::subsystems::RemoteChannel;
+use agentrun_node_channel::remote::v1 as wire;
+use agentrun_node_channel::{ContractVersion, encode_frame, frame_length};
+use agentrun_node_store::NodeState;
+use agentrun_remote::keeper::{EndReason, KeeperSettings};
+use parking_lot::Mutex;
+use prost::Message;
+use support::{Node, sandbox};
+
+/// A remote process answering `Hello` as `phase`, `List` with `listed`, and every `Close`;
+/// it records each close.
+fn serve(
+    socket: PathBuf,
+    phase: wire::Phase,
+    listed: Vec<wire::BackingSummary>,
+    closes: Arc<Mutex<Vec<wire::Close>>>,
+) -> JoinHandle<()> {
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut header = [0u8; 4];
+            if stream.read_exact(&mut header).is_err() {
+                continue;
+            }
+            let mut body = vec![0u8; frame_length(header).unwrap()];
+            stream.read_exact(&mut body).unwrap();
+            let request = wire::Request::decode(body.as_slice()).unwrap();
+            let answer = match request.request.unwrap() {
+                wire::request::Request::Hello(_) => wire::answer::Answer::Hello(wire::Status {
+                    pid: 7,
+                    start_time: 1,
+                    phase: phase as i32,
+                    ..wire::Status::default()
+                }),
+                wire::request::Request::List(_) => wire::answer::Answer::Listed(wire::Listed {
+                    backings: listed.clone(),
+                }),
+                wire::request::Request::Close(close) => {
+                    closes.lock().push(close);
+                    wire::answer::Answer::Closed(wire::Closed {})
+                }
+                other => panic!("an unexpected request {other:?}"),
+            };
+            let frame = encode_frame(&wire::Answer {
+                version: Some(ContractVersion::REMOTE.into()),
+                answer: Some(answer),
+            })
+            .unwrap();
+            let _ = stream.write_all(&frame);
+        }
+    })
+}
+
+fn summary(sandbox: agentrun_identity::SandboxId, execution: u64, ended: bool) -> wire::BackingSummary {
+    wire::BackingSummary {
+        kind: wire::BackingKind::Memory as i32,
+        sandbox: sandbox.to_string(),
+        execution,
+        incarnation: "control-1".to_owned(),
+        backing: 3,
+        ended,
+    }
+}
+
+#[test]
+fn an_ended_backing_ends_its_run_and_an_unheld_one_is_closed() {
+    let node = Node::new();
+    let running = node.create();
+    let generation = node.engine().get(running).unwrap().generation().0;
+    let gone = sandbox();
+    let dir = tempfile::Builder::new().prefix("kp").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let closes = Arc::new(Mutex::new(Vec::new()));
+    let _server = serve(
+        socket.clone(),
+        wire::Phase::Serving,
+        vec![summary(running, generation, true), summary(gone, 1, false)],
+        Arc::clone(&closes),
+    );
+    let mut keepers = BackingKeepers::new(RemoteChannel::new(&socket), KeeperSettings::default());
+    let report = keepers.pass(node.engine(), tokio::time::Instant::now());
+    assert!(report.serving);
+    assert_eq!(report.ended, vec![(running, generation, EndReason::Ended)]);
+    let view = node.engine().get(running).unwrap();
+    assert_eq!(view.state(), NodeState::Ended);
+    assert_eq!(view.end_reason(), Some("backing_lost"));
+    let closed = closes.lock().clone();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].sandbox, gone.to_string());
+    assert_eq!(closed[0].backing, Some(3));
+}
+
+#[test]
+fn a_remote_process_that_does_not_serve_has_nothing_judged() {
+    let node = Node::new();
+    let running = node.create();
+    let generation = node.engine().get(running).unwrap().generation().0;
+    let dir = tempfile::Builder::new().prefix("kp").tempdir().unwrap();
+    let socket = dir.path().join("r.sock");
+    let closes = Arc::new(Mutex::new(Vec::new()));
+    let _server = serve(
+        socket.clone(),
+        wire::Phase::Recovering,
+        vec![summary(running, generation, true)],
+        Arc::clone(&closes),
+    );
+    let mut keepers = BackingKeepers::new(RemoteChannel::new(&socket), KeeperSettings::default());
+    let report = keepers.pass(node.engine(), tokio::time::Instant::now());
+    assert!(!report.serving);
+    assert!(report.ended.is_empty());
+    assert_eq!(node.engine().get(running).unwrap().state(), NodeState::Running);
+    assert!(closes.lock().is_empty());
+    // A remote process that is down is not serving either.
+    let mut down = BackingKeepers::new(
+        RemoteChannel::new(dir.path().join("none.sock")),
+        KeeperSettings::default(),
+    );
+    assert!(!down.pass(node.engine(), tokio::time::Instant::now()).serving);
+}

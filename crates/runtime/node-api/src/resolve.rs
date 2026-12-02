@@ -17,6 +17,7 @@ use agentrun_identity::{ContentDigest, ObjectDigest, SandboxId};
 use agentrun_internal_api::models as internal;
 use agentrun_node::subsystems::{PublishedCheckpoint, PublishedReader};
 use agentrun_node::{RegisteredRoot, RemoteCheckpoint, RemoteDisk};
+use agentrun_node::subsystems::SeedPeer;
 
 use crate::error::NodeApiError;
 
@@ -52,6 +53,24 @@ pub struct PublishedResolver {
 
 fn boxed(error: NodeApiError) -> BoxError {
     BoxError::new(error)
+}
+
+/// A holder as a seed names it; one whose addresses do not parse is left out.
+fn seed_peer(holder: &internal::PeerHolder) -> Option<SeedPeer> {
+    let direct_addresses = holder
+        .direct_addresses
+        .iter()
+        .map(|address| address.parse())
+        .collect::<Result<Vec<std::net::SocketAddr>, _>>()
+        .ok()?;
+    Some(SeedPeer {
+        endpoint: holder.endpoint_id.clone(),
+        node_instance: format!(
+            "{}/{}",
+            holder.instance.node_id, holder.instance.instance_uid
+        ),
+        direct_addresses,
+    })
 }
 
 /// The major of a `major.minor` agent wire.
@@ -149,6 +168,13 @@ impl ArtifactResolver for PublishedResolver {
             (Some(vcpus), Some(mem_mib)) => Size::new(vcpus, mem_mib).ok(),
             _ => None,
         };
+        // The holders the descriptor names: the restore reads from them from its first read.
+        let holders = ready
+            .holders
+            .iter()
+            .flatten()
+            .filter_map(seed_peer)
+            .collect::<Vec<_>>();
         self.reader
             .checkpoint(&PublishedCheckpoint {
                 artifact,
@@ -162,6 +188,7 @@ impl ArtifactResolver for PublishedResolver {
                 size,
                 disk_mib: ready.disk_mib,
                 deadline_unix_ms,
+                holders: &holders,
             })
             .map_err(BoxError::new)
     }
@@ -190,7 +217,9 @@ impl ArtifactResolver for PublishedResolver {
             if !self.agent_majors.contains(&major) {
                 return Err(boxed(NodeApiError::refused(
                     InternalCode::Infeasible,
-                    format!("the template's tools speak agent wire {major}, which this node does not"),
+                    format!(
+                        "the template's tools speak agent wire {major}, which this node does not"
+                    ),
                 )));
             }
         }

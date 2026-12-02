@@ -21,7 +21,7 @@ use agentrun_metrics::Registry;
 use agentrun_node::egress::EgressSupervisor;
 use agentrun_node::subsystems::{
     ArchiveAuthority, GuestAgent, LinkedGuest, LocalAssembly, LocalSettings, NetPlane, NoLink,
-    PublishedReader, RemoteChannel, RemotePublication, StartAssembly,
+    PublishedReader, RemoteBackings, RemoteChannel, RemotePublication, StartAssembly,
 };
 use agentrun_node::{Background, Engine, EngineParts, EngineSettings, NodeIdentity};
 use agentrun_node_api::{
@@ -909,13 +909,21 @@ impl<B: Backend> ControlProcess<B> {
             tokio::runtime::Handle::current(),
             LinkConfig::default(),
         ));
+        // A published closure the node does not hold whole stands on the remote process's
+        // devices, each backing opened by this control incarnation.
+        let backings = RemoteBackings::new(
+            RemoteChannel::new(node.run_dir.join("remote.sock")),
+            &settings.system_dir,
+            node_identity.process_epoch().to_string(),
+        );
         let assembly: Arc<dyn StartAssembly> = Arc::new(
             LocalAssembly::open(LocalSettings::new(
                 &data_dir,
                 settings.system_dir.join("templates"),
                 B::MEMORY_FILE,
             ))
-            .map_err(|error| DaemonError::component("open the local assembly", error))?,
+            .map_err(|error| DaemonError::component("open the local assembly", error))?
+            .with_backings(Arc::new(backings)),
         );
         let net = Arc::new(NetPlane::new(&settings.system_dir, Arc::new(NoLink)));
         net.seed(&store.live_rows());
@@ -1146,6 +1154,15 @@ impl<B: Backend> ControlProcess<B> {
         let background = engine
             .start_background()
             .map_err(boxed("start the background loops"))?;
+        // The keepers judge the remote process's backings every second.
+        tokio::spawn(crate::keepers::keep(
+            crate::keepers::BackingKeepers::new(
+                RemoteChannel::new(node.run_dir.join("remote.sock")),
+                agentrun_remote::keeper::KeeperSettings::default(),
+            ),
+            engine.clone(),
+            draining.clone(),
+        ));
         let egress = worker_source.map(|source| {
             let launcher =
                 crate::egress::UnitLauncher::new(configuration.clone(), crate::egress::SystemdRun);

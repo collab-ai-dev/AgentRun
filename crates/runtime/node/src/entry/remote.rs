@@ -28,7 +28,9 @@ use crate::entry::{CreateOutcome, CreateRequest, StartOptions, StartSource};
 use crate::error::{EngineError, Result};
 use crate::kp;
 use crate::restore::describe;
-use crate::subsystems::{PublishedDisk, RemoteFile};
+use crate::subsystems::{
+    PublishedDisk, RemoteFile, SERVED_CLOSURE, ServedChain, ServedClosure, ServedDisk,
+};
 
 /// A checkpoint as its authorized descriptor names it: what the node fetches, and what its
 /// record keeps.
@@ -62,6 +64,11 @@ pub struct RemoteCheckpoint {
     /// The closure's VMM checkpoint manifest, whose paths a publication wrote under the
     /// artifact's placeholder: each is laid out under the placed directory again.
     pub manifest_file: Option<String>,
+    /// What the remote process serves the closure from, where its publication stores its
+    /// memory or a disk as a chain: each restore of the closure opens backings of them.
+    pub served: Option<ServedClosure>,
+    /// The closure's files a served chain stands for, each laid out as a hole of its size.
+    pub holes: Vec<(String, u64)>,
 }
 
 /// A file of a closure whose bytes the start holds.
@@ -146,6 +153,42 @@ fn localize_manifest(staging: &Path, file: &str, directory: &Path) -> Result<()>
         location: snafu::location!(),
     })?;
     std::fs::write(&path, encoded).map_err(io("write a localized checkpoint manifest", &path))
+}
+
+/// Writes the served record of a staged closure and a hole for each file a served chain
+/// stands for.
+fn write_served(
+    staging: &Path,
+    served: Option<&ServedClosure>,
+    holes: &[(String, u64)],
+    disks: &[(String, u64)],
+) -> Result<()> {
+    let Some(served) = served else {
+        return Ok(());
+    };
+    for (name, size) in holes.iter().chain(disks) {
+        let path = staging.join(name);
+        std::fs::File::create(&path)
+            .and_then(|file| file.set_len(*size))
+            .map_err(|error| EngineError::Io {
+                what: "lay out a served file as a hole",
+                path: path.clone(),
+                error,
+                location: snafu::location!(),
+            })?;
+    }
+    let bytes = serde_json::to_vec(served).map_err(|error| EngineError::Record {
+        what: "a closure's served record",
+        error,
+        location: snafu::location!(),
+    })?;
+    let path = staging.join(SERVED_CLOSURE);
+    std::fs::write(&path, bytes).map_err(|error| EngineError::Io {
+        what: "write a closure's served record",
+        path,
+        error,
+        location: snafu::location!(),
+    })
 }
 
 /// A disk of a remote checkpoint the publication stores as a chain.
@@ -248,6 +291,20 @@ impl<D: Driver + 'static> Engine<D> {
         if remote.files.is_empty() && remote.carried.is_empty() {
             return Err(EngineError::invalid("a remote checkpoint names its files"));
         }
+        // A served closure stands on the remote process's devices: a node that opens no
+        // backing restores memory from a file and lays every disk out.
+        let serves = core.assembly.serves_remote();
+        if remote
+            .served
+            .as_ref()
+            .is_some_and(|served| served.memory.is_some())
+            && !serves
+        {
+            return Err(EngineError::Unsupported {
+                what: "a checkpoint whose memory its publication stores as a chain, on a node that serves no remote memory".to_owned(),
+                location: snafu::location!(),
+            });
+        }
         // A copy an enforced condemnation took is never read: the start asks again and is
         // handed the artifact's current copies.
         let keys = remote
@@ -334,11 +391,44 @@ impl<D: Driver + 'static> Engine<D> {
             let _ = std::fs::remove_dir_all(&staging);
             return Err(error);
         }
+        // What the remote process serves: the record each restore opens backings by, and a
+        // hole for each file a served chain stands for. A served disk is laid out by no fetch.
+        let mut served_disks = Vec::new();
+        let (laid_disks, served) = match (&remote.served, serves) {
+            (Some(served), true) => {
+                let mut served = served.clone();
+                for (disk, document) in disks.iter().zip(&documents) {
+                    let manifest = String::from_utf8(disk.document.clone()).map_err(|_| {
+                        EngineError::ArtifactUnavailable {
+                            what: format!("a disk chain of {artifact_id} is not text"),
+                            location: snafu::location!(),
+                        }
+                    })?;
+                    served.disks.push(ServedDisk {
+                        drive: disk.drive,
+                        chain: ServedChain {
+                            manifest,
+                            document: agentrun_identity::ObjectDigest::of_bytes(&disk.document),
+                        },
+                    });
+                    served_disks.push((
+                        agentrun_chains::names::image_name(disk.drive),
+                        document.virtual_size,
+                    ));
+                }
+                (Vec::new(), Some(served))
+            }
+            _ => (disks.iter().zip(documents).collect::<Vec<_>>(), None),
+        };
+        if let Err(error) = write_served(&staging, served.as_ref(), &remote.holes, &served_disks) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
         if directory.exists() {
             remove_checkpoint(core, operation, &directory)?;
         }
         place(&staging, &directory)?;
-        for (disk, document) in disks.iter().zip(documents) {
+        for (disk, document) in laid_disks {
             let laid = self.lay_out_remote_disk(
                 &directory,
                 disk,

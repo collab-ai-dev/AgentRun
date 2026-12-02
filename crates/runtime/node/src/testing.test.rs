@@ -459,6 +459,9 @@ impl Driver for FakeDriver {
         request: RestoreRequest<'_>,
     ) -> agentrun_vmm_driver::Result<FakeVm> {
         self.call("restore");
+        if matches!(request.memory, agentrun_vmm_driver::MemorySource::Device { .. }) {
+            self.call("restore over a memory device");
+        }
         let Some(saved) = FakeDriver::read_checkpoint(request.checkpoint) else {
             return Err(DriverError::unsupported("restore", "no checkpoint"));
         };
@@ -1593,6 +1596,105 @@ pub struct FakeNode {
     pub archives: Arc<FakeArchives>,
     /// The mount plane, where the node runs one.
     pub mounts: Option<Arc<dyn crate::subsystems::MountPlane>>,
+    /// The fake remote process's backings, where the node's assembly serves closures.
+    pub backings: Arc<FakeBackings>,
+}
+
+/// One backing a fake serves: whether it ended.
+#[derive(Debug)]
+pub struct FakeHold(pub Arc<std::sync::atomic::AtomicBool>);
+
+impl crate::subsystems::BackingHold for FakeHold {
+    fn ended(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn expect_vmm(&self, _vmm: crate::subsystems::ExpectedVmm) -> Result<(), BoxError> {
+        Ok(())
+    }
+}
+
+/// The fake remote process's backings: each device a file under a directory, every call
+/// recorded.
+#[derive(Debug, Default)]
+pub struct FakeBackings {
+    /// Where the devices are.
+    pub dir: PathBuf,
+    /// Every memory backing opened.
+    pub memory: Mutex<Vec<agentrun_node_channel::records::backing::MemoryBackingSpec>>,
+    /// Every root backing opened.
+    pub roots: Mutex<Vec<agentrun_node_channel::records::backing::RootfsBackingSpec>>,
+    /// Every close: the kind, the execution and the backing.
+    pub closed: Mutex<Vec<(crate::subsystems::BackingKind, u64, Option<u64>)>>,
+    /// Every backing ends once this is set.
+    pub ended: Arc<std::sync::atomic::AtomicBool>,
+    /// The next opens are refused.
+    pub refuse: std::sync::atomic::AtomicBool,
+    pub next: AtomicU64,
+}
+
+impl FakeBackings {
+    fn device(&self) -> Result<(u64, PathBuf), BoxError> {
+        if self.refuse.load(Ordering::SeqCst) {
+            return Err(BoxError::new(crate::EngineError::RemoteRefused {
+                what: "an open".to_owned(),
+                reason: "the remote process is recovering".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            }));
+        }
+        let backing = self.next.fetch_add(1, Ordering::SeqCst) + 1;
+        let node = self.dir.join(format!("ublkb{backing}"));
+        fs::write(&node, b"").unwrap();
+        Ok((backing, node))
+    }
+}
+
+impl crate::subsystems::ServedBackings for FakeBackings {
+    fn open_root(
+        &self,
+        spec: agentrun_node_channel::records::backing::RootfsBackingSpec,
+    ) -> Result<crate::subsystems::ServedRoot, BoxError> {
+        let (backing, node) = self.device()?;
+        let size = agentrun_artifact_format::DiskChainDocument::decode(spec.manifest.as_bytes())
+            .map(|document| document.virtual_size)
+            .unwrap_or(1 << 20);
+        self.roots.lock().push(spec);
+        Ok(crate::subsystems::ServedRoot {
+            backing,
+            node,
+            device: crate::subsystems::DeviceIncarnation {
+                device_number: 0x1_0000 + backing,
+                size,
+                disk_sequence: 7,
+            },
+            hold: Box::new(FakeHold(Arc::clone(&self.ended))),
+        })
+    }
+
+    fn open_memory(
+        &self,
+        spec: agentrun_node_channel::records::backing::MemoryBackingSpec,
+    ) -> Result<crate::subsystems::ServedMemory, BoxError> {
+        let (backing, node) = self.device()?;
+        self.memory.lock().push(spec);
+        Ok(crate::subsystems::ServedMemory {
+            backing,
+            node,
+            hold: Box::new(FakeHold(Arc::clone(&self.ended))),
+        })
+    }
+
+    fn close(
+        &self,
+        kind: crate::subsystems::BackingKind,
+        _sandbox: SandboxId,
+        execution: u64,
+        backing: Option<u64>,
+    ) -> Result<(), BoxError> {
+        self.closed.lock().push((kind, execution, backing));
+        Ok(())
+    }
 }
 
 /// What the fake remote process's publication steps did and will do.
@@ -1787,6 +1889,12 @@ impl FakeNode {
         FakeNode::build(TemplateHooks::default(), |_| {}, true, None)
     }
 
+    /// [`FakeNode::local`] whose assembly serves published closures from the fake remote
+    /// process's backings ([`FakeNode::backings`]).
+    pub fn served() -> FakeNode {
+        FakeNode::build_with(TemplateHooks::default(), |_| {}, true, None, true)
+    }
+
     /// [`FakeNode::local`] with its settings changed by `tune`.
     pub fn local_with(tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
         FakeNode::build(TemplateHooks::default(), tune, true, None)
@@ -1811,7 +1919,23 @@ impl FakeNode {
         local: bool,
         mounts: Option<Arc<dyn crate::subsystems::MountPlane>>,
     ) -> FakeNode {
+        FakeNode::build_with(hooks, tune, local, mounts, false)
+    }
+
+    fn build_with(
+        hooks: TemplateHooks,
+        tune: impl FnOnce(&mut EngineSettings),
+        local: bool,
+        mounts: Option<Arc<dyn crate::subsystems::MountPlane>>,
+        served: bool,
+    ) -> FakeNode {
         let dir = tempfile::Builder::new().prefix("n").tempdir().unwrap();
+        let devices = dir.path().join("devices");
+        fs::create_dir_all(&devices).unwrap();
+        let backings = Arc::new(FakeBackings {
+            dir: devices,
+            ..FakeBackings::default()
+        });
         let mut settings =
             EngineSettings::new(dir.path(), dir.path().join("run"), dir.path(), ceiling());
         settings.settle_deadline = Duration::from_millis(300);
@@ -1846,10 +1970,18 @@ impl FakeNode {
                     network_adapter_profile_version: 1,
                 })
                 .unwrap();
+            let assembly = if served {
+                assembly.with_backings(
+                    Arc::clone(&backings) as Arc<dyn crate::subsystems::ServedBackings>
+                )
+            } else {
+                assembly
+            };
             Arc::new(assembly)
         });
         let mut node = FakeNode {
             local,
+            backings,
             remote: Arc::new(FakeRemote::default()),
             publisher: Arc::new(FakePublisher::default()),
             network: Arc::new(FakeNetwork::default()),
@@ -2020,6 +2152,8 @@ impl FakeNode {
             cpu_template: record.cpu_template,
             carried: Vec::new(),
             manifest_file: None,
+            served: None,
+            holes: Vec::new(),
         }
     }
 

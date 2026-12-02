@@ -54,6 +54,7 @@ fn registration(copies: Vec<public::ObjectCopy>) -> public::TemplateRegistration
         published: None,
         grants: None,
         tools_release: None,
+        virtual_size: None,
     }
 }
 
@@ -95,4 +96,31 @@ fn a_registration_binds_one_new_copy_of_each_object_its_root_first() {
     ] {
         assert!(registration_copies(&registration(bad)).is_err());
     }
+}
+
+#[test]
+fn an_artifact_manifest_is_checked_against_the_digest_of_its_own_encoding() {
+    let blob = agentrun_artifact_format::Blob {
+        name: "chain".to_owned(),
+        digest: agentrun_identity::ObjectDigest::of_bytes(b"chain"),
+        size: 5,
+        media_type: "application/json".to_owned(),
+    };
+    let frozen = agentrun_artifact_format::Manifest {
+        artifact_id: agentrun_identity::ArtifactId::parse(
+            "art1-t0a1b2c3-0190f1e2d3c47a5b8c6d7e8f90a1b2c3",
+        )
+        .unwrap(),
+        kind: agentrun_artifact_format::ArtifactKind::Rootfs,
+        parent: None,
+        blobs: vec![blob],
+    }
+    .freeze()
+    .unwrap();
+    let value: serde_json::Value = serde_json::from_slice(frozen.bytes()).unwrap();
+    assert!(check_manifest(&value, &frozen.digest().to_string()).is_ok());
+    // Its canonical JSON (keys sorted, the null parent dropped) is another digest.
+    let canon = agentrun_identity::canon(&value).unwrap();
+    let other = agentrun_identity::ContentDigest::of_bytes(&canon).to_string();
+    assert!(check_manifest(&value, &other).is_err());
 }

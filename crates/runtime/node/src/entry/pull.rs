@@ -362,8 +362,7 @@ impl<D: Driver + 'static> Engine<D> {
                     Ok(Some(path))
                 }
                 TemplateDisk::Chain { document } => {
-                    decode_fetched(document, &pull.copies, data, &staging, "root", &fetch)
-                        .map(Some)
+                    decode_fetched(document, &pull.copies, data, &staging, "root", &fetch).map(Some)
                 }
             }
         })();
@@ -492,12 +491,13 @@ fn pool_file(
         }
         sha2::Digest::update(&mut hasher, buffer.get(..read).unwrap_or_default());
     }
-    let digest = agentrun_identity::ObjectDigest::from_bytes(
-        sha2::Digest::finalize(hasher).into(),
-    );
+    let digest = agentrun_identity::ObjectDigest::from_bytes(sha2::Digest::finalize(hasher).into());
     if digest != pin.digest {
         return Err(EngineError::ArtifactUnavailable {
-            what: format!("the pool file fetched for {} hashes to {digest}", pin.digest),
+            what: format!(
+                "the pool file fetched for {} hashes to {digest}",
+                pin.digest
+            ),
             location: snafu::location!(),
         });
     }
