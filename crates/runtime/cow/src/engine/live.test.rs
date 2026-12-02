@@ -148,31 +148,47 @@ fn concurrent_alone_holds_never_overlap() {
     assert!(map.try_hold(0..64, Hold::Alone));
 }
 
-/// The resident memory of this process, in KiB. Linux only: it reads `/proc/self/status`.
+/// The resident KiB of the mapping that holds `address`. Linux only: it reads
+/// `/proc/self/smaps`.
 #[cfg(target_os = "linux")]
-fn resident_kib() -> u64 {
-    let status = std::fs::read_to_string("/proc/self/status").unwrap();
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))
-        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
-        .unwrap()
+fn resident_kib_at(address: usize) -> u64 {
+    let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    let mut inside = false;
+    for line in smaps.lines() {
+        let first = line.split_whitespace().next().unwrap_or("");
+        if let Some((start, end)) = first.split_once('-')
+            && let (Ok(start), Ok(end)) = (
+                usize::from_str_radix(start, 16),
+                usize::from_str_radix(end, 16),
+            )
+        {
+            inside = (start..end).contains(&address);
+            continue;
+        }
+        if inside && let Some(rest) = line.strip_prefix("Rss:") {
+            return rest.trim().trim_end_matches("kB").trim().parse().unwrap();
+        }
+    }
+    panic!("no mapping holds {address:#x}");
 }
 
 /// A drive costs no memory for blocks no one touched: the live map of a 256 GiB disk (64 MiB,
 /// one byte a block) stays unresident until its blocks change. Linux only: it reads the
-/// process's resident set.
+/// residency of the map's own mapping.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_untouched_live_map_costs_no_resident_memory() {
     let blocks = (256u64 << 30) / 4096;
-    let before = resident_kib();
     let map = LiveMap::new(blocks);
     let empty = OwnershipMap::new(256 << 30).unwrap();
     let opened = LiveMap::from_map(&empty);
-    let grown = resident_kib().saturating_sub(before);
-    // Other tests of the process run meanwhile: allow them 16 MiB.
-    assert!(grown < 16 << 10, "the maps made {grown} KiB resident");
+    for live in [&map, &opened] {
+        let resident = resident_kib_at(live.words.as_ptr() as usize);
+        assert!(
+            resident < 1024,
+            "a map of 64 MiB holds {resident} KiB resident"
+        );
+    }
     map.set(5..6, Ownership::Data);
     assert_eq!(map.get(5), Ownership::Data);
     assert_eq!(opened.get(blocks - 1), Ownership::Inherit);
