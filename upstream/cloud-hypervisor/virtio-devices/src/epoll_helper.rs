@@ -79,6 +79,9 @@ pub trait EpollHelperHandler {
     ) -> Result<(), EpollHelperError> {
         Ok(())
     }
+
+    /// Called each time the worker wakes while its device is paused.
+    fn parked(&mut self) {}
 }
 
 impl EpollHelper {
@@ -175,6 +178,7 @@ impl EpollHelper {
         // device has been resumed.
         while paused.load(Ordering::SeqCst) {
             thread::park();
+            handler.parked();
         }
 
         loop {
@@ -227,6 +231,7 @@ impl EpollHelper {
                         // be true.
                         while paused.load(Ordering::SeqCst) {
                             thread::park();
+                            handler.parked();
                         }
 
                         // Drain pause event after the device has been resumed.
@@ -308,6 +313,7 @@ impl EpollHelper {
                         // be true.
                         while paused.load(Ordering::SeqCst) {
                             thread::park();
+                            handler.parked();
                         }
 
                         // Drain pause event after the device has been resumed.

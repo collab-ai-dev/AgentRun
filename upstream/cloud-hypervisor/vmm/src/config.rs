@@ -35,6 +35,10 @@ use virtio_devices::{RateLimiterConfig, TokenBucketConfig, net, vhost_user};
 use crate::landlock::LandlockAccess;
 use crate::vm_config::*;
 
+mod local_cow;
+pub mod display;
+mod input;
+
 const MAX_NUM_PCI_SEGMENTS: u16 = 96;
 const MAX_IOMMU_ADDRESS_WIDTH_BITS: u8 = 64;
 
@@ -445,6 +449,9 @@ pub enum ValidationError {
     /// The vhost-user backend provides the virtio config space
     #[error("guest_block_size is not supported with vhost-user")]
     VhostUserGuestBlockSizeNotSupported,
+    /// A LocalCow disk the local COW engine cannot serve
+    #[error("Invalid LocalCow disk: {0}")]
+    InvalidLocalCowDisk(&'static str),
     /// The specified I/O port was invalid. It should be provided in hex, such as `0xe9`.
     #[cfg(target_arch = "x86_64")]
     #[error("The IO port was not properly provided in hex or a `0x` prefix is missing: {0}")]
@@ -549,6 +556,15 @@ pub enum ValidationError {
     /// A memory size of 0 requires memory zones
     #[error("Memory zones are required when the memory size is 0")]
     MemoryZonesMissing,
+    /// Invalid framebuffer display
+    #[error("Invalid display: {0}")]
+    InvalidDisplay(display::Invalid),
+    /// A pointer device names no socket
+    #[error("Pointer device socket path missing")]
+    InputSocketMissing,
+    /// Two pointer devices name one socket
+    #[error("Pointer device socket already in use: {0:?}")]
+    InputSocketInUse(PathBuf),
 }
 
 type ValidationResult<T> = result::Result<T, ValidationError>;
@@ -1862,6 +1878,7 @@ impl DiskConfig {
             image_type,
             lock_granularity,
             guest_block_size,
+            guest_optimal_io_size: None,
         })
     }
 
@@ -1933,6 +1950,8 @@ impl DiskConfig {
         {
             return Err(ValidationError::InvalidGuestBlockSize(guest_block_size));
         }
+
+        local_cow::validate(self)?;
 
         Ok(())
     }
@@ -2098,6 +2117,7 @@ impl NetConfig {
             offload_tso,
             offload_ufo,
             offload_csum,
+            tx_rate_limit_only: false,
         };
         Ok(config)
     }
@@ -4088,6 +4108,8 @@ impl VmConfig {
             ivshmem_config.validate(self)?;
             Self::validate_identifier(&mut id_list, &ivshmem_config.pci_common.id)?;
         }
+        display::validate(self, &mut id_list)?;
+        input::validate(self, &mut id_list)?;
 
         Ok(id_list)
     }
@@ -4348,6 +4370,8 @@ impl VmConfig {
             landlock_rules,
             #[cfg(feature = "ivshmem")]
             ivshmem,
+            display: None,
+            input: None,
         };
         config.validate().map_err(Error::Validation)?;
         Ok(config)
@@ -4417,6 +4441,8 @@ impl VmConfig {
             .vsock
             .take_if(|vsock| vsock.pci_common.id.as_deref() == Some(id))
             .is_some();
+
+        removed |= input::remove(self, id);
 
         removed
     }
@@ -5662,6 +5688,7 @@ mod tests {
             image_type: ImageType::Unknown,
             lock_granularity: LockGranularityChoice::default(),
             guest_block_size: None,
+            guest_optimal_io_size: None,
         }
     }
 
@@ -5820,6 +5847,7 @@ mod tests {
             offload_tso: false,
             offload_ufo: false,
             offload_csum: false,
+            tx_rate_limit_only: false,
         }
     }
 
@@ -7015,6 +7043,8 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             landlock_rules: None,
             #[cfg(feature = "ivshmem")]
             ivshmem: None,
+            display: None,
+            input: None,
         };
 
         let valid_config = RestoreConfig {
@@ -7223,6 +7253,8 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             landlock_rules: None,
             #[cfg(feature = "ivshmem")]
             ivshmem: None,
+            display: None,
+            input: None,
         };
 
         let valid_config = RestoreConfig {
@@ -7491,6 +7523,8 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
             landlock_rules: None,
             #[cfg(feature = "ivshmem")]
             ivshmem: None,
+            display: None,
+            input: None,
         };
 
         valid_config.validate().unwrap();

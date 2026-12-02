@@ -1,0 +1,133 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:35:21 +0800
+Subject: [PATCH] vmm: a restore may keep its guest's clock at its saved value
+
+Upstream restores the guest's saved kvm-clock with its wall-time flag,
+so KVM advances the clock, and the restore advances the TSC, by the
+time the snapshot lay stored. A Linux guest woken hours later then runs
+the timers of the hours it slept and served no device for about 24 ms.
+
+`vm.restore` takes `clock_continues: true` (with `resume: false`): the
+saved kvm-clock is set without its wall-time flag (x86_64), so neither
+the clock nor the TSC advances, and on aarch64 the virtual counter
+takes its saved value. The manager sends it for a guest whose agent
+sets the wall clock from the restore's seed. Logic in
+vmm/src/vm/clock_continues.rs.
+
+Feature: `restore_clock_continues`.
+---
+ vmm/src/carried.rs            |  2 ++
+ vmm/src/restore_options.rs    |  2 ++
+ vmm/src/vm.rs                 |  3 +-
+ vmm/src/vm/clock_continues.rs | 54 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 60 insertions(+), 1 deletion(-)
+ create mode 100644 vmm/src/vm/clock_continues.rs
+
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index abab6dc..285d42e 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -19,6 +19,8 @@
+     "vcpu_cgroup",
+     // A restore may give the hypervisor its interrupt routes once.
+     "restore_irq_routes_at_once",
++    // A restore may keep the guest's clock at its saved value.
++    "restore_clock_continues",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/restore_options.rs b/vmm/src/restore_options.rs
+index 1c943db..4a3ae7b 100644
+--- a/vmm/src/restore_options.rs
++++ b/vmm/src/restore_options.rs
+@@ -33,6 +33,8 @@
+ pub(crate) struct Named {
+     /// Give the hypervisor the interrupt routes once the devices are built.
+     pub(crate) irq_routes_at_once: bool,
++    /// The guest's clock continues from its saved value.
++    pub(crate) clock_continues: bool,
+ }
+ 
+ impl Named {
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index 1b3eb69..465bfcc 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -114,6 +114,7 @@
+ };
+ 
+ pub(crate) mod ahead;
++mod clock_continues;
+ mod run_again;
+ 
+ /// Errors associated with VM management
+@@ -651,7 +652,7 @@ pub fn new_from_memory_manager(
+             let vm_snapshot = get_vm_snapshot(snapshot).map_err(Error::Restore)?;
+             // Restored or migrated in: the guest clock must catch up to wall time
+             // on resume (the counter was reset to the saved value).
+-            vm_snapshot.clock.map(|state| SavedClock {
++            vm_snapshot.clock.map(clock_continues::adjust).map(|state| SavedClock {
+                 mode: hypervisor::ClockRestoreMode::SnapshotRestore,
+                 state,
+             })
+diff --git a/vmm/src/vm/clock_continues.rs b/vmm/src/vm/clock_continues.rs
+new file mode 100644
+index 0000000..1708ae7
+--- /dev/null
++++ b/vmm/src/vm/clock_continues.rs
+@@ -0,0 +1,54 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A restored guest's clock continues from its saved value.
++//!
++//! With `clock_continues`, a restore keeps the guest's saved clock as it was
++//! saved: on x86_64 the saved kvm-clock is set without its wall-time flag,
++//! so KVM neither advances the clock nor the restore the TSC by the time the
++//! snapshot lay stored; on aarch64 the virtual counter takes its saved value.
++//! A guest whose agent sets the wall clock itself then serves its devices at
++//! once instead of first running the timers of the hours it slept.
++
++#[cfg(all(target_arch = "x86_64", feature = "kvm"))]
++use hypervisor::ClockData;
++use hypervisor::ClockState;
++#[cfg(all(target_arch = "x86_64", feature = "kvm"))]
++use hypervisor::kvm::kvm_bindings::KVM_CLOCK_REALTIME;
++use log::info;
++
++use crate::restore_options;
++
++/// The saved clock a restore sets.
++pub(super) fn adjust(state: ClockState) -> ClockState {
++    if restore_options::with(|o| o.named.clock_continues) != Some(true) {
++        return state;
++    }
++    info!("Restore: the guest's clock continues from its saved value");
++    continue_from_saved(state)
++}
++
++#[cfg(target_arch = "x86_64")]
++fn continue_from_saved(mut state: ClockState) -> ClockState {
++    #[cfg(feature = "kvm")]
++    #[allow(irrefutable_let_patterns)]
++    if let ClockData::Kvm(data) = &mut state.data {
++        data.flags &= !KVM_CLOCK_REALTIME;
++    }
++    state
++}
++
++#[cfg(all(target_arch = "aarch64", feature = "kvm"))]
++fn continue_from_saved(mut state: ClockState) -> ClockState {
++    // The restore advances the counter by the wall time since this instant:
++    // none, so the counter takes its saved value.
++    state.host_realtime_ns = u64::MAX;
++    state
++}
++
++#[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", feature = "kvm"))))]
++fn continue_from_saved(state: ClockState) -> ClockState {
++    state
++}

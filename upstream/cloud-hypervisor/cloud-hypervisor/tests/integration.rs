@@ -1746,7 +1746,9 @@ mod common_parallel {
             ImageType::FixedVhd => ("vpc", &["-o", "subformat=fixed"]),
             ImageType::Vhdx => ("vhdx", &[]),
             ImageType::FlatVmdk => ("vmdk", &["-o", "subformat=monolithicFlat"]),
-            ImageType::Unknown => panic!("unsupported image_type {image_type}"),
+            ImageType::LocalCow | ImageType::Unknown => {
+                panic!("unsupported image_type {image_type}")
+            }
         };
         let image_type_str = image_type.to_string();
 

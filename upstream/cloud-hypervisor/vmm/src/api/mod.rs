@@ -926,6 +926,11 @@ pub trait RequestHandler {
 
     fn vmm_shutdown(&mut self) -> Result<(), VmError>;
 
+    /// The VMM itself, for the requests of the carried changes.
+    fn carried_vmm(&mut self) -> Option<&mut crate::Vmm> {
+        None
+    }
+
     fn vm_resize(
         &mut self,
         desired_vcpus: Option<u32>,

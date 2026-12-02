@@ -13,6 +13,7 @@ use landlock::{
     RulesetCreatedAttr, RulesetError, path_beneath_rules,
 };
 use thiserror::Error;
+use virtio_devices::threads_ahead;
 
 #[derive(Debug, Error)]
 pub enum LandlockError {
@@ -114,6 +115,8 @@ impl Landlock {
     }
 
     pub fn restrict_self(self) -> Result<(), LandlockError> {
+        // A waiting thread made ahead would escape the ruleset.
+        threads_ahead::end_all();
         self.ruleset
             .restrict_self()
             .map_err(LandlockError::ManageRuleset)?;

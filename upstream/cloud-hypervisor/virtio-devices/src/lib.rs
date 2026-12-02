@@ -23,6 +23,7 @@ pub mod balloon;
 pub mod block;
 mod console;
 pub mod epoll_helper;
+pub mod input;
 mod iommu;
 pub mod mem;
 pub mod net;
@@ -31,6 +32,7 @@ mod rng;
 mod rtc;
 pub mod seccomp_filters;
 mod thread_helper;
+pub mod threads_ahead;
 pub mod transport;
 pub mod vdpa;
 pub mod vhost_user;
@@ -52,6 +54,7 @@ pub use self::device::{
 pub use self::epoll_helper::{
     EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError, EpollHelperHandler,
 };
+pub use self::input::{Input, InputKind};
 pub use self::iommu::{AccessPlatformMapping, Iommu, IommuMapping};
 pub use self::mem::{BlocksState, Mem, VIRTIO_MEM_ALIGN_SIZE, VirtioMemMappingSource};
 pub use self::net::{Net, NetCtrlEpollHandler};

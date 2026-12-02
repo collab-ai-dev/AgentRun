@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 10:37:04 +0800
+Subject: [PATCH] virtio-devices: vsock config reads and RX buffers as macOS's
+ driver makes them
+
+macOS's vsock driver reads the 8-byte configuration (guest_cid,
+little-endian) in widths other than 4 and 8 bytes, and posts RX buffers
+chained to more descriptors after the header. The device answered only
+4- and 8-byte reads at offsets 0 and 4, and refused a chain longer than
+two descriptors, so the driver read no CID and its receive queue stalled.
+
+Any read with offset + len <= 8 is now answered. An RX buffer chained to
+more descriptors is accepted: only the first buffer after the header is
+used and the packet is sized to it, as a two-descriptor chain is. Logic
+in virtio-devices/src/vsock/device/guest_cid.rs; the RX change drops the
+refusal in packet.rs.
+
+Tests: virtio-devices/src/vsock/device/guest_cid.rs (every read inside
+and past the 8 bytes), virtio-devices/src/vsock/packet/rx_chain.rs (a
+three-descriptor chain, and the two- and one-descriptor forms).
+---
+ virtio-devices/src/vsock/device.rs           |  5 ++
+ virtio-devices/src/vsock/device/guest_cid.rs | 52 +++++++++++
+ virtio-devices/src/vsock/packet.rs           |  8 +-
+ virtio-devices/src/vsock/packet/rx_chain.rs  | 94 ++++++++++++++++++++
+ 4 files changed, 156 insertions(+), 3 deletions(-)
+ create mode 100644 virtio-devices/src/vsock/device/guest_cid.rs
+ create mode 100644 virtio-devices/src/vsock/packet/rx_chain.rs
+
+diff --git a/virtio-devices/src/vsock/device.rs b/virtio-devices/src/vsock/device.rs
+index 3c9fe08..e905d69 100644
+--- a/virtio-devices/src/vsock/device.rs
++++ b/virtio-devices/src/vsock/device.rs
+@@ -54,6 +54,8 @@
+     VirtioInterruptType,
+ };
+ 
++mod guest_cid;
++
+ const QUEUE_SIZE: u16 = 256;
+ const NUM_QUEUES: u16 = 3;
+ const QUEUE_SIZES: &[u16] = &[QUEUE_SIZE; NUM_QUEUES as usize];
+@@ -452,6 +454,9 @@ fn ack_features(&mut self, value: u64) {
+     }
+ 
+     fn read_config(&self, offset: u64, data: &mut [u8]) {
++        if guest_cid::read(self.cid, offset, data) {
++            return;
++        }
+         match offset {
+             0 if data.len() == 8 => data.copy_from_slice(&self.cid.to_le_bytes()),
+             0 if data.len() == 4 => {
+diff --git a/virtio-devices/src/vsock/device/guest_cid.rs b/virtio-devices/src/vsock/device/guest_cid.rs
+new file mode 100644
+index 0000000..b22c239
+--- /dev/null
++++ b/virtio-devices/src/vsock/device/guest_cid.rs
+@@ -0,0 +1,52 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! Reads of the vsock configuration space, the 8-byte guest CID in
++//! little-endian order. Any read that lies inside those 8 bytes is answered,
++//! whatever its offset and width: macOS's driver reads the CID in widths
++//! other than 4 and 8 bytes.
++
++/// Answers a read of `data.len()` bytes at `offset`. False for a read that
++/// does not lie inside the 8 bytes.
++pub(super) fn read(cid: u64, offset: u64, data: &mut [u8]) -> bool {
++    let config = cid.to_le_bytes();
++    let Some(bytes) = usize::try_from(offset)
++        .ok()
++        .and_then(|start| Some(start..start.checked_add(data.len())?))
++        .and_then(|range| config.get(range))
++    else {
++        return false;
++    };
++    data.copy_from_slice(bytes);
++    true
++}
++
++#[cfg(test)]
++mod tests {
++    use super::read;
++
++    const CID: u64 = 0x0807_0605_0403_0201;
++
++    #[test]
++    fn every_read_inside_the_config_is_answered() {
++        for offset in 0..8u64 {
++            for len in 1..=(8 - offset as usize) {
++                let mut data = vec![0; len];
++                assert!(read(CID, offset, &mut data), "{offset} {len}");
++                let expected: Vec<u8> = (offset as u8 + 1..).take(len).collect();
++                assert_eq!(data, expected, "{offset} {len}");
++            }
++        }
++    }
++
++    #[test]
++    fn a_read_past_the_config_is_not_answered() {
++        for (offset, len) in [(0, 9), (4, 5), (7, 2), (8, 1), (u64::MAX, 1)] {
++            let mut data = vec![0xaa; len];
++            assert!(!read(CID, offset, &mut data), "{offset} {len}");
++            assert!(data.iter().all(|b| *b == 0xaa));
++        }
++    }
++}
+diff --git a/virtio-devices/src/vsock/packet.rs b/virtio-devices/src/vsock/packet.rs
+index cfa8b06..39104dc 100644
+--- a/virtio-devices/src/vsock/packet.rs
++++ b/virtio-devices/src/vsock/packet.rs
+@@ -458,9 +458,8 @@ pub fn from_rx_virtq_head<M>(
+             // TODO: We still assume that there are at most two descriptors. We should probably
+             // support multi-descriptor RX packets as well, like we do for TX. This means we should
+             // add a function to commit the owned buffer back to guest memory.
+-            if buf_desc.has_next() {
+-                return Err(VsockError::BufDescTooSmall);
+-            }
++            // A buffer chained to more descriptors (macOS's driver posts
++            // them) is taken: the packet uses it alone and is sized to it.
+ 
+             if buf_size == 0 {
+                 (0, None)
+@@ -683,6 +682,9 @@ pub fn set_fwd_cnt(&mut self, fwd_cnt: u32) -> &mut Self {
+     }
+ }
+ 
++#[cfg(test)]
++mod rx_chain;
++
+ #[cfg(test)]
+ mod tests {
+     use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+diff --git a/virtio-devices/src/vsock/packet/rx_chain.rs b/virtio-devices/src/vsock/packet/rx_chain.rs
+new file mode 100644
+index 0000000..da14536
+--- /dev/null
++++ b/virtio-devices/src/vsock/packet/rx_chain.rs
+@@ -0,0 +1,94 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! RX buffers chained to more descriptors, as macOS's driver posts them:
++//! the packet uses the first buffer after the header only, and is sized to
++//! it.
++
++use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
++use virtio_queue::QueueT;
++use vm_memory::{Bytes, GuestAddress};
++use vm_virtio::queue::testing::VirtQueue as GuestQ;
++
++use super::{VSOCK_PKT_HDR_SIZE, VsockPacket};
++use crate::GuestMemory;
++use crate::vsock::VsockError;
++
++const HDR: u64 = 0x0040_0000;
++const BUF: u64 = 0x0040_1000;
++const MORE: u64 = 0x0040_3000;
++
++fn rx_queue<'a>(mem: &'a GuestMemory, descriptors: &[(u64, u32, u16)]) -> GuestQ<'a, GuestMemory> {
++    let queue = GuestQ::new(GuestAddress(0x0010_0000), mem, 4);
++    for (i, (addr, len, flags)) in descriptors.iter().enumerate() {
++        let next = if flags & VRING_DESC_F_NEXT as u16 == 0 {
++            0
++        } else {
++            i as u16 + 1
++        };
++        queue.dtable[i].set(*addr, *len, *flags, next);
++    }
++    queue.avail.ring[0].set(0);
++    queue.avail.idx.set(1);
++    queue
++}
++
++fn assemble(mem: &GuestMemory, descriptors: &[(u64, u32, u16)]) -> Result<VsockPacket, VsockError> {
++    let guest = rx_queue(mem, descriptors);
++    let mut queue = guest.create_queue();
++    let mut chain = queue.pop_descriptor_chain(mem).unwrap();
++    VsockPacket::from_rx_virtq_head(&mut chain, None)
++}
++
++fn memory() -> GuestMemory {
++    GuestMemory::from_ranges(&[(GuestAddress(0), 64 << 20)]).unwrap()
++}
++
++#[test]
++fn a_buffer_chained_to_more_is_accepted_and_only_it_is_used() {
++    let mem = memory();
++    let write = VRING_DESC_F_WRITE as u16;
++    let chained = (VRING_DESC_F_WRITE | VRING_DESC_F_NEXT) as u16;
++    let mut pkt = assemble(
++        &mem,
++        &[
++            (HDR, VSOCK_PKT_HDR_SIZE as u32, chained),
++            (BUF, 2048, chained),
++            (MORE, 4096, write),
++        ],
++    )
++    .unwrap();
++    assert_eq!(pkt.buf_capacity(), Some(2048));
++
++    // A packet fills the first buffer, and no byte reaches the next one.
++    pkt.copy_buf_from_slice(0, &[0x5a; 2048]).unwrap();
++    pkt.copy_buf_from_slice(2047, &[0x5a; 2]).unwrap_err();
++    let mut next = [0u8; 16];
++    mem.read_slice(&mut next, GuestAddress(MORE)).unwrap();
++    assert_eq!(next, [0; 16]);
++    pkt.set_len(2048);
++    pkt.commit_hdr(&mem).unwrap();
++    pkt.set_len(2049);
++    pkt.commit_hdr(&mem).unwrap_err();
++}
++
++#[test]
++fn the_two_descriptor_and_one_descriptor_forms_are_unchanged() {
++    let mem = memory();
++    let write = VRING_DESC_F_WRITE as u16;
++    let chained = (VRING_DESC_F_WRITE | VRING_DESC_F_NEXT) as u16;
++    let pkt = assemble(
++        &mem,
++        &[
++            (HDR, VSOCK_PKT_HDR_SIZE as u32, chained),
++            (BUF, 4096, write),
++        ],
++    )
++    .unwrap();
++    assert_eq!(pkt.buf_capacity(), Some(4096));
++
++    let pkt = assemble(&mem, &[(HDR, VSOCK_PKT_HDR_SIZE as u32 + 1024, write)]).unwrap();
++    assert_eq!(pkt.buf_capacity(), Some(1024));
++}

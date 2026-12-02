@@ -23,6 +23,8 @@ use super::{
 };
 use crate::mac::MAC_ADDR_LEN;
 
+pub mod owned;
+
 #[derive(Error, Debug)]
 pub enum Error {
     #[error("Couldn't open /dev/net/tun")]
@@ -62,6 +64,7 @@ pub struct Tap {
     tap_file: File,
     /// The name does not exceed [`IFNAMSIZ`] bytes including the NUL byte.
     if_name: CString,
+    offloads: owned::Offloads,
 }
 
 impl PartialEq for Tap {
@@ -75,6 +78,7 @@ impl Clone for Tap {
         Tap {
             tap_file: self.tap_file.try_clone().unwrap(),
             if_name: self.if_name.clone(),
+            offloads: self.offloads.clone(),
         }
     }
 }
@@ -224,6 +228,7 @@ impl Tap {
         Ok(Tap {
             tap_file: tuntap,
             if_name,
+            offloads: owned::Offloads::default(),
         })
     }
 
@@ -233,6 +238,9 @@ impl Tap {
     }
 
     pub fn from_file(tap_file: File, num_queue_pairs: usize) -> Result<Tap> {
+        if owned::in_force() && num_queue_pairs == 1 {
+            return owned::from_file(tap_file);
+        }
         let fd = tap_file.as_raw_fd();
         // Ensure that the file is opened non-blocking, this is particularly
         // needed when opened via the shell for macvtap.
@@ -280,7 +288,11 @@ impl Tap {
             return Err(Error::ConfigureTap(IoError::last_os_error()));
         }
 
-        let tap = Tap { tap_file, if_name };
+        let tap = Tap {
+            tap_file,
+            if_name,
+            offloads: owned::Offloads::default(),
+        };
         let vnet_hdr_size = vnet_hdr_len() as i32;
         tap.set_vnet_hdr_size(vnet_hdr_size)?;
 
@@ -443,6 +455,9 @@ impl Tap {
 
     /// Set the offload flags for the tap interface.
     pub fn set_offload(&self, flags: c_uint) -> Result<()> {
+        if !self.offloads.must_send(flags) {
+            return Ok(());
+        }
         // SAFETY: ioctl is safe. Called with a valid tap fd, and we check the return.
         unsafe {
             Self::ioctl_with_val(
@@ -477,6 +492,9 @@ impl Tap {
 
     // Both tun and macvtap answer EINVAL for a queue already in the requested state.
     fn set_queue(&self, flag: c_short) -> Result<()> {
+        if self.offloads.is_owned() && flag == libc::IFF_ATTACH_QUEUE as c_short {
+            return Ok(());
+        }
         let mut ifreq = self.get_ifreq();
         ifreq.ifr_ifru.ifru_flags = flag;
 
@@ -537,7 +555,11 @@ impl Tap {
         let if_name = CString::new(if_name)
             .map_err(|_| Error::IfnameContainsNUL(if_name.to_string()))
             .unwrap();
-        Tap { tap_file, if_name }
+        Tap {
+            tap_file,
+            if_name,
+            offloads: owned::Offloads::default(),
+        }
     }
 }
 

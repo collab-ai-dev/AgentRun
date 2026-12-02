@@ -458,9 +458,8 @@ impl VsockPacket {
             // TODO: We still assume that there are at most two descriptors. We should probably
             // support multi-descriptor RX packets as well, like we do for TX. This means we should
             // add a function to commit the owned buffer back to guest memory.
-            if buf_desc.has_next() {
-                return Err(VsockError::BufDescTooSmall);
-            }
+            // A buffer chained to more descriptors (macOS's driver posts
+            // them) is taken: the packet uses it alone and is sized to it.
 
             if buf_size == 0 {
                 (0, None)
@@ -682,6 +681,9 @@ impl VsockPacket {
         self
     }
 }
+
+#[cfg(test)]
+mod rx_chain;
 
 #[cfg(test)]
 mod tests {

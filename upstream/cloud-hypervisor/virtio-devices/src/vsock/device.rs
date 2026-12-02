@@ -54,6 +54,8 @@ use crate::{
     VirtioInterruptType,
 };
 
+mod guest_cid;
+
 const QUEUE_SIZE: u16 = 256;
 const NUM_QUEUES: u16 = 3;
 const QUEUE_SIZES: &[u16] = &[QUEUE_SIZE; NUM_QUEUES as usize];
@@ -452,6 +454,9 @@ where
     }
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
+        if guest_cid::read(self.cid, offset, data) {
+            return;
+        }
         match offset {
             0 if data.len() == 8 => data.copy_from_slice(&self.cid.to_le_bytes()),
             0 if data.len() == 4 => {

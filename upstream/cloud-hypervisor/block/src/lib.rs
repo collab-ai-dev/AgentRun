@@ -466,6 +466,7 @@ pub enum ImageType {
     Qcow2,
     Raw,
     Vhdx,
+    LocalCow,
     #[default]
     Unknown,
 }
@@ -478,6 +479,7 @@ impl fmt::Display for ImageType {
             ImageType::Qcow2 => write!(f, "qcow2"),
             ImageType::Raw => write!(f, "raw"),
             ImageType::Vhdx => write!(f, "vhdx"),
+            ImageType::LocalCow => write!(f, "localcow"),
             ImageType::Unknown => write!(f, "unknown"),
         }
     }
@@ -497,6 +499,7 @@ impl FromStr for ImageType {
             "qcow2" => Ok(ImageType::Qcow2),
             "raw" => Ok(ImageType::Raw),
             "vhdx" => Ok(ImageType::Vhdx),
+            "localcow" => Ok(ImageType::LocalCow),
             _ => Err(ImageTypeParseError::InvalidValue(s.to_string())),
         }
     }
@@ -552,6 +555,7 @@ pub fn validate_image_type(f: &mut File, image_type: ImageType) -> BlockResult<b
             }
         }
         ImageType::Raw => Ok(true),
+        ImageType::LocalCow => Ok(block.starts_with(b"ARCOW001")),
         ImageType::Unknown => Ok(false),
     }
 }

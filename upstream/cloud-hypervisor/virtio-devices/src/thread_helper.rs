@@ -6,7 +6,7 @@
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
-use std::thread::{self, JoinHandle};
+use std::thread::JoinHandle;
 use std::{panic, result};
 
 use log::error;
@@ -15,6 +15,7 @@ use vmm_sys_util::eventfd::EventFd;
 
 use crate::epoll_helper::EpollHelperError;
 use crate::seccomp_filters::{Thread, get_seccomp_filter};
+use crate::threads_ahead;
 use crate::{ActivateError, VirtioInterrupt, mark_device_needs_reset};
 
 #[expect(clippy::too_many_arguments)]
@@ -38,10 +39,11 @@ where
     let thread_exit_evt = exit_evt.try_clone().map_err(ActivateError::CloneEventFd)?;
     let thread_name = name.to_string();
 
-    thread::Builder::new()
+    threads_ahead::Builder::device(thread_type)
         .name(name.to_string())
         .spawn(move || {
             if !seccomp_filter.is_empty()
+                && !threads_ahead::filtered()
                 && let Err(e) = apply_filter(&seccomp_filter)
             {
                 error!("Error applying seccomp filter: {e:?}");

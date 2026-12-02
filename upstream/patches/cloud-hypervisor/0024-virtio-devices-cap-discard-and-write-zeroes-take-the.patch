@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:31:25 +0800
+Subject: [PATCH] virtio-devices: cap discard and write-zeroes, take the
+ optimal I/O size
+
+A drive offered discard and write-zeroes of up to u32::MAX sectors a
+request, so a guest's whole-disk trim reached a queue as one request,
+and an engine that runs a request whole on its queue's thread held that
+thread for the whole disk. Every drive now offers at most 128 MiB
+(262144 sectors) a request; the guest splits a larger range itself.
+
+`DiskConfig.guest_optimal_io_size` (bytes, optional, API only) reports
+an optimal I/O size in place of the image's, in logical blocks rounded
+down. A file-backed image reports none, and a Linux guest reads ahead
+twice the optimal I/O size (at least its default), so a manager that
+wants a given read-ahead on a file-backed disk reports half of it. A
+restored drive keeps the config space it saved.
+
+Logic in virtio-devices/src/block/request_limits.rs; the device, the VM config
+and the device manager get the hooks.
+
+Tests: virtio-devices/src/block/request_limits.rs (the caps of a sparse raw
+drive; the override in 4096- and 512-byte blocks).
+---
+ virtio-devices/src/block.rs                |   5 +-
+ virtio-devices/src/block/request_limits.rs | 117 +++++++++++++++++++++
+ vmm/src/api/openapi/cloud-hypervisor.yaml  |   3 +
+ vmm/src/config.rs                          |   2 +
+ vmm/src/device_manager.rs                  |   5 +
+ vmm/src/vm_config.rs                       |   2 +
+ 6 files changed, 132 insertions(+), 2 deletions(-)
+ create mode 100644 virtio-devices/src/block/request_limits.rs
+
+diff --git a/virtio-devices/src/block.rs b/virtio-devices/src/block.rs
+index 26fcc49..dcb3ebb 100644
+--- a/virtio-devices/src/block.rs
++++ b/virtio-devices/src/block.rs
+@@ -56,6 +56,7 @@
+ use crate::{GuestMemory, VirtioInterrupt};
+ 
+ mod limits;
++mod request_limits;
+ 
+ const SECTOR_SHIFT: u8 = 9;
+ pub const SECTOR_SIZE: u64 = 0x01 << SECTOR_SHIFT;
+@@ -907,12 +908,12 @@ pub fn new(
+                 };
+ 
+                 if avail_features & (1u64 << VIRTIO_BLK_F_WRITE_ZEROES) != 0 {
+-                    config.max_write_zeroes_sectors = u32::MAX;
++                    config.max_write_zeroes_sectors = request_limits::MAX_ZERO_SECTORS;
+                     config.max_write_zeroes_seg = MAX_DISCARD_WRITE_ZEROES_SEG;
+                     config.write_zeroes_may_unmap = if discard_supported { 1 } else { 0 };
+                 }
+                 if avail_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0 {
+-                    config.max_discard_sectors = u32::MAX;
++                    config.max_discard_sectors = request_limits::MAX_ZERO_SECTORS;
+                     config.max_discard_seg = MAX_DISCARD_WRITE_ZEROES_SEG;
+                     config.discard_sector_alignment = (logical_block_size / SECTOR_SIZE) as u32;
+                 }
+diff --git a/virtio-devices/src/block/request_limits.rs b/virtio-devices/src/block/request_limits.rs
+new file mode 100644
+index 0000000..d8d4413
+--- /dev/null
++++ b/virtio-devices/src/block/request_limits.rs
+@@ -0,0 +1,117 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! What a drive tells the guest of the requests it takes.
++//!
++//! A discard or a write-zeroes request covers at most 128 MiB, so that one
++//! request, a whole-disk trim among them, never holds its queue's thread for
++//! long: the guest splits a larger range into requests of this size.
++//!
++//! A manager may set the optimal I/O size the drive reports in place of what
++//! its image reports. A guest kernel takes it for the read-ahead of the disk,
++//! and a file-backed image reports none, so a manager that wants a smaller
++//! read-ahead than the guest's default reports half of it.
++
++use super::{Block, SECTOR_SIZE};
++
++/// The most sectors one discard or write-zeroes request covers: 128 MiB.
++pub(super) const MAX_ZERO_SECTORS: u32 = 262_144;
++
++impl Block {
++    /// Reports `bytes` as the drive's optimal I/O size, in logical blocks
++    /// rounded down; a size below one logical block reports none.
++    pub fn set_guest_optimal_io_size(&mut self, bytes: u64) {
++        let block = u64::from(self.config.blk_size).max(SECTOR_SIZE);
++        self.config.opt_io_size = u32::try_from(bytes / block).unwrap_or(u32::MAX);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::collections::BTreeMap;
++    use std::fs;
++    use std::path::Path;
++
++    use block::ImageType;
++    use block::factory::{DiskOpenOptions, open_disk};
++    use block::fcntl::LockGranularityChoice;
++    use seccompiler::SeccompAction;
++    use vmm_sys_util::eventfd::EventFd;
++    use vmm_sys_util::tempdir::TempDir;
++
++    use super::*;
++
++    fn make_block(dir: &Path, guest_block_size: Option<u32>) -> Block {
++        let path = dir.join("limits.raw");
++        fs::write(&path, vec![0u8; 1 << 20]).unwrap();
++        let disk = open_disk(
++            &DiskOpenOptions {
++                path: &path,
++                readonly: false,
++                direct: false,
++                sparse: true,
++                backing_files: false,
++                disable_io_uring: true,
++                disable_aio: true,
++            },
++            ImageType::Raw,
++        )
++        .unwrap();
++        Block::new(
++            "limits".to_string(),
++            disk,
++            path,
++            false,
++            false,
++            1,
++            128,
++            None,
++            SeccompAction::Allow,
++            None,
++            EventFd::new(0).unwrap(),
++            None,
++            BTreeMap::new(),
++            true,
++            LockGranularityChoice::default(),
++            guest_block_size,
++        )
++        .unwrap()
++    }
++
++    #[test]
++    fn discard_and_write_zeroes_cover_at_most_128_mib() {
++        let dir = TempDir::new_with_prefix("/dev/shm/ch-limits").unwrap();
++        let block = make_block(dir.as_path(), None);
++        let (discard, zeroes) = (
++            block.config.max_discard_sectors,
++            block.config.max_write_zeroes_sectors,
++        );
++        if block.disk_image.supports_sparse_operations() {
++            assert_eq!(u64::from(discard) * SECTOR_SIZE, 128 << 20);
++            assert_eq!(u64::from(zeroes) * SECTOR_SIZE, 128 << 20);
++        } else {
++            assert_eq!((discard, zeroes), (0, 0));
++        }
++    }
++
++    #[test]
++    fn the_optimal_io_size_is_counted_in_logical_blocks() {
++        let dir = TempDir::new_with_prefix("/dev/shm/ch-limits").unwrap();
++        let mut block = make_block(dir.as_path(), Some(4096));
++        let reported = block.config.opt_io_size;
++        assert_eq!(reported, 0, "a file reports no optimal I/O size");
++        block.set_guest_optimal_io_size(512 << 10);
++        let reported = block.config.opt_io_size;
++        assert_eq!(reported, 128);
++        block.set_guest_optimal_io_size(4095);
++        let reported = block.config.opt_io_size;
++        assert_eq!(reported, 0);
++
++        let mut block = make_block(dir.as_path(), None);
++        block.set_guest_optimal_io_size(512 << 10);
++        let reported = block.config.opt_io_size;
++        assert_eq!(reported, 1024);
++    }
++}
+diff --git a/vmm/src/api/openapi/cloud-hypervisor.yaml b/vmm/src/api/openapi/cloud-hypervisor.yaml
+index 3e2ef67..c1e25c3 100644
+--- a/vmm/src/api/openapi/cloud-hypervisor.yaml
++++ b/vmm/src/api/openapi/cloud-hypervisor.yaml
+@@ -1333,6 +1333,9 @@ components:
+           $ref: "#/components/schemas/LockGranularity"
+         guest_block_size:
+           type: integer
++        guest_optimal_io_size:
++          type: integer
++          format: int64
+ 
+     NetConfig:
+       type: object
+diff --git a/vmm/src/config.rs b/vmm/src/config.rs
+index 959be02..3a28f88 100644
+--- a/vmm/src/config.rs
++++ b/vmm/src/config.rs
+@@ -1862,6 +1862,7 @@ pub fn parse(disk: &str) -> Result<Self> {
+             image_type,
+             lock_granularity,
+             guest_block_size,
++            guest_optimal_io_size: None,
+         })
+     }
+ 
+@@ -5663,6 +5664,7 @@ fn disk_fixture() -> DiskConfig {
+             image_type: ImageType::Unknown,
+             lock_granularity: LockGranularityChoice::default(),
+             guest_block_size: None,
++            guest_optimal_io_size: None,
+         }
+     }
+ 
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+index 2728481..d6c17aa 100644
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -2992,6 +2992,11 @@ fn make_virtio_block_device(
+                 disk_cfg.guest_block_size,
+             )
+             .map_err(DeviceManagerError::CreateVirtioBlock)?;
++            if let Some(bytes) = disk_cfg.guest_optimal_io_size
++                && snapshot.is_none()
++            {
++                virtio_block.set_guest_optimal_io_size(bytes);
++            }
+ 
+             // We lock the file here only for hotplugging. In normal operation,
+             // state save/resume, and live-migration, locking is part of the outer control flow
+diff --git a/vmm/src/vm_config.rs b/vmm/src/vm_config.rs
+index 16a6e45..999c42b 100644
+--- a/vmm/src/vm_config.rs
++++ b/vmm/src/vm_config.rs
+@@ -487,6 +487,8 @@ pub struct DiskConfig {
+     pub lock_granularity: LockGranularityChoice,
+     #[serde(default)]
+     pub guest_block_size: Option<u32>,
++    #[serde(default)]
++    pub guest_optimal_io_size: Option<u64>,
+ }
+ 
+ impl ApplyLandlock for DiskConfig {

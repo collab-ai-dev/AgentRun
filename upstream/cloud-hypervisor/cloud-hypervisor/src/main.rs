@@ -1418,6 +1418,8 @@ mod tests {
             landlock_rules: None,
             #[cfg(feature = "ivshmem")]
             ivshmem: None,
+            display: None,
+            input: None,
         };
 
         assert_eq!(expected_vm_config, result_vm_config);

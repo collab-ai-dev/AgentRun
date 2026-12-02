@@ -37,6 +37,8 @@
 use std::fmt::Debug;
 
 use crate::async_io::{AsyncIo, BorrowedDiskFd};
+#[cfg(feature = "local-cow")]
+use crate::formats::local_cow::LocalCowDisk;
 use crate::{BlockResult, DiskTopology};
 
 /// Reported capacity of a disk image.
@@ -153,6 +155,12 @@ pub trait AsyncDiskFile: DiskFile + Unpin {
     ///   than zero. Backends that do not use an async ring (e.g. sync
     ///   fallback implementations) may ignore this value.
     fn create_async_io(&self, ring_depth: u32) -> BlockResult<Box<dyn AsyncIo>>;
+
+    /// The local COW drive this file is, if it is one.
+    #[cfg(feature = "local-cow")]
+    fn local_cow(&self) -> Option<&LocalCowDisk> {
+        None
+    }
 }
 
 /// Full capability async disk file trait.

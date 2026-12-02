@@ -18,6 +18,8 @@ use vm_device::interrupt::{
 };
 use vmm_sys_util::eventfd::EventFd;
 
+pub(crate) mod routes_at_once;
+
 /// Reuse std::io::Result to simplify interoperability among crates.
 type Result<T> = io::Result<T>;
 
@@ -215,6 +217,9 @@ impl MsiInterruptGroup {
     }
 
     fn set_gsi_routes(&self, routes: &HashMap<u32, RoutingEntry>) -> Result<()> {
+        if routes_at_once::defer(&self.vm, &self.gsi_msi_routes) {
+            return Ok(());
+        }
         let mut entry_vec: Vec<IrqRoutingEntry> = Vec::new();
         for entry in routes.values() {
             if entry.masked {

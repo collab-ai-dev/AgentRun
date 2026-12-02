@@ -16,7 +16,9 @@ use virtio_queue::{Queue, QueueT};
 use vm_migration::{MigratableError, Pausable, Snapshot, Snapshottable};
 
 use super::pci_device::VIRTQ_MSI_NO_VECTOR;
-use crate::{DEVICE_FEATURES_OK, VirtioDevice};
+use crate::VirtioDevice;
+
+mod queue_order;
 
 pub const VIRTIO_PCI_COMMON_CONFIG_ID: &str = "virtio_pci_common_config";
 
@@ -303,13 +305,6 @@ impl VirtioPciCommonConfig {
             }
             0x1c => self.with_queue_mut(queues, |q| {
                 let ready = value == 1;
-                // Virtio 1.4, 3.1.1: negotiate features before setting up queues.
-                if ready
-                    && self.driver_status.load(Ordering::Acquire) & DEVICE_FEATURES_OK as u8 == 0
-                {
-                    debug!("Cannot enable virtqueue before feature negotiation");
-                    return;
-                }
                 let access_platform = if ready {
                     self.device.lock().unwrap().access_platform()
                 } else {
@@ -392,12 +387,8 @@ impl VirtioPciCommonConfig {
             0x08 => self.driver_feature_select = value,
             0x0c => {
                 // Virtio 1.4, 3.1.1: features are fixed once FEATURES_OK is
-                // set. Enabled queues were set up for the features accepted
-                // at that point and stay enabled until reset, even if the
-                // driver clears FEATURES_OK again.
-                if self.driver_status.load(Ordering::Acquire) & DEVICE_FEATURES_OK as u8 != 0
-                    || queues.iter().any(|q| q.ready())
-                {
+                // set, even for a queue enabled before it.
+                if !queue_order::features_writable(self.driver_status.load(Ordering::Acquire)) {
                     debug!("Cannot change driver features after feature negotiation");
                     return;
                 }
@@ -475,7 +466,9 @@ impl Snapshottable for VirtioPciCommonConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ActivateResult, ActivationContext, DEVICE_ACKNOWLEDGE, DEVICE_DRIVER};
+    use crate::{
+        ActivateResult, ActivationContext, DEVICE_ACKNOWLEDGE, DEVICE_DRIVER, DEVICE_FEATURES_OK,
+    };
 
     struct DummyDevice(u32);
     const QUEUE_SIZE: u16 = 256;
@@ -674,24 +667,6 @@ mod tests {
     }
 
     #[test]
-    fn queue_enable_requires_features_ok() {
-        let mut regs = make_regs(0);
-        let mut queues = vec![Queue::new(QUEUE_SIZE).unwrap()];
-
-        regs.write(0x1c, &1u16.to_le_bytes(), &mut queues);
-        assert!(!queues[0].ready());
-
-        regs.driver_status
-            .store(DEVICE_FEATURES_OK as u8, Ordering::Release);
-        for value in [0u16, 2, u16::MAX] {
-            regs.write(0x1c, &value.to_le_bytes(), &mut queues);
-            assert!(!queues[0].ready());
-        }
-        regs.write(0x1c, &1u16.to_le_bytes(), &mut queues);
-        assert!(queues[0].ready());
-    }
-
-    #[test]
     fn enabled_queue_configuration_is_immutable() {
         let mut regs = make_regs(0);
         regs.driver_status
@@ -752,11 +727,6 @@ mod tests {
         regs.write(0x14, &[status], &mut queues);
         regs.write(0x0c, &1u32.to_le_bytes(), &mut queues);
         regs.write(0x14, &[status | DEVICE_FEATURES_OK as u8], &mut queues);
-        regs.write(0x0c, &2u32.to_le_bytes(), &mut queues);
-        assert_eq!(device.lock().unwrap().0, 1);
-
-        regs.write(0x1c, &1u16.to_le_bytes(), &mut queues);
-        regs.write(0x14, &[status], &mut queues);
         regs.write(0x0c, &2u32.to_le_bytes(), &mut queues);
         assert_eq!(device.lock().unwrap().0, 1);
     }

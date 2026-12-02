@@ -52,12 +52,15 @@ use crate::api::{
     VmAddGenericVhostUser, VmAddNet, VmAddPmem, VmAddUserDevice, VmAddVdpa, VmAddVsock, VmBoot,
     VmCancelMigration, VmConfig, VmCounters, VmDelete, VmNmi, VmPause, VmPowerButton, VmReboot,
     VmReceiveMigration, VmReceiveMigrationData, VmRemoveDevice, VmResize, VmResizeDisk,
-    VmResizeZone, VmRestore, VmResume, VmSendMigration, VmShutdown, VmSnapshot,
+    VmResizeZone, VmRestore, VmResume, VmSendMigration, VmShutdown,
 };
 use crate::config::RestoreConfig;
+use crate::restore_options;
 use crate::cpu::Error as CpuError;
 use crate::vm::Error as VmError;
 use crate::vm_config::ExternalFd;
+
+mod snapshot;
 
 /// Helper module for attaching externally opened FDs to config objects.
 ///
@@ -474,7 +477,6 @@ vm_action_put_handler_body!(VmAddUserDevice);
 vm_action_put_handler_body!(VmRemoveDevice);
 vm_action_put_handler_body!(VmResizeDisk);
 vm_action_put_handler_body!(VmResizeZone);
-vm_action_put_handler_body!(VmSnapshot);
 vm_action_put_handler_body!(VmSendMigration);
 
 #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
@@ -572,6 +574,10 @@ impl PutHandler for VmRestore {
     ) -> result::Result<Option<Body>, HttpError> {
         if let Some(body) = body {
             let mut restore_cfg: RestoreConfig = serde_json::from_slice(body.raw())?;
+            let files = restore_options::accept(body.raw(), &restore_cfg, files).map_err(|why| {
+                error!("VmRestore request refused: {why}");
+                HttpError::BadRequest
+            })?;
 
             let net_total: usize = restore_cfg
                 .net_fds

@@ -12,6 +12,7 @@ use std::mem::{MaybeUninit, zeroed};
 use std::num::NonZeroUsize;
 use std::ops::{BitAnd, Not, Sub};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -59,12 +60,19 @@ use crate::coredump::{
 use crate::migration::transport::SocketStream;
 use crate::migration::url_to_path;
 use crate::pagemap::PageMap;
-use crate::sparse::{clone_file_range, next_data_extent, write_region_sparse};
+use crate::sparse::next_data_extent;
 use crate::uffd::{
     self, FileUffdMemorySource, SocketUffdMemorySource, Uffd, UffdMemorySource, UffdRange,
 };
 use crate::vm_config::{HotplugMethod, MemoryConfig, MemoryZoneConfig};
 use crate::{GuestMemory, GuestRegion, MEMORY_MANAGER_SNAPSHOT_ID, prefault, userfaultfd};
+
+mod capture;
+pub(crate) mod file_layout;
+mod pieces;
+pub(crate) mod read_advice;
+mod whole_region;
+pub(crate) mod written;
 
 struct UffdHandler {
     stop_event: EventFd,
@@ -240,7 +248,6 @@ fn size_clear_of_reserved(regions: &[ArchMemRegion], base: u64, size: u64) -> Re
 
 // The snapshot memory file a copy-on-write restore mapped guest RAM from.
 struct CowSource {
-    file: File,
     ranges: MemoryRangeTable,
     pagemap: PageMap,
 }
@@ -1021,6 +1028,7 @@ impl MemoryManager {
     ) -> Result<(), Error> {
         let guest_memory = self.guest_memory.memory();
         if !is_restore_cow_compatible(&guest_memory, saved_regions) {
+            pieces::refuse_copy()?;
             info!("Restore (mode=copyonwrite): guest RAM unsuitable, falling back to copy");
             return self.fill_saved_regions(file_path, saved_regions);
         }
@@ -1030,18 +1038,18 @@ impl MemoryManager {
             .map_err(Error::SnapshotOpen)?;
         // A range mapped past EOF faults SIGBUS at run time, not restore time.
         let mapped_len: u64 = saved_regions.ranges().iter().map(|r| r.length).sum();
-        let file_len = memory_file.metadata().map_err(Error::SnapshotOpen)?.len();
+        let file_len = pieces::file_size(&memory_file).map_err(Error::SnapshotOpen)?;
         if file_len < mapped_len {
             return Err(Error::SnapshotMmap(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "snapshot memory file is shorter than the saved ranges",
             )));
         }
-        do_mmap_cow_saved_regions(&guest_memory, &memory_file, saved_regions, self.thp)?;
+        pieces::map(&guest_memory, &memory_file, saved_regions, self.thp)?;
+        read_advice::restored(&guest_memory).map_err(Error::SnapshotMmap)?;
         // Landlock applies after the restore, so the pagemap is opened here.
-        self.cow_source = match PageMap::open() {
+        self.cow_source = match written::restore_pagemap()? {
             Ok(pagemap) => Some(CowSource {
-                file: memory_file,
                 ranges: saved_regions.clone(),
                 pagemap,
             }),
@@ -3109,7 +3117,7 @@ impl MemoryManager {
 
         for memory_zone in self.memory_zones.values() {
             if let Some(virtio_mem_zone) = memory_zone.virtio_mem_zone() {
-                table.extend(virtio_mem_zone.plugged_ranges());
+                table.extend(whole_region::ranges(virtio_mem_zone, &mode));
             }
 
             for region in memory_zone.regions() {
@@ -3715,6 +3723,9 @@ impl Transportable for MemoryManager {
         _snapshot: &Snapshot,
         destination_url: &str,
     ) -> result::Result<(), MigratableError> {
+        if let Some(result) = capture::send(self) {
+            return result;
+        }
         if self.snapshot_memory_ranges.is_empty() {
             return Ok(());
         }
@@ -3726,6 +3737,7 @@ impl Transportable for MemoryManager {
             .read(true)
             .write(true)
             .create_new(true)
+            .custom_flags(libc::O_DIRECT)
             .open(&memory_file_path)
             .with_context(|| format!("Error creating memory snapshot file {memory_file_path:?}"))
             .map_err(MigratableError::MigrateSend)?;
@@ -3738,17 +3750,6 @@ impl Transportable for MemoryManager {
             .sum();
 
         let guest_memory = self.guest_memory.memory();
-
-        if let Some(source) = &self.cow_source
-            && source.ranges == self.snapshot_memory_ranges
-        {
-            match clone_file_range(&source.file, &memory_file, total_len) {
-                Ok(()) => return write_private_pages(&guest_memory, source, &mut memory_file),
-                Err(e) => {
-                    warn!("Snapshot: restore source not cloned, writing all guest memory: {e}");
-                }
-            }
-        }
 
         // Pre-size the file so per-region write_at lands at the dense-layout
         // offset. On filesystems that support sparse files unwritten bytes
@@ -3774,7 +3775,9 @@ impl Transportable for MemoryManager {
                         .gpa
                         .checked_sub(region_base)
                         .expect("range outside its region");
-                wrote_sparse = write_region_sparse(
+                wrote_sparse = capture::write_shared_sparse(
+                    &guest_memory,
+                    range.gpa,
                     file_offset.file(),
                     in_fd_off,
                     &memory_file,
@@ -3894,42 +3897,10 @@ fn write_guest_range(
     // https://github.com/rust-vmm/vm-memory/issues/174
     while offset < length {
         let bytes_written = guest_memory
-            .write_volatile_to(GuestAddress(gpa + offset), file, (length - offset) as usize)
+            .write_volatile_to(GuestAddress(gpa + offset), file, (length - offset).min(capture::MAX_WRITE) as usize)
             .context("Error writing memory snapshot region")
             .map_err(MigratableError::MigrateSend)?;
         offset += bytes_written as u64;
-    }
-    Ok(())
-}
-
-// Writes the guest pages that no longer read from the restore source over
-// the clone of that source in `file`.
-fn write_private_pages(
-    guest_memory: &GuestMemory,
-    source: &CowSource,
-    file: &mut File,
-) -> result::Result<(), MigratableError> {
-    let mut file_offset: u64 = 0;
-    for range in source.ranges.ranges() {
-        let host_addr = guest_memory
-            .get_host_address(GuestAddress(range.gpa))
-            .context("Error locating guest memory range")
-            .map_err(MigratableError::MigrateSend)?;
-        let private_ranges = source
-            .pagemap
-            .private_ranges(host_addr as u64, range.length)
-            .context("Error reading the pagemap")
-            .map_err(MigratableError::MigrateSend)?;
-        for private in private_ranges {
-            write_guest_range(
-                guest_memory,
-                file,
-                file_offset + private.start,
-                range.gpa + private.start,
-                private.end - private.start,
-            )?;
-        }
-        file_offset += range.length;
     }
     Ok(())
 }
@@ -4062,7 +4033,6 @@ mod tests {
     }
 
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::os::unix::fs::FileExt;
 
     use vm_migration::protocol::{MemoryRange, MemoryRangeTable};
 
@@ -4277,44 +4247,6 @@ mod tests {
         file.seek(SeekFrom::Start(0)).unwrap();
         file.read_exact(&mut back).unwrap();
         assert_eq!(back[0], 0xab);
-    }
-
-    #[test]
-    fn cow_snapshot_writes_private_pages_over_the_source() {
-        let page = get_page_size();
-        let gm = GuestMemory::from_ranges(&[(GuestAddress(0), (16 * page) as usize)]).unwrap();
-        let mut file = tempfile::tempfile().unwrap();
-        for i in 0..16u8 {
-            file.write_all(&vec![i + 1; page as usize]).unwrap();
-        }
-        let mut ranges = MemoryRangeTable::default();
-        ranges.push(MemoryRange {
-            gpa: 0,
-            length: 16 * page,
-        });
-        do_mmap_cow_saved_regions(&gm, &file, &ranges, false).unwrap();
-        let source = CowSource {
-            file,
-            ranges,
-            pagemap: PageMap::open().unwrap(),
-        };
-        gm.write_obj::<u8>(0x55, GuestAddress(page)).unwrap();
-        gm.write_obj::<u8>(0x77, GuestAddress(12 * page + 9))
-            .unwrap();
-
-        let mut snapshot = tempfile::tempfile().unwrap();
-        let mut content = vec![0u8; (16 * page) as usize];
-        source.file.read_exact_at(&mut content, 0).unwrap();
-        snapshot.write_all(&content).unwrap();
-        write_private_pages(&gm, &source, &mut snapshot).unwrap();
-
-        let mut got = vec![0u8; (16 * page) as usize];
-        snapshot.read_exact_at(&mut got, 0).unwrap();
-        let mut want = vec![0u8; (16 * page) as usize];
-        gm.read_slice(&mut want, GuestAddress(0)).unwrap();
-        assert!(got == want);
-        assert_eq!(content[page as usize], 2);
-        assert_eq!(got[page as usize], 0x55);
     }
 
     #[test]

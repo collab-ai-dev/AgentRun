@@ -13,6 +13,8 @@ use std::os::unix::fs::FileExt;
 
 use vm_allocator::page_size::get_page_size;
 
+pub(crate) mod scan;
+
 const PRESENT: u64 = 1 << 63;
 const SWAPPED: u64 = 1 << 62;
 const FILE_PAGE: u64 = 1 << 61;
@@ -36,6 +38,9 @@ impl PageMap {
     /// relative to `addr`.
     pub(crate) fn private_ranges(&self, addr: u64, len: u64) -> io::Result<Vec<Range<u64>>> {
         let page_size = get_page_size();
+        if let Some(ranges) = scan::scan(&self.file, addr, len, scan::Find::Private, page_size)? {
+            return Ok(ranges);
+        }
         let first_page = addr / page_size;
         let pages = len / page_size;
         let mut ranges: Vec<Range<u64>> = Vec::new();
@@ -52,7 +57,7 @@ impl PageMap {
                 }
                 let index = page + i as u64;
                 match ranges.last_mut() {
-                    Some(last) if index - last.end <= MERGE_GAP_PAGES => last.end = index + 1,
+                    Some(last) if index - last.end <= scan::merge_gap() => last.end = index + 1,
                     _ => ranges.push(index..index + 1),
                 }
             }

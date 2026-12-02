@@ -16,6 +16,8 @@ use vmm_sys_util::eventfd::EventFd;
 
 use crate::{RateLimiter, TokenBucket, TokenType};
 
+mod retune;
+
 /// Errors associated with rate-limiter group.
 #[derive(Debug, Error)]
 pub enum Error {

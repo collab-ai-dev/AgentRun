@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 10:36:55 +0800
+Subject: [PATCH] virtio-devices: a queue enabled before FEATURES_OK is enabled
+
+macOS's virtio drivers enable each queue before they set FEATURES_OK.
+The PCI transport ignored such an enable, and refused a feature write
+once any queue was enabled, so the device came up with no queue and the
+features the driver acked after the enable were lost.
+
+A write of 1 to queue_enable now enables the queue whatever the device
+status. The driver may ack features until it sets FEATURES_OK or
+DRIVER_OK, queues enabled or not; activation still waits for DRIVER_OK
+and uses the features acked by then. An enabled queue's configuration
+stays fixed until reset. Applies to every virtio-pci device. Logic in
+virtio-devices/src/transport/pci_common_config/queue_order.rs; the two
+upstream tests of the old order are replaced by its tests.
+
+Tests: virtio-devices/src/transport/pci_common_config/queue_order.rs.
+---
+ .../src/transport/pci_common_config.rs        |  46 ++-----
+ .../pci_common_config/queue_order.rs          | 129 ++++++++++++++++++
+ 2 files changed, 137 insertions(+), 38 deletions(-)
+ create mode 100644 virtio-devices/src/transport/pci_common_config/queue_order.rs
+
+diff --git a/virtio-devices/src/transport/pci_common_config.rs b/virtio-devices/src/transport/pci_common_config.rs
+index 8a8c3ce..84e7bb9 100644
+--- a/virtio-devices/src/transport/pci_common_config.rs
++++ b/virtio-devices/src/transport/pci_common_config.rs
+@@ -16,7 +16,9 @@
+ use vm_migration::{MigratableError, Pausable, Snapshot, Snapshottable};
+ 
+ use super::pci_device::VIRTQ_MSI_NO_VECTOR;
+-use crate::{DEVICE_FEATURES_OK, VirtioDevice};
++use crate::VirtioDevice;
++
++mod queue_order;
+ 
+ pub const VIRTIO_PCI_COMMON_CONFIG_ID: &str = "virtio_pci_common_config";
+ 
+@@ -303,13 +305,6 @@ fn write_common_config_word(&mut self, offset: u64, value: u16, queues: &mut [Qu
+             }
+             0x1c => self.with_queue_mut(queues, |q| {
+                 let ready = value == 1;
+-                // Virtio 1.4, 3.1.1: negotiate features before setting up queues.
+-                if ready
+-                    && self.driver_status.load(Ordering::Acquire) & DEVICE_FEATURES_OK as u8 == 0
+-                {
+-                    debug!("Cannot enable virtqueue before feature negotiation");
+-                    return;
+-                }
+                 let access_platform = if ready {
+                     self.device.lock().unwrap().access_platform()
+                 } else {
+@@ -392,12 +387,8 @@ fn write_common_config_dword(&mut self, offset: u64, value: u32, queues: &mut [Q
+             0x08 => self.driver_feature_select = value,
+             0x0c => {
+                 // Virtio 1.4, 3.1.1: features are fixed once FEATURES_OK is
+-                // set. Enabled queues were set up for the features accepted
+-                // at that point and stay enabled until reset, even if the
+-                // driver clears FEATURES_OK again.
+-                if self.driver_status.load(Ordering::Acquire) & DEVICE_FEATURES_OK as u8 != 0
+-                    || queues.iter().any(|q| q.ready())
+-                {
++                // set, even for a queue enabled before it.
++                if !queue_order::features_writable(self.driver_status.load(Ordering::Acquire)) {
+                     debug!("Cannot change driver features after feature negotiation");
+                     return;
+                 }
+@@ -475,7 +466,9 @@ fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-    use crate::{ActivateResult, ActivationContext, DEVICE_ACKNOWLEDGE, DEVICE_DRIVER};
++    use crate::{
++        ActivateResult, ActivationContext, DEVICE_ACKNOWLEDGE, DEVICE_DRIVER, DEVICE_FEATURES_OK,
++    };
+ 
+     struct DummyDevice(u32);
+     const QUEUE_SIZE: u16 = 256;
+@@ -673,24 +666,6 @@ fn consume_config_change_wraps_at_u8_max() {
+         assert_eq!(regs.config_generation.load(Ordering::Acquire), 0x00);
+     }
+ 
+-    #[test]
+-    fn queue_enable_requires_features_ok() {
+-        let mut regs = make_regs(0);
+-        let mut queues = vec![Queue::new(QUEUE_SIZE).unwrap()];
+-
+-        regs.write(0x1c, &1u16.to_le_bytes(), &mut queues);
+-        assert!(!queues[0].ready());
+-
+-        regs.driver_status
+-            .store(DEVICE_FEATURES_OK as u8, Ordering::Release);
+-        for value in [0u16, 2, u16::MAX] {
+-            regs.write(0x1c, &value.to_le_bytes(), &mut queues);
+-            assert!(!queues[0].ready());
+-        }
+-        regs.write(0x1c, &1u16.to_le_bytes(), &mut queues);
+-        assert!(queues[0].ready());
+-    }
+-
+     #[test]
+     fn enabled_queue_configuration_is_immutable() {
+         let mut regs = make_regs(0);
+@@ -754,10 +729,5 @@ fn driver_features_are_fixed_after_negotiation() {
+         regs.write(0x14, &[status | DEVICE_FEATURES_OK as u8], &mut queues);
+         regs.write(0x0c, &2u32.to_le_bytes(), &mut queues);
+         assert_eq!(device.lock().unwrap().0, 1);
+-
+-        regs.write(0x1c, &1u16.to_le_bytes(), &mut queues);
+-        regs.write(0x14, &[status], &mut queues);
+-        regs.write(0x0c, &2u32.to_le_bytes(), &mut queues);
+-        assert_eq!(device.lock().unwrap().0, 1);
+     }
+ }
+diff --git a/virtio-devices/src/transport/pci_common_config/queue_order.rs b/virtio-devices/src/transport/pci_common_config/queue_order.rs
+new file mode 100644
+index 0000000..7c460ab
+--- /dev/null
++++ b/virtio-devices/src/transport/pci_common_config/queue_order.rs
+@@ -0,0 +1,129 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The order in which a driver may enable queues and ack features.
++//!
++//! macOS's virtio drivers enable each queue before they set `FEATURES_OK`.
++//! A write of 1 to `queue_enable` therefore enables the queue whatever the
++//! device status, and the driver may still ack features until it sets
++//! `FEATURES_OK` (or `DRIVER_OK`), queues enabled or not. Nothing reaches the
++//! device before `DRIVER_OK`: the device is activated then, with the
++//! features acked by that time.
++
++use crate::{DEVICE_DRIVER_OK, DEVICE_FEATURES_OK};
++
++/// Whether the driver may still change the features it acks, given the
++/// device status it last wrote.
++pub(super) fn features_writable(driver_status: u8) -> bool {
++    driver_status & (DEVICE_FEATURES_OK | DEVICE_DRIVER_OK) as u8 == 0
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
++    use std::sync::{Arc, Mutex};
++
++    use virtio_queue::{Queue, QueueT};
++
++    use super::super::VirtioPciCommonConfig;
++    use super::*;
++    use crate::{
++        ActivateResult, ActivationContext, DEVICE_ACKNOWLEDGE, DEVICE_DRIVER, VirtioDevice,
++    };
++
++    struct Device(u64);
++
++    impl VirtioDevice for Device {
++        fn device_type(&self) -> u32 {
++            0
++        }
++        fn queue_max_sizes(&self) -> &[u16] {
++            &[16]
++        }
++        fn activate(&mut self, _context: ActivationContext) -> ActivateResult {
++            Ok(())
++        }
++        fn ack_features(&mut self, value: u64) {
++            self.0 |= value;
++        }
++    }
++
++    fn regs(device: &Arc<Mutex<Device>>) -> VirtioPciCommonConfig {
++        VirtioPciCommonConfig {
++            device: Arc::clone(device) as Arc<Mutex<dyn VirtioDevice>>,
++            driver_status: Arc::new(AtomicU8::new(0)),
++            config_generation: Arc::new(AtomicU8::new(0)),
++            config_changed: Arc::new(AtomicBool::new(false)),
++            device_feature_select: 0,
++            driver_feature_select: 0,
++            queue_select: 0,
++            msix_config: Arc::new(AtomicU16::new(0)),
++            msix_queues: Arc::new(Mutex::new(vec![0; 1])),
++        }
++    }
++
++    fn status(regs: &mut VirtioPciCommonConfig, queues: &mut [Queue], status: u32) {
++        regs.write(0x14, &[status as u8], queues);
++    }
++
++    #[test]
++    fn a_queue_is_enabled_before_features_ok() {
++        let device = Arc::new(Mutex::new(Device(0)));
++        let mut regs = regs(&device);
++        let mut queues = vec![Queue::new(16).unwrap()];
++        status(&mut regs, &mut queues, DEVICE_ACKNOWLEDGE | DEVICE_DRIVER);
++
++        // Only a write of 1 enables the queue.
++        for value in [0u16, 2, u16::MAX] {
++            regs.write(0x1c, &value.to_le_bytes(), &mut queues);
++            assert!(!queues[0].ready());
++        }
++        regs.write(0x1c, &1u16.to_le_bytes(), &mut queues);
++        assert!(queues[0].ready());
++        let mut enabled = [0u8; 2];
++        regs.read(0x1c, &mut enabled, &queues);
++        assert_eq!(u16::from_le_bytes(enabled), 1);
++    }
++
++    #[test]
++    fn features_acked_after_the_enable_count_until_features_ok() {
++        let device = Arc::new(Mutex::new(Device(0)));
++        let mut regs = regs(&device);
++        let mut queues = vec![Queue::new(16).unwrap()];
++        let driver = DEVICE_ACKNOWLEDGE | DEVICE_DRIVER;
++        status(&mut regs, &mut queues, driver);
++
++        regs.write(0x1c, &1u16.to_le_bytes(), &mut queues);
++        regs.write(0x0c, &1u32.to_le_bytes(), &mut queues);
++        assert_eq!(device.lock().unwrap().0, 1);
++
++        // Fixed from FEATURES_OK on, and while the device runs.
++        status(&mut regs, &mut queues, driver | DEVICE_FEATURES_OK);
++        regs.write(0x0c, &2u32.to_le_bytes(), &mut queues);
++        status(
++            &mut regs,
++            &mut queues,
++            driver | DEVICE_FEATURES_OK | DEVICE_DRIVER_OK,
++        );
++        regs.write(0x0c, &4u32.to_le_bytes(), &mut queues);
++        status(&mut regs, &mut queues, driver | DEVICE_DRIVER_OK);
++        regs.write(0x0c, &8u32.to_le_bytes(), &mut queues);
++        assert_eq!(device.lock().unwrap().0, 1);
++        assert_eq!(
++            regs.driver_status.load(Ordering::Acquire),
++            (driver | DEVICE_DRIVER_OK) as u8
++        );
++    }
++
++    #[test]
++    fn the_rule() {
++        assert!(features_writable(0));
++        assert!(features_writable(
++            (DEVICE_ACKNOWLEDGE | DEVICE_DRIVER) as u8
++        ));
++        assert!(!features_writable(DEVICE_FEATURES_OK as u8));
++        assert!(!features_writable(DEVICE_DRIVER_OK as u8));
++    }
++}

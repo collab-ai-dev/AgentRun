@@ -55,6 +55,12 @@ use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
 use crate::{GuestMemory, VirtioInterrupt};
 
+mod limits;
+mod read_dirty;
+mod request_limits;
+#[cfg(feature = "local-cow")]
+mod local_cow;
+
 const SECTOR_SHIFT: u8 = 9;
 pub const SECTOR_SIZE: u64 = 0x01 << SECTOR_SHIFT;
 
@@ -186,6 +192,7 @@ struct BlockEpollHandler {
     access_platform: Option<Arc<dyn AccessPlatform>>,
     host_cpus: Option<Box<[usize]>>,
     acked_features: u64,
+    limit_slot: Arc<limits::HandleSlot>,
 }
 
 fn has_feature(features: u64, feature_flag: u64) -> bool {
@@ -248,6 +255,9 @@ impl BlockEpollHandler {
                 break;
             }
             if draining_active_requests.load(Ordering::SeqCst) {
+                break;
+            }
+            if !self.disk_image.has_room() {
                 break;
             }
             processed += 1;
@@ -348,6 +358,7 @@ impl BlockEpollHandler {
                 batch_request,
             }) = result
             {
+                read_dirty::mark(desc_chain.memory(), &request);
                 if let Some(batch_request) = batch_request {
                     batch_requests.push(batch_request);
                     batch_inflight_requests.push((desc_chain.head_index(), request));
@@ -435,7 +446,9 @@ impl BlockEpollHandler {
     }
 
     fn process_queue_submit_and_signal(&mut self) -> result::Result<(), EpollHelperError> {
-        match self.process_queue_submit() {
+        let submitted = self.process_queue_submit();
+        self.disk_image.dispatch();
+        match submitted {
             Ok(()) => {}
             Err(e @ (Error::QueueIterator(_) | Error::QueueDuplicatedHeadIndex)) => {
                 // Virtqueue is corrupted or guest driver is misbehaving; exit
@@ -488,6 +501,7 @@ impl BlockEpollHandler {
             let mut request = self.find_inflight_request(desc_index)?;
             let _active_request = ActiveRequestGuard::new(&self.active_request_count);
 
+            read_dirty::mark(&mem, &request);
             request
                 .complete_async(&*mem, &mut completion)
                 .map_err(Error::RequestCompleting)?;
@@ -702,9 +716,10 @@ impl BlockEpollHandler {
 impl EpollHelperHandler for BlockEpollHandler {
     fn handle_event(
         &mut self,
-        _helper: &mut EpollHelper,
+        helper: &mut EpollHelper,
         event: &epoll::Event,
     ) -> result::Result<(), EpollHelperError> {
+        self.take_limit_handle(helper);
         let ev_type = event.data as u16;
         match ev_type {
             QUEUE_AVAIL_EVENT => {
@@ -762,6 +777,10 @@ impl EpollHelperHandler for BlockEpollHandler {
         }
         Ok(())
     }
+
+    fn parked(&mut self) {
+        self.disk_image.parked();
+    }
 }
 
 /// Virtio device for exposing block level read/write operations on a host file.
@@ -783,6 +802,7 @@ pub struct Block {
     device_status: Arc<AtomicU8>,
     active_request_count: Arc<AtomicUsize>,
     draining_active_requests: Arc<AtomicBool>,
+    limits: limits::Limits,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -902,12 +922,12 @@ impl Block {
                 };
 
                 if avail_features & (1u64 << VIRTIO_BLK_F_WRITE_ZEROES) != 0 {
-                    config.max_write_zeroes_sectors = u32::MAX;
+                    config.max_write_zeroes_sectors = request_limits::MAX_ZERO_SECTORS;
                     config.max_write_zeroes_seg = MAX_DISCARD_WRITE_ZEROES_SEG;
                     config.write_zeroes_may_unmap = if discard_supported { 1 } else { 0 };
                 }
                 if avail_features & (1u64 << VIRTIO_BLK_F_DISCARD) != 0 {
-                    config.max_discard_sectors = u32::MAX;
+                    config.max_discard_sectors = request_limits::MAX_ZERO_SECTORS;
                     config.max_discard_seg = MAX_DISCARD_WRITE_ZEROES_SEG;
                     config.discard_sector_alignment = (logical_block_size / SECTOR_SIZE) as u32;
                 }
@@ -949,6 +969,7 @@ impl Block {
             device_status: Arc::new(AtomicU8::new(0)),
             active_request_count: Arc::new(AtomicUsize::new(0)),
             draining_active_requests: Arc::new(AtomicBool::new(false)),
+            limits: limits::Limits::default(),
         })
     }
 
@@ -1232,6 +1253,7 @@ impl VirtioDevice for Block {
                 acked_features: self.common.acked_features,
                 active_request_count: Arc::clone(&self.active_request_count),
                 draining_active_requests: Arc::clone(&self.draining_active_requests),
+                limit_slot: self.limit_slot(),
             };
 
             let paused = Arc::clone(&self.common.paused);
@@ -1321,6 +1343,13 @@ impl VirtioDevice for Block {
 
     fn access_platform(&self) -> Option<Arc<dyn AccessPlatform>> {
         self.common.access_platform()
+    }
+
+    fn retune_rate_limiter(
+        &mut self,
+        config: crate::RateLimiterConfig,
+    ) -> Option<anyhow::Result<()>> {
+        Some(self.retune(config))
     }
 }
 
@@ -1512,6 +1541,7 @@ mod tests {
             access_platform: None,
             host_cpus: None,
             acked_features,
+            limit_slot: Arc::default(),
         }
     }
 

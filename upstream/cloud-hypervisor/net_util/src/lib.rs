@@ -35,8 +35,9 @@ type GuestMemoryMmap = vm_memory::GuestMemoryMmap<AtomicBitmap>;
 pub use ctrl_queue::{CtrlQueue, Error as CtrlQueueError};
 pub use mac::{MAC_ADDR_LEN, MacAddr};
 pub use open_tap::{Error as OpenTapError, open_tap};
+pub use queue_pair::merged_rx::Merged as MergedRx;
 pub use queue_pair::{NetCounters, NetQueuePair, NetQueuePairError, RxVirtio, TxVirtio};
-pub use tap::{Error as TapError, Tap, associate_taps};
+pub use tap::{Error as TapError, Tap, associate_taps, owned as owned_tap};
 
 #[derive(Error, Debug)]
 pub enum Error {

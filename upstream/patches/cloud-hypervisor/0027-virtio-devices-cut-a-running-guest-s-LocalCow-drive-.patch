@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 09:30:33 +0800
+Subject: [PATCH] virtio-devices: cut a running guest's LocalCow drive alone
+
+A drive update of a running guest pauses that drive alone with the
+block device's own pause, as a VM pause does to every device: it stops
+taking new requests and waits for its active ones (upstream's bound,
+30 s), syncs its metadata (a failed engine fails here), and parks its
+workers. The update is then served with the queues' joins bounded by
+10 s, and the drive always resumes, whatever the outcome. The vCPUs
+never stop; the guest's new requests wait in the available ring and
+are served from the new writer once the workers run again. A drain or
+a join that does not end within its bound refuses the cut, and the
+drive keeps its writer.
+
+Tests: the runtime proof below; the unit tests of the update cover the
+parked part.
+---
+ virtio-devices/src/block/local_cow.rs | 22 +++++++++++++++++++---
+ 1 file changed, 19 insertions(+), 3 deletions(-)
+
+diff --git a/virtio-devices/src/block/local_cow.rs b/virtio-devices/src/block/local_cow.rs
+index 13a5700..2ebd305 100644
+--- a/virtio-devices/src/block/local_cow.rs
++++ b/virtio-devices/src/block/local_cow.rs
+@@ -10,21 +10,37 @@
+ //! puts it in the slot the drive's queues share and wakes them; each queue's
+ //! engine joins it from its worker, and the drive's own engine applies it.
+ //! A drive of a paused VM is updated as it is.
++//!
++//! A drive of a running guest is paused alone, with the device's own pause:
++//! it waits for the drive's active requests (at most 30 s), syncs its
++//! metadata and parks its workers. The update is then served (its queues
++//! join within 10 s) and the drive always resumes; the vCPUs never stop, and
++//! the guest's new requests wait in the available ring meanwhile. A drain or
++//! a join that does not end within its bound refuses the update, and the
++//! drive keeps its writer.
+ 
+ use std::sync::atomic::Ordering;
+ 
+ use anyhow::anyhow;
+ use block::formats::local_cow::{DriveChange, JOIN_BOUND};
++use log::info;
++use vm_migration::Pausable;
+ 
+ use super::Block;
+ 
+ impl Block {
+     /// Applies `change` to this drive's local COW engine.
+     pub fn local_cow_update(&mut self, change: &DriveChange) -> anyhow::Result<()> {
+-        if !self.common.paused.load(Ordering::SeqCst) {
+-            return Err(anyhow!("the drive {} is not paused", self.id));
++        if self.common.paused.load(Ordering::SeqCst) {
++            return self.local_cow_update_parked(change);
+         }
+-        self.local_cow_update_parked(change)
++        info!("Pausing the drive {} alone for its update", self.id);
++        let updated = Pausable::pause(self)
++            .map_err(|e| anyhow!("the drive {} did not pause for its update: {e}", self.id))
++            .and_then(|()| self.local_cow_update_parked(change));
++        let resumed = Pausable::resume(self)
++            .map_err(|e| anyhow!("the drive {} did not resume after its update: {e}", self.id));
++        updated.and(resumed)
+     }
+ 
+     /// Serves `change` while the drive's workers are parked.

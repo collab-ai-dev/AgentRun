@@ -7,6 +7,8 @@
 //! Each format lives in its own submodule with a `DiskFile` wrapper,
 //! format specific internals, and sync/async I/O workers.
 
+#[cfg(feature = "local-cow")]
+pub mod local_cow;
 pub mod qcow;
 pub mod raw;
 pub mod vhd;

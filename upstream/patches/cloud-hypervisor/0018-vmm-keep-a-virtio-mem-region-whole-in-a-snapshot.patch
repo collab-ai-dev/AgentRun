@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:44:13 +0800
+Subject: [PATCH] vmm: keep a virtio-mem region whole in a snapshot
+
+Memory layers over a base need each page at one offset of the memory
+file for the guest's life. Upstream saved only the blocks a virtio-mem
+region had plugged, so a page's offset moved with what the guest
+plugged, and a copy-on-write restore refused a VM with virtio-mem
+hotplug.
+
+A snapshot now saves each virtio-mem zone as one range, the whole
+region (migration still sends the plugged blocks only), and a
+copy-on-write restore accepts virtio-mem hotplug: the region maps
+copy-on-write like any other range. Logic in
+vmm/src/memory_manager/whole_region.rs.
+
+Feature: `virtio_mem_whole_region`.
+---
+ vmm/src/carried.rs                     |  2 ++
+ vmm/src/memory_manager.rs              |  3 ++-
+ vmm/src/memory_manager/whole_region.rs | 33 ++++++++++++++++++++++++++
+ vmm/src/vm.rs                          |  2 +-
+ 4 files changed, 38 insertions(+), 2 deletions(-)
+ create mode 100644 vmm/src/memory_manager/whole_region.rs
+
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index 656b3ff..73b23fc 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -37,6 +37,8 @@
+     "mapped_memory_chain",
+     // A capture writes guest memory direct, at most 16 MiB a write.
+     "direct_memory_snapshot",
++    // A snapshot saves a virtio-mem region whole; copy-on-write restores take it.
++    "virtio_mem_whole_region",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index 6eca4a9..71c1cc6 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -71,6 +71,7 @@
+ mod file_layout;
+ mod pieces;
+ pub(crate) mod read_advice;
++mod whole_region;
+ pub(crate) mod written;
+ 
+ struct UffdHandler {
+@@ -3116,7 +3117,7 @@ pub fn memory_range_table(
+ 
+         for memory_zone in self.memory_zones.values() {
+             if let Some(virtio_mem_zone) = memory_zone.virtio_mem_zone() {
+-                table.extend(virtio_mem_zone.plugged_ranges());
++                table.extend(whole_region::ranges(virtio_mem_zone, &mode));
+             }
+ 
+             for region in memory_zone.regions() {
+diff --git a/vmm/src/memory_manager/whole_region.rs b/vmm/src/memory_manager/whole_region.rs
+new file mode 100644
+index 0000000..ef6e51a
+--- /dev/null
++++ b/vmm/src/memory_manager/whole_region.rs
+@@ -0,0 +1,33 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A snapshot saves each virtio-mem region whole.
++//!
++//! Upstream saves only the blocks a virtio-mem region has plugged, so a page's
++//! offset in the memory file moves with what the guest plugged, and memory
++//! layers over a base need each page at one offset for the guest's life. A
++//! snapshot saves each virtio-mem zone as one range, the whole region; a
++//! restore maps it copy-on-write like any other range, so a copy-on-write
++//! restore accepts virtio-mem hotplug. Migration keeps sending the plugged
++//! blocks only.
++
++use vm_memory::{Address, GuestMemoryRegion};
++use vm_migration::protocol::{MemoryRange, MemoryRangeTable};
++
++use super::{MemoryRangePolicy, VirtioMemZone};
++
++/// The ranges of a virtio-mem region a table of `policy` saves.
++pub(super) fn ranges(zone: &VirtioMemZone, policy: &MemoryRangePolicy) -> MemoryRangeTable {
++    if !matches!(policy, MemoryRangePolicy::SkipPersisted) {
++        return zone.plugged_ranges();
++    }
++    let region = zone.region();
++    let mut table = MemoryRangeTable::default();
++    table.push(MemoryRange {
++        gpa: region.start_addr().raw_value(),
++        length: region.len(),
++    });
++    table
++}
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index f6da547..e9fde69 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -482,7 +482,7 @@ fn is_restore_cow_supported(config: &VmConfig) -> bool {
+     !(passthrough
+         || pvmemcontrol
+         || mem.mergeable
+-        || mem.hotplug_size.is_some()
++        || (mem.hotplug_size.is_some() && mem.hotplug_method != HotplugMethod::VirtioMem)
+         || unsupported_zone)
+ }
+ 

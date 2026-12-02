@@ -1,0 +1,291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 07:53:56 +0800
+Subject: [PATCH] vmm: a pause that fails after its vCPUs stopped runs the VM
+ again
+
+Upstream's pause stops the vCPUs, then captures the guest clock, pauses
+the devices and the hypervisor VM. When a later step failed, the vCPUs
+stayed stopped while the state still said running: a resume refused the
+transition and the guest was frozen for good while its manager read it
+as running. Once the vCPUs stop, a guard (vmm/src/vm/run_again.rs) that
+the completed pause disarms resumes the devices, then the vCPUs, and
+logs their failures; the pause answers its original error, the state
+stays running, and the guest sees a stall.
+
+A pause or a resume also waits for each vCPU's paused word on a
+condition the vCPU's thread signals after each write of the word
+(vmm/src/cpu/paused.rs) instead of sleeping a millisecond between
+reads. The waiter reads the word holding the condition's mutex and the
+vCPU passes through it before it signals, so no wake is lost; each wait
+is still bounded by a millisecond, after which the word is read again.
+A resume no longer sleeps at least a millisecond on a restore's path.
+
+Tests: vmm/src/cpu/paused.rs (a thousand handoffs well inside the time
+the old poll took; a write nobody signals is still seen).
+---
+ vmm/src/cpu.rs          | 14 +++---
+ vmm/src/cpu/paused.rs   | 95 +++++++++++++++++++++++++++++++++++++++++
+ vmm/src/vm.rs           |  3 ++
+ vmm/src/vm/run_again.rs | 72 +++++++++++++++++++++++++++++++
+ 4 files changed, 176 insertions(+), 8 deletions(-)
+ create mode 100644 vmm/src/cpu/paused.rs
+ create mode 100644 vmm/src/vm/run_again.rs
+
+diff --git a/vmm/src/cpu.rs b/vmm/src/cpu.rs
+index 06f20d6..822b01f 100644
+--- a/vmm/src/cpu.rs
++++ b/vmm/src/cpu.rs
+@@ -103,6 +103,8 @@
+ use crate::vm_config::{CoreScheduling, CpusConfig};
+ use crate::{CPU_MANAGER_SNAPSHOT_ID, GuestMemory};
+ 
++mod paused;
++
+ #[cfg(all(target_arch = "aarch64", feature = "guest_debug"))]
+ /// Extract the specified bits of a 64-bit integer.
+ /// For example, to extrace 2 bits from offset 1 (zero based) of `6u64`,
+@@ -1450,10 +1452,12 @@ extern "C" fn handle_signal(_: i32, _: *mut siginfo_t, _: *mut c_void) {}
+                                 vcpu_run_interrupted.store(true, Ordering::SeqCst);
+ 
+                                 vcpu_paused.store(true, Ordering::SeqCst);
++                                paused::written();
+                                 while vcpus_pause_signalled.load(Ordering::SeqCst) {
+                                     thread::park();
+                                 }
+                                 vcpu_paused.store(false, Ordering::SeqCst);
++                                paused::written();
+                                 vcpu_run_interrupted.store(false, Ordering::SeqCst);
+                             }
+ 
+@@ -2824,10 +2828,7 @@ fn pause(&mut self) -> result::Result<(), MigratableError> {
+         for state in self.vcpu_states.lock().unwrap().iter() {
+             if state.active() {
+                 // wait for vCPU to update state
+-                while !state.paused.load(Ordering::SeqCst) {
+-                    // To avoid a priority inversion with the vCPU thread
+-                    thread::sleep(time::Duration::from_millis(1));
+-                }
++                paused::wait_for(&state.paused, true);
+             }
+         }
+ 
+@@ -2852,10 +2853,7 @@ fn resume(&mut self) -> result::Result<(), MigratableError> {
+         {
+             for state in vcpu_states.iter() {
+                 // wait for vCPU to update state
+-                while state.paused.load(Ordering::SeqCst) {
+-                    // To avoid a priority inversion with the vCPU thread
+-                    thread::sleep(time::Duration::from_millis(1));
+-                }
++                paused::wait_for(&state.paused, false);
+             }
+         }
+         Ok(())
+diff --git a/vmm/src/cpu/paused.rs b/vmm/src/cpu/paused.rs
+new file mode 100644
+index 0000000..f8489fe
+--- /dev/null
++++ b/vmm/src/cpu/paused.rs
+@@ -0,0 +1,95 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The wait of a pause or a resume for each vCPU's paused word.
++//!
++//! A vCPU thread signals one condition after each write of its paused word,
++//! and a pause or a resume waits on it for the word it expects instead of
++//! sleeping a millisecond between reads. The waiter reads the word holding
++//! the condition's mutex and the writer passes through that mutex before it
++//! signals, so a signal always follows a waiter that read the old value and
++//! no wake is lost; each wait is still bounded by a millisecond, after which
++//! the waiter reads the word again. A VMM serves one VM, so one condition
++//! serves every vCPU of the process.
++
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Condvar, Mutex};
++use std::time::Duration;
++
++static LOCK: Mutex<()> = Mutex::new(());
++static WRITTEN: Condvar = Condvar::new();
++
++/// The longest a waiter sleeps before it reads the word again.
++const BOUND: Duration = Duration::from_millis(1);
++
++/// Called by a vCPU thread after it wrote its paused word.
++pub(super) fn written() {
++    drop(LOCK.lock().unwrap_or_else(|p| p.into_inner()));
++    WRITTEN.notify_all();
++}
++
++/// Waits until `word` reads `value`.
++pub(super) fn wait_for(word: &AtomicBool, value: bool) {
++    let mut guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
++    while word.load(Ordering::SeqCst) != value {
++        guard = WRITTEN
++            .wait_timeout(guard, BOUND)
++            .unwrap_or_else(|p| p.into_inner())
++            .0;
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::Arc;
++    use std::thread;
++    use std::time::Instant;
++
++    use super::*;
++
++    #[test]
++    fn a_waiter_wakes_when_the_word_is_written() {
++        let word = Arc::new(AtomicBool::new(false));
++        let writer = {
++            let word = Arc::clone(&word);
++            thread::spawn(move || {
++                for _ in 0..1000 {
++                    word.store(true, Ordering::SeqCst);
++                    written();
++                    while word.load(Ordering::SeqCst) {
++                        thread::yield_now();
++                    }
++                }
++            })
++        };
++        let start = Instant::now();
++        for _ in 0..1000 {
++            wait_for(&word, true);
++            word.store(false, Ordering::SeqCst);
++        }
++        writer.join().unwrap();
++        // A thousand rounds of the old millisecond poll would take a second.
++        assert!(
++            start.elapsed() < Duration::from_secs(1),
++            "{:?}",
++            start.elapsed()
++        );
++    }
++
++    #[test]
++    fn a_wait_ends_without_a_signal() {
++        // The bound rereads the word, so a write nobody signals is still seen.
++        let word = Arc::new(AtomicBool::new(false));
++        let writer = {
++            let word = Arc::clone(&word);
++            thread::spawn(move || {
++                thread::sleep(Duration::from_millis(5));
++                word.store(true, Ordering::SeqCst);
++            })
++        };
++        wait_for(&word, true);
++        writer.join().unwrap();
++    }
++}
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index 6b0a203..1b3eb69 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -114,6 +114,7 @@
+ };
+ 
+ pub(crate) mod ahead;
++mod run_again;
+ 
+ /// Errors associated with VM management
+ #[derive(Debug, Error)]
+@@ -2896,6 +2897,7 @@ fn pause(&mut self) -> result::Result<(), MigratableError> {
+         })?;
+ 
+         self.cpu_manager.lock().unwrap().pause()?;
++        let run_again = run_again::RunAgain::new(&self.cpu_manager, &self.device_manager);
+ 
+         // Capture the guest clock now that the vCPUs are quiesced.
+         self.saved_clock = self.capture_guest_clock()?;
+@@ -2907,6 +2909,7 @@ fn pause(&mut self) -> result::Result<(), MigratableError> {
+             .context("Could not pause the VM")
+             .map_err(MigratableError::Pause)?;
+ 
++        run_again.disarm();
+         self.state = new_state;
+ 
+         event!("vm", "paused");
+diff --git a/vmm/src/vm/run_again.rs b/vmm/src/vm/run_again.rs
+new file mode 100644
+index 0000000..3863446
+--- /dev/null
++++ b/vmm/src/vm/run_again.rs
+@@ -0,0 +1,72 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A pause that fails after its vCPUs stopped runs the VM again.
++//!
++//! A pause stops the vCPUs, then captures the clock, pauses the devices and
++//! the hypervisor VM. Upstream returned the error of a later step with the
++//! vCPUs still stopped and the state still running: a resume then refuses the
++//! transition, and the guest stays frozen while its manager reads it as
++//! running. A [`RunAgain`] taken once the vCPUs stopped resumes the devices,
++//! then the vCPUs, unless the pause disarms it: the pause answers its
++//! original error, the state stays running, and the guest sees a stall.
++
++use std::sync::{Arc, Mutex};
++
++use log::{error, warn};
++use vm_migration::Pausable;
++
++use crate::cpu::CpuManager;
++use crate::device_manager::DeviceManager;
++
++pub(super) struct RunAgain {
++    cpu_manager: Arc<Mutex<CpuManager>>,
++    device_manager: Arc<Mutex<DeviceManager>>,
++    armed: bool,
++}
++
++impl RunAgain {
++    /// Taken once the vCPUs stopped.
++    pub(super) fn new(
++        cpu_manager: &Arc<Mutex<CpuManager>>,
++        device_manager: &Arc<Mutex<DeviceManager>>,
++    ) -> Self {
++        RunAgain {
++            cpu_manager: Arc::clone(cpu_manager),
++            device_manager: Arc::clone(device_manager),
++            armed: true,
++        }
++    }
++
++    /// The pause completed.
++    pub(super) fn disarm(mut self) {
++        self.armed = false;
++    }
++}
++
++impl Drop for RunAgain {
++    fn drop(&mut self) {
++        if !self.armed {
++            return;
++        }
++        warn!("The pause failed after the vCPUs stopped: running the VM again");
++        match self.device_manager.lock() {
++            Ok(mut devices) => {
++                if let Err(e) = devices.resume() {
++                    error!("Error resuming the devices of a failed pause: {e:?}");
++                }
++            }
++            Err(_) => error!("The device manager is poisoned: its devices stay paused"),
++        }
++        match self.cpu_manager.lock() {
++            Ok(mut cpus) => {
++                if let Err(e) = cpus.resume() {
++                    error!("Error resuming the vCPUs of a failed pause: {e:?}");
++                }
++            }
++            Err(_) => error!("The CPU manager is poisoned: its vCPUs stay paused"),
++        }
++    }
++}

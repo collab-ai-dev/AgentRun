@@ -1271,7 +1271,7 @@ components:
     ImageType:
       type: string
       description: Unknown is only valid for vhost-user disks.
-      enum: ["FlatVmdk", "FixedVhd", "Qcow2", "Raw", "Vhdx", "Unknown"]
+      enum: ["FlatVmdk", "FixedVhd", "Qcow2", "Raw", "Vhdx", "LocalCow", "Unknown"]
 
     LockGranularity:
       type: string
@@ -1333,6 +1333,9 @@ components:
           $ref: "#/components/schemas/LockGranularity"
         guest_block_size:
           type: integer
+        guest_optimal_io_size:
+          type: integer
+          format: int64
 
     NetConfig:
       type: object

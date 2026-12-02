@@ -381,11 +381,14 @@ once, since no controller runs beside a standalone node.
 
 [node/control-process.md](../node/control-process.md#templates-on-the-node) builds a node-configured template's VM from the node's guest
 runtime, tools drive and kernel, and [guest/boot-contract.md](../guest/boot-contract.md#tools-releases-and-pins) names `vmm.tools_drive` and
-`vmm.tools_drive_envd`, but the node file's typed sections carry no tools drive (and Cloud Hypervisor's section no runtime). **Meanwhile**:
-the engine registers templates only where its settings hold a guest kit (`GuestKit::of_node_file` builds one from the backend's kernel and
-boot line, the machine's default size and the template section's access time, given the tools drive and its digest); a node without one
-refuses a registration as unsupported. A registration takes no mount slot (no scratch base is prepared yet) and no whole-disk root, and its
-start is checked and kept in the row but not run (the engine starts no template application yet).
+`vmm.tools_drive_envd`, which [operations/configuration.md](../operations/configuration.md) does not list. **Meanwhile**: the node file takes
+both (absolute paths) and refuses a real backend whose `template.artifacts` names a template without `vmm.tools_drive`, rather than refusing
+every real node without one (a managed node's templates pin their own images). At start the control process reads the drive's attestation
+`<drive>.manifest`, hashes the drive against its `tools_sha256`, reads the backend kernel's `<kernel>.manifest` (a `kernel_sha256` that is
+not the kernel's, or a revision that is not a whole number above 0 or `none`, fails the start; no attestation reads as no switcher), and
+builds the kit from them; a node without a drive registers no template, and the node file's templates register once inventory ended. A
+registration still takes no mount slot (no scratch base is prepared yet) and no whole-disk root, and its start is checked and kept in the row
+but its application is not launched at boot (the engine sends no `StartApplication` from the start's shape yet).
 
 ### The form of a registered node's addresses
 
@@ -844,3 +847,85 @@ A `SimHost` outlives each backend over it, as a host outlives its control proces
 start of the control process, so a control process restarted in the same OS process found no VM. **Meanwhile**: the
 daemon's simulated backend takes the process-wide host of its system directory (`SimHost::shared`); a development node
 runs one control process per OS process, so nothing else changes.
+
+### A macOS guest's second pointer
+
+[guest/macos.md](../guest/macos.md) gives a macOS launch a tablet and a mouse, and the pointer requests of
+[guest/desktop-services.md](../guest/desktop-services.md#screen-and-pointer) include wheel turns, which only the mouse
+(relative axes and a wheel) carries; the node stages, moves and rewrites one pointer socket. **Meanwhile**: the VMM serves
+`input` entries of both kinds and the driver's model names both, but a create and a restore describe the tablet alone,
+until the pointer service lends the mouse's socket beside the tablet's.
+
+## Found while building the node's lifecycle verbs
+
+### What the binding digest of a native admission names
+
+[node/network/enforcement.md](../node/network/enforcement.md#admissions-and-marks) gives an admission's `policy_digest` as the effective
+digest, while the node's interfaces named a start's binding by the semantic digest of its selection alone, which no policy source can map
+back to content and which does not change with the inspection profile, the DNS servers or the deny set. **Meanwhile**: a native start binds
+its network in the node's policy catalog: the pins resolve to content the tenant's scope still binds (the ceiling and inline content
+intersect as restrictions), the composition is checked against the profile, and the binding is kept under its effective digest
+(`bindings/<digest>.json` beside the catalog's contents), which the native network's policy source resolves for the policy table and the
+egress workers. A standalone node binds the inline document alone. A native node opens the catalog whether or not a cell fills it.
+
+### A lifecycle patch and the running deadline
+
+[contracts/api/sandboxes.md](../contracts/api/sandboxes.md#patch-kill-and-delete) says a lifecycle patch of a running sandbox restarts
+nothing, without saying whether a new TTL moves the deadline it runs to. **Meanwhile**: a patch replaces the row's labels and lifecycle in
+one write with its operation and leaves the running deadline where it is; the new TTL counts from the next start, touch or resume. A
+standalone node's default TTL stands where the patched policy names none, as at create.
+
+### The journal of an environment update and an application restart
+
+[lifecycle/README.md](../lifecycle/README.md#rules-every-transition-keeps) journals a mutation before its first side effect, and
+[guest/linux-agent.md](../guest/linux-agent.md#environment) makes the agent the fence of a delivery: it refuses another run's epoch and a
+lower revision, an equal revision needs equal values, and it keeps a replacement's outcome under its key. **Meanwhile**: an update and a
+restart are committed with their operation once the agent answered; a retry of one whose commit was lost meets the agent's answer again, so
+recovery has nothing to finish. The row keeps the environment's epoch, revision and names, never its values; a patch that removes names
+reads the guest's map and replaces it. A restored run's environment section is dropped (a reseed renews the epoch) and the next read asks
+the guest. A delivery's reader group is refused, and `envd_applied` is not stated, until the SDK daemon's delivery is built.
+
+### The operation of the resize after a sized resume
+
+[lifecycle/resize.md](../lifecycle/resize.md#a-resume-that-names-a-size) derives it as `v8(resume operation ‖ "resume-resize")` without
+fixing the bytes of `‖`. **Meanwhile**: `v8(H("agentrun-resume-resize", resume operation))` with the shared hash, its digest that of the
+resize route over `{vcpus, mem_mib}`. A standalone node is its own API server and resizes after the restore; a node control resume checks
+the size and leaves the resize to the API server.
+
+### A pause's `reuse`
+
+`NodePauseRequest.reuse` is a hint that a snapshot will be restored many times, never a promise. **Meanwhile**: the node accepts it and
+keeps nothing of it: it prices a clone of the checkpoint at its first restore either way.
+
+### Guest diagnostics and the memory guard at a start
+
+[contracts/node-control.md](../contracts/node-control.md#bodies) carries `diagnostics` and `memory_guard` on a start. **Meanwhile**: a
+memory guard is sent to the ready guest (`SetMemoryGuard`), and a start that turns diagnostics off asks for nothing; one that turns them on
+is refused `unsupported_combination`, since the node runs no recorder (no drain, no store of samples) yet.
+
+### An artifact's release while something holds it
+
+`POST /internal/v1/artifacts/{id}:release` drops the node's row of an artifact nothing will consume here again. **Meanwhile**: a release
+of an artifact a live row stands on, an archive owes or a publication runs on is refused, since the caller's notice raced a consumer; one
+the node does not hold answers `dropped: false`.
+
+### `artifact_unavailable` on a create
+
+[contracts/errors.md](../contracts/errors.md#the-nodes-answers-on-the-wire) maps a create's host fault to `capacity_unavailable` and an
+artifact that cannot be read now to `artifact_unavailable`, while the node answered both as capacity. **Meanwhile**: a create answers
+`artifact_unavailable` as it is; a remote process or a backing that failed stays a create's host fault (`capacity_unavailable`).
+
+### A sentry start of a node-configured template
+
+[sentry/integration.md](../sentry/integration.md#the-node) checks the backend, the guest and the tools pairing at create. **Meanwhile**: a
+node-configured template checks its start's sentry options and the pairing at registration and keeps the rewritten boot line and the sentry
+flag in the held template, and a boot checks the pairing again against the kit of the running process; a restore is not checked.
+
+### Network slots of a simulated node
+
+Every create of a cell asks for one native network slot (`native` is the only egress mode), and a node sells slots only
+with its native network, which needs Linux (TAP queues, nf_tables, network namespaces); a managed node on the simulated
+backend therefore could take no create of its cell. **Meanwhile**: a node on the simulated backend sells its configured
+slots (`admission.max_network_slots`) with no native plane, as the backend takes a jail's TAP queues structurally: the
+cell's placement and the node's ledger count them, and no guest gets a network. A real backend sells slots only with
+its native network, as before.

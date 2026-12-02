@@ -80,6 +80,7 @@ use crate::vm_config::{
 
 mod acpi;
 pub mod api;
+mod carried;
 mod clone3;
 pub mod config;
 pub mod console_devices;
@@ -100,11 +101,13 @@ pub mod migration;
 mod pagemap;
 mod pci_segment;
 mod prefault;
+mod restore_options;
 pub mod seccomp_filters;
 mod serial_manager;
 #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
 pub(crate) mod sev;
 mod sigwinch_listener;
+mod snapshot_options;
 pub mod sparse;
 mod sync_utils;
 mod uffd;
@@ -376,7 +379,7 @@ impl Serialize for PciDeviceInfo {
 }
 
 pub fn feature_list() -> Vec<String> {
-    vec![
+    let mut features = vec![
         #[cfg(feature = "dbus_api")]
         "dbus_api".to_string(),
         #[cfg(feature = "dhat-heap")]
@@ -391,6 +394,8 @@ pub fn feature_list() -> Vec<String> {
         "io_uring".to_string(),
         #[cfg(feature = "kvm")]
         "kvm".to_string(),
+        #[cfg(feature = "local-cow")]
+        "local-cow".to_string(),
         #[cfg(feature = "mshv")]
         "mshv".to_string(),
         #[cfg(feature = "sev_snp")]
@@ -399,7 +404,9 @@ pub fn feature_list() -> Vec<String> {
         "tracing".to_string(),
         #[cfg(feature = "ivshmem")]
         "ivshmem".to_string(),
-    ]
+    ];
+    features.extend(carried::features());
+    features
 }
 
 pub fn start_event_monitor_thread(
@@ -2135,6 +2142,8 @@ impl Vmm {
                 // PANIC: won't panic, we just checked that the VM is there.
                 vm.restore()?;
                 self.vm = VmOwnership::Owned(vm);
+                restore_options::finish()
+                    .map_err(|e| VmError::Restore(MigratableError::Restore(e)))?;
                 Ok(())
             }
         }
@@ -2624,6 +2633,7 @@ impl RequestHandler for Vmm {
     }
 
     fn vm_snapshot(&mut self, destination_url: &str) -> result::Result<(), VmError> {
+        let _in_force = snapshot_options::InForce::take();
         match self.vm {
             VmOwnership::Owned(ref mut vm) => {
                 if vm.restoring() {
@@ -2637,6 +2647,7 @@ impl RequestHandler for Vmm {
                         vm.send(&snapshot, destination_url)
                             .map_err(VmError::SnapshotSend)
                     })
+                    .and_then(|()| snapshot_options::finish().map_err(VmError::SnapshotSend))
             }
             VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
             VmOwnership::None => Err(VmError::VmNotRunning),
@@ -2644,6 +2655,7 @@ impl RequestHandler for Vmm {
     }
 
     fn vm_restore(&mut self, restore_cfg: RestoreConfig) -> result::Result<(), VmError> {
+        let _in_force = restore_options::InForce::take();
         match &self.vm {
             VmOwnership::Owned(_) => Err(VmError::VmAlreadyCreated),
             VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
@@ -2927,6 +2939,10 @@ impl RequestHandler for Vmm {
         self.vm_delete()?;
         event!("vmm", "shutdown");
         Ok(())
+    }
+
+    fn carried_vmm(&mut self) -> Option<&mut Vmm> {
+        Some(self)
     }
 
     fn vm_resize(
@@ -3793,6 +3809,8 @@ mod tests {
             landlock_rules: None,
             #[cfg(feature = "ivshmem")]
             ivshmem: None,
+            display: None,
+            input: None,
         })
     }
 

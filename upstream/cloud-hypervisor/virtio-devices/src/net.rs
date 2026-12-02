@@ -47,6 +47,8 @@ use crate::device::ActivationContext;
 use crate::seccomp_filters::Thread;
 use crate::{GuestMemory, VirtioInterrupt};
 
+mod limits;
+
 /// Control queue
 // Event available on the control queue.
 const CTRL_QUEUE_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 1;
@@ -237,6 +239,7 @@ struct NetEpollHandler {
     queue_index_base: u16,
     queue_pair: (Queue, Queue),
     queue_evt_pair: (EventFd, EventFd),
+    tx_slot: Arc<limits::TxSlot>,
 }
 
 impl NetEpollHandler {
@@ -279,6 +282,7 @@ impl NetEpollHandler {
     }
 
     fn process_tx(&mut self) -> result::Result<(), DeviceError> {
+        self.take_tx_limit();
         let res = self
             .net
             .process_tx(&*self.mem.memory(), &mut self.queue_pair.1)
@@ -513,6 +517,7 @@ pub struct Net {
     exit_evt: EventFd,
     device_status: Arc<AtomicU8>,
     announce: AnnouncementState,
+    limits: limits::Limits,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -609,6 +614,7 @@ impl Net {
                 avail_features |= 1 << VIRTIO_NET_F_STATUS;
                 avail_features |= 1 << VIRTIO_NET_F_GUEST_ANNOUNCE;
                 avail_features |= 1 << VIRTIO_NET_F_MAC;
+                avail_features |= 1 << VIRTIO_NET_F_MRG_RXBUF;
                 avail_features |= 1 << VIRTIO_NET_F_MQ;
 
                 let queue_num = num_queues.checked_add(1).ok_or(Error::BadQueueNum)?;
@@ -647,6 +653,7 @@ impl Net {
             exit_evt,
             device_status: Arc::new(AtomicU8::new(0)),
             announce: AnnouncementState::new(announce_pending).map_err(Error::CreateEventFd)?,
+            limits: limits::Limits::default(),
         })
     }
 
@@ -954,7 +961,9 @@ impl VirtioDevice for Net {
 
         let mut taps = self.taps.clone();
         for i in 0..queues.len() / 2 {
-            let rx = RxVirtio::new();
+            let mut rx = RxVirtio::new();
+            rx.merged
+                .set_enabled(self.common.feature_acked(VIRTIO_NET_F_MRG_RXBUF.into()));
             let tx = TxVirtio::new(self.common.acked_features);
             let rx_tap_listening = false;
 
@@ -969,13 +978,13 @@ impl VirtioDevice for Net {
             let (kill_evt, pause_evt) = self.common.dup_eventfds()?;
 
             let rx_rate_limiter: Option<rate_limiter::RateLimiter> = self
-                .rate_limiter_config
+                .rx_rate_limiter_config()
                 .map(RateLimiterConfig::try_into)
                 .transpose()
                 .map_err(ActivateError::CreateRateLimiter)?;
 
             let tx_rate_limiter: Option<rate_limiter::RateLimiter> = self
-                .rate_limiter_config
+                .tx_rate_limiter_config()
                 .map(RateLimiterConfig::try_into)
                 .transpose()
                 .map_err(ActivateError::CreateRateLimiter)?;
@@ -1012,6 +1021,7 @@ impl VirtioDevice for Net {
                 interrupt_cb: Arc::clone(&interrupt_cb),
                 kill_evt,
                 pause_evt,
+                tx_slot: self.tx_slot(),
             };
 
             let paused = Arc::clone(&self.common.paused);
@@ -1070,6 +1080,10 @@ impl VirtioDevice for Net {
 
     fn access_platform(&self) -> Option<Arc<dyn AccessPlatform>> {
         self.common.access_platform()
+    }
+
+    fn retune_rate_limiter(&mut self, config: RateLimiterConfig) -> Option<anyhow::Result<()>> {
+        Some(self.retune_tx(config))
     }
 }
 
@@ -1284,6 +1298,7 @@ mod tests {
             exit_evt: EventFd::new(libc::EFD_NONBLOCK).unwrap(),
             device_status: Arc::new(AtomicU8::new(0)),
             announce: AnnouncementState::new(false).map_err(Error::CreateEventFd)?,
+            limits: limits::Limits::default(),
         })
     }
 

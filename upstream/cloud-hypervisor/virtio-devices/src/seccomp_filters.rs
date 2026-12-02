@@ -14,11 +14,14 @@ use seccompiler::{
     SeccompFilter, SeccompRule,
 };
 
+mod input;
+
 #[derive(Clone, Copy)]
 pub enum Thread {
     VirtioBalloon,
     VirtioBlock,
     VirtioConsole,
+    VirtioInput,
     VirtioIommu,
     VirtioMem,
     VirtioNet,
@@ -112,6 +115,14 @@ fn virtio_balloon_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
 
 fn virtio_block_thread_rules() -> Vec<(i64, Vec<SeccompRule>)> {
     vec![
+        // The local COW engine sets up a ring on each queue's thread and
+        // sleeps while another queue holds the blocks it changes.
+        #[cfg(feature = "local-cow")]
+        (libc::SYS_clock_nanosleep, vec![]),
+        #[cfg(feature = "local-cow")]
+        (libc::SYS_io_uring_setup, vec![]),
+        #[cfg(feature = "local-cow")]
+        (libc::SYS_nanosleep, vec![]),
         (libc::SYS_fallocate, vec![]),
         (libc::SYS_fcntl, vec![]),
         (libc::SYS_fdatasync, vec![]),
@@ -333,6 +344,7 @@ fn get_seccomp_rules(thread_type: Thread) -> Vec<(i64, Vec<SeccompRule>)> {
         Thread::VirtioBalloon => virtio_balloon_thread_rules(),
         Thread::VirtioBlock => virtio_block_thread_rules(),
         Thread::VirtioConsole => virtio_console_thread_rules(),
+        Thread::VirtioInput => input::virtio_input_thread_rules(),
         Thread::VirtioIommu => virtio_iommu_thread_rules(),
         Thread::VirtioMem => virtio_mem_thread_rules(),
         Thread::VirtioNet => virtio_net_thread_rules(),

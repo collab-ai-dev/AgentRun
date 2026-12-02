@@ -180,4 +180,18 @@ pub trait AsyncIo: Send {
     fn alignment(&self) -> Option<u64> {
         Some(SECTOR_SIZE)
     }
+
+    /// Runs what a drain of the queue admitted; the device calls it at the
+    /// end of every drain, even one that failed. An engine that submits as
+    /// it admits does nothing.
+    fn dispatch(&mut self) {}
+
+    /// Whether the engine takes one more request now; with no room the
+    /// device leaves the next request in the guest's available ring.
+    fn has_room(&self) -> bool {
+        true
+    }
+
+    /// Called each time the queue's worker wakes while its device is paused.
+    fn parked(&mut self) {}
 }

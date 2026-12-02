@@ -150,6 +150,7 @@ use crate::device_tree::{DeviceNode, DeviceTree};
 use crate::interrupt::{LegacyUserspaceInterruptManager, MsiInterruptManager};
 use crate::locked_unix_listener::LockedUnixListener;
 use crate::memory_manager::{Error as MemoryManagerError, MEMORY_MANAGER_ACPI_SIZE, MemoryManager};
+use crate::memory_manager::read_advice;
 use crate::pci_segment::PciSegment;
 use crate::serial_manager::{Error as SerialManagerError, SerialManager};
 #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
@@ -164,6 +165,13 @@ use crate::vm_config::{
     VsockConfig,
 };
 use crate::{DEVICE_MANAGER_SNAPSHOT_ID, GuestRegion, PciDeviceInfo, device_node};
+
+pub(crate) mod rate_limit;
+#[cfg(feature = "local-cow")]
+mod local_cow;
+mod bar_window;
+pub mod display;
+pub mod input;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 const MMIO_LEN: u64 = 0x1000;
@@ -652,6 +660,14 @@ pub enum DeviceManagerError {
     #[error("Cannot create a ivshmem device: {0}")]
     IvshmemCreate(IvshmemError),
 
+    /// Cannot create the framebuffer display
+    #[error("Cannot create the display")]
+    Display(#[source] display::Error),
+
+    /// Cannot create a virtio-input device
+    #[error("Cannot create a virtio-input device")]
+    CreateVirtioInput(#[source] input::Error),
+
     /// Cannot create a RateLimiterGroup
     #[error("Cannot create a RateLimiterGroup")]
     RateLimiterGroupCreate(#[source] group::Error),
@@ -740,29 +756,7 @@ impl DeviceRelocation for AddressManager {
                     .map_err(io::Error::other)?;
             }
             PciBarRegionType::Memory32BitRegion | PciBarRegionType::Memory64BitRegion => {
-                let pci_mmio_allocators = if region_type == PciBarRegionType::Memory32BitRegion {
-                    &self.pci_mmio32_allocators
-                } else {
-                    &self.pci_mmio64_allocators
-                };
-                let mut pci_mmio_allocator = pci_mmio_allocators
-                    [usize::from(pci_dev.bdf().segment())]
-                .lock()
-                .unwrap();
-
-                if pci_mmio_allocator
-                    .move_range(
-                        GuestAddress(old_base),
-                        GuestAddress(new_base),
-                        len as GuestUsize,
-                        Some(len),
-                    )
-                    .is_none()
-                {
-                    return Err(io::Error::other(format!(
-                        "Cannot move MMIO BAR address range from {old_base:#x} to {new_base:#x}"
-                    )));
-                }
+                bar_window::move_bar_range(self, pci_dev.bdf().segment(), old_base, new_base, len)?;
 
                 // Update MMIO bus
                 self.mmio_bus
@@ -1585,6 +1579,8 @@ impl DeviceManager {
                 self.ivshmem_device = self.add_ivshmem_device(ivshmem, snapshot)?;
             }
         }
+
+        self.add_display(snapshot)?;
 
         Ok(())
     }
@@ -2831,6 +2827,8 @@ impl DeviceManager {
         // Add virtio-rtc device
         self.make_virtio_rtc_devices(snapshot)?;
 
+        self.make_virtio_input_devices(snapshot)?;
+
         Ok(())
     }
     /// Creates a [`MetaVirtioDevice`] from the provided [`DiskConfig`].
@@ -2989,6 +2987,11 @@ impl DeviceManager {
                 disk_cfg.guest_block_size,
             )
             .map_err(DeviceManagerError::CreateVirtioBlock)?;
+            if let Some(bytes) = disk_cfg.guest_optimal_io_size
+                && snapshot.is_none()
+            {
+                virtio_block.set_guest_optimal_io_size(bytes);
+            }
 
             // We lock the file here only for hotplugging. In normal operation,
             // state save/resume, and live-migration, locking is part of the outer control flow
@@ -3190,6 +3193,10 @@ impl DeviceManager {
                     .map_err(DeviceManagerError::CreateVirtioNet)?,
                 ))
             };
+            virtio_net
+                .lock()
+                .unwrap()
+                .set_tx_rate_limit_only(net_cfg.tx_rate_limit_only);
 
             (
                 Arc::clone(&virtio_net) as Arc<Mutex<dyn virtio_devices::VirtioDevice>>,
@@ -3630,6 +3637,7 @@ impl DeviceManager {
             mapping: Arc::new(mmap_region),
             mergeable: false,
         };
+        read_advice::pmem_mapped(&mapping.mapping).map_err(DeviceManagerError::CreateVirtioPmem)?;
 
         let virtio_pmem_device = Arc::new(Mutex::new(
             virtio_devices::Pmem::new(
@@ -5278,6 +5286,8 @@ impl DeviceManager {
             self.pci_segments[ivshmem_cfg.pci_common.pci_segment as usize]
                 .reserve_device_id(device_id)?;
         }
+
+        self.reserve_display_device_id(&config)?;
 
         Ok(())
     }

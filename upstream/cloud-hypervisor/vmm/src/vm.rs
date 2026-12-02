@@ -108,10 +108,19 @@ use crate::vm_config::{
     DeviceConfig, DiskConfig, FsConfig, GenericVhostUserConfig, HotplugMethod, NetConfig,
     NumaConfig, PayloadConfig, PmemConfig, UserDeviceConfig, VdpaConfig, VmConfig, VsockConfig,
 };
+use crate::restore_options;
 use crate::{
     CPU_MANAGER_SNAPSHOT_ID, DEVICE_MANAGER_SNAPSHOT_ID, GuestMemory, MEMORY_MANAGER_SNAPSHOT_ID,
     MemoryZoneUpdateError, PciDeviceInfo, acpi, cpu,
 };
+
+pub(crate) mod ahead;
+mod clock_continues;
+pub(crate) mod memory_round;
+pub(crate) mod written_pages;
+#[cfg(feature = "local-cow")]
+pub(crate) mod local_cow;
+mod run_again;
 
 /// Errors associated with VM management
 #[derive(Debug, Error)]
@@ -476,7 +485,7 @@ fn is_restore_cow_supported(config: &VmConfig) -> bool {
     !(passthrough
         || pvmemcontrol
         || mem.mergeable
-        || mem.hotplug_size.is_some()
+        || (mem.hotplug_size.is_some() && mem.hotplug_method != HotplugMethod::VirtioMem)
         || unsupported_zone)
 }
 
@@ -648,7 +657,7 @@ impl Vm {
             let vm_snapshot = get_vm_snapshot(snapshot).map_err(Error::Restore)?;
             // Restored or migrated in: the guest clock must catch up to wall time
             // on resume (the counter was reset to the saved value).
-            vm_snapshot.clock.map(|state| SavedClock {
+            vm_snapshot.clock.map(clock_continues::adjust).map(|state| SavedClock {
                 mode: hypervisor::ClockRestoreMode::SnapshotRestore,
                 state,
             })
@@ -1313,6 +1322,11 @@ impl Vm {
         if memory_restore_mode == MemoryRestoreMode::CopyOnWrite
             && !is_restore_cow_supported(&vm_config.lock().unwrap())
         {
+            if restore_options::maps_its_file() {
+                return Err(Error::Restore(MigratableError::Restore(anyhow!(
+                    "the restore's options need its memory mapped copy-on-write"
+                ))));
+            }
             warn!(
                 "Restore (mode=copyonwrite): requires non-resizable private RAM without passthrough, NUMA binding or KSM, falling back to copy"
             );
@@ -1377,6 +1391,9 @@ impl Vm {
         hypervisor: &dyn hypervisor::Hypervisor,
         config: HypervisorVmConfig,
     ) -> Result<Arc<dyn hypervisor::Vm>> {
+        if let Some(vm) = ahead::take(&config) {
+            return Ok(vm);
+        }
         hypervisor
             .check_required_extensions()
             .map_err(Error::CreateVm)?;
@@ -2891,6 +2908,7 @@ impl Pausable for Vm {
         })?;
 
         self.cpu_manager.lock().unwrap().pause()?;
+        let run_again = run_again::RunAgain::new(&self.cpu_manager, &self.device_manager);
 
         // Capture the guest clock now that the vCPUs are quiesced.
         self.saved_clock = self.capture_guest_clock()?;
@@ -2902,6 +2920,7 @@ impl Pausable for Vm {
             .context("Could not pause the VM")
             .map_err(MigratableError::Pause)?;
 
+        run_again.disarm();
         self.state = new_state;
 
         event!("vm", "paused");

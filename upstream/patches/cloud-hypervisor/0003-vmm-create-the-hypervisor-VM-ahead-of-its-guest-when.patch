@@ -1,0 +1,505 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 07:52:12 +0800
+Subject: [PATCH] vmm: create the hypervisor VM ahead of its guest when asked
+
+Creating a KVM VM allocates per-CPU memory under a host-wide mutex and
+registers an MMU notifier that takes every lock of the process's
+mappings; a VMM that creates its VM on the request's path does that
+work inside the request, after the restore may already have mapped its
+memory file.
+
+`PUT /api/v1/vmm.create-vm-ahead {"nested": bool, "smt": bool}` (both
+required; an unknown field or a descriptor answers 400) has a VMM with
+no VM create its hypervisor VM through the normal path and keep it; a
+VMM with a VM answers 500. The next boot or restore whose VM has equal
+properties takes the kept VM; one with other properties creates its own
+and the kept VM is closed. Logic in vmm/src/vm/ahead.rs; the build's one
+VM creation function takes the kept VM first.
+
+The endpoints of the carried changes go through one handler
+(vmm/src/api/http/carried.rs): every one is PUT, the HTTP thread
+refuses a malformed body, an unknown field or a wrong descriptor count
+with 400, the VMM thread answers an error with 500, success 204 or 200
+with a body. The request handler gives such a request the VMM itself.
+
+Feature: `vm_ahead`. Tests: vmm/src/vm/ahead.rs, a VM made, refused
+for other properties and taken once on /dev/kvm.
+---
+ vmm/src/api/http/carried.rs | 172 +++++++++++++++++++++++++++++++
+ vmm/src/api/http/mod.rs     |   2 +
+ vmm/src/api/mod.rs          |   5 +
+ vmm/src/carried.rs          |   2 +
+ vmm/src/lib.rs              |   4 +
+ vmm/src/vm.rs               |   5 +
+ vmm/src/vm/ahead.rs         | 195 ++++++++++++++++++++++++++++++++++++
+ 7 files changed, 385 insertions(+)
+ create mode 100644 vmm/src/api/http/carried.rs
+ create mode 100644 vmm/src/vm/ahead.rs
+
+diff --git a/vmm/src/api/http/carried.rs b/vmm/src/api/http/carried.rs
+new file mode 100644
+index 0000000..3008d61
+--- /dev/null
++++ b/vmm/src/api/http/carried.rs
+@@ -0,0 +1,172 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The HTTP endpoints of the carried changes.
++//!
++//! Every endpoint is `PUT`. The HTTP thread checks the request first: a
++//! malformed body, an unknown field or a wrong number of descriptors answers
++//! 400 and never reaches the VMM thread. What passes either answers on the
++//! HTTP thread or runs on the VMM thread with the VMM itself, where an error
++//! answers 500. Success answers 204, or 200 with a body.
++
++use std::fs::File;
++use std::sync::mpsc::{Sender, channel};
++
++use log::{error, info};
++use micro_http::{Body, Method, Request, Response, StatusCode, Version};
++use serde::de::DeserializeOwned;
++use vmm_sys_util::eventfd::EventFd;
++
++use super::{EndpointHandler, HTTP_ROOT, HttpRoutes};
++use crate::Vmm;
++use crate::api::ApiRequest;
++use crate::vm::ahead;
++
++/// Work for the VMM thread: it answers a body, or none.
++pub(crate) type Job = Box<dyn FnOnce(&mut Vmm) -> anyhow::Result<Option<Vec<u8>>> + Send>;
++
++/// What the HTTP thread made of a request.
++pub(crate) enum Accepted {
++    /// The VMM thread answers.
++    OnVmm(Job),
++}
++
++/// A request the HTTP thread refuses (400), with why.
++#[derive(Debug)]
++pub(crate) struct Refused(pub String);
++
++impl Refused {
++    pub(crate) fn new(why: impl Into<String>) -> Self {
++        Refused(why.into())
++    }
++}
++
++/// Checks a request's body and descriptors on the HTTP thread.
++pub(crate) type Accept = fn(Option<&[u8]>, Vec<File>) -> Result<Accepted, Refused>;
++
++/// The carried endpoints: each path under the API root, and what checks its
++/// requests.
++const ENDPOINTS: &[(&str, Accept)] = &[
++    // A hypervisor VM made ahead of its guest.
++    ("vmm.create-vm-ahead", ahead::accept),
++];
++
++/// Parses a body that must be present; unknown fields are the type's to
++/// refuse.
++pub(crate) fn json_body<T: DeserializeOwned>(body: Option<&[u8]>) -> Result<T, Refused> {
++    let body = body.ok_or_else(|| Refused::new("the request has no body"))?;
++    serde_json::from_slice(body).map_err(|e| Refused::new(format!("malformed body: {e}")))
++}
++
++/// Refuses a request that lends other than `count` descriptors.
++pub(crate) fn descriptors(files: Vec<File>, count: usize) -> Result<Vec<File>, Refused> {
++    if files.len() == count {
++        Ok(files)
++    } else {
++        Err(Refused::new(format!(
++            "expected {count} descriptors, received {}",
++            files.len()
++        )))
++    }
++}
++
++/// Adds the carried endpoints to the API's routes.
++pub(crate) fn add_routes(routes: &mut HttpRoutes) {
++    for (path, accept) in ENDPOINTS {
++        routes.routes.insert(
++            format!("{HTTP_ROOT}/{path}"),
++            Box::new(Carried {
++                path,
++                accept: *accept,
++            }),
++        );
++    }
++}
++
++struct Carried {
++    path: &'static str,
++    accept: Accept,
++}
++
++fn answer(status: StatusCode, body: Option<Vec<u8>>) -> Response {
++    let mut response = Response::new(Version::Http11, status);
++    if let Some(body) = body {
++        response.set_body(Body::new(body));
++    }
++    response
++}
++
++fn messages(messages: &[String]) -> Option<Vec<u8>> {
++    serde_json::to_vec(messages).ok()
++}
++
++impl Carried {
++    fn run(&self, job: Job, notifier: &EventFd, sender: &Sender<ApiRequest>) -> Response {
++        let (answer_tx, answer_rx) = channel();
++        let request: ApiRequest = Box::new(move |handler| {
++            let result = match handler.carried_vmm() {
++                Some(vmm) => job(vmm),
++                None => Err(anyhow::anyhow!(
++                    "this request handler serves no carried request"
++                )),
++            };
++            // The HTTP thread waits for the answer; it is gone only if it died.
++            answer_tx.send(result).ok();
++            Ok(false)
++        });
++        if sender.send(request).is_err() || notifier.write(1).is_err() {
++            return answer(
++                StatusCode::InternalServerError,
++                messages(&["the VMM thread does not take requests".to_string()]),
++            );
++        }
++        match answer_rx.recv() {
++            Ok(Ok(Some(body))) => answer(StatusCode::OK, Some(body)),
++            Ok(Ok(None)) => answer(StatusCode::NoContent, None),
++            Ok(Err(e)) => {
++                error!("{}: {e:#}", self.path);
++                answer(
++                    StatusCode::InternalServerError,
++                    messages(&e.chain().map(|e| e.to_string()).collect::<Vec<_>>()),
++                )
++            }
++            Err(_) => answer(
++                StatusCode::InternalServerError,
++                messages(&["the VMM thread gave no answer".to_string()]),
++            ),
++        }
++    }
++}
++
++impl EndpointHandler for Carried {
++    fn handle_request(
++        &self,
++        req: &Request,
++        api_notifier: EventFd,
++        api_sender: Sender<ApiRequest>,
++    ) -> Response {
++        if req.method() != Method::Put {
++            return answer(StatusCode::BadRequest, None);
++        }
++        // The request's own copies close with the request.
++        let files = match req.files.iter().map(File::try_clone).collect() {
++            Ok(files) => files,
++            Err(e) => {
++                return answer(
++                    StatusCode::InternalServerError,
++                    messages(&[format!("cannot keep a lent descriptor: {e}")]),
++                );
++            }
++        };
++        let body = req.body.as_ref().map(Body::raw);
++        match (self.accept)(body, files) {
++            Ok(Accepted::OnVmm(job)) => self.run(job, &api_notifier, &api_sender),
++            Err(Refused(why)) => {
++                info!("{}: refused: {why}", self.path);
++                answer(StatusCode::BadRequest, messages(&[why]))
++            }
++        }
++    }
++}
+diff --git a/vmm/src/api/http/mod.rs b/vmm/src/api/http/mod.rs
+index 3f73bc8..6e4fd57 100644
+--- a/vmm/src/api/http/mod.rs
++++ b/vmm/src/api/http/mod.rs
+@@ -44,6 +44,7 @@
+ use crate::vm::Error as VmError;
+ use crate::{Error as VmmError, Result};
+ 
++pub(crate) mod carried;
+ pub mod http_endpoint;
+ 
+ pub type HttpApiHandle = (
+@@ -349,6 +350,7 @@ macro_rules! endpoint {
+         .insert(endpoint!("/vmm.shutdown"), Box::new(VmmShutdown {}));
+     r.routes
+         .insert(endpoint!("/vm.nmi"), Box::new(VmActionHandler::new(&VmNmi)));
++    carried::add_routes(&mut r);
+ 
+     r
+ });
+diff --git a/vmm/src/api/mod.rs b/vmm/src/api/mod.rs
+index 09f6a5b..bdb79e6 100644
+--- a/vmm/src/api/mod.rs
++++ b/vmm/src/api/mod.rs
+@@ -926,6 +926,11 @@ pub trait RequestHandler {
+ 
+     fn vmm_shutdown(&mut self) -> Result<(), VmError>;
+ 
++    /// The VMM itself, for the requests of the carried changes.
++    fn carried_vmm(&mut self) -> Option<&mut crate::Vmm> {
++        None
++    }
++
+     fn vm_resize(
+         &mut self,
+         desired_vcpus: Option<u32>,
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index de072a8..b10188c 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -11,6 +11,8 @@
+ const FEATURES: &[&str] = &[
+     // The VMM thread's seccomp filter refuses `SIOCSIFHWADDR`.
+     "tap_mac_refused",
++    // `vmm.create-vm-ahead` makes the hypervisor VM before its guest.
++    "vm_ahead",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/lib.rs b/vmm/src/lib.rs
+index 6c23720..2103417 100644
+--- a/vmm/src/lib.rs
++++ b/vmm/src/lib.rs
+@@ -2932,6 +2932,10 @@ fn vmm_shutdown(&mut self) -> result::Result<(), VmError> {
+         Ok(())
+     }
+ 
++    fn carried_vmm(&mut self) -> Option<&mut Vmm> {
++        Some(self)
++    }
++
+     fn vm_resize(
+         &mut self,
+         desired_vcpus: Option<u32>,
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index 391ffb8..6b0a203 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -113,6 +113,8 @@
+     MemoryZoneUpdateError, PciDeviceInfo, acpi, cpu,
+ };
+ 
++pub(crate) mod ahead;
++
+ /// Errors associated with VM management
+ #[derive(Debug, Error)]
+ pub enum Error {
+@@ -1377,6 +1379,9 @@ pub fn create_hypervisor_vm(
+         hypervisor: &dyn hypervisor::Hypervisor,
+         config: HypervisorVmConfig,
+     ) -> Result<Arc<dyn hypervisor::Vm>> {
++        if let Some(vm) = ahead::take(&config) {
++            return Ok(vm);
++        }
+         hypervisor
+             .check_required_extensions()
+             .map_err(Error::CreateVm)?;
+diff --git a/vmm/src/vm/ahead.rs b/vmm/src/vm/ahead.rs
+new file mode 100644
+index 0000000..e587e5b
+--- /dev/null
++++ b/vmm/src/vm/ahead.rs
+@@ -0,0 +1,195 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A hypervisor VM made ahead of its guest.
++//!
++//! `PUT vmm.create-vm-ahead {"nested": bool, "smt": bool}` has a VMM with no
++//! VM create its hypervisor VM through the normal path and keep it. The next
++//! boot or restore whose VM has equal properties takes it; one with other
++//! properties creates its own, and the kept VM is closed. Creating a VM
++//! allocates per-CPU memory under a host-wide mutex and registers an MMU
++//! notifier that takes every lock of the process's mappings, so a VMM made
++//! ahead of its request does that work off the request's path, before any
++//! guest memory is mapped.
++
++use std::fs::File;
++use std::sync::{Arc, Mutex, MutexGuard};
++
++use anyhow::anyhow;
++use hypervisor::HypervisorVmConfig;
++use log::info;
++use serde::Deserialize;
++
++use super::Vm;
++use crate::api::http::carried::{Accepted, Refused, descriptors, json_body};
++use crate::{VmOwnership, Vmm};
++
++/// The properties a kept VM was made with.
++#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct Properties {
++    pub(crate) nested: bool,
++    pub(crate) smt: bool,
++}
++
++impl Properties {
++    fn of(config: &HypervisorVmConfig) -> Option<Self> {
++        #[cfg(feature = "sev_snp")]
++        if config.sev_snp_enabled {
++            return None;
++        }
++        Some(Properties {
++            nested: config.nested,
++            smt: config.smt_enabled,
++        })
++    }
++
++    #[allow(clippy::needless_update, reason = "other builds have more fields")]
++    fn config(self) -> HypervisorVmConfig {
++        HypervisorVmConfig {
++            nested: self.nested,
++            smt_enabled: self.smt,
++            ..Default::default()
++        }
++    }
++}
++
++struct Kept {
++    properties: Properties,
++    vm: Arc<dyn hypervisor::Vm>,
++}
++
++/// The one VM a VMM keeps. A VMM serves one VM, so one slot serves the
++/// process.
++static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
++
++fn kept() -> MutexGuard<'static, Option<Kept>> {
++    KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
++}
++
++/// Takes the kept VM for a VM of `config`'s properties. A kept VM of other
++/// properties is closed: the caller creates its own.
++pub(super) fn take(config: &HypervisorVmConfig) -> Option<Arc<dyn hypervisor::Vm>> {
++    let kept = kept().take()?;
++    if Properties::of(config) == Some(kept.properties) {
++        info!("Taking the VM made ahead");
++        Some(kept.vm)
++    } else {
++        info!("Closing the VM made ahead: the VM asks other properties");
++        None
++    }
++}
++
++/// Makes and keeps a VM of these properties, through the normal path. A VM
++/// already kept with the same properties stays; one of others is closed
++/// first.
++pub(crate) fn create(
++    hypervisor: &dyn hypervisor::Hypervisor,
++    properties: Properties,
++) -> anyhow::Result<()> {
++    {
++        let mut slot = kept();
++        if slot.as_ref().is_some_and(|k| k.properties == properties) {
++            return Ok(());
++        }
++        // The old VM closes before the new one exists.
++        *slot = None;
++    }
++    // With the slot empty, this is the path a boot takes.
++    let vm = Vm::create_hypervisor_vm(hypervisor, properties.config())
++        .map_err(|e| anyhow!("Error creating the VM ahead: {e:?}"))?;
++    *kept() = Some(Kept { properties, vm });
++    Ok(())
++}
++
++/// Whether a VM is kept, for tests and logs.
++#[cfg(test)]
++pub(crate) fn is_kept() -> bool {
++    kept().is_some()
++}
++
++/// `vmm.create-vm-ahead`: both properties required, unknown fields and any
++/// descriptor refused.
++pub(crate) fn accept(body: Option<&[u8]>, files: Vec<File>) -> Result<Accepted, Refused> {
++    descriptors(files, 0)?;
++    let properties: Properties = json_body(body)?;
++    Ok(Accepted::OnVmm(Box::new(move |vmm: &mut Vmm| {
++        if !matches!(vmm.vm, VmOwnership::None) {
++            return Err(anyhow!("the VMM has a VM"));
++        }
++        create(vmm.hypervisor.as_ref(), properties)?;
++        Ok(None)
++    })))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn both_properties_are_required_and_nothing_else() {
++        let ok: Properties = json_body(Some(br#"{"nested": false, "smt": true}"#)).unwrap();
++        assert_eq!(
++            ok,
++            Properties {
++                nested: false,
++                smt: true
++            }
++        );
++        json_body::<Properties>(Some(br#"{"nested": false}"#)).unwrap_err();
++        json_body::<Properties>(Some(br#"{"nested": false, "smt": false, "x": 1}"#)).unwrap_err();
++        json_body::<Properties>(None).unwrap_err();
++    }
++
++    #[test]
++    fn a_descriptor_is_refused() {
++        let file = File::open("/dev/null").unwrap();
++        accept(Some(br#"{"nested": false, "smt": false}"#), vec![file])
++            .err()
++            .unwrap();
++    }
++
++    #[test]
++    fn properties_follow_the_vm_config() {
++        let config = HypervisorVmConfig {
++            nested: true,
++            ..Default::default()
++        };
++        assert_eq!(
++            Properties::of(&config),
++            Some(Properties {
++                nested: true,
++                smt: false
++            })
++        );
++    }
++
++    #[cfg(feature = "kvm")]
++    #[test]
++    fn a_vm_of_equal_properties_is_taken_once() {
++        let Ok(hypervisor) = hypervisor::new() else {
++            eprintln!("skipped: no hypervisor here");
++            return;
++        };
++        let properties = Properties {
++            nested: false,
++            smt: false,
++        };
++        if create(hypervisor.as_ref(), properties).is_err() {
++            eprintln!("skipped: no VM can be created here");
++            return;
++        }
++        assert!(is_kept());
++        let other = Properties {
++            nested: false,
++            smt: true,
++        };
++        assert!(take(&other.config()).is_none());
++        assert!(!is_kept(), "a VM of other properties closes the kept one");
++        create(hypervisor.as_ref(), properties).unwrap();
++        assert!(take(&properties.config()).is_some());
++        assert!(take(&properties.config()).is_none());
++    }
++}

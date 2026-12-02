@@ -29,6 +29,8 @@ use crate::{
     ImageType, block_aio_is_supported, open_disk_image, preallocate_disk, validate_image_type,
 };
 
+mod local_cow;
+
 /// Options for opening a disk image via [`open_disk`].
 pub struct DiskOpenOptions<'a> {
     pub path: &'a Path,
@@ -68,6 +70,9 @@ pub fn open_disk(
     options: &DiskOpenOptions<'_>,
     image_type: ImageType,
 ) -> BlockResult<Box<dyn AsyncFullDiskFile>> {
+    if image_type == ImageType::LocalCow {
+        return local_cow::open(options);
+    }
     let mut fs_options = fs::OpenOptions::new();
     fs_options.read(true);
     fs_options.write(!options.readonly);
@@ -89,7 +94,7 @@ pub fn open_disk(
         ImageType::Qcow2 => open_qcow2(file, options)?,
         ImageType::Vhdx => open_vhdx(file, options)?,
         ImageType::FlatVmdk => open_flat_vmdk(file, options)?,
-        ImageType::Unknown => unreachable!(),
+        ImageType::LocalCow | ImageType::Unknown => unreachable!(),
     };
 
     Ok(disk)

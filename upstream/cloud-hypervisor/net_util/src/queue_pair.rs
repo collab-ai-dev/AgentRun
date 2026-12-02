@@ -25,6 +25,8 @@ use vm_virtio::{AccessPlatform, Translatable};
 
 use super::{Tap, register_listener, unregister_listener, vnet_hdr_len};
 
+pub(crate) mod merged_rx;
+
 /// Linux sets MAX_SKB_FRAGS + 2 descriptors per RX chain when guest offloads
 /// are on and mergeable RX buffers are off, as with this device [0, 1, 2], and
 /// at most MAX_SKB_FRAGS + 2 per TX chain [3].
@@ -277,6 +279,7 @@ impl TxVirtio {
 pub struct RxVirtio {
     pub counter_bytes: Wrapping<u64>,
     pub counter_frames: Wrapping<u64>,
+    pub merged: merged_rx::Merged,
 }
 
 impl Default for RxVirtio {
@@ -290,6 +293,7 @@ impl RxVirtio {
         RxVirtio {
             counter_bytes: Wrapping(0),
             counter_frames: Wrapping(0),
+            merged: merged_rx::Merged::default(),
         }
     }
 
@@ -599,6 +603,9 @@ impl NetQueuePair {
         mem: &M,
         queue: &mut Queue,
     ) -> Result<bool, NetQueuePairError> {
+        if self.rx.merged.enabled() {
+            return merged_rx::process_rx(self, mem, queue);
+        }
         self.rx_desc_avail = !self.rx.process_desc_chain(
             mem,
             &self.tap,

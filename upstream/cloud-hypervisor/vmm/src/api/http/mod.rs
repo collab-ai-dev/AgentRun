@@ -44,6 +44,7 @@ use crate::util::{error_chain_messages, flatten_error_chain_to_string};
 use crate::vm::Error as VmError;
 use crate::{Error as VmmError, Result};
 
+pub(crate) mod carried;
 pub mod http_endpoint;
 
 pub type HttpApiHandle = (
@@ -349,6 +350,7 @@ pub static HTTP_ROUTES: LazyLock<HttpRoutes> = LazyLock::new(|| {
         .insert(endpoint!("/vmm.shutdown"), Box::new(VmmShutdown {}));
     r.routes
         .insert(endpoint!("/vm.nmi"), Box::new(VmActionHandler::new(&VmNmi)));
+    carried::add_routes(&mut r);
 
     r
 });

@@ -77,6 +77,7 @@ use vm_memory::ByteValued;
 #[cfg(feature = "guest_debug")]
 use vm_memory::{Bytes, GuestAddressSpace};
 use vm_memory::{GuestAddress, GuestMemoryAtomic};
+use virtio_devices::threads_ahead;
 use vm_migration::{
     Migratable, MigratableError, Pausable, Snapshot, SnapshotData, Snapshottable, Transportable,
     snapshot_from_id,
@@ -102,6 +103,9 @@ use crate::seccomp_filters::{Thread, get_seccomp_filter};
 use crate::vm::physical_bits;
 use crate::vm_config::{CoreScheduling, CpusConfig};
 use crate::{CPU_MANAGER_SNAPSHOT_ID, GuestMemory};
+
+pub(crate) mod cgroup;
+mod paused;
 
 #[cfg(all(target_arch = "aarch64", feature = "guest_debug"))]
 /// Extract the specified bits of a 64-bit integer.
@@ -1295,6 +1299,8 @@ impl CpuManager {
 
         let core_scheduling = self.config.core_scheduling;
         let core_scheduling_group_leader = Arc::clone(&self.core_scheduling_group_leader);
+        // A vCPU with no CPU set and no cookie may run on a thread made ahead.
+        let ahead = cpuset.is_none() && core_scheduling == CoreScheduling::Off;
 
         #[cfg(target_arch = "x86_64")]
         let interrupt_controller_clone = self.interrupt_controller.as_ref().cloned();
@@ -1302,7 +1308,7 @@ impl CpuManager {
         debug!("Starting vCPU: cpu_id = {vcpu_id}");
 
         let handle = Some(
-            thread::Builder::new()
+            threads_ahead::Builder::vcpu(vcpu_id, ahead)
                 .name(format!("vcpu{vcpu_id}"))
                 .spawn(move || {
                     // Schedule the thread to run on the expected CPU set
@@ -1321,6 +1327,14 @@ impl CpuManager {
                             );
                             return;
                         }
+                    }
+
+                    // Move into the cgroup a manager lent, before any guest instruction.
+                    if let Err(e) = cgroup::enter() {
+                        error!("vCPU {vcpu_id} cannot move into its cgroup: {e}");
+                        cgroup::failed(vcpu_id, &e);
+                        vcpu_thread_barrier.wait();
+                        return;
                     }
 
                     // Set up core scheduling before seccomp locks down prctl.
@@ -1393,6 +1407,7 @@ impl CpuManager {
 
                     // Apply seccomp filter for vcpu thread.
                     if !vcpu_seccomp_filter.is_empty()
+                        && !threads_ahead::filtered()
                         && let Err(e) =
                             apply_filter(&vcpu_seccomp_filter).map_err(Error::ApplySeccompFilter)
                     {
@@ -1450,10 +1465,12 @@ impl CpuManager {
                                 vcpu_run_interrupted.store(true, Ordering::SeqCst);
 
                                 vcpu_paused.store(true, Ordering::SeqCst);
+                                paused::written();
                                 while vcpus_pause_signalled.load(Ordering::SeqCst) {
                                     thread::park();
                                 }
                                 vcpu_paused.store(false, Ordering::SeqCst);
+                                paused::written();
                                 vcpu_run_interrupted.store(false, Ordering::SeqCst);
                             }
 
@@ -1605,6 +1622,7 @@ impl CpuManager {
 
         // Unblock all CPU threads.
         vcpu_thread_barrier.wait();
+        cgroup::check().map_err(Error::VcpuSpawn)?;
         Ok(())
     }
 
@@ -2824,10 +2842,7 @@ impl Pausable for CpuManager {
         for state in self.vcpu_states.lock().unwrap().iter() {
             if state.active() {
                 // wait for vCPU to update state
-                while !state.paused.load(Ordering::SeqCst) {
-                    // To avoid a priority inversion with the vCPU thread
-                    thread::sleep(time::Duration::from_millis(1));
-                }
+                paused::wait_for(&state.paused, true);
             }
         }
 
@@ -2852,10 +2867,7 @@ impl Pausable for CpuManager {
         {
             for state in vcpu_states.iter() {
                 // wait for vCPU to update state
-                while state.paused.load(Ordering::SeqCst) {
-                    // To avoid a priority inversion with the vCPU thread
-                    thread::sleep(time::Duration::from_millis(1));
-                }
+                paused::wait_for(&state.paused, false);
             }
         }
         Ok(())

@@ -196,6 +196,15 @@ pub trait VirtioDevice: Send {
     fn access_platform(&self) -> Option<Arc<dyn AccessPlatform>> {
         None
     }
+
+    /// Replaces the limit of a device whose limit changes while it runs;
+    /// `None` for a device that has none.
+    fn retune_rate_limiter(
+        &mut self,
+        _config: crate::RateLimiterConfig,
+    ) -> Option<anyhow::Result<()>> {
+        None
+    }
 }
 
 /// Trait to define address translation for devices managed by virtio-iommu
@@ -249,7 +258,7 @@ impl WorkerThreads {
     }
 
     /// Unpark every worker so threads parked while paused resume their loop.
-    fn unpark(&self) {
+    pub(crate) fn unpark(&self) {
         for t in &self.threads {
             t.thread().unpark();
         }

@@ -194,7 +194,10 @@ pub struct InputConfig {
 /// What an input device is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum InputKind {
+    /// Absolute axes, buttons and touch: moves, taps and drags at display pixels.
     Tablet,
+    /// Relative moves, buttons and a wheel.
+    Mouse,
 }
 
 /// A token bucket: `size` tokens, refilled whole every `refill_time` ms.

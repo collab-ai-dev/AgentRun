@@ -59,6 +59,7 @@ use vmm_sys_util::timerfd::TimerFd;
 
 /// Module for group rate limiting.
 pub mod group;
+mod retune;
 
 #[derive(Error, Debug)]
 /// Describes the errors that may occur while handling rate limiter events.

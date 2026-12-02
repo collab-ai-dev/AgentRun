@@ -43,6 +43,8 @@ use crate::{
     VirtioInterrupt, VirtioInterruptType, mark_device_needs_reset,
 };
 
+mod restore_window;
+
 /// Vector value used to disable MSI for a queue.
 pub(super) const VIRTQ_MSI_NO_VECTOR: u16 = 0xffff;
 
@@ -1106,6 +1108,14 @@ impl PciDevice for VirtioPciDevice {
             } else {
                 Some(VIRTIO_PCI_BAR_ALIGN)
             };
+            // A restored BAR that the guest moved into the 32-bit window is
+            // allocated there.
+            let mmio64_allocator = restore_window::bar_window(
+                settings_bar_addr,
+                CAPABILITY_BAR_SIZE,
+                mmio32_allocator,
+                mmio64_allocator,
+            );
             let addr = mmio64_allocator
                 .allocate(settings_bar_addr, CAPABILITY_BAR_SIZE, alignment)
                 .ok_or(PciDeviceError::IoAllocationFailed(CAPABILITY_BAR_SIZE))?;
@@ -1195,6 +1205,9 @@ impl PciDevice for VirtioPciDevice {
                 }
                 PciBarRegionType::Memory64BitRegion => {
                     mmio64_allocator.free(GuestAddress(bar.addr()), bar.size());
+                    // The guest may have moved it into the 32-bit window; `free`
+                    // frees only a range its allocator holds exactly.
+                    mmio32_allocator.free(GuestAddress(bar.addr()), bar.size());
                 }
                 _ => error!("Unexpected PCI bar type"),
             }

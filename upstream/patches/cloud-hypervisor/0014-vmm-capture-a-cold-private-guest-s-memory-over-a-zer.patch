@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:42:07 +0800
+Subject: [PATCH] vmm: capture a cold private guest's memory over a zero
+ baseline
+
+A guest booted with private memory has no file its pages were mapped
+from, so its first capture into a layer had nothing to compare with and
+no later capture could take its pages from the dirty log.
+
+`vm.snapshot` with `memory_layer_offset` and `memory_zero_base: true`
+lends two descriptors, the layer then the VMM's pagemap (opened by the
+manager with CAP_SYS_ADMIN lowered and checked as a restore's is). The
+VMM installs a zero baseline over its private anonymous memory (the
+snapshot's saved ranges as the memory file's layout) and captures into
+the layer every page present or swapped other than the shared zero page
+(PAGEMAP_SCAN tells them apart; without it every present page is
+taken). The manager then starts the dirty log, and later captures take
+their pages from it. A guest restored copy-on-write keeps its restore's
+baseline, and shared memory is refused.
+
+Feature: `cold_memory_layers`.
+---
+ vmm/src/carried.rs                |  2 ++
+ vmm/src/memory_manager/capture.rs | 11 +++++++++++
+ vmm/src/snapshot_options.rs       | 17 ++++++++++++++++-
+ 3 files changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index 09cd5d7..73c6e40 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -31,6 +31,8 @@
+     "memory_layers",
+     // `vm.written-pages {"source": "dirty_log"}`; a restore may lend its pagemap.
+     "written_pages_from_dirty_log",
++    // A cold private guest captures over a zero baseline (`memory_zero_base`).
++    "cold_memory_layers",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/memory_manager/capture.rs b/vmm/src/memory_manager/capture.rs
+index ada5e6a..59088d1 100644
+--- a/vmm/src/memory_manager/capture.rs
++++ b/vmm/src/memory_manager/capture.rs
+@@ -21,6 +21,7 @@
+ use std::os::fd::AsRawFd;
+ 
+ use anyhow::anyhow;
++use vm_allocator::page_size::get_page_size;
+ use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemoryBackend};
+ use vm_migration::MigratableError;
+ 
+@@ -28,6 +29,8 @@
+ use super::file_layout::{Layout, merged};
+ use super::pieces::file_size;
+ use super::written;
++use crate::pagemap::PageMap;
++use crate::pagemap::scan::Find;
+ use crate::snapshot_options::{self, Layer};
+ 
+ /// The most bytes one write of guest memory covers: a direct write pins
+@@ -66,6 +69,14 @@ fn capture(mm: &MemoryManager, layer: &Layer) -> io::Result<()> {
+ type Taken = (Vec<Range<u64>>, Vec<Range<u64>>);
+ 
+ fn written_pages(mm: &MemoryManager, layout: &Layout) -> io::Result<Taken> {
++    if let Some(pagemap) = snapshot_options::with(|o| o.pagemap.take()).flatten() {
++        // A cold private guest's first capture: the zero baseline, and every
++        // page present or swapped but the zero page.
++        let pagemap = PageMap::lent(pagemap);
++        pagemap.check_own(get_page_size())?;
++        mm.install_zero_baseline(mm.snapshot_memory_ranges.clone())?;
++        return Ok((mm.found(&pagemap, layout, Find::NotZero)?, Vec::new()));
++    }
+     if written::dirty_log_runs() {
+         let baseline = mm
+             .baseline()
+diff --git a/vmm/src/snapshot_options.rs b/vmm/src/snapshot_options.rs
+index ec6cbff..6d5d91c 100644
+--- a/vmm/src/snapshot_options.rs
++++ b/vmm/src/snapshot_options.rs
+@@ -25,6 +25,9 @@
+ pub(crate) struct Named {
+     /// Write the memory into the lent layer at this offset.
+     pub(crate) memory_layer_offset: Option<u64>,
++    /// A cold private guest: capture over a zero baseline, with the VMM's
++    /// pagemap lent after the layer.
++    pub(crate) memory_zero_base: bool,
+ }
+ 
+ /// A layer a capture writes into, and where.
+@@ -38,6 +41,8 @@ pub(crate) struct Layer {
+ pub(crate) struct SnapshotOptions {
+     pub(crate) named: Named,
+     pub(crate) layer: Option<Layer>,
++    /// The VMM's pagemap, for a cold guest's first capture.
++    pub(crate) pagemap: Option<File>,
+     /// The capture wrote the lent layer.
+     pub(crate) layer_written: bool,
+ }
+@@ -57,13 +62,22 @@ pub(crate) fn accept(body: &[u8], mut files: Vec<File>) -> Result<(), String> {
+     *lock(&PENDING) = None;
+     let named: Named =
+         serde_json::from_slice(body).map_err(|e| format!("malformed snapshot options: {e}"))?;
+-    let lent = usize::from(named.memory_layer_offset.is_some());
++    if named.memory_zero_base && named.memory_layer_offset.is_none() {
++        return Err("`memory_zero_base` takes `memory_layer_offset`".into());
++    }
++    let lent =
++        usize::from(named.memory_layer_offset.is_some()) + usize::from(named.memory_zero_base);
+     if files.len() != lent {
+         return Err(format!(
+             "expected {lent} descriptors, received {}",
+             files.len()
+         ));
+     }
++    let pagemap = if named.memory_zero_base {
++        files.pop()
++    } else {
++        None
++    };
+     let layer = named.memory_layer_offset.map(|offset| Layer {
+         file: files.remove(0),
+         offset,
+@@ -71,6 +85,7 @@ pub(crate) fn accept(body: &[u8], mut files: Vec<File>) -> Result<(), String> {
+     *lock(&PENDING) = Some(SnapshotOptions {
+         named,
+         layer,
++        pagemap,
+         layer_written: false,
+     });
+     Ok(())

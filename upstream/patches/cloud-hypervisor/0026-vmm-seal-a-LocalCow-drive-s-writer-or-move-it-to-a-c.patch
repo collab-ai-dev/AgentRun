@@ -1,0 +1,1031 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 09:30:32 +0800
+Subject: [PATCH] vmm: seal a LocalCow drive's writer or move it to a child
+
+`PUT /api/v1/vm.local-cow-update {"id": "<drive>", "seal": true}` seals
+the drive's writer where it is: its changed map pages, its map CRCs,
+then its header with the sealed byte. `{"id": "<drive>", "switch": true,
+"path": "<child>"}` moves the drive to the child delta made over the
+writer, sealing the writer first if it was written since its seal; the
+engine checks the child (an empty unsealed delta over the writer, of
+its size, direct exactly when the writer is). Exactly one verb, a
+non-empty id, no unknown field and no descriptor, or 400; an update
+that fails answers 500 and the drive keeps its writer.
+
+The update is served with the drive's workers parked, as in a paused
+VM (block/src/formats/local_cow/update.rs). The VMM thread puts the
+change in a slot the drive's queues share and wakes the workers; a
+worker that wakes while parked joins the change with its engine, or
+refuses it when its queue holds a request (admitted, or completed and
+not taken). When every queue has joined, the drive's own engine, on
+the VMM thread, joins last: it completes the count and applies the
+change, so a switch opens its child on the VMM thread. The VMM thread
+waits at most 10 s for the joins, then withdraws the change; either
+way the queues leave it at their next wake, and a queue leaves before
+it runs a request. A drive of a running VM is refused here.
+
+Hooks: a parked worker calls its handler at each wake (epoll helper),
+the block worker passes that to its I/O; the device's workers can be
+woken without a resume; the device manager finds a block device by id.
+
+Feature: `local_cow_update`.
+
+Tests: block/src/formats/local_cow/tests.rs (a seal joined by two
+parked queues, and a second seal that writes nothing; a switch that
+moves both queues to the child; a queue holding a request refuses; a
+queue that never joins withdraws the update within its bound and the
+next update goes through; a child not over the writer is refused),
+vmm/src/vm/local_cow.rs (the body: one verb, refusals).
+---
+ block/src/disk_file.rs                |   8 +
+ block/src/formats/local_cow/mod.rs    |  25 +++
+ block/src/formats/local_cow/queue.rs  |  12 ++
+ block/src/formats/local_cow/tests.rs  | 199 +++++++++++++++++++++-
+ block/src/formats/local_cow/update.rs | 236 ++++++++++++++++++++++++++
+ block/src/io/async_io.rs              |   3 +
+ virtio-devices/src/block.rs           |   6 +
+ virtio-devices/src/block/local_cow.rs |  48 ++++++
+ virtio-devices/src/device.rs          |   2 +-
+ virtio-devices/src/epoll_helper.rs    |   6 +
+ vmm/src/api/http/carried.rs           |   5 +
+ vmm/src/carried.rs                    |   3 +
+ vmm/src/device_manager.rs             |   2 +
+ vmm/src/device_manager/local_cow.rs   |  23 +++
+ vmm/src/vm.rs                         |   2 +
+ vmm/src/vm/local_cow.rs               | 125 ++++++++++++++
+ 16 files changed, 702 insertions(+), 3 deletions(-)
+ create mode 100644 block/src/formats/local_cow/update.rs
+ create mode 100644 virtio-devices/src/block/local_cow.rs
+ create mode 100644 vmm/src/device_manager/local_cow.rs
+ create mode 100644 vmm/src/vm/local_cow.rs
+
+diff --git a/block/src/disk_file.rs b/block/src/disk_file.rs
+index b0baefc..d9d4646 100644
+--- a/block/src/disk_file.rs
++++ b/block/src/disk_file.rs
+@@ -37,6 +37,8 @@
+ use std::fmt::Debug;
+ 
+ use crate::async_io::{AsyncIo, BorrowedDiskFd};
++#[cfg(feature = "local-cow")]
++use crate::formats::local_cow::LocalCowDisk;
+ use crate::{BlockResult, DiskTopology};
+ 
+ /// Reported capacity of a disk image.
+@@ -153,6 +155,12 @@ pub trait AsyncDiskFile: DiskFile + Unpin {
+     ///   than zero. Backends that do not use an async ring (e.g. sync
+     ///   fallback implementations) may ignore this value.
+     fn create_async_io(&self, ring_depth: u32) -> BlockResult<Box<dyn AsyncIo>>;
++
++    /// The local COW drive this file is, if it is one.
++    #[cfg(feature = "local-cow")]
++    fn local_cow(&self) -> Option<&LocalCowDisk> {
++        None
++    }
+ }
+ 
+ /// Full capability async disk file trait.
+diff --git a/block/src/formats/local_cow/mod.rs b/block/src/formats/local_cow/mod.rs
+index c1999d0..1423c4e 100644
+--- a/block/src/formats/local_cow/mod.rs
++++ b/block/src/formats/local_cow/mod.rs
+@@ -19,6 +19,7 @@
+ //! disabled are refused.
+ 
+ mod queue;
++mod update;
+ 
+ use std::fs::File;
+ use std::os::linux::fs::MetadataExt;
+@@ -34,6 +35,8 @@
+ use agentrun_cow::{CowEngine, EngineOptions};
+ 
+ use self::queue::LocalCowQueue;
++use self::update::UpdateSlot;
++pub use self::update::{DriveChange, JOIN_BOUND};
+ use crate::async_io::{AsyncIo, BorrowedDiskFd, DiskFileError};
+ use crate::disk_file::{self, AsyncDiskFile};
+ use crate::error::{BlockError, BlockErrorKind, BlockResult, ErrorOp};
+@@ -57,6 +60,8 @@ pub(crate) struct Shared {
+     /// An engine failed in a way no request answers for: the next metadata
+     /// sync, and with it the device's pause, fails.
+     failed: AtomicBool,
++    /// The slot of the drive's updates.
++    slot: UpdateSlot,
+ }
+ 
+ impl Shared {
+@@ -133,12 +138,28 @@ pub fn open(options: &DiskOpenOptions<'_>) -> BlockResult<Self> {
+                 size: engine.size(),
+                 anchor: Mutex::new(engine),
+                 failed: AtomicBool::new(false),
++                slot: UpdateSlot::default(),
+             }),
+             file,
+         })
+     }
+ }
+ 
++impl LocalCowDisk {
++    /// Applies `change` with every engine of the drive joined: each queue's
++    /// from its parked worker, which `wake` wakes, and the drive's own last.
++    /// The queues have `bound` to join; then the change is withdrawn.
++    pub fn update(
++        &self,
++        change: &DriveChange,
++        wake: &dyn Fn(),
++        bound: Duration,
++    ) -> Result<(), String> {
++        let mut anchor = self.shared.anchor();
++        self.shared.slot.apply(&mut anchor, change, wake, bound)
++    }
++}
++
+ /// Refuses the options a local delta does not take.
+ fn check(options: &DiskOpenOptions<'_>) -> BlockResult<()> {
+     if options.readonly {
+@@ -223,6 +244,10 @@ fn sync_metadata(&self) -> BlockResult<()> {
+ impl disk_file::DiskFile for LocalCowDisk {}
+ 
+ impl AsyncDiskFile for LocalCowDisk {
++    fn local_cow(&self) -> Option<&LocalCowDisk> {
++        Some(self)
++    }
++
+     fn try_clone(&self) -> BlockResult<Box<dyn AsyncDiskFile>> {
+         let file = self
+             .file
+diff --git a/block/src/formats/local_cow/queue.rs b/block/src/formats/local_cow/queue.rs
+index 85dbdcd..255f8a1 100644
+--- a/block/src/formats/local_cow/queue.rs
++++ b/block/src/formats/local_cow/queue.rs
+@@ -26,6 +26,7 @@
+ use smallvec::SmallVec;
+ use vmm_sys_util::eventfd::{EFD_NONBLOCK, EventFd};
+ 
++use super::update::Membership;
+ use super::{MAX_REQUEST, QUEUE_SLOTS, Shared};
+ use crate::async_io::{AsyncIo, AsyncIoCompletion, AsyncIoError, AsyncIoOperation, AsyncIoResult};
+ 
+@@ -52,6 +53,8 @@ pub(super) struct LocalCowQueue {
+     notifier: EventFd,
+     /// The thread's ring is set up.
+     ring: bool,
++    /// The drive update this queue joined.
++    member: Membership,
+ }
+ 
+ /// The completion result of an engine call: the bytes it moved, or a
+@@ -75,6 +78,7 @@ pub(super) fn new(engine: CowEngine, shared: Arc<Shared>) -> io::Result<Self> {
+             completed: VecDeque::with_capacity(QUEUE_SLOTS),
+             notifier: EventFd::new(EFD_NONBLOCK)?,
+             ring: false,
++            member: Membership::default(),
+         })
+     }
+ 
+@@ -271,6 +275,7 @@ fn dispatch(&mut self) {
+         if self.admitted.is_empty() {
+             return;
+         }
++        self.shared.slot.leave(&mut self.engine, &mut self.member);
+         let ready = self.ring_ready();
+         while let Some(work) = self.admitted.pop_front() {
+             let completion = self.run(work, ready);
+@@ -287,4 +292,11 @@ fn dispatch(&mut self) {
+     fn has_room(&self) -> bool {
+         self.held() < QUEUE_SLOTS
+     }
++
++    fn parked(&mut self) {
++        let held = self.held();
++        self.shared
++            .slot
++            .serve(&mut self.engine, &mut self.member, held);
++    }
+ }
+diff --git a/block/src/formats/local_cow/tests.rs b/block/src/formats/local_cow/tests.rs
+index a332202..3dcc905 100644
+--- a/block/src/formats/local_cow/tests.rs
++++ b/block/src/formats/local_cow/tests.rs
+@@ -3,12 +3,13 @@
+ // SPDX-License-Identifier: Apache-2.0
+ //
+ 
+-use std::{fs, iter};
+ use std::os::unix::fs::symlink;
+ use std::path::{Path, PathBuf};
++use std::{fs, iter, thread};
+ 
++use agentrun_cow::PositionalIo;
+ use agentrun_cow::delta::{DeltaHeader, FlushPolicy, ParentKind, PartKind, PayloadCache};
+-use agentrun_cow::file::create_delta;
++use agentrun_cow::file::{create_delta, read_header};
+ use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+ use vmm_sys_util::tempdir::TempDir;
+ 
+@@ -300,3 +301,197 @@ fn a_failed_engine_fails_the_metadata_sync() {
+     let chain = format!("{:?}", error.source_ref());
+     assert!(chain.contains("Local COW I/O failed"), "{chain}");
+ }
++
++/// A parked queue worker: at each wake it serves the drive's updates, until
++/// it is stopped; it hands its queue back.
++struct Parked {
++    thread: thread::JoinHandle<Box<dyn AsyncIo>>,
++    stop: Arc<AtomicBool>,
++}
++
++impl Parked {
++    fn new(io: Box<dyn AsyncIo>) -> Self {
++        let stop = Arc::new(AtomicBool::new(false));
++        let stopped = Arc::clone(&stop);
++        let thread = thread::spawn(move || {
++            let mut io = io;
++            while !stopped.load(Ordering::SeqCst) {
++                thread::park();
++                io.parked();
++            }
++            io
++        });
++        Parked { thread, stop }
++    }
++
++    fn resume(self) -> Box<dyn AsyncIo> {
++        self.stop.store(true, Ordering::SeqCst);
++        self.thread.thread().unpark();
++        self.thread.join().unwrap()
++    }
++}
++
++fn wake(workers: &[Parked]) -> impl Fn() + '_ {
++    move || {
++        for worker in workers {
++            worker.thread.thread().unpark();
++        }
++    }
++}
++
++fn sealed(path: &Path) -> bool {
++    read_header(&PositionalIo::new(fs::File::open(path).unwrap()))
++        .unwrap()
++        .sealed
++}
++
++/// Creates the child `drive-0.1.cow` over the writer and returns its path.
++fn child(drive: &Drive) -> PathBuf {
++    let dir = drive.link.parent().unwrap();
++    let header = DeltaHeader {
++        size: SIZE,
++        sealed: false,
++        parent_kind: ParentKind::SealedDelta,
++        parent_name: "drive-0.cow".to_owned(),
++        flush_policy: FlushPolicy::Order,
++        payload_cache: PayloadCache::Direct,
++        level: 0,
++        part_kind: PartKind::Payload,
++        allocate_ahead: 0,
++        rebase: false,
++        remote: None,
++    };
++    let path = dir.join("drive-0.1.cow");
++    create_delta(&path, &header).unwrap();
++    path
++}
++
++#[test]
++fn a_seal_joins_every_parked_queue_and_the_drive_applies_it() {
++    let drive = drive();
++    let disk = LocalCowDisk::open(&options(&drive.link)).unwrap();
++    let mut first = queue(&disk);
++    assert_eq!(write(first.as_mut(), 0, vec![0xcc; 4096]), 4096);
++    let workers = [Parked::new(first), Parked::new(queue(&disk))];
++    disk.update(&DriveChange::Seal, &wake(&workers), JOIN_BOUND)
++        .unwrap();
++    let writer = drive.link.parent().unwrap().join("drive-0.cow");
++    assert!(sealed(&writer));
++    // A second seal of an unchanged writer writes nothing and succeeds.
++    disk.update(&DriveChange::Seal, &wake(&workers), JOIN_BOUND)
++        .unwrap();
++    let [mut first, mut second] = workers.map(Parked::resume);
++    // A sealed writer takes no write; it still reads.
++    assert!(write(first.as_mut(), 4096, vec![1; 4096]) < 0);
++    assert_eq!(read(second.as_mut(), 0, 4096), vec![0xcc; 4096]);
++}
++
++#[test]
++fn a_switch_moves_every_queue_to_the_child() {
++    let drive = drive();
++    let disk = LocalCowDisk::open(&options(&drive.link)).unwrap();
++    let mut first = queue(&disk);
++    assert_eq!(write(first.as_mut(), 0, vec![0xcc; 4096]), 4096);
++    let child = child(&drive);
++    let workers = [Parked::new(first), Parked::new(queue(&disk))];
++    disk.update(
++        &DriveChange::Switch(child.clone()),
++        &wake(&workers),
++        JOIN_BOUND,
++    )
++    .unwrap();
++    let [mut first, mut second] = workers.map(Parked::resume);
++    assert!(sealed(&drive.link.parent().unwrap().join("drive-0.cow")));
++    assert!(!sealed(&child));
++    // Both queues write the child and read the sealed writer below it.
++    assert_eq!(write(first.as_mut(), 4096, vec![0xdd; 4096]), 4096);
++    assert_eq!(write(second.as_mut(), 8192, vec![0xee; 4096]), 4096);
++    let back = read(second.as_mut(), 0, 3 * 4096);
++    assert!(back[..4096].iter().all(|b| *b == 0xcc));
++    assert!(back[4096..8192].iter().all(|b| *b == 0xdd));
++    assert!(back[8192..].iter().all(|b| *b == 0xee));
++    assert_eq!(
++        read(first.as_mut(), 3 * 4096, 4096),
++        vec![base_byte(3); 4096]
++    );
++}
++
++#[test]
++fn a_queue_that_holds_a_request_refuses_the_update() {
++    let drive = drive();
++    let disk = LocalCowDisk::open(&options(&drive.link)).unwrap();
++    let mut held = queue(&disk);
++    held.fsync(Some(1)).unwrap();
++    let workers = [Parked::new(held), Parked::new(queue(&disk))];
++    let why = disk
++        .update(&DriveChange::Seal, &wake(&workers), JOIN_BOUND)
++        .unwrap_err();
++    assert!(why.contains("holds 1 requests"), "{why}");
++    let writer = drive.link.parent().unwrap().join("drive-0.cow");
++    assert!(!sealed(&writer));
++    let [mut held, other] = workers.map(Parked::resume);
++    // Once its request is answered and taken, the update goes through.
++    held.dispatch();
++    held.next_completed_request().unwrap();
++    let workers = [Parked::new(held), Parked::new(other)];
++    disk.update(&DriveChange::Seal, &wake(&workers), JOIN_BOUND)
++        .unwrap();
++    assert!(sealed(&writer));
++    drop(workers.map(Parked::resume));
++}
++
++#[test]
++fn a_queue_that_does_not_join_withdraws_the_update() {
++    let drive = drive();
++    let disk = LocalCowDisk::open(&options(&drive.link)).unwrap();
++    // This queue's worker never wakes to join.
++    let asleep = queue(&disk);
++    let workers = [Parked::new(queue(&disk))];
++    let why = disk
++        .update(
++            &DriveChange::Seal,
++            &wake(&workers),
++            Duration::from_millis(200),
++        )
++        .unwrap_err();
++    assert!(why.contains("1 of 2 queues joined"), "{why}");
++    let writer = drive.link.parent().unwrap().join("drive-0.cow");
++    assert!(!sealed(&writer));
++    // Woken, both queues serve the next update.
++    let workers = [workers.into_iter().next().unwrap(), Parked::new(asleep)];
++    disk.update(&DriveChange::Seal, &wake(&workers), JOIN_BOUND)
++        .unwrap();
++    assert!(sealed(&writer));
++    drop(workers.map(Parked::resume));
++}
++
++#[test]
++fn a_child_that_is_not_over_the_writer_is_refused() {
++    let drive = drive();
++    let disk = LocalCowDisk::open(&options(&drive.link)).unwrap();
++    let workers = [Parked::new(queue(&disk))];
++    let dir = drive.link.parent().unwrap();
++    let elsewhere = dir.join("drive-0.9.cow");
++    create_delta(
++        &elsewhere,
++        &DeltaHeader {
++            size: SIZE,
++            sealed: false,
++            parent_kind: ParentKind::RawFile,
++            parent_name: "base.raw".to_owned(),
++            flush_policy: FlushPolicy::Order,
++            payload_cache: PayloadCache::Direct,
++            level: 0,
++            part_kind: PartKind::Payload,
++            allocate_ahead: 0,
++            rebase: false,
++            remote: None,
++        },
++    )
++    .unwrap();
++    disk.update(&DriveChange::Switch(elsewhere), &wake(&workers), JOIN_BOUND)
++        .unwrap_err();
++    assert!(!sealed(&dir.join("drive-0.cow")));
++    let [mut io] = workers.map(Parked::resume);
++    assert_eq!(write(io.as_mut(), 0, vec![1; 4096]), 4096);
++}
+diff --git a/block/src/formats/local_cow/update.rs b/block/src/formats/local_cow/update.rs
+new file mode 100644
+index 0000000..2a93d77
+--- /dev/null
++++ b/block/src/formats/local_cow/update.rs
+@@ -0,0 +1,236 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A drive update every engine of the drive joins: seal the writer where it
++//! is, or seal it if it changed since its seal and serve a child delta made
++//! over it.
++//!
++//! The VMM thread puts the change in a slot the drive's queues share and
++//! wakes their parked workers. Each queue's engine joins it on its own
++//! thread, and a queue that holds a request refuses it. The drive's own
++//! engine, on the VMM thread, joins last: it completes the count and applies
++//! the change, so a switch opens its child on the VMM thread. The others
++//! leave the change at their next wake. The VMM thread waits a bounded time
++//! for the queues to join, then withdraws the change.
++
++use std::path::PathBuf;
++use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
++use std::time::{Duration, Instant};
++
++use agentrun_cow::{CowEngine, DriveUpdate, UpdateOutcome};
++use log::{info, warn};
++
++/// How long the VMM thread waits for the queues to join an update.
++pub const JOIN_BOUND: Duration = Duration::from_secs(10);
++
++/// A change of a drive.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum DriveChange {
++    /// Seal the writer where it is.
++    Seal,
++    /// Move the drive to the child delta at this path, made over the writer;
++    /// the writer is sealed first if it changed since its seal.
++    Switch(PathBuf),
++}
++
++impl DriveChange {
++    fn update(&self) -> DriveUpdate {
++        match self {
++            DriveChange::Seal => DriveUpdate::Seal,
++            DriveChange::Switch(child) => DriveUpdate::Switch {
++                child: child.clone(),
++            },
++        }
++    }
++}
++
++/// What the slot holds.
++#[derive(Default)]
++struct SlotState {
++    /// The number of the last change posted.
++    seq: u64,
++    /// The change posted and not yet over.
++    posted: Option<DriveUpdate>,
++    /// The queues that joined the posted change.
++    joined: usize,
++    /// A queue's engine applied the posted change.
++    applied: bool,
++    /// Why a queue refused the posted change.
++    refused: Option<String>,
++    /// The queues joined to a change, posted or over, that have not left it.
++    in_update: usize,
++}
++
++/// The slot of a drive's updates, shared by its queues.
++#[derive(Default)]
++pub(crate) struct UpdateSlot {
++    state: Mutex<SlotState>,
++    changed: Condvar,
++}
++
++/// The change a queue joined.
++#[derive(Default)]
++pub(crate) struct Membership {
++    /// The change this queue joined and has not left.
++    joined: Option<u64>,
++    /// The last change this queue answered.
++    seen: u64,
++}
++
++impl UpdateSlot {
++    fn state(&self) -> MutexGuard<'_, SlotState> {
++        self.state.lock().unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// Waits until `done` holds or `deadline` passes; answers whether it holds.
++    fn wait_until<'a>(
++        &'a self,
++        mut state: MutexGuard<'a, SlotState>,
++        deadline: Instant,
++        done: impl Fn(&SlotState) -> bool,
++    ) -> (MutexGuard<'a, SlotState>, bool) {
++        loop {
++            if done(&state) {
++                return (state, true);
++            }
++            let now = Instant::now();
++            if now >= deadline {
++                return (state, false);
++            }
++            state = self
++                .changed
++                .wait_timeout(state, deadline - now)
++                .unwrap_or_else(PoisonError::into_inner)
++                .0;
++        }
++    }
++
++    /// A queue's part, each time its worker wakes while parked: it leaves a
++    /// change that is over, and joins a change posted since it last looked,
++    /// or refuses it when it holds `held` requests.
++    pub(crate) fn serve(&self, engine: &mut CowEngine, member: &mut Membership, held: usize) {
++        let mut state = self.state();
++        let mut changed = false;
++        if let Some(seq) = member.joined
++            && (state.posted.is_none() || state.seq != seq)
++        {
++            engine.leave();
++            member.joined = None;
++            state.in_update = state.in_update.saturating_sub(1);
++            changed = true;
++        }
++        if let Some(update) = state.posted.clone()
++            && member.seen != state.seq
++        {
++            member.seen = state.seq;
++            changed = true;
++            if held > 0 {
++                state
++                    .refused
++                    .get_or_insert_with(|| format!("a queue holds {held} requests"));
++            } else {
++                match engine.join(&update) {
++                    Ok(outcome) => {
++                        member.joined = Some(state.seq);
++                        state.joined += 1;
++                        state.in_update += 1;
++                        state.applied |= outcome == UpdateOutcome::Applied;
++                    }
++                    Err(e) => {
++                        state.refused.get_or_insert_with(|| e.to_string());
++                    }
++                }
++            }
++        }
++        drop(state);
++        if changed {
++            self.changed.notify_all();
++        }
++    }
++
++    /// Leaves the change a queue joined, before the queue runs a request.
++    pub(crate) fn leave(&self, engine: &mut CowEngine, member: &mut Membership) {
++        if member.joined.take().is_some() {
++            engine.leave();
++            let mut state = self.state();
++            state.in_update = state.in_update.saturating_sub(1);
++            drop(state);
++            self.changed.notify_all();
++        }
++    }
++
++    /// Applies `change` with every queue's engine joined, `anchor` (the
++    /// drive's own engine) last. `wake` wakes the parked workers.
++    pub(crate) fn apply(
++        &self,
++        anchor: &mut CowEngine,
++        change: &DriveChange,
++        wake: &dyn Fn(),
++        bound: Duration,
++    ) -> Result<(), String> {
++        let deadline = Instant::now() + bound;
++        let update = change.update();
++        // The engines of the queues, the drive's own aside.
++        let queues = usize::try_from(anchor.engines().saturating_sub(1)).unwrap_or(usize::MAX);
++
++        let state = self.state();
++        let state = if state.in_update > 0 {
++            drop(state);
++            wake();
++            let (state, left) = self.wait_until(self.state(), deadline, |s| s.in_update == 0);
++            if !left {
++                return Err("a queue has not left the last update".to_string());
++            }
++            state
++        } else {
++            state
++        };
++        let mut state = state;
++        state.seq += 1;
++        state.posted = Some(update.clone());
++        state.joined = 0;
++        state.applied = false;
++        state.refused = None;
++        drop(state);
++        wake();
++
++        let (mut state, joined) = self.wait_until(self.state(), deadline, |s| {
++            s.refused.is_some() || s.applied || s.joined >= queues
++        });
++        let result = if let Some(why) = state.refused.take() {
++            Err(format!("a queue refused the update: {why}"))
++        } else if !joined {
++            Err(format!(
++                "{} of {queues} queues joined the update within {bound:?}",
++                state.joined
++            ))
++        } else if state.applied {
++            Ok(())
++        } else {
++            match anchor.join(&update) {
++                Ok(UpdateOutcome::Applied) => Ok(()),
++                Ok(UpdateOutcome::Joined) => {
++                    Err("an engine the drive does not know has not joined".to_string())
++                }
++                Err(e) => Err(e.to_string()),
++            }
++        };
++        anchor.leave();
++        // Over or withdrawn, the change ends: the queues leave it at their
++        // next wake.
++        state.posted = None;
++        drop(state);
++        wake();
++        let (state, left) = self.wait_until(self.state(), deadline, |s| s.in_update == 0);
++        drop(state);
++        if !left {
++            warn!("Local COW: a queue has not left the update yet");
++        }
++        if result.is_ok() {
++            info!("Local COW: applied {change:?}");
++        }
++        result
++    }
++}
+diff --git a/block/src/io/async_io.rs b/block/src/io/async_io.rs
+index 55785f7..e5b416d 100644
+--- a/block/src/io/async_io.rs
++++ b/block/src/io/async_io.rs
+@@ -191,4 +191,7 @@ fn dispatch(&mut self) {}
+     fn has_room(&self) -> bool {
+         true
+     }
++
++    /// Called each time the queue's worker wakes while its device is paused.
++    fn parked(&mut self) {}
+ }
+diff --git a/virtio-devices/src/block.rs b/virtio-devices/src/block.rs
+index cc826be..7e58f5a 100644
+--- a/virtio-devices/src/block.rs
++++ b/virtio-devices/src/block.rs
+@@ -58,6 +58,8 @@
+ mod limits;
+ mod read_dirty;
+ mod request_limits;
++#[cfg(feature = "local-cow")]
++mod local_cow;
+ 
+ const SECTOR_SHIFT: u8 = 9;
+ pub const SECTOR_SIZE: u64 = 0x01 << SECTOR_SHIFT;
+@@ -775,6 +777,10 @@ fn handle_event(
+         }
+         Ok(())
+     }
++
++    fn parked(&mut self) {
++        self.disk_image.parked();
++    }
+ }
+ 
+ /// Virtio device for exposing block level read/write operations on a host file.
+diff --git a/virtio-devices/src/block/local_cow.rs b/virtio-devices/src/block/local_cow.rs
+new file mode 100644
+index 0000000..13a5700
+--- /dev/null
++++ b/virtio-devices/src/block/local_cow.rs
+@@ -0,0 +1,48 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The update of a drive served by the local COW engine: seal its writer, or
++//! move it to a child delta made over the writer.
++//!
++//! The drive's workers are parked when the change is served: the VMM thread
++//! puts it in the slot the drive's queues share and wakes them; each queue's
++//! engine joins it from its worker, and the drive's own engine applies it.
++//! A drive of a paused VM is updated as it is.
++
++use std::sync::atomic::Ordering;
++
++use anyhow::anyhow;
++use block::formats::local_cow::{DriveChange, JOIN_BOUND};
++
++use super::Block;
++
++impl Block {
++    /// Applies `change` to this drive's local COW engine.
++    pub fn local_cow_update(&mut self, change: &DriveChange) -> anyhow::Result<()> {
++        if !self.common.paused.load(Ordering::SeqCst) {
++            return Err(anyhow!("the drive {} is not paused", self.id));
++        }
++        self.local_cow_update_parked(change)
++    }
++
++    /// Serves `change` while the drive's workers are parked.
++    fn local_cow_update_parked(&self, change: &DriveChange) -> anyhow::Result<()> {
++        let drive = self.disk_image.local_cow().ok_or_else(|| {
++            anyhow!(
++                "the drive {} is not served by the local COW engine",
++                self.id
++            )
++        })?;
++        let workers = self.common.workers.as_ref();
++        let wake = || {
++            if let Some(workers) = workers {
++                workers.unpark();
++            }
++        };
++        drive
++            .update(change, &wake, JOIN_BOUND)
++            .map_err(|why| anyhow!("the drive {} was not updated: {why}", self.id))
++    }
++}
+diff --git a/virtio-devices/src/device.rs b/virtio-devices/src/device.rs
+index 7d390a7..781e616 100644
+--- a/virtio-devices/src/device.rs
++++ b/virtio-devices/src/device.rs
+@@ -258,7 +258,7 @@ pub(crate) fn signal_exit(&self) -> io::Result<()> {
+     }
+ 
+     /// Unpark every worker so threads parked while paused resume their loop.
+-    fn unpark(&self) {
++    pub(crate) fn unpark(&self) {
+         for t in &self.threads {
+             t.thread().unpark();
+         }
+diff --git a/virtio-devices/src/epoll_helper.rs b/virtio-devices/src/epoll_helper.rs
+index 7fb494e..c4de794 100644
+--- a/virtio-devices/src/epoll_helper.rs
++++ b/virtio-devices/src/epoll_helper.rs
+@@ -79,6 +79,9 @@ fn event_list(
+     ) -> Result<(), EpollHelperError> {
+         Ok(())
+     }
++
++    /// Called each time the worker wakes while its device is paused.
++    fn parked(&mut self) {}
+ }
+ 
+ impl EpollHelper {
+@@ -175,6 +178,7 @@ pub fn run_with_timeout(
+         // device has been resumed.
+         while paused.load(Ordering::SeqCst) {
+             thread::park();
++            handler.parked();
+         }
+ 
+         loop {
+@@ -227,6 +231,7 @@ pub fn run_with_timeout(
+                         // be true.
+                         while paused.load(Ordering::SeqCst) {
+                             thread::park();
++                            handler.parked();
+                         }
+ 
+                         // Drain pause event after the device has been resumed.
+@@ -308,6 +313,7 @@ pub fn run_with_timeout(
+                         // be true.
+                         while paused.load(Ordering::SeqCst) {
+                             thread::park();
++                            handler.parked();
+                         }
+ 
+                         // Drain pause event after the device has been resumed.
+diff --git a/vmm/src/api/http/carried.rs b/vmm/src/api/http/carried.rs
+index be811a9..8495b95 100644
+--- a/vmm/src/api/http/carried.rs
++++ b/vmm/src/api/http/carried.rs
+@@ -26,6 +26,8 @@
+ use crate::device_manager::rate_limit;
+ use crate::memory_manager::read_advice;
+ use crate::seccomp_filters::ahead as threads_ahead;
++#[cfg(feature = "local-cow")]
++use crate::vm::local_cow;
+ use crate::vm::{ahead, memory_round, written_pages};
+ 
+ /// Work for the VMM thread: it answers a body, or none.
+@@ -69,6 +71,9 @@ pub(crate) fn new(why: impl Into<String>) -> Self {
+     ("vm.memory-round", memory_round::accept),
+     // A running device's limit set anew.
+     ("vm.rate-limit", rate_limit::accept),
++    // A seal or a switch of a drive the local COW engine serves.
++    #[cfg(feature = "local-cow")]
++    ("vm.local-cow-update", local_cow::accept),
+ ];
+ 
+ /// Parses a body that must be present; unknown fields are the type's to
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index d6f90df..22beaac 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -47,6 +47,9 @@
+     "net_tx_rate_limit",
+     // `vm.rate-limit` sets a running disk's or NIC's limit anew.
+     "rate_limit_update",
++    // `vm.local-cow-update` seals a drive's writer or moves it to a child.
++    #[cfg(feature = "local-cow")]
++    "local_cow_update",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/device_manager.rs b/vmm/src/device_manager.rs
+index d6c17aa..8115f44 100644
+--- a/vmm/src/device_manager.rs
++++ b/vmm/src/device_manager.rs
+@@ -167,6 +167,8 @@
+ use crate::{DEVICE_MANAGER_SNAPSHOT_ID, GuestRegion, PciDeviceInfo, device_node};
+ 
+ pub(crate) mod rate_limit;
++#[cfg(feature = "local-cow")]
++mod local_cow;
+ 
+ #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+ const MMIO_LEN: u64 = 0x1000;
+diff --git a/vmm/src/device_manager/local_cow.rs b/vmm/src/device_manager/local_cow.rs
+new file mode 100644
+index 0000000..2d94f6f
+--- /dev/null
++++ b/vmm/src/device_manager/local_cow.rs
+@@ -0,0 +1,23 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The virtio-block device a drive update names.
++
++use std::sync::{Arc, Mutex};
++
++use virtio_devices::Block;
++use vm_migration::Snapshottable;
++
++use super::DeviceManager;
++
++impl DeviceManager {
++    /// The virtio-block device of id `id`.
++    pub(crate) fn block_device(&self, id: &str) -> Option<Arc<Mutex<Block>>> {
++        self.block_devices
++            .iter()
++            .find(|device| device.lock().is_ok_and(|device| device.id() == id))
++            .map(Arc::clone)
++    }
++}
+diff --git a/vmm/src/vm.rs b/vmm/src/vm.rs
+index c7bc3e8..d1b3df3 100644
+--- a/vmm/src/vm.rs
++++ b/vmm/src/vm.rs
+@@ -118,6 +118,8 @@
+ mod clock_continues;
+ pub(crate) mod memory_round;
+ pub(crate) mod written_pages;
++#[cfg(feature = "local-cow")]
++pub(crate) mod local_cow;
+ mod run_again;
+ 
+ /// Errors associated with VM management
+diff --git a/vmm/src/vm/local_cow.rs b/vmm/src/vm/local_cow.rs
+new file mode 100644
+index 0000000..fd7a9f6
+--- /dev/null
++++ b/vmm/src/vm/local_cow.rs
+@@ -0,0 +1,125 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! `PUT vm.local-cow-update`: an update of a drive the local COW engine
++//! serves. `{"id": "<drive>", "seal": true}` seals the drive's writer where
++//! it is; `{"id": "<drive>", "switch": true, "path": "<child>"}` moves the
++//! drive to the child delta made over its writer, sealing the writer first
++//! if it was written since its seal. Exactly one verb; no descriptor.
++
++use std::fs::File;
++use std::path::PathBuf;
++
++use anyhow::anyhow;
++use block::formats::local_cow::DriveChange;
++use serde::Deserialize;
++
++use crate::api::http::carried::{Accepted, Refused, descriptors, json_body};
++use crate::{VmOwnership, Vmm};
++
++/// The request's body.
++#[derive(Debug, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct Body {
++    id: String,
++    #[serde(default)]
++    seal: bool,
++    #[serde(default)]
++    switch: bool,
++    #[serde(default)]
++    path: Option<PathBuf>,
++}
++
++impl Body {
++    /// The drive and its change; anything but exactly one verb is refused.
++    fn change(self) -> Result<(String, DriveChange), Refused> {
++        let change = match (self.seal, self.switch, self.path) {
++            (true, false, None) => DriveChange::Seal,
++            (false, true, Some(path)) if !path.as_os_str().is_empty() => DriveChange::Switch(path),
++            _ => {
++                return Err(Refused::new(
++                    "exactly one verb: {\"seal\": true}, or {\"switch\": true, \"path\": <child>}",
++                ));
++            }
++        };
++        if self.id.is_empty() {
++            return Err(Refused::new("the request names no drive"));
++        }
++        Ok((self.id, change))
++    }
++}
++
++/// `vm.local-cow-update`: the body checked on the HTTP thread, the update
++/// served on the VMM thread.
++pub(crate) fn accept(body: Option<&[u8]>, files: Vec<File>) -> Result<Accepted, Refused> {
++    descriptors(files, 0)?;
++    let (id, change) = json_body::<Body>(body)?.change()?;
++    Ok(Accepted::OnVmm(Box::new(move |vmm: &mut Vmm| {
++        let VmOwnership::Owned(vm) = &vmm.vm else {
++            return Err(anyhow!("the VMM has no VM it owns"));
++        };
++        // The device manager is not held while the drive updates.
++        let block = vm
++            .device_manager
++            .lock()
++            .map_err(|_| anyhow!("the device manager is poisoned"))?
++            .block_device(&id)
++            .ok_or_else(|| anyhow!("the VM has no drive {id}"))?;
++        block
++            .lock()
++            .map_err(|_| anyhow!("the drive {id} is poisoned"))?
++            .local_cow_update(&change)?;
++        Ok(None)
++    })))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn parse(body: &str) -> Result<(String, DriveChange), Refused> {
++        json_body::<Body>(Some(body.as_bytes()))?.change()
++    }
++
++    #[test]
++    fn a_seal_and_a_switch_parse() {
++        let (id, change) = parse(r#"{"id": "rootfs", "seal": true}"#).unwrap();
++        assert_eq!((id.as_str(), change), ("rootfs", DriveChange::Seal));
++        let (id, change) =
++            parse(r#"{"id": "d1", "switch": true, "path": "/run/vm/drive-1.2.cow"}"#).unwrap();
++        assert_eq!(id, "d1");
++        assert_eq!(
++            change,
++            DriveChange::Switch(PathBuf::from("/run/vm/drive-1.2.cow"))
++        );
++    }
++
++    #[test]
++    fn anything_but_exactly_one_verb_is_refused() {
++        for body in [
++            r#"{"id": "d1"}"#,
++            r#"{"id": "d1", "seal": true, "switch": true, "path": "/c"}"#,
++            r#"{"id": "d1", "seal": true, "path": "/c"}"#,
++            r#"{"id": "d1", "switch": true}"#,
++            r#"{"id": "d1", "switch": true, "path": ""}"#,
++            r#"{"id": "", "seal": true}"#,
++            r#"{"id": "d1", "seal": true, "unseal": true}"#,
++            r#"{"seal": true}"#,
++            "not json",
++        ] {
++            let Err(_) = parse(body) else {
++                panic!("{body} was accepted");
++            };
++        }
++    }
++
++    #[test]
++    fn a_descriptor_is_refused() {
++        let file = File::open("/dev/null").unwrap();
++        let Err(_) = accept(Some(br#"{"id": "d1", "seal": true}"#), vec![file]) else {
++            panic!("a descriptor was taken");
++        };
++    }
++}

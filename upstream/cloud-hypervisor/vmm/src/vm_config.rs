@@ -29,6 +29,11 @@ use virtio_devices::RateLimiterConfig;
 use crate::Landlock;
 use crate::landlock::LandlockError;
 
+mod display;
+mod input;
+pub use display::DisplayConfig;
+pub use input::{InputConfig, InputKind};
+
 pub type LandlockResult<T> = result::Result<T, LandlockError>;
 
 /// Trait to apply Landlock on VmConfig elements
@@ -487,6 +492,8 @@ pub struct DiskConfig {
     pub lock_granularity: LockGranularityChoice,
     #[serde(default)]
     pub guest_block_size: Option<u32>,
+    #[serde(default)]
+    pub guest_optimal_io_size: Option<u64>,
 }
 
 impl ApplyLandlock for DiskConfig {
@@ -603,6 +610,8 @@ pub struct NetConfig {
     pub offload_ufo: bool,
     #[serde(default)]
     pub offload_csum: bool,
+    #[serde(default)]
+    pub tx_rate_limit_only: bool,
 }
 
 pub fn default_netconfig_tap() -> Option<String> {
@@ -1338,6 +1347,8 @@ pub struct VmConfig {
     pub landlock_rules: Option<Box<[LandlockConfig]>>,
     #[cfg(feature = "ivshmem")]
     pub ivshmem: Option<IvshmemConfig>,
+    pub display: Option<DisplayConfig>,
+    pub input: Option<Vec<InputConfig>>,
 }
 
 impl VmConfig {
@@ -1417,6 +1428,14 @@ impl VmConfig {
 
         if let Some(vsock_config) = &self.vsock {
             vsock_config.apply_landlock(&mut landlock)?;
+        }
+
+        if let Some(display) = &self.display {
+            display.apply_landlock(&mut landlock)?;
+        }
+
+        for input in self.input.iter().flatten() {
+            input.apply_landlock(&mut landlock)?;
         }
 
         if let Some(payload) = &self.payload {

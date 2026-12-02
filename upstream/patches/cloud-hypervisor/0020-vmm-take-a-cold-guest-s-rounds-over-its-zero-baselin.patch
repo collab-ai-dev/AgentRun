@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:45:20 +0800
+Subject: [PATCH] vmm: take a cold guest's rounds over its zero baseline
+
+A running handoff of a guest booted with private memory took no rounds,
+since its memory has no file whose pagemap tells the pages it wrote,
+and its stop carried every page the guest wrote.
+
+`vm.memory-round {"verb": "take", "memory_zero_base": true}` lends the
+set and then the VMM's pagemap (checked as a restore's is). The first
+round of a guest with no baseline installs the zero baseline over its
+private memory (its saved ranges as the memory file's layout), starts
+the dirty log and adds every page present or swapped other than the
+shared zero page; later rounds take the log as any other guest's.
+
+Feature: `cold_memory_rounds`.
+---
+ vmm/src/carried.rs         |  2 ++
+ vmm/src/vm/memory_round.rs | 48 ++++++++++++++++++++++++++++++++------
+ 2 files changed, 43 insertions(+), 7 deletions(-)
+
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index 7fb637f..0d0d228 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -41,6 +41,8 @@
+     "virtio_mem_whole_region",
+     // `vm.memory-round`: take a set of written pages, give one back.
+     "memory_rounds",
++    // A cold guest's first round lends its pagemap (`memory_zero_base`).
++    "cold_memory_rounds",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/vm/memory_round.rs b/vmm/src/vm/memory_round.rs
+index b1f2c43..113c351 100644
+--- a/vmm/src/vm/memory_round.rs
++++ b/vmm/src/vm/memory_round.rs
+@@ -26,12 +26,15 @@
+ 
+ use anyhow::anyhow;
+ use serde::{Deserialize, Serialize};
++use vm_allocator::page_size::get_page_size;
+ use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemoryBackend};
+ 
+ use crate::api::http::carried::{Accepted, Refused, descriptors, json_body};
+ use crate::memory_manager::MemoryManager;
+ use crate::memory_manager::file_layout::{Layout, merged};
+ use crate::memory_manager::written;
++use crate::pagemap::PageMap;
++use crate::pagemap::scan::Find;
+ use crate::{VmOwnership, Vmm};
+ 
+ #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+@@ -45,6 +48,9 @@ enum Verb {
+ #[serde(deny_unknown_fields)]
+ struct Body {
+     verb: Verb,
++    /// A cold guest's first round: the pagemap is lent after the set.
++    #[serde(default)]
++    memory_zero_base: bool,
+ }
+ 
+ /// A saved range and where the VMM maps it.
+@@ -87,12 +93,32 @@ fn write_set(file: &mut File, set: &[Range<u64>]) -> io::Result<()> {
+     file.write_all(&encode(set))
+ }
+ 
+-/// The pages a first round adds: those the baseline's pagemap finds.
+-fn first_found(mm: &MemoryManager, layout: &Layout) -> io::Result<Vec<Range<u64>>> {
+-    mm.found_private(layout)
++/// The pages a first round adds: those the baseline's pagemap finds, or
++/// for a cold guest every page present or swapped but the zero page.
++fn first_found(
++    mm: &MemoryManager,
++    layout: &Layout,
++    cold: Option<&PageMap>,
++) -> io::Result<Vec<Range<u64>>> {
++    match cold {
++        Some(pagemap) => mm.found(pagemap, layout, Find::NotZero),
++        None => mm.found_private(layout),
++    }
+ }
+ 
+-fn take(mm: &mut MemoryManager, set_file: &mut File) -> anyhow::Result<Vec<Saved>> {
++fn take(
++    mm: &mut MemoryManager,
++    set_file: &mut File,
++    cold: Option<File>,
++) -> anyhow::Result<Vec<Saved>> {
++    let cold = cold.map(PageMap::lent);
++    if let Some(pagemap) = &cold {
++        pagemap.check_own(get_page_size())?;
++        if mm.baseline().is_none() {
++            let ranges = mm.saved_ranges()?;
++            mm.install_zero_baseline(ranges)?;
++        }
++    }
+     let layout = mm
+         .baseline()
+         .ok_or_else(|| anyhow!("the guest has no copy-on-write or zero baseline"))?;
+@@ -106,7 +132,7 @@ fn take(mm: &mut MemoryManager, set_file: &mut File) -> anyhow::Result<Vec<Saved
+     let result = (|| {
+         let mut set = layout.to_file(&taken)?;
+         if first {
+-            set.extend(first_found(mm, &layout)?);
++            set.extend(first_found(mm, &layout, cold.as_ref())?);
+         }
+         let set = merged(set);
+         write_set(set_file, &set).inspect_err(|_| {
+@@ -151,7 +177,15 @@ fn give_back(mm: &MemoryManager, set_file: &mut File) -> anyhow::Result<()> {
+ 
+ pub(crate) fn accept(body: Option<&[u8]>, files: Vec<File>) -> Result<Accepted, Refused> {
+     let body: Body = json_body(body)?;
+-    let mut files = descriptors(files, 1)?;
++    if body.memory_zero_base && body.verb != Verb::Take {
++        return Err(Refused::new("`memory_zero_base` takes the verb `take`"));
++    }
++    let mut files = descriptors(files, 1 + usize::from(body.memory_zero_base))?;
++    let cold = if body.memory_zero_base {
++        files.pop()
++    } else {
++        None
++    };
+     let mut set_file = files.remove(0);
+     Ok(Accepted::OnVmm(Box::new(move |vmm: &mut Vmm| {
+         let VmOwnership::Owned(vm) = &vmm.vm else {
+@@ -163,7 +197,7 @@ pub(crate) fn accept(body: Option<&[u8]>, files: Vec<File>) -> Result<Accepted,
+             .map_err(|_| anyhow!("the memory manager is poisoned"))?;
+         match body.verb {
+             Verb::Take => {
+-                let saved = take(&mut mm, &mut set_file)?;
++                let saved = take(&mut mm, &mut set_file, cold)?;
+                 Ok(Some(serde_json::to_vec(&saved)?))
+             }
+             Verb::GiveBack => {

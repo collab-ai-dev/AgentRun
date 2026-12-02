@@ -1,0 +1,1016 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:40:34 +0800
+Subject: [PATCH] vmm: map memory layers over a copy-on-write restore, capture
+ into a layer
+
+A manager keeps a template's memory once on a host, and a checkpoint as
+the pages the guest wrote over it, in layers: every restore of one base
+then shares the base's page cache, and a checkpoint costs what its
+guest wrote.
+
+`vm.restore` takes `memory_layers: N` (with `memory_restore_mode:
+CopyOnWrite` and `resume: false`) and, after upstream's descriptors
+(each NIC's queues), a run table and then the N layers, newest first.
+The count is checked before any descriptor is taken; the HTTP thread
+reads the table from offset 0 (its filter now allows pread64) and
+refuses one that does not parse or numbers other than N layers. The
+restore maps in pieces: each run of a layer from its layer at the run's
+offset, each zero run and each kept hole of the base as private
+anonymous memory, the rest from the base between them, every piece in
+place. A run past the memory file fails the restore, and a layered
+restore that did not map its layers is deleted before the answer.
+
+`vm.snapshot` takes `memory_layer_offset` with exactly one descriptor,
+the layer; without it no descriptor may be lent. The capture requires a
+copy-on-write source whose ranges equal the snapshot's and a layer of
+at least the offset plus the guest's memory; it writes each page the
+guest wrote at the offset plus the page's offset in the memory file,
+at most 16 MiB a write, and never creates, truncates or resizes the
+layer. A snapshot whose capture took no layer answers "the capture
+wrote no memory layer".
+
+The run table's format is the first-party local COW crate's
+(`agentrun-cow`, linked by path from a staged build); the lock gains it
+and its closure. Logic in vmm/src/memory_manager/{pieces,capture,
+file_layout}.rs, vmm/src/restore_options.rs, vmm/src/snapshot_options.rs and
+vmm/src/api/http/http_endpoint/snapshot.rs.
+
+Feature: `memory_layers`.
+---
+ Cargo.lock                                 |  86 ++++++++++-
+ vmm/Cargo.toml                             |   1 +
+ vmm/src/api/http/http_endpoint.rs          |   5 +-
+ vmm/src/api/http/http_endpoint/snapshot.rs |  42 +++++
+ vmm/src/carried.rs                         |   2 +
+ vmm/src/lib.rs                             |   3 +
+ vmm/src/memory_manager.rs                  |   5 +
+ vmm/src/memory_manager/capture.rs          | 150 ++++++++++++++++++
+ vmm/src/memory_manager/file_layout.rs      | 172 +++++++++++++++++++++
+ vmm/src/memory_manager/pieces.rs           |  29 +++-
+ vmm/src/restore_options.rs                 |  79 +++++++++-
+ vmm/src/seccomp_filters.rs                 |   1 +
+ vmm/src/snapshot_options.rs                | 135 ++++++++++++++++
+ 13 files changed, 704 insertions(+), 6 deletions(-)
+ create mode 100644 vmm/src/api/http/http_endpoint/snapshot.rs
+ create mode 100644 vmm/src/memory_manager/capture.rs
+ create mode 100644 vmm/src/memory_manager/file_layout.rs
+ create mode 100644 vmm/src/snapshot_options.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 6ac230e..3bbbb64 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -26,6 +26,45 @@ version = "2.0.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+ 
++[[package]]
++name = "agentrun-block-sys"
++version = "0.1.0"
++dependencies = [
++ "agentrun-error",
++ "rustix",
++ "snafu",
++]
++
++[[package]]
++name = "agentrun-cow"
++version = "0.1.0"
++dependencies = [
++ "agentrun-block-sys",
++ "agentrun-error",
++ "crc32c",
++ "io-uring",
++ "rustix",
++ "snafu",
++]
++
++[[package]]
++name = "agentrun-error"
++version = "0.1.0"
++dependencies = [
++ "agentrun-error-macro",
++ "serde",
++ "snafu",
++]
++
++[[package]]
++name = "agentrun-error-macro"
++version = "0.1.0"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "aho-corasick"
+ version = "1.1.5"
+@@ -521,6 +560,15 @@ dependencies = [
+  "debug-helper",
+ ]
+ 
++[[package]]
++name = "crc32c"
++version = "0.6.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
++dependencies = [
++ "rustc_version",
++]
++
+ [[package]]
+ name = "crc32fast"
+ version = "1.5.4"
+@@ -1120,7 +1168,6 @@ dependencies = [
+  "portable-atomic",
+  "portable-atomic-util",
+  "serde_core",
+- "windows-link",
+ ]
+ 
+ [[package]]
+@@ -1875,6 +1922,15 @@ version = "1.1.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
+ 
++[[package]]
++name = "rustc_version"
++version = "0.4.1"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "cfcb3a22ef46e85b45de6ee7e79d063319ebb6594faafcf1c225ea92ab6e9b92"
++dependencies = [
++ "semver",
++]
++
+ [[package]]
+ name = "rustix"
+ version = "1.1.6"
+@@ -1944,6 +2000,12 @@ dependencies = [
+  "libc",
+ ]
+ 
++[[package]]
++name = "semver"
++version = "1.0.28"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
++
+ [[package]]
+ name = "serde"
+ version = "1.0.229"
+@@ -2082,6 +2144,27 @@ version = "1.16.4"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
+ 
++[[package]]
++name = "snafu"
++version = "0.8.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6e84b3f4eacbf3a1ce05eac6763b4d629d60cbc94d632e4092c54ade71f1e1a2"
++dependencies = [
++ "snafu-derive",
++]
++
++[[package]]
++name = "snafu-derive"
++version = "0.8.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c1c97747dbf44bb1ca44a561ece23508e99cb592e862f22222dcf42f51d1e451"
++dependencies = [
++ "heck",
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "socket2"
+ version = "0.6.5"
+@@ -2585,6 +2668,7 @@ name = "vmm"
+ version = "0.1.0"
+ dependencies = [
+  "acpi_tables",
++ "agentrun-cow",
+  "anyhow",
+  "arch",
+  "async-channel",
+diff --git a/vmm/Cargo.toml b/vmm/Cargo.toml
+index 8323cfa..f541840 100644
+--- a/vmm/Cargo.toml
++++ b/vmm/Cargo.toml
+@@ -41,6 +41,7 @@ tracing = ["tracer/tracing"]
+ 
+ [dependencies]
+ acpi_tables = { workspace = true }
++agentrun-cow = { path = "../../agentrun/agentrun-cow" }
+ anyhow = { workspace = true, features = ["std"] }
+ arch = { path = "../arch" }
+ async-channel = { version = "2.5.0", optional = true }
+diff --git a/vmm/src/api/http/http_endpoint.rs b/vmm/src/api/http/http_endpoint.rs
+index b126eae..5af887e 100644
+--- a/vmm/src/api/http/http_endpoint.rs
++++ b/vmm/src/api/http/http_endpoint.rs
+@@ -52,7 +52,7 @@
+     VmAddGenericVhostUser, VmAddNet, VmAddPmem, VmAddUserDevice, VmAddVdpa, VmAddVsock, VmBoot,
+     VmCancelMigration, VmConfig, VmCounters, VmDelete, VmNmi, VmPause, VmPowerButton, VmReboot,
+     VmReceiveMigration, VmReceiveMigrationData, VmRemoveDevice, VmResize, VmResizeDisk,
+-    VmResizeZone, VmRestore, VmResume, VmSendMigration, VmShutdown, VmSnapshot,
++    VmResizeZone, VmRestore, VmResume, VmSendMigration, VmShutdown,
+ };
+ use crate::config::RestoreConfig;
+ use crate::restore_options;
+@@ -60,6 +60,8 @@
+ use crate::vm::Error as VmError;
+ use crate::vm_config::ExternalFd;
+ 
++mod snapshot;
++
+ /// Helper module for attaching externally opened FDs to config objects.
+ ///
+ /// # Difference between [`ConfigWithFDs`] and [`ConfigWithVariableFDs`]
+@@ -475,7 +477,6 @@ impl GetHandler for $action {}
+ vm_action_put_handler_body!(VmRemoveDevice);
+ vm_action_put_handler_body!(VmResizeDisk);
+ vm_action_put_handler_body!(VmResizeZone);
+-vm_action_put_handler_body!(VmSnapshot);
+ vm_action_put_handler_body!(VmSendMigration);
+ 
+ #[cfg(all(target_arch = "x86_64", feature = "guest_debug"))]
+diff --git a/vmm/src/api/http/http_endpoint/snapshot.rs b/vmm/src/api/http/http_endpoint/snapshot.rs
+new file mode 100644
+index 0000000..bbe7f93
+--- /dev/null
++++ b/vmm/src/api/http/http_endpoint/snapshot.rs
+@@ -0,0 +1,42 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! `vm.snapshot` reads the options of this build beside its destination,
++//! and the descriptors they lend.
++
++use std::fs::File;
++use std::sync::mpsc::Sender;
++
++use log::error;
++use micro_http::Body;
++use vmm_sys_util::eventfd::EventFd;
++
++use super::{GetHandler, PutHandler};
++use crate::api::http::HttpError;
++use crate::api::{ApiAction, ApiRequest, VmSnapshot};
++use crate::snapshot_options;
++
++impl PutHandler for VmSnapshot {
++    fn handle_request(
++        &'static self,
++        api_notifier: EventFd,
++        api_sender: Sender<ApiRequest>,
++        body: &Option<Body>,
++        files: Vec<File>,
++    ) -> Result<Option<Body>, HttpError> {
++        let Some(body) = body else {
++            return Err(HttpError::BadRequest);
++        };
++        let config = serde_json::from_slice(body.raw())?;
++        snapshot_options::accept(body.raw(), files).map_err(|why| {
++            error!("VmSnapshot request refused: {why}");
++            HttpError::BadRequest
++        })?;
++        self.send(api_notifier, api_sender, config)
++            .map_err(HttpError::ApiError)
++    }
++}
++
++impl GetHandler for VmSnapshot {}
+diff --git a/vmm/src/carried.rs b/vmm/src/carried.rs
+index dc075a9..bdf139f 100644
+--- a/vmm/src/carried.rs
++++ b/vmm/src/carried.rs
+@@ -27,6 +27,8 @@
+     "restore_memory_runs",
+     // `vm.memory-read-advice`: random or normal read-ahead of guest memory.
+     "memory_read_advice",
++    // A restore maps memory layers over its base; a capture writes into a layer.
++    "memory_layers",
+ ];
+ 
+ /// The feature strings of the carried changes.
+diff --git a/vmm/src/lib.rs b/vmm/src/lib.rs
+index 1087cc6..570e641 100644
+--- a/vmm/src/lib.rs
++++ b/vmm/src/lib.rs
+@@ -107,6 +107,7 @@
+ #[cfg(all(feature = "kvm", feature = "sev_snp", feature = "fw_cfg"))]
+ pub(crate) mod sev;
+ mod sigwinch_listener;
++mod snapshot_options;
+ pub mod sparse;
+ mod sync_utils;
+ mod uffd;
+@@ -2630,6 +2631,7 @@ fn vm_resume(&mut self) -> result::Result<(), VmError> {
+     }
+ 
+     fn vm_snapshot(&mut self, destination_url: &str) -> result::Result<(), VmError> {
++        let _in_force = snapshot_options::InForce::take();
+         match self.vm {
+             VmOwnership::Owned(ref mut vm) => {
+                 if vm.restoring() {
+@@ -2643,6 +2645,7 @@ fn vm_snapshot(&mut self, destination_url: &str) -> result::Result<(), VmError>
+                         vm.send(&snapshot, destination_url)
+                             .map_err(VmError::SnapshotSend)
+                     })
++                    .and_then(|()| snapshot_options::finish().map_err(VmError::SnapshotSend))
+             }
+             VmOwnership::Migration { .. } => Err(VmError::VmMigrating),
+             VmOwnership::None => Err(VmError::VmNotRunning),
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index 7ca9a32..860204d 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -66,6 +66,8 @@
+ use crate::vm_config::{HotplugMethod, MemoryConfig, MemoryZoneConfig};
+ use crate::{GuestMemory, GuestRegion, MEMORY_MANAGER_SNAPSHOT_ID, prefault, userfaultfd};
+ 
++mod capture;
++mod file_layout;
+ mod pieces;
+ pub(crate) mod read_advice;
+ 
+@@ -3720,6 +3722,9 @@ fn send(
+         _snapshot: &Snapshot,
+         destination_url: &str,
+     ) -> result::Result<(), MigratableError> {
++        if let Some(result) = capture::send(self) {
++            return result;
++        }
+         if self.snapshot_memory_ranges.is_empty() {
+             return Ok(());
+         }
+diff --git a/vmm/src/memory_manager/capture.rs b/vmm/src/memory_manager/capture.rs
+new file mode 100644
+index 0000000..0983236
+--- /dev/null
++++ b/vmm/src/memory_manager/capture.rs
+@@ -0,0 +1,150 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! A capture writes the pages the guest wrote into a memory layer.
++//!
++//! A manager keeps a template's memory once on a host, and a checkpoint as
++//! the pages written over it in a layer. `vm.snapshot` with
++//! `memory_layer_offset` lends the layer: the capture writes each page the
++//! guest wrote at the offset plus the page's offset in the memory file,
++//! into a layer that already holds at least the offset plus the guest's
++//! memory, which it never creates, truncates or resizes. It requires a
++//! baseline whose saved ranges equal the snapshot's, so that each page keeps
++//! one offset for the guest's life. A write of guest memory covers at most
++//! 16 MiB.
++
++use std::fs::File;
++use std::io;
++use std::ops::Range;
++use std::os::fd::AsRawFd;
++
++use anyhow::anyhow;
++use vm_memory::{GuestAddress, GuestAddressSpace, GuestMemoryBackend};
++use vm_migration::MigratableError;
++
++use super::MemoryManager;
++use super::file_layout::{Layout, merged};
++use super::pieces::file_size;
++use crate::snapshot_options::{self, Layer};
++
++/// The most bytes one write of guest memory covers: a direct write pins
++/// what it names.
++pub(crate) const MAX_WRITE: u64 = 16 << 20;
++
++/// The capture of a snapshot that lent a layer; none for one that lent none.
++pub(super) fn send(mm: &MemoryManager) -> Option<Result<(), MigratableError>> {
++    let layer = snapshot_options::with(|o| o.layer.take()).flatten()?;
++    let result = capture(mm, &layer)
++        .map_err(|e| MigratableError::MigrateSend(anyhow!("Error capturing into the layer: {e}")));
++    if result.is_ok() {
++        snapshot_options::with(|o| o.layer_written = true);
++    }
++    Some(result)
++}
++
++fn capture(mm: &MemoryManager, layer: &Layer) -> io::Result<()> {
++    let layout = Layout::of(&mm.snapshot_memory_ranges);
++    let need = layer
++        .offset
++        .checked_add(layout.total())
++        .ok_or_else(|| io::Error::other("the layer's offset overflows"))?;
++    let size = file_size(&layer.file)?;
++    if size < need {
++        return Err(io::Error::other(format!(
++            "the layer holds {size} bytes, fewer than its offset and the guest's memory ({need})"
++        )));
++    }
++    let written = written_pages(mm, &layout)?;
++    write_pages(mm, layer, &layout, &written)
++}
++
++/// The file ranges of the pages the guest wrote over its baseline.
++fn written_pages(mm: &MemoryManager, layout: &Layout) -> io::Result<Vec<Range<u64>>> {
++    let source = mm.cow_source.as_ref().ok_or_else(|| {
++        io::Error::other("a capture into a layer requires a copy-on-write source")
++    })?;
++    if Layout::of(&source.ranges) != *layout {
++        return Err(io::Error::other(
++            "the restore source's ranges differ from the snapshot's",
++        ));
++    }
++    let memory = mm.guest_memory.memory();
++    let mut found = Vec::new();
++    for (gpa, len, file) in layout.ranges() {
++        let host = memory
++            .get_host_address(GuestAddress(*gpa))
++            .map_err(io::Error::other)? as u64;
++        for range in source.pagemap.private_ranges(host, *len)? {
++            found.push(file + range.start..file + range.end);
++        }
++    }
++    Ok(merged(found))
++}
++
++fn pwrite_all(file: &File, mut host: *const u8, mut len: u64, mut offset: u64) -> io::Result<()> {
++    while len > 0 {
++        let chunk = len.min(MAX_WRITE);
++        // SAFETY: `host` names `chunk` bytes of mapped guest memory; the
++        // descriptor is borrowed live.
++        let ret = unsafe {
++            libc::pwrite(
++                file.as_raw_fd(),
++                host.cast(),
++                chunk as usize,
++                offset as libc::off_t,
++            )
++        };
++        if ret < 0 {
++            let e = io::Error::last_os_error();
++            if e.kind() == io::ErrorKind::Interrupted {
++                continue;
++            }
++            return Err(e);
++        }
++        if ret == 0 {
++            return Err(io::Error::from(io::ErrorKind::WriteZero));
++        }
++        let wrote = ret as u64;
++        // SAFETY: still inside the same mapped range.
++        host = unsafe { host.add(wrote as usize) };
++        len -= wrote;
++        offset += wrote;
++    }
++    Ok(())
++}
++
++/// Writes each written page at the layer's offset plus its file offset.
++pub(super) fn write_pages(
++    mm: &MemoryManager,
++    layer: &Layer,
++    layout: &Layout,
++    written: &[Range<u64>],
++) -> io::Result<()> {
++    let memory = mm.guest_memory.memory();
++    for (file, gpa, len) in layout.place(written)? {
++        let host = memory
++            .get_host_address(GuestAddress(gpa))
++            .map_err(io::Error::other)?;
++        pwrite_all(&layer.file, host, len, layer.offset + file)?;
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use std::os::unix::fs::FileExt;
++
++    use super::*;
++
++    #[test]
++    fn a_long_write_is_cut_and_lands_whole() {
++        let file = tempfile::tempfile().unwrap();
++        let data = vec![7u8; (MAX_WRITE + 8192) as usize];
++        pwrite_all(&file, data.as_ptr(), data.len() as u64, 4096).unwrap();
++        let mut back = vec![0u8; data.len()];
++        file.read_exact_at(&mut back, 4096).unwrap();
++        assert_eq!(back, data);
++    }
++}
+diff --git a/vmm/src/memory_manager/file_layout.rs b/vmm/src/memory_manager/file_layout.rs
+new file mode 100644
+index 0000000..753a7ba
+--- /dev/null
++++ b/vmm/src/memory_manager/file_layout.rs
+@@ -0,0 +1,172 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The memory file's layout: each saved range of guest memory at its offset
++//! in the file, in order.
++
++use std::io;
++use std::ops::Range;
++
++use vm_migration::protocol::MemoryRangeTable;
++
++/// The saved ranges laid out in the memory file: each range's guest address,
++/// length, and offset in the file.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(crate) struct Layout(Vec<(u64, u64, u64)>);
++
++impl Layout {
++    pub(crate) fn of(table: &MemoryRangeTable) -> Self {
++        let mut at = 0;
++        Layout(
++            table
++                .ranges()
++                .iter()
++                .map(|r| {
++                    let range = (r.gpa, r.length, at);
++                    at += r.length;
++                    range
++                })
++                .collect(),
++        )
++    }
++
++    pub(crate) fn ranges(&self) -> &[(u64, u64, u64)] {
++        &self.0
++    }
++
++    /// The memory file's length.
++    pub(crate) fn total(&self) -> u64 {
++        self.0.last().map_or(0, |(_, len, at)| at + len)
++    }
++
++    /// The file ranges of guest ranges; a guest range outside every saved
++    /// range fails.
++    pub(crate) fn to_file(&self, guest: &[Range<u64>]) -> io::Result<Vec<Range<u64>>> {
++        let mut out = Vec::new();
++        for range in guest {
++            let mut at = range.start;
++            while at < range.end {
++                let Some((gpa, len, file)) = self
++                    .0
++                    .iter()
++                    .find(|(gpa, len, _)| *gpa <= at && at < gpa + len)
++                else {
++                    return Err(io::Error::other(format!(
++                        "the guest wrote pages outside the memory its restore saved (at {at:#x})"
++                    )));
++                };
++                let end = range.end.min(gpa + len);
++                out.push(file + (at - gpa)..file + (end - gpa));
++                at = end;
++            }
++        }
++        Ok(merged(out))
++    }
++
++    /// The guest ranges of file ranges; a file range past the file fails.
++    pub(crate) fn to_guest(&self, file_ranges: &[Range<u64>]) -> io::Result<Vec<Range<u64>>> {
++        let mut out = Vec::new();
++        for range in file_ranges {
++            let mut at = range.start;
++            while at < range.end {
++                let Some((gpa, len, file)) = self
++                    .0
++                    .iter()
++                    .find(|(_, len, file)| *file <= at && at < file + len)
++                else {
++                    return Err(io::Error::other(format!("{at:#x} is past the memory file")));
++                };
++                let end = range.end.min(file + len);
++                out.push(gpa + (at - file)..gpa + (end - file));
++                at = end;
++            }
++        }
++        Ok(out)
++    }
++}
++
++/// Sorts ranges and joins those that touch or overlap.
++pub(crate) fn merged(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
++    ranges.sort_by_key(|r| r.start);
++    let mut out: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
++    for range in ranges.into_iter().filter(|r| r.end > r.start) {
++        match out.last_mut() {
++            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
++            _ => out.push(range),
++        }
++    }
++    out
++}
++
++/// A piece of a file range in one saved range: its file offset, guest
++/// address and length.
++pub(crate) type Placed = (u64, u64, u64);
++
++impl Layout {
++    /// The pieces of file ranges, each in one saved range.
++    pub(crate) fn place(&self, file_ranges: &[Range<u64>]) -> io::Result<Vec<Placed>> {
++        let mut out = Vec::new();
++        for range in file_ranges {
++            let mut at = range.start;
++            while at < range.end {
++                let Some((gpa, len, file)) = self
++                    .0
++                    .iter()
++                    .find(|(_, len, file)| *file <= at && at < file + len)
++                else {
++                    return Err(io::Error::other(format!("{at:#x} is past the memory file")));
++                };
++                let end = range.end.min(file + len);
++                out.push((at, gpa + (at - file), end - at));
++                at = end;
++            }
++        }
++        Ok(out)
++    }
++}
++
++#[cfg(test)]
++#[allow(clippy::single_range_in_vec_init)]
++mod tests {
++    use vm_migration::protocol::MemoryRange;
++
++    use super::*;
++
++    pub(crate) fn table(ranges: &[(u64, u64)]) -> MemoryRangeTable {
++        let mut table = MemoryRangeTable::default();
++        for (gpa, length) in ranges {
++            table.push(MemoryRange {
++                gpa: *gpa,
++                length: *length,
++            });
++        }
++        table
++    }
++
++    #[test]
++    fn guest_ranges_map_to_the_file_and_back() {
++        let layout = Layout::of(&table(&[(0, 0x10000), (0x100000, 0x8000)]));
++        assert_eq!(layout.total(), 0x18000);
++        let file = layout
++            .to_file(&[0x1000..0x2000, 0xf000..0x10000, 0x100000..0x101000])
++            .unwrap();
++        assert_eq!(file, vec![0x1000..0x2000, 0xf000..0x11000]);
++        assert_eq!(
++            layout.to_guest(&file).unwrap(),
++            vec![0x1000..0x2000, 0xf000..0x10000, 0x100000..0x101000]
++        );
++        assert_eq!(
++            layout.place(&[0xf000..0x11000]).unwrap(),
++            vec![(0xf000, 0xf000, 0x1000), (0x10000, 0x100000, 0x1000)]
++        );
++        layout.to_file(&[0x20000..0x21000]).unwrap_err();
++        layout.to_guest(&[0x18000..0x19000]).unwrap_err();
++    }
++
++    #[test]
++    fn ranges_merge() {
++        assert_eq!(merged(vec![5..6, 0..2, 2..3, 7..7, 1..4]), vec![0..4, 5..6]);
++    }
++}
+diff --git a/vmm/src/memory_manager/pieces.rs b/vmm/src/memory_manager/pieces.rs
+index b17e54b..8d7cc78 100644
+--- a/vmm/src/memory_manager/pieces.rs
++++ b/vmm/src/memory_manager/pieces.rs
+@@ -27,6 +27,7 @@
+ use std::ops::Range;
+ use std::os::fd::AsRawFd;
+ 
++use agentrun_cow::RunSource;
+ use log::info;
+ use vm_allocator::page_size::get_page_size;
+ use vm_memory::{GuestAddress, GuestMemoryBackend};
+@@ -318,7 +319,33 @@ pub(crate) fn map(
+     saved: &MemoryRangeTable,
+     thp: bool,
+ ) -> Result<(), Error> {
+-    map_over(guest_memory, file, saved, thp, &[], &[])
++    let Some(layers) = restore_options::with(|o| o.layers.take()).flatten() else {
++        return map_over(guest_memory, file, saved, thp, &[], &[]);
++    };
++    let total: u64 = saved.ranges().iter().map(|r| r.length).sum();
++    let runs: Vec<LayerRun> = layers
++        .table
++        .runs
++        .iter()
++        .map(|run| LayerRun {
++            first: run.first,
++            length: run.length,
++            layer: match run.source {
++                RunSource::Layer(k) => Some(k as usize - 1),
++                RunSource::Zero => None,
++            },
++            offset: run.offset,
++        })
++        .collect();
++    if let Some(run) = runs.iter().find(|r| r.end() > total) {
++        return Err(Error::SnapshotMmap(io::Error::other(format!(
++            "the run at {} ends past the memory file's {total} bytes",
++            run.first
++        ))));
++    }
++    map_over(guest_memory, file, saved, thp, &layers.files, &runs)?;
++    restore_options::with(|o| o.layers_mapped = true);
++    Ok(())
+ }
+ 
+ /// Maps the saved ranges of `file` over guest memory in pieces, with the
+diff --git a/vmm/src/restore_options.rs b/vmm/src/restore_options.rs
+index d6a2a07..16e3c6e 100644
+--- a/vmm/src/restore_options.rs
++++ b/vmm/src/restore_options.rs
+@@ -17,9 +17,11 @@
+ //! the restore, and upstream then deletes the VM before the answer.
+ 
+ use std::fs::File;
++use std::os::unix::fs::FileExt;
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Mutex, MutexGuard};
+ 
++use agentrun_cow::RunTable;
+ use log::info;
+ use net_util::owned_tap;
+ use serde::Deserialize;
+@@ -40,6 +42,8 @@ pub(crate) struct Named {
+     pub(crate) net_queues_owned: bool,
+     /// The memory file's data runs, `[offset, length]` in bytes, in order.
+     pub(crate) memory_runs: Option<Vec<[u64; 2]>>,
++    /// The number of memory layers lent after the run table.
++    pub(crate) memory_layers: Option<u32>,
+ }
+ 
+ impl Named {
+@@ -49,7 +53,7 @@ fn any(&self) -> bool {
+ 
+     /// The options that map the memory file copy-on-write.
+     fn maps_its_file(&self) -> bool {
+-        self.memory_runs.is_some()
++        self.memory_runs.is_some() || self.memory_layers.is_some()
+     }
+ }
+ 
+@@ -57,8 +61,41 @@ fn maps_its_file(&self) -> bool {
+ #[derive(Debug, Default)]
+ pub(crate) struct RestoreOptions {
+     pub(crate) named: Named,
++    /// The run table and its layers, until the restore maps them.
++    pub(crate) layers: Option<Layers>,
++    /// The restore mapped its layers.
++    pub(crate) layers_mapped: bool,
+ }
+ 
++/// A run table and the layers it numbers, newest first.
++#[derive(Debug)]
++pub(crate) struct Layers {
++    pub(crate) table: RunTable,
++    pub(crate) files: Vec<File>,
++}
++
++/// Reads a run table whole from offset 0.
++fn read_table(file: &File) -> Result<RunTable, String> {
++    let mut bytes = Vec::new();
++    let mut chunk = vec![0u8; 1 << 20];
++    loop {
++        let read = file
++            .read_at(&mut chunk, bytes.len() as u64)
++            .map_err(|e| format!("the run table cannot be read: {e}"))?;
++        if read == 0 {
++            break;
++        }
++        bytes.extend_from_slice(&chunk[..read]);
++        if bytes.len() > MAX_TABLE {
++            return Err("the run table is too long".into());
++        }
++    }
++    RunTable::decode(&bytes).map_err(|e| format!("the run table does not parse: {e}"))
++}
++
++/// The longest run table: its header and the most runs.
++const MAX_TABLE: usize = 32 + 32 * (1 << 20);
++
+ static PENDING: Mutex<Option<RestoreOptions>> = Mutex::new(None);
+ static IN_FORCE: Mutex<Option<RestoreOptions>> = Mutex::new(None);
+ /// Interrupt routes wait for the end of the restore's device build.
+@@ -88,7 +125,42 @@ pub(crate) fn accept(
+     if named.maps_its_file() && restore.memory_restore_mode != MemoryRestoreMode::CopyOnWrite {
+         return Err("the restore's options take `memory_restore_mode: CopyOnWrite`".into());
+     }
+-    let options = RestoreOptions { named };
++    // The count is checked before any descriptor is taken.
++    let layers = named.memory_layers.unwrap_or(0) as usize;
++    let lent = if named.memory_layers.is_some() {
++        1 + layers
++    } else {
++        0
++    };
++    if files.len() < lent {
++        return Err(format!(
++            "the restore's options lend {lent} descriptors after upstream's, received {} in all",
++            files.len()
++        ));
++    }
++    let mut files = files;
++    let layers = match named.memory_layers {
++        Some(count) => {
++            let layer_files = files.split_off(files.len() - layers);
++            let table = read_table(&files.pop().ok_or("no run table")?)?;
++            if table.layers != count {
++                return Err(format!(
++                    "the run table numbers {} layers, the request lends {count}",
++                    table.layers
++                ));
++            }
++            Some(Layers {
++                table,
++                files: layer_files,
++            })
++        }
++        None => None,
++    };
++    let options = RestoreOptions {
++        named,
++        layers,
++        layers_mapped: false,
++    };
+     if options.named.any() {
+         info!("Restore options: {:?}", options.named);
+         *lock(&PENDING) = Some(options);
+@@ -140,6 +212,9 @@ pub(crate) fn routes_at_once() -> bool {
+ /// What a restore with options does once its devices are built, before it
+ /// answers: a failure fails the restore.
+ pub(crate) fn finish() -> anyhow::Result<()> {
++    if with(|o| o.named.memory_layers.is_some() && !o.layers_mapped) == Some(true) {
++        anyhow::bail!("a layered restore did not map its layers");
++    }
+     if routes_at_once() {
+         ROUTES_AT_ONCE.store(false, Ordering::SeqCst);
+         routes_at_once::give_routes()?;
+diff --git a/vmm/src/seccomp_filters.rs b/vmm/src/seccomp_filters.rs
+index b482ff7..ce07aeb 100644
+--- a/vmm/src/seccomp_filters.rs
++++ b/vmm/src/seccomp_filters.rs
+@@ -1093,6 +1093,7 @@ fn http_api_thread_rules() -> Result<Vec<(i64, Vec<SeccompRule>)>, BackendError>
+         (libc::SYS_mremap, vec![]),
+         (libc::SYS_munmap, vec![]),
+         (libc::SYS_prctl, vec![]),
++        (libc::SYS_pread64, vec![]),
+         (libc::SYS_recvfrom, vec![]),
+         (libc::SYS_recvmsg, vec![]),
+         (libc::SYS_sched_yield, vec![]),
+diff --git a/vmm/src/snapshot_options.rs b/vmm/src/snapshot_options.rs
+new file mode 100644
+index 0000000..ec6cbff
+--- /dev/null
++++ b/vmm/src/snapshot_options.rs
+@@ -0,0 +1,135 @@
++// Copyright © 2026 AgentRun contributors
++//
++// SPDX-License-Identifier: Apache-2.0
++//
++
++//! The options a `vm.snapshot` request may name beside its destination.
++//!
++//! `memory_layer_offset: u64` lends exactly one descriptor, a memory layer:
++//! the capture writes the pages the guest wrote into it at that offset plus
++//! their offset in the memory file, instead of a memory file of its own.
++//! Without the offset no descriptor may be lent. As for a restore, the HTTP
++//! thread reads the options and takes the descriptors; they are in force
++//! while that one snapshot request runs on the VMM thread.
++
++use std::fs::File;
++use std::sync::{Mutex, MutexGuard};
++
++use anyhow::anyhow;
++use serde::Deserialize;
++use vm_migration::MigratableError;
++
++/// The options, as the body names them.
++#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
++#[serde(default)]
++pub(crate) struct Named {
++    /// Write the memory into the lent layer at this offset.
++    pub(crate) memory_layer_offset: Option<u64>,
++}
++
++/// A layer a capture writes into, and where.
++#[derive(Debug)]
++pub(crate) struct Layer {
++    pub(crate) file: File,
++    pub(crate) offset: u64,
++}
++
++#[derive(Debug, Default)]
++pub(crate) struct SnapshotOptions {
++    pub(crate) named: Named,
++    pub(crate) layer: Option<Layer>,
++    /// The capture wrote the lent layer.
++    pub(crate) layer_written: bool,
++}
++
++static PENDING: Mutex<Option<SnapshotOptions>> = Mutex::new(None);
++static IN_FORCE: Mutex<Option<SnapshotOptions>> = Mutex::new(None);
++
++fn lock(
++    slot: &'static Mutex<Option<SnapshotOptions>>,
++) -> MutexGuard<'static, Option<SnapshotOptions>> {
++    slot.lock().unwrap_or_else(|p| p.into_inner())
++}
++
++/// Reads a snapshot request's options on the HTTP thread and takes the
++/// descriptors they lend.
++pub(crate) fn accept(body: &[u8], mut files: Vec<File>) -> Result<(), String> {
++    *lock(&PENDING) = None;
++    let named: Named =
++        serde_json::from_slice(body).map_err(|e| format!("malformed snapshot options: {e}"))?;
++    let lent = usize::from(named.memory_layer_offset.is_some());
++    if files.len() != lent {
++        return Err(format!(
++            "expected {lent} descriptors, received {}",
++            files.len()
++        ));
++    }
++    let layer = named.memory_layer_offset.map(|offset| Layer {
++        file: files.remove(0),
++        offset,
++    });
++    *lock(&PENDING) = Some(SnapshotOptions {
++        named,
++        layer,
++        layer_written: false,
++    });
++    Ok(())
++}
++
++/// The options in force while one snapshot runs on the VMM thread.
++pub(crate) struct InForce(());
++
++impl InForce {
++    pub(crate) fn take() -> Self {
++        *lock(&IN_FORCE) = lock(&PENDING).take();
++        InForce(())
++    }
++}
++
++impl Drop for InForce {
++    fn drop(&mut self) {
++        *lock(&IN_FORCE) = None;
++    }
++}
++
++/// Fails a snapshot that lent a layer its capture did not write.
++pub(crate) fn finish() -> Result<(), MigratableError> {
++    if with(|o| o.named.memory_layer_offset.is_some() && !o.layer_written) == Some(true) {
++        return Err(MigratableError::MigrateSend(anyhow!(
++            "the capture wrote no memory layer"
++        )));
++    }
++    Ok(())
++}
++
++/// Runs `f` over the options in force, if a snapshot runs with options.
++pub(crate) fn with<T>(f: impl FnOnce(&mut SnapshotOptions) -> T) -> Option<T> {
++    lock(&IN_FORCE).as_mut().map(f)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    // The slots are the process's: one test touches them.
++    #[test]
++    fn a_layer_is_lent_with_its_offset_only() {
++        let layer = || File::open("/dev/null").unwrap();
++        accept(br#"{"destination_url": "file:///s"}"#, vec![layer()]).unwrap_err();
++        accept(
++            br#"{"destination_url": "file:///s", "memory_layer_offset": 4096}"#,
++            Vec::new(),
++        )
++        .unwrap_err();
++        accept(
++            br#"{"destination_url": "file:///s", "memory_layer_offset": 4096}"#,
++            vec![layer()],
++        )
++        .unwrap();
++        let _in_force = InForce::take();
++        assert_eq!(
++            with(|o| o.layer.as_ref().map(|l| l.offset)),
++            Some(Some(4096))
++        );
++    }
++}

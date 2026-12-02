@@ -125,8 +125,6 @@ epoll = "4.4.0"
 getrandom = { version = "0.4.3", features = ["std"] }
 jiff = { version = "0.2", default-features = false, features = [
   "std",
-  "tz-system",
-  "tzdb-zoneinfo",
 ] }
 libc = "0.2.186"
 log = "0.4.30"

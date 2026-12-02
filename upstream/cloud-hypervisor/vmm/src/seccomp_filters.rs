@@ -8,8 +8,8 @@ use std::env::consts;
 
 use hypervisor::HypervisorType;
 use libc::{
-    BLKIOMIN, BLKIOOPT, BLKPBSZGET, BLKSSZGET, FICLONERANGE, FIOCLEX, FIONBIO, SIOCGIFFLAGS,
-    SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFHWADDR, SIOCSIFMTU,
+    BLKIOMIN, BLKIOOPT, BLKPBSZGET, BLKSSZGET, FIOCLEX, FIONBIO, SIOCGIFFLAGS,
+    SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFMTU,
     SIOCSIFNETMASK, TCGETS, TCGETS2, TCSETS, TCSETS2, TIOCGPGRP, TIOCGPTPEER, TIOCGWINSZ,
     TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TUNGETFEATURES, TUNGETIFF, TUNSETIFF, TUNSETOFFLOAD,
     TUNSETQUEUE, TUNSETVNETHDRSZ,
@@ -29,6 +29,7 @@ use vhost::vhost_kern::vhost_binding::{
 };
 use virtio_devices::vdpa::VHOST_VDPA_RESUME;
 
+use crate::pagemap::scan::PAGEMAP_SCAN;
 use crate::userfaultfd::{
     UFFDIO_API, UFFDIO_CONTINUE, UFFDIO_COPY, UFFDIO_POISON, UFFDIO_REGISTER, UFFDIO_WAKE,
     UFFDIO_ZEROPAGE, USERFAULTFD_IOC_NEW,
@@ -354,7 +355,7 @@ fn create_vmm_ioctl_seccomp_rule_common(
         and![Cond::new(1, ArgLen::Dword, Eq, BLKGETSIZE64 as _)?],
         and![Cond::new(1, ArgLen::Dword, Eq, BLKDISCARD as _)?],
         and![Cond::new(1, ArgLen::Dword, Eq, BLKZEROOUT as _)?],
-        and![Cond::new(1, ArgLen::Dword, Eq, FICLONERANGE as _)?],
+        and![Cond::new(1, ArgLen::Dword, Eq, PAGEMAP_SCAN)?],
         and![Cond::new(1, ArgLen::Dword, Eq, FIOCLEX as _)?],
         and![Cond::new(1, ArgLen::Dword, Eq, FIONBIO as _)?],
         and![Cond::new(1, ArgLen::Dword, Eq, SIOCGIFFLAGS)?],
@@ -363,7 +364,6 @@ fn create_vmm_ioctl_seccomp_rule_common(
         and![Cond::new(1, ArgLen::Dword, Eq, SIOCGIFINDEX)?],
         and![Cond::new(1, ArgLen::Dword, Eq, SIOCSIFADDR)?],
         and![Cond::new(1, ArgLen::Dword, Eq, SIOCSIFFLAGS)?],
-        and![Cond::new(1, ArgLen::Dword, Eq, SIOCSIFHWADDR)?],
         and![Cond::new(1, ArgLen::Dword, Eq, SIOCSIFMTU)?],
         and![Cond::new(1, ArgLen::Dword, Eq, SIOCSIFNETMASK)?],
         and![Cond::new(1, ArgLen::Dword, Eq, TCSETS as _)?],
@@ -470,6 +470,8 @@ fn create_vmm_ioctl_seccomp_rule_common(
 
     let iommufd_rules = create_vmm_ioctl_seccomp_rule_iommufd()?;
     common_rules.extend(iommufd_rules);
+    #[cfg(feature = "local-cow")]
+    common_rules.extend(local_cow::ioctl_rules()?);
 
     Ok(common_rules)
 }
@@ -766,7 +768,12 @@ fn vmm_thread_rules(
         (libc::SYS_fallocate, vec![]),
         (libc::SYS_fcntl, vec![]),
         (libc::SYS_fdatasync, vec![]),
+        // The local COW engine locks its writer and reads its filesystem.
+        #[cfg(feature = "local-cow")]
+        (libc::SYS_flock, vec![]),
         (libc::SYS_fstat, vec![]),
+        #[cfg(feature = "local-cow")]
+        (libc::SYS_fstatfs, vec![]),
         (libc::SYS_fsync, vec![]),
         (libc::SYS_ftruncate, vec![]),
         #[cfg(target_arch = "aarch64")]
@@ -1094,6 +1101,7 @@ fn http_api_thread_rules() -> Result<Vec<(i64, Vec<SeccompRule>)>, BackendError>
         (libc::SYS_mremap, vec![]),
         (libc::SYS_munmap, vec![]),
         (libc::SYS_prctl, vec![]),
+        (libc::SYS_pread64, vec![]),
         (libc::SYS_recvfrom, vec![]),
         (libc::SYS_recvmsg, vec![]),
         (libc::SYS_sched_yield, vec![]),
@@ -1386,6 +1394,12 @@ pub fn get_seccomp_filter(
         .map_err(Error::Backend),
     }
 }
+
+pub(crate) mod ahead;
+#[cfg(feature = "local-cow")]
+mod local_cow;
+#[cfg(test)]
+mod tap_mac;
 
 #[cfg(test)]
 mod tests {
