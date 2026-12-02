@@ -19,6 +19,13 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("the agent disk cannot be laid out: {reason}"))]
+    Disk {
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("this system cannot {action}"))]
     Unsupported {
         action: String,
@@ -31,6 +38,7 @@ impl ErrorExt for Error {
     fn status_code(&self) -> StatusCode {
         match self {
             Error::Unsupported { .. } => StatusCode::Internal(InternalCode::Unsupported),
+            Error::Disk { .. } => StatusCode::Internal(InternalCode::InvalidRequest),
             Error::System { .. } => StatusCode::Internal(InternalCode::StartFailed),
         }
     }
@@ -41,7 +49,6 @@ impl ErrorExt for Error {
 }
 
 /// The error of a system call made for `action`.
-#[cfg(target_os = "macos")]
 pub(crate) fn system(action: impl Into<String>) -> impl FnOnce(std::io::Error) -> Error {
     use snafu::IntoError as _;
     let action = action.into();

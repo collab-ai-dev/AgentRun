@@ -151,31 +151,32 @@ impl Guard {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub use linux::spawn;
-
-#[cfg(target_os = "linux")]
-mod linux {
-    use std::mem::MaybeUninit;
-    use std::sync::Arc;
-    use std::sync::atomic::Ordering;
-    use std::time::{Duration, Instant};
-
-    use agentrun_sentry_memory::{Candidate, Choice, ChoiceRule, MemoryLook, Wall, margin};
-    use rustix::event::{PollFd, PollFlags, poll};
-    use rustix::fd::{AsFd, OwnedFd};
-    use rustix::fs::{CWD, Mode, OFlags, RawDir, openat};
+/// The guard's reads and writes of its cgroup's files and of `/proc`: plain descriptor calls,
+/// so they build and are tested over any directory tree.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod files {
+    use rustix::fd::OwnedFd;
+    use rustix::fs::{CWD, Mode, OFlags, openat};
     use rustix::io::{Errno, pread, write};
-    use rustix::time::Timespec;
 
-    use super::{Decision, Guard, GuardShared, LOOK_INTERVAL, WALK_MAX, WALK_TIME};
-    use crate::oom::{OomKill, OomRecord, OomScope};
+    use agentrun_sentry_memory::{Candidate, MemoryLook};
 
     /// What the guard's thread holds.
     pub struct GuardFiles {
-        events: OwnedFd,
-        stat: OwnedFd,
-        max: OwnedFd,
+        pub(super) events: OwnedFd,
+        pub(super) stat: OwnedFd,
+        pub(super) max: OwnedFd,
+    }
+
+    impl GuardFiles {
+        /// Opens the cgroup's `memory.events`, `memory.stat` and `memory.max` in `dir`.
+        pub(super) fn open(dir: &str) -> Result<GuardFiles, Errno> {
+            Ok(GuardFiles {
+                events: open(dir, "memory.events", OFlags::RDONLY)?,
+                stat: open(dir, "memory.stat", OFlags::RDONLY)?,
+                max: open(dir, "memory.max", OFlags::WRONLY)?,
+            })
+        }
     }
 
     fn open(dir: &str, name: &str, flags: OFlags) -> Result<OwnedFd, Errno> {
@@ -191,43 +192,13 @@ mod linux {
         pread(fd, buffer, 0)
     }
 
-    /// Starts the guard's thread over the cgroup at `dir`. `mark` marks a leader the guard
-    /// ended.
-    pub fn spawn(
-        dir: &str,
-        guard: Guard,
-        shared: Arc<GuardShared>,
-        record: Arc<OomRecord>,
-        mark: impl Fn(u32) + Send + 'static,
-    ) -> std::io::Result<std::thread::JoinHandle<()>> {
-        let files = GuardFiles {
-            events: open(dir, "memory.events", OFlags::RDONLY)?,
-            stat: open(dir, "memory.stat", OFlags::RDONLY)?,
-            max: open(dir, "memory.max", OFlags::WRONLY)?,
-        };
-        let proc_dir = openat(
-            CWD,
-            "/proc",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )?;
-        std::thread::Builder::new()
-            .name("agentrun-agent-guard".to_string())
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let tid = rustix::thread::gettid();
-                let _ = rustix::process::setpriority_process(Some(tid), -20);
-                run(files, proc_dir, guard, &shared, &record, &mark);
-            })
-    }
-
-    fn write_limit(files: &GuardFiles, limit: u64) {
+    pub(super) fn write_limit(files: &GuardFiles, limit: u64) {
         let mut text = [0u8; 24];
         let length = decimal(limit, &mut text);
         let _ = write(&files.max, &text[..length]);
     }
 
-    fn decimal(mut value: u64, out: &mut [u8; 24]) -> usize {
+    pub(super) fn decimal(mut value: u64, out: &mut [u8; 24]) -> usize {
         let mut digits = [0u8; 20];
         let mut count = 0;
         loop {
@@ -242,6 +213,143 @@ mod linux {
             out[index] = digits[count - 1 - index];
         }
         count
+    }
+
+    pub(super) fn read_look(
+        files: &GuardFiles,
+        events: &mut [u8],
+        stat: &mut [u8],
+    ) -> Option<MemoryLook> {
+        let events_length = read_into(&files.events, events).ok()?;
+        let stat_length = read_into(&files.stat, stat).ok()?;
+        MemoryLook::parse(&events[..events_length], &stat[..stat_length]).ok()
+    }
+
+    pub(super) fn parse_pid(name: &[u8]) -> Option<u32> {
+        if name.is_empty() || !name.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        name.iter().try_fold(0u32, |n, d| {
+            n.checked_mul(10)?.checked_add(u32::from(d - b'0'))
+        })
+    }
+
+    /// `<pid>/<file>` as a NUL-terminated path in a stack buffer.
+    pub(super) fn path<'a>(
+        pid: u32,
+        file: &[u8],
+        out: &'a mut [u8; 48],
+    ) -> Option<&'a std::ffi::CStr> {
+        let mut digits = [0u8; 24];
+        let length = decimal(u64::from(pid), &mut digits);
+        let total = length + 1 + file.len() + 1;
+        if total > out.len() {
+            return None;
+        }
+        out[..length].copy_from_slice(&digits[..length]);
+        out[length] = b'/';
+        out[length + 1..length + 1 + file.len()].copy_from_slice(file);
+        out[total - 1] = 0;
+        std::ffi::CStr::from_bytes_with_nul(&out[..total]).ok()
+    }
+
+    fn read_small(proc_dir: &OwnedFd, pid: u32, file: &[u8], out: &mut [u8]) -> Option<usize> {
+        let mut name = [0u8; 48];
+        let name = path(pid, file, &mut name)?;
+        let fd = openat(
+            proc_dir,
+            name,
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        pread(&fd, out, 0).ok()
+    }
+
+    /// Process `pid` as `/proc` (open at `proc_dir`) shows it: its resident pages and its
+    /// `oom_score_adj`; none where either cannot be read.
+    pub(super) fn candidate(proc_dir: &OwnedFd, pid: u32) -> Option<Candidate> {
+        let mut statm = [0u8; 128];
+        let length = read_small(proc_dir, pid, b"statm", &mut statm)?;
+        let resident = statm[..length]
+            .split(|b| *b == b' ')
+            .nth(1)
+            .and_then(|field| {
+                field
+                    .iter()
+                    .take_while(|b| b.is_ascii_digit())
+                    .try_fold(0u64, |n, d| {
+                        n.checked_mul(10)?.checked_add(u64::from(d - b'0'))
+                    })
+            })?;
+        let mut adj = [0u8; 16];
+        let length = read_small(proc_dir, pid, b"oom_score_adj", &mut adj)?;
+        let text = std::str::from_utf8(&adj[..length]).ok()?;
+        let oom_score_adj = text.trim().parse().ok()?;
+        Some(Candidate {
+            pid,
+            resident_pages: resident,
+            oom_score_adj,
+        })
+    }
+
+    /// Process `pid`'s command name.
+    pub(super) fn command(proc_dir: &OwnedFd, pid: u32) -> String {
+        let mut comm = [0u8; 64];
+        read_small(proc_dir, pid, b"comm", &mut comm)
+            .map(|length| {
+                String::from_utf8_lossy(&comm[..length])
+                    .trim_end_matches('\n')
+                    .to_string()
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::spawn;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::mem::MaybeUninit;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    use agentrun_sentry_memory::{Choice, ChoiceRule, MemoryLook, Wall, margin};
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::fd::{AsFd, OwnedFd};
+    use rustix::fs::{CWD, Mode, OFlags, RawDir, openat};
+    use rustix::time::Timespec;
+
+    use super::files::{GuardFiles, candidate, command, parse_pid, read_look, write_limit};
+    use super::{Decision, Guard, GuardShared, LOOK_INTERVAL, WALK_MAX, WALK_TIME};
+    use crate::oom::{OomKill, OomRecord, OomScope};
+
+    /// Starts the guard's thread over the cgroup at `dir`. `mark` marks a leader the guard
+    /// ended.
+    pub fn spawn(
+        dir: &str,
+        guard: Guard,
+        shared: Arc<GuardShared>,
+        record: Arc<OomRecord>,
+        mark: impl Fn(u32) + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        let files = GuardFiles::open(dir)?;
+        let proc_dir = openat(
+            CWD,
+            "/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        std::thread::Builder::new()
+            .name("agentrun-agent-guard".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let tid = rustix::thread::gettid();
+                let _ = rustix::process::setpriority_process(Some(tid), -20);
+                run(files, proc_dir, guard, &shared, &record, &mark);
+            })
     }
 
     fn run(
@@ -355,12 +463,6 @@ mod linux {
         }
     }
 
-    fn read_look(files: &GuardFiles, events: &mut [u8], stat: &mut [u8]) -> Option<MemoryLook> {
-        let events_length = read_into(&files.events, events).ok()?;
-        let stat_length = read_into(&files.stat, stat).ok()?;
-        MemoryLook::parse(&events[..events_length], &stat[..stat_length]).ok()
-    }
-
     /// Walks at most 4,096 processes within 500 ms into `choice`.
     fn walk(proc_dir: &OwnedFd, buffer: &mut [MaybeUninit<u8>], choice: &mut Choice) {
         let started = Instant::now();
@@ -390,79 +492,6 @@ mod linux {
                 choice.consider(candidate);
             }
         }
-    }
-
-    fn parse_pid(name: &[u8]) -> Option<u32> {
-        if name.is_empty() || !name.iter().all(u8::is_ascii_digit) {
-            return None;
-        }
-        name.iter().try_fold(0u32, |n, d| {
-            n.checked_mul(10)?.checked_add(u32::from(d - b'0'))
-        })
-    }
-
-    /// `<pid>/<file>` as a NUL-terminated path in a stack buffer.
-    fn path<'a>(pid: u32, file: &[u8], out: &'a mut [u8; 48]) -> Option<&'a std::ffi::CStr> {
-        let mut digits = [0u8; 24];
-        let length = decimal(u64::from(pid), &mut digits);
-        let total = length + 1 + file.len() + 1;
-        if total > out.len() {
-            return None;
-        }
-        out[..length].copy_from_slice(&digits[..length]);
-        out[length] = b'/';
-        out[length + 1..length + 1 + file.len()].copy_from_slice(file);
-        out[total - 1] = 0;
-        std::ffi::CStr::from_bytes_with_nul(&out[..total]).ok()
-    }
-
-    fn read_small(proc_dir: &OwnedFd, pid: u32, file: &[u8], out: &mut [u8]) -> Option<usize> {
-        let mut name = [0u8; 48];
-        let name = path(pid, file, &mut name)?;
-        let fd = openat(
-            proc_dir,
-            name,
-            OFlags::RDONLY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .ok()?;
-        pread(&fd, out, 0).ok()
-    }
-
-    fn candidate(proc_dir: &OwnedFd, pid: u32) -> Option<Candidate> {
-        let mut statm = [0u8; 128];
-        let length = read_small(proc_dir, pid, b"statm", &mut statm)?;
-        let resident = statm[..length]
-            .split(|b| *b == b' ')
-            .nth(1)
-            .and_then(|field| {
-                field
-                    .iter()
-                    .take_while(|b| b.is_ascii_digit())
-                    .try_fold(0u64, |n, d| {
-                        n.checked_mul(10)?.checked_add(u64::from(d - b'0'))
-                    })
-            })?;
-        let mut adj = [0u8; 16];
-        let length = read_small(proc_dir, pid, b"oom_score_adj", &mut adj)?;
-        let text = std::str::from_utf8(&adj[..length]).ok()?;
-        let oom_score_adj = text.trim().parse().ok()?;
-        Some(Candidate {
-            pid,
-            resident_pages: resident,
-            oom_score_adj,
-        })
-    }
-
-    fn command(proc_dir: &OwnedFd, pid: u32) -> String {
-        let mut comm = [0u8; 64];
-        read_small(proc_dir, pid, b"comm", &mut comm)
-            .map(|length| {
-                String::from_utf8_lossy(&comm[..length])
-                    .trim_end_matches('\n')
-                    .to_string()
-            })
-            .unwrap_or_default()
     }
 }
 

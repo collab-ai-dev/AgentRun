@@ -294,8 +294,11 @@ pub fn start_blocking(launcher: &Launcher, spec: LaunchSpec) -> Result<Started, 
     command.args(&spec.argv[1..]);
     command.env_clear();
     command.envs(environment(std::env::vars(), &spec.env, &identity));
+    // The home where the agent can enter it (the child changes directory before it takes the
+    // identity's IDs), else the root.
     let cwd = spec.cwd.clone().unwrap_or_else(|| {
-        if std::path::Path::new(&identity.home).is_dir() {
+        let home = std::path::Path::new(&identity.home);
+        if home.is_dir() && rustix::fs::access(home, rustix::fs::Access::EXEC_OK).is_ok() {
             identity.home.clone()
         } else {
             "/".to_string()

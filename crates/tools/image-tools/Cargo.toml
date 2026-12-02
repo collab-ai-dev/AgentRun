@@ -19,8 +19,11 @@ path = "src/bin/agentrun-remote-image.rs"
 agentrun-allocator.workspace = true
 agentrun-artifact-format.workspace = true
 agentrun-error.workspace = true
+# publish-tools: the tools image attestation's reader and the release stage's generated model.
+agentrun-guest-wire.workspace = true
 agentrun-identity.workspace = true
 agentrun-image-builder.workspace = true
+agentrun-internal-api.workspace = true
 agentrun-origin.workspace = true
 bytes.workspace = true
 clap.workspace = true

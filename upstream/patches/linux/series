@@ -1,0 +1,10 @@
+# The guest kernel series: git format-patch output against Amazon Linux
+# kernel6.18-6.18.48-109.150.amzn2023 (fb0c2f9564186d5d5facfbaf8ea01286b52d76d5), in apply order.
+# A `# recipe: <tag>...` line starts a group: the patches after it belong to those recipes
+# (scripts/guest/build-kernel.sh); the two touch no common file and also apply together.
+
+# recipe: android
+0001-mm-answer-android-ashmem-ioctls-on-memfd-files.patch
+
+# recipe: switcher
+0002-add-the-address-space-switcher.patch

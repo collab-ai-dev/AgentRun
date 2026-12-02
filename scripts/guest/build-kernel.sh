@@ -34,6 +34,9 @@
 #                         recipe on another machine)
 #   --config-only         stop after the configuration check; `config` holds the resolved
 #                         configuration and no kernel is built
+#   --attest-only         attest the kernel the recipe's object tree already holds, from a run
+#                         cut short after its build: nothing is patched, configured or built, and
+#                         the resolved configuration is checked again
 set -euo pipefail
 export LC_ALL=C
 
@@ -66,6 +69,7 @@ patches=$repo/upstream/patches/linux
 source_tag=
 cross=
 config_only=0
+attest_only=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --recipe) recipe=$2; shift 2 ;;
@@ -78,6 +82,7 @@ while [ $# -gt 0 ]; do
         --source-tag) source_tag=$2; shift 2 ;;
         --cross-compile) cross=$2; shift 2 ;;
         --config-only) config_only=1; shift ;;
+        --attest-only) attest_only=1; shift ;;
         -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown argument $1" ;;
     esac
@@ -127,8 +132,8 @@ else
     tag=$AL_TAG
     pinned=1
 fi
-[ -z "$(git -C "$source" status --porcelain --untracked-files=no)" ] \
-    || die "the source has local changes; the build applies the recipe's patches itself"
+[ "$attest_only" = 1 ] || [ -z "$(git -C "$source" status --porcelain --ignored)" ] \
+    || die "the source has local changes or untracked files; the build applies the recipe's patches itself"
 [ ! -e "$source/.config" ] || die "the source tree holds a configuration; run make mrproper there"
 version=$(make -s -C "$source" kernelversion | cut -d. -f1-2)
 case "$recipe:$version" in
@@ -212,12 +217,21 @@ for want in "${tags[@]}"; do
     [ "$found" = 1 ] || die "the recipe $recipe needs the $want patches, and $patches/series lists none"
 done
 
-# The recipe's inputs and their digest.
+# The recipe's inputs and their digest. The patches are copied first: the build applies, records
+# and reverts exactly those bytes, whatever happens to the series meanwhile.
 dest=$out/$recipe
 build=${build:-$out/$recipe.build}
 mkdir -p "$dest" "$build"
 dest=$(cd "$dest" && pwd)
 build=$(cd "$build" && pwd)
+rm -rf "$build/patches"
+mkdir -p "$build/patches"
+taken=()
+for file in "${patch_files[@]}"; do
+    cp "$file" "$build/patches/"
+    taken+=("$build/patches/$(basename "$file")")
+done
+patch_files=("${taken[@]}")
 {
     echo "recipe=$recipe"
     echo "arch=$arch"
@@ -236,18 +250,28 @@ revert() {
     for ((i = ${#applied[@]} - 1; i >= 0; i--)); do
         git -C "$source" apply -R -p1 "${applied[$i]}" || echo "build-kernel: could not revert ${applied[$i]}" >&2
     done
+    if [ "${#applied[@]}" -gt 0 ] && [ -n "$(git -C "$source" status --porcelain --ignored)" ]; then
+        echo "build-kernel: the source is not clean after the revert" >&2
+    fi
 }
 trap revert EXIT
-for file in "${patch_files[@]}"; do
-    git -C "$source" apply -p1 "$file" || die "$(basename "$file") does not apply"
-    applied+=("$file")
-done
+if [ "$attest_only" = 0 ]; then
+    for file in "${patch_files[@]}"; do
+        git -C "$source" apply -p1 "$file" || die "$(basename "$file") does not apply"
+        applied+=("$file")
+    done
+fi
 
 # The switcher's interface revision, from the patched source.
 switcher_revision=none
 if [ "${#tags[@]}" -gt 0 ] && [ "${tags[0]}" = switcher ]; then
-    revisions=$(grep -rhoE '^#define[[:space:]]+[A-Z0-9_]*ASPACE[A-Z0-9_]*REVISION[[:space:]]+[0-9]+' \
-        "$source/include" "$source/arch/x86/include" 2>/dev/null | awk '{print $3}' | sort -u)
+    if [ "$attest_only" = 1 ]; then
+        revisions=$(grep -hoE '^\+#define[[:space:]]+[A-Z0-9_]*ASPACE[A-Z0-9_]*REVISION[[:space:]]+[0-9]+' \
+            "${patch_files[@]}" | awk '{print $3}' | sort -u)
+    else
+        revisions=$(grep -rhoE '^#define[[:space:]]+[A-Z0-9_]*ASPACE[A-Z0-9_]*REVISION[[:space:]]+[0-9]+' \
+            "$source/include" "$source/arch/x86/include" 2>/dev/null | awk '{print $3}' | sort -u)
+    fi
     [ "$(printf '%s\n' "$revisions" | grep -c .)" = 1 ] \
         || die "the switcher patch names no single interface revision (found: ${revisions:-none})"
     switcher_revision=$revisions
@@ -257,8 +281,13 @@ fi
 kmake() {
     make -C "$source" O="$build" ARCH="$karch" CROSS_COMPILE="$cross" "$@"
 }
-awk 1 "${base_files[@]}" "${fragment_files[@]}" >"$build/.config"
-kmake -s olddefconfig
+if [ "$attest_only" = 1 ]; then
+    [ -f "$build/.config" ] && [ -f "$build/vmlinux" ] && [ -f "$build/include/config/kernel.release" ] \
+        || die "$build holds no built kernel to attest"
+else
+    awk 1 "${base_files[@]}" "${fragment_files[@]}" >"$build/.config"
+    kmake -s olddefconfig
+fi
 
 # The configuration check: every line of the fragment holds, and the options every guest depends
 # on are on.
@@ -296,8 +325,12 @@ if [ "$config_only" = 1 ]; then
 fi
 
 # Build.
-kmake -j"$jobs" "${targets[@]}"
-release=$(kmake -s kernelrelease)
+if [ "$attest_only" = 1 ]; then
+    release=$(cat "$build/include/config/kernel.release")
+else
+    kmake -j"$jobs" "${targets[@]}"
+    release=$(kmake -s kernelrelease)
+fi
 cp "$build/.config" "$dest/config"
 config_sha256=$(sha256 "$dest/config")
 

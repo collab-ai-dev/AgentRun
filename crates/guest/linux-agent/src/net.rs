@@ -80,6 +80,21 @@ pub fn plan(network: Option<&NetworkArguments>) -> Vec<NetStep> {
     steps
 }
 
+/// The steps that write back the IPv4 profile on the native link (Android's network setup clears
+/// the link's addresses): the link up, the address, the gateway as a neighbour and the default
+/// route. None where the profile carries no IPv4.
+pub fn write_back(network: &NetworkArguments) -> Vec<NetStep> {
+    let Some(v4) = network.ipv4 else {
+        return Vec::new();
+    };
+    vec![
+        NetStep::Link(LINK, LinkChange::Up),
+        NetStep::Address(v4.address, v4.prefix, false),
+        NetStep::Neighbour(v4.gateway, network.gateway_mac),
+        NetStep::DefaultRoute(v4.gateway),
+    ]
+}
+
 /// The resolver file's text.
 pub fn resolver(dns: IpAddr) -> String {
     format!("nameserver {dns}\noptions attempts:2 timeout:1\n")
@@ -101,22 +116,67 @@ pub fn link_request(index: u32, change: LinkChange) -> LinkRequest {
     request
 }
 
+/// What the network init changes beside its rtnetlink requests: the host name, sysctls and the
+/// resolver file.
+pub trait NetSystem {
+    /// Sets the kernel's host name.
+    fn set_host_name(&mut self, name: &str) -> std::io::Result<()>;
+    /// Writes `value` to the sysctl `key` (a path under `/proc/sys`).
+    fn write_sysctl(&mut self, key: &str, value: &str) -> std::io::Result<()>;
+    /// Writes the resolver file whole.
+    fn write_resolver(&mut self, text: &str) -> std::io::Result<()>;
+}
+
+/// The guest kernel and its files.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KernelSystem;
+
+#[cfg(target_os = "linux")]
+impl NetSystem for KernelSystem {
+    fn set_host_name(&mut self, name: &str) -> std::io::Result<()> {
+        rustix::system::sethostname(name.as_bytes()).map_err(std::io::Error::from)
+    }
+
+    fn write_sysctl(&mut self, key: &str, value: &str) -> std::io::Result<()> {
+        std::fs::write(format!("/proc/sys/{key}"), value)
+    }
+
+    fn write_resolver(&mut self, text: &str) -> std::io::Result<()> {
+        replace_file(std::path::Path::new(RESOLVER_FILE), text.as_bytes())
+    }
+}
+
 /// Runs the steps.
 #[cfg(target_os = "linux")]
 pub fn run(steps: &[NetStep]) -> Result<(), crate::error::Error> {
+    use snafu::ResultExt;
+
+    let mut socket = agentrun_rtnl::NetlinkSocket::open().context(crate::error::NetworkSnafu {
+        step: "the netlink socket",
+    })?;
+    run_over(&mut socket, &mut KernelSystem, steps)
+}
+
+/// Runs the steps over `socket` and `system`, in order; the first that fails stops the rest.
+/// The native link's index is looked up once, at the first step that needs it.
+pub fn run_over<T: agentrun_rtnl::Datagrams>(
+    socket: &mut agentrun_rtnl::NetlinkSocket<T>,
+    system: &mut dyn NetSystem,
+    steps: &[NetStep],
+) -> Result<(), crate::error::Error> {
     use agentrun_rtnl::{AddressRequest, NeighbourRequest, RouteRequest};
     use snafu::ResultExt;
 
-    use crate::error::{NetworkSnafu, errno, system};
+    use crate::error::{NetworkSnafu, system as failed};
 
-    let mut socket = agentrun_rtnl::NetlinkSocket::open().context(NetworkSnafu {
-        step: "the netlink socket",
-    })?;
     let mut link_index = None;
     for step in steps {
         match step {
             NetStep::HostName(name) => {
-                rustix::system::sethostname(name.as_bytes()).map_err(errno("set the host name"))?;
+                system
+                    .set_host_name(name)
+                    .map_err(failed("set the host name"))?;
             }
             NetStep::Link(name, change) => {
                 let index = socket.link_index(name).context(NetworkSnafu {
@@ -132,11 +192,12 @@ pub fn run(steps: &[NetStep]) -> Result<(), crate::error::Error> {
                     })?;
             }
             NetStep::Sysctl(key, value) => {
-                std::fs::write(format!("/proc/sys/{key}"), value)
-                    .map_err(system(format!("write {key}")))?;
+                system
+                    .write_sysctl(key, value)
+                    .map_err(failed(format!("write {key}")))?;
             }
             NetStep::Address(address, prefix_len, no_dad) => {
-                let index = native_index(&mut socket, &mut link_index)?;
+                let index = native_index(socket, &mut link_index)?;
                 socket
                     .execute(&AddressRequest {
                         index,
@@ -149,7 +210,7 @@ pub fn run(steps: &[NetStep]) -> Result<(), crate::error::Error> {
                     })?;
             }
             NetStep::Neighbour(address, mac) => {
-                let index = native_index(&mut socket, &mut link_index)?;
+                let index = native_index(socket, &mut link_index)?;
                 socket
                     .execute(&NeighbourRequest {
                         index,
@@ -161,7 +222,7 @@ pub fn run(steps: &[NetStep]) -> Result<(), crate::error::Error> {
                     })?;
             }
             NetStep::DefaultRoute(gateway) => {
-                let index = native_index(&mut socket, &mut link_index)?;
+                let index = native_index(socket, &mut link_index)?;
                 socket
                     .execute(&RouteRequest {
                         index,
@@ -173,17 +234,17 @@ pub fn run(steps: &[NetStep]) -> Result<(), crate::error::Error> {
                     })?;
             }
             NetStep::Resolver(text) => {
-                replace_file(RESOLVER_FILE, text.as_bytes())
-                    .map_err(system("write the resolver file"))?;
+                system
+                    .write_resolver(text)
+                    .map_err(failed("write the resolver file"))?;
             }
         }
     }
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn native_index(
-    socket: &mut agentrun_rtnl::NetlinkSocket,
+fn native_index<T: agentrun_rtnl::Datagrams>(
+    socket: &mut agentrun_rtnl::NetlinkSocket<T>,
     cached: &mut Option<u32>,
 ) -> Result<u32, crate::error::Error> {
     use snafu::ResultExt;
@@ -201,8 +262,7 @@ fn native_index(
 }
 
 /// Writes `path` whole, replacing a link at it with a file.
-#[cfg(target_os = "linux")]
-fn replace_file(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+pub fn replace_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         std::fs::remove_file(path)?;
     }

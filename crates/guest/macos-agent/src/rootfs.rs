@@ -42,7 +42,7 @@ pub fn evidence(view: Option<VolumeView>) -> RootfsState {
 fn name(field: &[std::ffi::c_char]) -> String {
     let bytes: Vec<u8> = field
         .iter()
-        .map(|c| *c as u8)
+        .map(|c| u8::from_ne_bytes(c.to_ne_bytes()))
         .take_while(|b| *b != 0)
         .collect();
     String::from_utf8_lossy(&bytes).into_owned()

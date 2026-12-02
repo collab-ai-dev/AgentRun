@@ -7,7 +7,8 @@
 //! - `agentrun-remote-image` encodes an overlay root or a plain disk as remote images into a
 //!   directory that is a complete-local origin, and states what a manifest binds ([`encode`]);
 //!   it uploads a template's objects to a durable origin and prints the registration body
-//!   ([`publish`]).
+//!   ([`publish`]); it uploads a tools release's images and guest kernels, each hashed against its
+//!   attestation, and prints the release stage's body ([`tools`]).
 
 #![forbid(unsafe_code)]
 
@@ -22,5 +23,6 @@ pub mod template;
 #[cfg(test)]
 #[path = "testimage.test.rs"]
 mod testimage;
+pub mod tools;
 
 pub use error::{Result, ToolError};

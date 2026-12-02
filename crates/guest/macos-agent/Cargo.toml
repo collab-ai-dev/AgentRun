@@ -22,7 +22,8 @@ path = "src/main.rs"
 # - tokio: the one runtime (no `fs`, no `process`);
 # - parking_lot: the lock rule;
 # - rustix: safe system calls (the clock, statfs, descriptors, signals, waits, kqueue);
-# - libc: the vsock address and calls, and the kqueue flag rustix does not name.
+# - libc: the vsock address and calls, and the kqueue flag rustix does not name;
+# - sha2: the agent disk's attestation (the SHA-256 of the disk, the agent and the helper).
 [dependencies]
 agentrun-agent-core.workspace = true
 agentrun-agent-state.workspace = true
@@ -32,6 +33,7 @@ agentrun-guest-wire.workspace = true
 libc.workspace = true
 parking_lot.workspace = true
 rustix = { workspace = true, features = ["event", "fs", "net", "process", "time"] }
+sha2.workspace = true
 snafu.workspace = true
 tokio.workspace = true
 

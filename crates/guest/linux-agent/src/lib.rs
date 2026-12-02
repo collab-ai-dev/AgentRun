@@ -5,7 +5,10 @@
 
 #![deny(unsafe_code)]
 
+pub mod android;
 pub mod cgroup;
+pub mod env_exec;
+pub mod env_file;
 pub mod error;
 pub mod guard;
 pub mod log;
@@ -19,6 +22,7 @@ pub mod reaper;
 pub mod seed;
 pub mod spawn;
 pub mod start;
+pub mod tenant;
 pub mod users;
 pub mod vsock;
 

@@ -108,3 +108,66 @@ async fn a_peer_other_than_the_host_is_accepted_and_closed() {
     assert!(!served.load(std::sync::atomic::Ordering::SeqCst));
     looping.abort();
 }
+
+/// Connections stood in for by Unix socket pairs: the test hands each over with the peer CID it
+/// came from, or an accept's failure.
+struct FakeListener(tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Accepted>>);
+
+type Accepted = std::io::Result<(std::os::unix::net::UnixStream, u32)>;
+
+impl Accept for FakeListener {
+    async fn accept(&self) -> std::io::Result<(crate::spawn::FdStream, u32)> {
+        let Some(next) = self.0.lock().await.recv().await else {
+            return std::future::pending().await;
+        };
+        let (stream, cid) = next?;
+        Ok((
+            crate::spawn::FdStream::new(std::os::fd::OwnedFd::from(stream), true)?,
+            cid,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn only_the_hosts_connections_are_served_and_a_failed_accept_is_retried() {
+    use std::io::Read;
+
+    let (connections, waiting) = tokio::sync::mpsc::unbounded_channel();
+    let (served, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let listener = FakeListener(tokio::sync::Mutex::new(waiting));
+    let looping = tokio::spawn(accept_loop(
+        listener,
+        move |stream: crate::spawn::FdStream| {
+            let served = served.clone();
+            async move {
+                let _ = served.send(stream);
+            }
+        },
+    ));
+
+    // A guest process through the loopback transport: closed, never served.
+    let (stranger, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    connections.send(Ok((theirs, 3))).unwrap();
+    // Two failed accepts, then the host.
+    let started = std::time::Instant::now();
+    connections
+        .send(Err(std::io::ErrorKind::ConnectionAborted.into()))
+        .unwrap();
+    connections
+        .send(Err(std::io::ErrorKind::ConnectionAborted.into()))
+        .unwrap();
+    let (_host, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+    connections.send(Ok((ours, HOST_CID))).unwrap();
+    let stream = tokio::time::timeout(Duration::from_secs(5), seen.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(started.elapsed() >= accept_pause(1) + accept_pause(2));
+    drop(stream);
+    // The stranger's connection was closed: its peer reads the end.
+    let mut stranger = stranger;
+    let mut byte = [0u8; 1];
+    assert_eq!(stranger.read(&mut byte).unwrap(), 0);
+    assert!(seen.try_recv().is_err(), "nothing else was served");
+    looping.abort();
+}

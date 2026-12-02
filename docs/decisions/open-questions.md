@@ -984,3 +984,22 @@ backend therefore could take no create of its cell. **Meanwhile**: a node on the
 slots (`admission.max_network_slots`) with no native plane, as the backend takes a jail's TAP queues structurally: the
 cell's placement and the node's ledger count them, and no guest gets a network. A real backend sells slots only with
 its native network, as before.
+
+## Found while validating on Linux
+
+### A link target of 4,096 bytes
+
+[artifacts/template-images.md](../artifacts/template-images.md) reads symbolic links of at most 4,096 bytes, and the EROFS
+writer keeps such a target whole. Linux reads a link target back cut to 4,095 bytes (its path limit less the terminating
+NUL), so a guest sees a link one byte shorter than the layer named. **Meanwhile**: the writer keeps what the layer holds;
+the kernel checks of the images expect the cut target. Owner: none; the image build may instead refuse a target longer
+than 4,095 bytes.
+
+### A ZFile block that does not compress
+
+The OverlayBD differential of [artifacts/formats.md](../artifacts/formats.md#interoperability) runs AgentRun's ZFiles
+through the pinned upstream release (1.0.18). A 64 KiB block that LZ4 cannot shrink is written as LZ4's bound
+(65,794 bytes for the corpus's incompressible block), and upstream's reader refuses it ("inner buffer offset (0) +
+compressed size (65794) overflow"); at 4 KiB the same data reads. The format names no stored (uncompressed) block.
+**Meanwhile**: the writer keeps LZ4's output; the differential's `zfile-extract-lz4-64k` case fails until the format
+says how a block that does not compress is written. Owner: none; the formats page decides at the next format change.

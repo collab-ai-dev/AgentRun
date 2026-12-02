@@ -204,10 +204,23 @@ fn the_start_follows_the_configuration() {
     assert_eq!(suggest_start(&serde_json::Value::Null).argv, ["/bin/sh"]);
 }
 
-// Needs Linux and e2fsprogs: the writable disk is built with `mkfs.ext4`; skipped without it.
+// Needs Linux, e2fsprogs and root: the writable disk is built with `mkfs.ext4` from a tree given
+// to the image's user; skipped without them.
 #[cfg(target_os = "linux")]
 #[test]
 fn the_build_makes_the_writable_disk() {
+    let root = std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().nth(1).map(|id| id == "0"))
+        .unwrap_or(false);
+    if !root {
+        eprintln!(
+            "skipped: the writable disk's tree is given to the image's user, which needs root"
+        );
+        return;
+    }
     if std::process::Command::new("mkfs.ext4")
         .arg("-V")
         .output()
@@ -293,19 +306,38 @@ fn the_kernel_and_fsck_read_a_templates_images() {
         eprintln!("skipped: the kernel mount of a template's images needs root");
         return;
     }
+    // Each image on a read-only loop device of its own: a device the table names must be a
+    // block device.
+    let mut loops = Vec::new();
+    for file in [&metadata, &lower, &layer] {
+        let out = Command::new("losetup")
+            .args(["--find", "--show", "--read-only"])
+            .arg(file)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "losetup {}", file.display());
+        loops.push(String::from_utf8(out.stdout).unwrap().trim().to_owned());
+    }
+    let detach = |loops: &[String]| {
+        for device in loops {
+            let _ = Command::new("losetup").args(["-d", device]).status();
+        }
+    };
     let mount = tempfile::tempdir().unwrap();
-    let options = format!("ro,device={},device={}", lower.display(), layer.display());
+    let options = format!("ro,device={},device={}", loops[1], loops[2]);
     let out = Command::new("mount")
         .args(["-t", "erofs", "-o", &options])
-        .arg(&metadata)
+        .arg(&loops[0])
         .arg(mount.path())
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "the kernel refused the image of metadata: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    if !out.status.success() {
+        detach(&loops);
+        panic!(
+            "the kernel refused the image of metadata: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     let read = |path: &str| std::fs::read(mount.path().join(path));
     let seen = (
         read("etc/os-release"),
@@ -313,6 +345,7 @@ fn the_kernel_and_fsck_read_a_templates_images() {
         read("usr/bin/tool"),
     );
     let unmounted = Command::new("umount").arg(mount.path()).status().unwrap();
+    detach(&loops);
     assert_eq!(seen.0.unwrap(), b"ID=child\n");
     assert_eq!(seen.1.unwrap(), LOOPBACK_NAMES);
     assert!(seen.2.is_err(), "the child whited the tool out");

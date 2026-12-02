@@ -61,6 +61,17 @@ mod linux {
             })?;
             write_machine_id(std::path::Path::new(MACHINE_ID_FILE), &id)
                 .map_err(system("write the machine ID"))?;
+            // The environment file is present even when empty, under this boot's epoch.
+            let epoch: String = uuid
+                .trim()
+                .chars()
+                .filter(char::is_ascii_hexdigit)
+                .collect();
+            crate::env_file::publish(
+                std::path::Path::new(crate::env_file::ENVIRONMENT_FILE),
+                &crate::env_file::EnvFile::empty(epoch.to_ascii_lowercase()),
+            )
+            .map_err(system("publish the environment file"))?;
         }
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
             .map_err(system("read the mount table"))?;
@@ -168,6 +179,10 @@ mod linux {
             )
             .map_err(system("start the memory guard"))?;
             cgroup::enter()?;
+            // Before the orphan collector, which would reap the mode's process first.
+            if boot.android {
+                start_android();
+            }
             tokio::spawn(reaper::collect_orphans(children, reaped));
         }
         log::line(&format!(
@@ -191,6 +206,23 @@ mod linux {
         });
         tokio::join!(wire_loop, forward_loop);
         Ok(())
+    }
+
+    /// Starts Android's init through `--android-init`, from the workload's cgroup; its PID is in
+    /// the agent's directory once the mode ends. A start that fails is logged: the readiness check
+    /// then reports a boot that never completes.
+    fn start_android() {
+        let started = std::fs::read_link("/proc/self/exe").and_then(|exe| {
+            std::process::Command::new(exe)
+                .arg("--android-init")
+                .stdin(std::process::Stdio::null())
+                .status()
+        });
+        match started {
+            Ok(status) if status.success() => {}
+            Ok(status) => log::line(&format!("--android-init ended with {status}")),
+            Err(error) => log::line(&format!("cannot run --android-init: {error}")),
+        }
     }
 
     /// Runs a listener's accept loop, and starts it again (bound anew) 1 s after it panics.

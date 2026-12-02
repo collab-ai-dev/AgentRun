@@ -19,7 +19,40 @@ pub fn accept_pause(failures: u32) -> Duration {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{VsockListener, accept_loop};
+pub use linux::VsockListener;
+
+/// What the accept loop takes connections from: a vsock listener on Linux.
+pub trait Accept: Send + Sync + 'static {
+    /// Accepts one connection once one waits: the stream and its peer's CID.
+    fn accept(
+        &self,
+    ) -> impl std::future::Future<Output = std::io::Result<(crate::spawn::FdStream, u32)>> + Send;
+}
+
+/// Accepts connections forever: one from the host goes to `serve`, any other is closed; a
+/// failed accept is retried after a pause.
+pub async fn accept_loop<L, F, Fut>(listener: L, serve: F)
+where
+    L: Accept,
+    F: Fn(crate::spawn::FdStream) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut failures = 0u32;
+    loop {
+        match listener.accept().await {
+            Ok((stream, cid)) => {
+                failures = 0;
+                if cid == HOST_CID {
+                    tokio::spawn(serve(stream));
+                }
+            }
+            Err(_) => {
+                failures = failures.saturating_add(1);
+                tokio::time::sleep(accept_pause(failures)).await;
+            }
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -29,7 +62,6 @@ mod linux {
 
     use tokio::io::unix::AsyncFd;
 
-    use super::{HOST_CID, accept_pause};
     use crate::spawn::FdStream;
 
     /// A bound, listening vsock socket.
@@ -126,27 +158,9 @@ mod linux {
         }
     }
 
-    /// Accepts connections forever: one from the host goes to `serve`, any other is closed; a
-    /// failed accept is retried after a pause.
-    pub async fn accept_loop<F, Fut>(listener: VsockListener, serve: F)
-    where
-        F: Fn(FdStream) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = ()> + Send + 'static,
-    {
-        let mut failures = 0u32;
-        loop {
-            match listener.accept().await {
-                Ok((stream, cid)) => {
-                    failures = 0;
-                    if cid == HOST_CID {
-                        tokio::spawn(serve(stream));
-                    }
-                }
-                Err(_) => {
-                    failures = failures.saturating_add(1);
-                    tokio::time::sleep(accept_pause(failures)).await;
-                }
-            }
+    impl super::Accept for VsockListener {
+        fn accept(&self) -> impl std::future::Future<Output = io::Result<(FdStream, u32)>> + Send {
+            VsockListener::accept(self)
         }
     }
 }

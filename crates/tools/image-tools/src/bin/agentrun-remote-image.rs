@@ -14,6 +14,7 @@ use agentrun_image_tools::encode::{
     OverlayEncode, Owner, encode_disk, encode_overlay, inspect, parse_runtime,
 };
 use agentrun_image_tools::publish::{PublishRequest, publish, read_origin};
+use agentrun_image_tools::tools::{KernelInput, PublishTools, publish_tools};
 use agentrun_image_tools::{Result, ToolError};
 use clap::{Args, Parser, Subcommand};
 
@@ -39,6 +40,9 @@ enum Command {
     /// Uploads a template's objects to a durable origin, bottom up, and prints the
     /// registration body.
     Publish(PublishArgs),
+    /// Hashes each tools image and guest kernel against its attestation, uploads it to a durable
+    /// origin under its content name, and prints the body of a tools release's stage.
+    PublishTools(PublishToolsArgs),
 }
 
 #[derive(Debug, Args)]
@@ -125,6 +129,20 @@ struct PublishArgs {
 }
 
 #[derive(Debug, Args)]
+struct PublishToolsArgs {
+    /// The durable origin's configuration (TOML, tagged by `kind`).
+    #[arg(long)]
+    origin: PathBuf,
+    /// A tools drive or agent disk, with `<file>.manifest` beside it.
+    #[arg(long = "image", required = true)]
+    images: Vec<PathBuf>,
+    /// A guest kernel as `<firecracker|cloud-hv>:<x86_64|aarch64>:<file>`, with
+    /// `<file>.manifest` beside it.
+    #[arg(long = "kernel")]
+    kernels: Vec<String>,
+}
+
+#[derive(Debug, Args)]
 struct InspectArgs {
     /// The manifest file.
     #[arg(long)]
@@ -171,6 +189,19 @@ fn run(cli: Cli) -> Result<()> {
             };
             let registration = runtime()?.block_on(publish(&request))?;
             print_json(&registration)
+        }
+        Command::PublishTools(args) => {
+            let request = PublishTools {
+                origin: read_origin(&args.origin)?,
+                images: args.images,
+                kernels: args
+                    .kernels
+                    .iter()
+                    .map(|text| KernelInput::parse(text))
+                    .collect::<Result<_>>()?,
+            };
+            let stage = runtime()?.block_on(publish_tools(&request))?;
+            print_json(&stage)
         }
     }
 }
