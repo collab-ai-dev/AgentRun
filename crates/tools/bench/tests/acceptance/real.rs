@@ -158,8 +158,10 @@ fn read_kit() -> Result<Kit, String> {
         ));
     }
     // Not under /tmp or /var/tmp: an egress worker's unit has private temporary directories.
-    let dir = std::env::var_os("AGENTRUN_ACCEPTANCE_DIR")
-        .map_or_else(|| PathBuf::from("/var/lib/agentrun-acceptance"), PathBuf::from);
+    let dir = std::env::var_os("AGENTRUN_ACCEPTANCE_DIR").map_or_else(
+        || PathBuf::from("/var/lib/agentrun-acceptance"),
+        PathBuf::from,
+    );
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let logs = std::env::var_os("AGENTRUN_ACCEPTANCE_LOGS")
         .map_or_else(|| dir.join("acceptance-logs"), PathBuf::from);
@@ -198,10 +200,9 @@ pub fn kit() -> Result<&'static Kit, String> {
 pub fn node_file_sections(template: &str, root: &Path, node: &str) -> Result<String, String> {
     // A node's mark range and transit pool follow its name: a host keeps a node's mark claim
     // across its restarts, so another node must never be given the same range.
-    let index = node
-        .bytes()
-        .fold(0u32, |hash, byte| hash.wrapping_mul(31).wrapping_add(u32::from(byte)))
-        % 200;
+    let index = node.bytes().fold(0u32, |hash, byte| {
+        hash.wrapping_mul(31).wrapping_add(u32::from(byte))
+    }) % 200;
     let kit = kit()?;
     let backend = backend();
     let section = match backend {
@@ -297,7 +298,9 @@ pub fn net_uid(node: &str) -> Result<u32, String> {
     };
     uid_of(&format!("agentrun-net-{node}"))
         .or_else(|| uid_of("agentrun-net"))
-        .ok_or_else(|| "the host has no account agentrun-net: run agentrund --setup-host".to_owned())
+        .ok_or_else(|| {
+            "the host has no account agentrun-net: run agentrund --setup-host".to_owned()
+        })
 }
 
 /// One process of a node: the daemon's binary in one of its modes, its output in a log of its
@@ -769,7 +772,13 @@ fn remove_tree(dir: &Path) {
 /// outlive the node's processes, as on a host, and that nothing else stops once the node is gone.
 pub fn stop_worker_units(root: &Path) {
     let Ok(listed) = Command::new("systemctl")
-        .args(["list-units", "agentrun-egress-*", "--all", "--plain", "--no-legend"])
+        .args([
+            "list-units",
+            "agentrun-egress-*",
+            "--all",
+            "--plain",
+            "--no-legend",
+        ])
         .output()
     else {
         return;

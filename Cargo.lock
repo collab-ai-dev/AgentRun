@@ -944,6 +944,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentrun-mount-server"
+version = "0.1.0"
+dependencies = [
+ "agentrun-error",
+ "agentrun-origin",
+ "bytes",
+ "parking_lot",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "snafu",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "agentrun-mounts"
 version = "0.1.0"
 dependencies = [
@@ -1002,6 +1021,7 @@ version = "0.1.0"
 dependencies = [
  "agentrun-agent-link",
  "agentrun-artifact-format",
+ "agentrun-block-sys",
  "agentrun-chains",
  "agentrun-cow",
  "agentrun-domain",
@@ -5248,6 +5268,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "slab",

@@ -414,7 +414,7 @@ impl FirecrackerDriver {
             for entry in entries.flatten() {
                 let path = entry.path();
                 let sealed = entry.file_type().is_ok_and(|kind| kind.is_file())
-                    && !writers.iter().any(|writer| *writer == path);
+                    && !writers.contains(&path);
                 if sealed && let Err(error) = self.host.share(&path) {
                     return Err(Box::new((
                         parts,

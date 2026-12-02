@@ -410,6 +410,7 @@ fn make_ramfs(ctx: &ThreadContext, data: &[u8]) -> SysResult<Made> {
         scratch: Guest::new(dir.token, Arc::clone(&host)),
         userns: path_owner(ctx),
         sb_rdonly: AtomicBool::new(false),
+        opts: String::new(),
     });
     Ok(Made {
         fs: Some(fs),

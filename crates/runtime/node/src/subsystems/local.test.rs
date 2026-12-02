@@ -22,7 +22,7 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let dir = tempfile::Builder::new().prefix("la").tempdir().unwrap();
+    let dir = crate::testing::extent_dir("la");
     let assembly = LocalAssembly::open(LocalSettings::new(
         dir.path().join("data"),
         dir.path().join("templates"),

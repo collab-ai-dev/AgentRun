@@ -1266,11 +1266,12 @@ fn measure_timings() -> Outcome {
     let node = node()?;
     let client = node.client()?;
     let mut rows: Vec<(&str, Vec<f64>)> = Vec::new();
-    let mut add = |what: &'static str, took: Duration| {
-        match rows.iter_mut().find(|(name, _)| *name == what) {
-            Some((_, all)) => all.push(took.as_secs_f64() * 1000.0),
-            None => rows.push((what, vec![took.as_secs_f64() * 1000.0])),
-        }
+    let mut add = |what: &'static str, took: Duration| match rows
+        .iter_mut()
+        .find(|(name, _)| *name == what)
+    {
+        Some((_, all)) => all.push(took.as_secs_f64() * 1000.0),
+        None => rows.push((what, vec![took.as_secs_f64() * 1000.0])),
     };
     node.block_on(async {
         // Each guest is captured once: a later capture of a guest needs memory layers.
@@ -1309,7 +1310,10 @@ fn measure_timings() -> Outcome {
         add("fork of 4 (all running)", at.elapsed());
         Ok::<_, String>(())
     })?;
-    let mut text = format!("timings over the {:?} backend, ms (median [min-max]):", crate::real::backend());
+    let mut text = format!(
+        "timings over the {:?} backend, ms (median [min-max]):",
+        crate::real::backend()
+    );
     for (what, mut all) in rows {
         all.sort_by(f64::total_cmp);
         text.push_str(&format!(

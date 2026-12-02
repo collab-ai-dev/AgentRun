@@ -1000,8 +1000,9 @@ fn mounts(ctx: &ThreadContext, p: &Process, t: Option<&Arc<Thread>>, info: bool)
         };
         let options = mount_options(m.flags);
         let cgroup = cgroup_point(&m, &point).filter(|_| in_cgroup);
+        let fs_opts = made_options(ctx, &m);
         if !info {
-            let _ = writeln!(o, "{src} {point} {fs_type} {options} 0 0");
+            let _ = writeln!(o, "{src} {point} {fs_type} {options}{fs_opts} 0 0");
             if let Some(at) = &cgroup {
                 let _ = writeln!(o, "cgroup2 {at} cgroup2 {} 0 0", with_noexec(&options));
             }
@@ -1030,9 +1031,9 @@ fn mounts(ctx: &ThreadContext, p: &Process, t: Option<&Arc<Thread>>, info: bool)
             ""
         };
         let sup = if m.flags & MNT_SB_RDONLY != 0 || m.read_only() {
-            "ro"
+            format!("ro{fs_opts}")
         } else {
-            "rw"
+            format!("rw{fs_opts}")
         };
         let _ = writeln!(
             o,
@@ -1052,6 +1053,37 @@ fn mounts(ctx: &ThreadContext, p: &Process, t: Option<&Arc<Thread>>, info: bool)
         }
     }
     o.into_bytes()
+}
+
+/// The options a tenant's `tmpfs` was mounted with, as a list that follows the mount's own: its
+/// owner shown only where it is not root, in the reader's user namespace.
+fn made_options(ctx: &ThreadContext, m: &crate::fs::view::Mount) -> String {
+    let Some(made) = m.made.as_ref().filter(|f| !f.opts.is_empty()) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for opt in made.opts.split(',') {
+        let shown = match opt.split_once('=') {
+            Some(("uid", v)) => v
+                .parse()
+                .ok()
+                .map(|u| crate::proc::userns::uid_out(ctx, u))
+                .filter(|&u| u != 0)
+                .map(|u| format!("uid={u}")),
+            Some(("gid", v)) => v
+                .parse()
+                .ok()
+                .map(|g| crate::proc::userns::gid_out(ctx, g))
+                .filter(|&g| g != 0)
+                .map(|g| format!("gid={g}")),
+            _ => Some(opt.to_owned()),
+        };
+        if let Some(s) = shown {
+            out.push(',');
+            out.push_str(&s);
+        }
+    }
+    out
 }
 
 /// Where the guest's cgroup2 line of a `sysfs` mount goes: a tree mount of `/sys` with no source

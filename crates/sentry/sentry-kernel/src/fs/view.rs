@@ -102,6 +102,8 @@ pub struct MadeFs {
     /// `tmpfs` alone changes it after its mount (a `ramfs` keeps the mark of its mount on each
     /// mount of it).
     pub sb_rdonly: AtomicBool,
+    /// The options a `tmpfs` was mounted with, as the guest took them, which `mounts` shows.
+    pub opts: String,
 }
 
 /// One mount of a view.

@@ -884,6 +884,7 @@ pub(super) fn tmpfs(ctx: &ThreadContext, kept: u32, data: &[u8]) -> SysResult<Mo
         scratch: Guest::new(made.token, Arc::clone(&host)),
         userns: path_owner(ctx),
         sb_rdonly: std::sync::atomic::AtomicBool::new(ro),
+        opts: opts.clone(),
     });
     let mut m = Mount::plain(
         b"/",
@@ -928,6 +929,7 @@ pub(super) fn ramfs(ctx: &ThreadContext, kept: u32, data: &[u8]) -> SysResult<Mo
         scratch,
         userns: path_owner(ctx),
         sb_rdonly: std::sync::atomic::AtomicBool::new(false),
+        opts: String::new(),
     });
     let mut m = Mount::plain(
         b"/",

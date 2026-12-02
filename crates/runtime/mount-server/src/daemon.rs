@@ -1,0 +1,554 @@
+//! The daemon: one process under the node's mount server directory serves every live mount of
+//! the node, each session as an NFS server on a loopback port of its own.
+//!
+//! - **Start**: the daemon holds `daemon.lock` (a second daemon of the directory refuses to
+//!   start), writes its manifest, and answers on `control.sock` (mode 0600 in a 0700 directory;
+//!   on Linux a peer of another uid is refused). It knows each session a manifest names as
+//!   stopped: a session's cache and journal outlive a daemon that died.
+//! - **A session's start** opens its volume (adopting the cache's journal where one is owed),
+//!   binds its port (the manifest's port again where it is free), then **writes the session's
+//!   manifest: the commit point**. A daemon that dies before it answers leaves the manifest, and
+//!   a node asking the status finds the server running or, after a restart, stopped.
+//! - **A session's stop** closes the port and every connection, so no write lands after it,
+//!   then sends the store everything owed. Only then are the manifest and the cache removed: a
+//!   stop whose upload fails keeps the volume, and the credential, in memory for the next stop,
+//!   and a daemon that dies first leaves the journal for the next start of the session.
+//! - **Shutdown** stops serving and sends what is owed, keeping each manifest.
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+use sha2::{Digest, Sha256};
+use snafu::ResultExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+
+use crate::error::{ConflictSnafu, FileSnafu, IoSnafu, Result};
+use crate::manifest::{
+    DaemonManifest, Journal, Layout, SessionManifest, process_start_time, read_json, remove_file,
+    remove_tree, set_mode, write_json,
+};
+use crate::protocol::{
+    MAX_LINE_BYTES, PROTOCOL_VERSION, Request, Response, Secret, SessionName, SessionState,
+    StartSession, encode, scrub,
+};
+use crate::rpc::RecordReader;
+use crate::store::Store;
+use crate::volume::{Volume, VolumeSettings};
+
+/// How often a server's write-back looks for quiet owed files.
+pub const WRITE_BACK_TICK: Duration = Duration::from_secs(1);
+
+/// The most calls one NFS connection has in flight.
+pub const CALLS_PER_CONNECTION: usize = 16;
+
+/// How long a stop waits for its connections to end.
+pub const DRAIN_BOUND: Duration = Duration::from_secs(5);
+
+struct Server {
+    manifest: SessionManifest,
+    volume: Arc<Volume>,
+    credential: Option<Secret>,
+    stop: CancellationToken,
+    tasks: TaskTracker,
+    /// Whether the port still serves; a stop whose upload failed holds the volume unserved.
+    serving: Mutex<bool>,
+}
+
+/// The daemon's state.
+pub struct Daemon {
+    layout: Layout,
+    servers: Mutex<HashMap<SessionName, Arc<Server>>>,
+    locks: Mutex<HashMap<SessionName, Arc<tokio::sync::Mutex<()>>>>,
+    start_time: u64,
+    _lock: std::fs::File,
+}
+
+impl std::fmt::Debug for Daemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Daemon")
+            .field("dir", &self.layout.dir())
+            .finish_non_exhaustive()
+    }
+}
+
+fn cookie_of(session: &SessionName) -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let digest = Sha256::new()
+        .chain_update(session.as_str())
+        .chain_update(std::process::id().to_be_bytes())
+        .chain_update(now.to_be_bytes())
+        .finalize();
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(head)
+}
+
+fn fsid_of(session: &SessionName) -> u64 {
+    let digest = Sha256::digest(session.as_str().as_bytes());
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(head)
+}
+
+impl Daemon {
+    /// Takes the directory: its lock, its manifest. A directory another daemon holds refuses.
+    pub fn open(dir: &Path) -> Result<Daemon> {
+        let layout = Layout::new(dir);
+        layout.make()?;
+        let path = layout.lock();
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .context(FileSnafu {
+                what: "open",
+                path: &path,
+            })?;
+        if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err()
+        {
+            return ConflictSnafu {
+                what: format!("the mount server directory {}", dir.display()),
+                reason: "another daemon serves it",
+            }
+            .fail();
+        }
+        let start_time = process_start_time(std::process::id());
+        write_json(
+            &layout.daemon(),
+            &DaemonManifest {
+                pid: std::process::id(),
+                start_time,
+                version: PROTOCOL_VERSION,
+            },
+        )?;
+        Ok(Daemon {
+            layout,
+            servers: Mutex::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
+            start_time,
+            _lock: lock,
+        })
+    }
+
+    /// The directory's layout.
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// Serves the control socket until `shutdown`, then stops serving every session and sends
+    /// the store what each owes.
+    pub async fn serve(self: Arc<Self>, shutdown: CancellationToken) -> Result<()> {
+        let socket = self.layout.socket();
+        remove_file(&socket)?;
+        let listener = UnixListener::bind(&socket).context(FileSnafu {
+            what: "listen on",
+            path: &socket,
+        })?;
+        set_mode(&socket, 0o600)?;
+        tracing::info!(dir = %self.layout.dir().display(), "the mount server serves");
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    if !peer_is_ours(&stream) {
+                        tracing::warn!("a control connection of another account is refused");
+                        continue;
+                    }
+                    let daemon = Arc::clone(&self);
+                    tokio::spawn(async move { daemon.control(stream).await });
+                }
+            }
+        }
+        self.shut_down().await;
+        Ok(())
+    }
+
+    async fn shut_down(&self) {
+        let servers: Vec<Arc<Server>> = self.servers.lock().values().cloned().collect();
+        for server in servers {
+            server.stop.cancel();
+            server.tasks.close();
+            let _ = tokio::time::timeout(DRAIN_BOUND, server.tasks.wait()).await;
+            let flushed = server.volume.flush(true).await;
+            if flushed.owed > 0 {
+                tracing::error!(session = %server.manifest.session, owed = flushed.owed, "a session still owes the store at shutdown; its journal keeps it");
+            }
+        }
+    }
+
+    async fn control(&self, stream: UnixStream) {
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        loop {
+            let mut line = Vec::new();
+            let limit = u64::try_from(MAX_LINE_BYTES).unwrap_or(u64::MAX);
+            match (&mut reader).take(limit).read_until(b'\n', &mut line).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) if line.last() != Some(&b'\n') => return,
+                Ok(_) => {}
+            }
+            let response = match serde_json::from_slice::<Request>(&line) {
+                Ok(request) => self.answer(request).await,
+                Err(error) => Response::Error {
+                    message: format!("a request that does not parse: {error}"),
+                },
+            };
+            let Ok(bytes) = encode(&response) else { return };
+            if write.write_all(&bytes).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Answers one request.
+    pub async fn answer(&self, request: Request) -> Response {
+        match request {
+            Request::Hello => Response::Hello {
+                pid: std::process::id(),
+                start_time: self.start_time,
+                version: PROTOCOL_VERSION,
+            },
+            Request::Status { session } => Response::Status(self.status(&session)),
+            Request::Start(start) => {
+                let lock = self.lock_of(&start.session);
+                let _held = lock.lock().await;
+                let credential = start.credential.clone();
+                match self.start(start).await {
+                    Ok((port, adopted)) => Response::Started { port, adopted },
+                    Err(error) => Response::Error {
+                        message: scrub(&error.to_string(), credential.as_ref()),
+                    },
+                }
+            }
+            Request::Stop { session } => {
+                let lock = self.lock_of(&session);
+                let _held = lock.lock().await;
+                self.stop(&session).await
+            }
+        }
+    }
+
+    fn lock_of(&self, session: &SessionName) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            self.locks
+                .lock()
+                .entry(session.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    fn status(&self, session: &SessionName) -> SessionState {
+        if let Some(server) = self.servers.lock().get(session).cloned() {
+            return if *server.serving.lock() {
+                SessionState::Running {
+                    port: server.manifest.port,
+                }
+            } else {
+                SessionState::Stopped {
+                    pending: server.volume.owed(),
+                }
+            };
+        }
+        match read_json::<SessionManifest>(&self.layout.session(session)) {
+            Ok(Some(_)) => SessionState::Stopped {
+                pending: self.journal_of(session).pending(),
+            },
+            _ => SessionState::Absent,
+        }
+    }
+
+    fn journal_of(&self, session: &SessionName) -> Journal {
+        read_json(&self.layout.cache(session).join(Journal::FILE))
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    async fn start(&self, start: StartSession) -> Result<(u16, bool)> {
+        let existing = self.servers.lock().get(&start.session).cloned();
+        if let Some(server) = existing {
+            let same = server.manifest.store == start.store
+                && server.manifest.read_only == start.read_only;
+            if !same {
+                return ConflictSnafu {
+                    what: format!("session {}", start.session),
+                    reason: "it serves another store",
+                }
+                .fail();
+            }
+            if *server.serving.lock() {
+                return Ok((server.manifest.port, false));
+            }
+            // A stop that failed held it: it serves again.
+            self.servers.lock().remove(&start.session);
+            let (port, _) = self
+                .launch(
+                    &start,
+                    Arc::clone(&server.volume),
+                    server.manifest.port,
+                )
+                .await?;
+            return Ok((port, true));
+        }
+        let hint = read_json::<SessionManifest>(&self.layout.session(&start.session))
+            .ok()
+            .flatten()
+            .filter(|manifest| manifest.store == start.store)
+            .map_or(0, |manifest| manifest.port);
+        let store = Store::open(&start.store, start.credential.as_ref())?;
+        let (volume, adopted) = Volume::open(
+            store,
+            VolumeSettings {
+                cache: self.layout.cache(&start.session),
+                read_only: start.read_only,
+                cache_max_bytes: start.cache_max_bytes,
+                cookie: cookie_of(&start.session),
+                fsid: fsid_of(&start.session),
+            },
+        )
+        .await?;
+        let (port, _) = self.launch(&start, Arc::new(volume), hint).await?;
+        Ok((port, adopted))
+    }
+
+    async fn launch(
+        &self,
+        start: &StartSession,
+        volume: Arc<Volume>,
+        hint: u16,
+    ) -> Result<(u16, Arc<Server>)> {
+        let listener = match TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, hint))).await
+        {
+            Ok(listener) => listener,
+            Err(_) if hint != 0 => TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+                .await
+                .context(IoSnafu {
+                    what: "listen on a loopback port",
+                })?,
+            Err(error) => {
+                return Err(error).context(IoSnafu {
+                    what: "listen on a loopback port",
+                });
+            }
+        };
+        let port = listener
+            .local_addr()
+            .context(IoSnafu {
+                what: "read the server's port",
+            })?
+            .port();
+        let manifest = SessionManifest {
+            session: start.session.clone(),
+            port,
+            store: start.store.clone(),
+            read_only: start.read_only,
+            cache_max_bytes: start.cache_max_bytes,
+        };
+        // The commit point: from here the session is the daemon's.
+        write_json(&self.layout.session(&start.session), &manifest)?;
+        let server = Arc::new(Server {
+            manifest,
+            volume,
+            credential: start.credential.clone(),
+            stop: CancellationToken::new(),
+            tasks: TaskTracker::new(),
+            serving: Mutex::new(true),
+        });
+        self.servers
+            .lock()
+            .insert(start.session.clone(), Arc::clone(&server));
+        let serving = Arc::clone(&server);
+        server.tasks.spawn(accept_loop(serving, listener));
+        let flushing = Arc::clone(&server);
+        tokio::spawn(write_back(flushing));
+        tracing::info!(session = %start.session, port, "a live mount server serves");
+        Ok((port, server))
+    }
+
+    async fn stop(&self, session: &SessionName) -> Response {
+        let server = self.servers.lock().get(session).cloned();
+        let Some(server) = server else {
+            let manifest = read_json::<SessionManifest>(&self.layout.session(session))
+                .ok()
+                .flatten();
+            if manifest.is_none() {
+                return Response::Stopped { uploaded: 0 };
+            }
+            let owed = self.journal_of(session).pending();
+            if owed > 0 {
+                return Response::Error {
+                    message: format!(
+                        "session {session} owes the store {owed} changes and no server holds its credential; a start of the session adopts them"
+                    ),
+                };
+            }
+            return match self.forget(session) {
+                Ok(()) => Response::Stopped { uploaded: 0 },
+                Err(error) => Response::Error {
+                    message: error.to_string(),
+                },
+            };
+        };
+        *server.serving.lock() = false;
+        server.stop.cancel();
+        server.tasks.close();
+        if tokio::time::timeout(DRAIN_BOUND, server.tasks.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!(%session, "a connection outlived the stop's bound");
+        }
+        let flushed = server.volume.flush(true).await;
+        if flushed.owed > 0 {
+            return Response::Error {
+                message: scrub(
+                    &format!(
+                        "session {session} still owes the store {} changes; a stop again sends them",
+                        flushed.owed
+                    ),
+                    server.credential.as_ref(),
+                ),
+            };
+        }
+        self.servers.lock().remove(session);
+        match self.forget(session) {
+            Ok(()) => {
+                tracing::info!(%session, uploaded = flushed.sent, "a live mount server stopped");
+                Response::Stopped {
+                    uploaded: flushed.sent,
+                }
+            }
+            Err(error) => Response::Error {
+                message: error.to_string(),
+            },
+        }
+    }
+
+    fn forget(&self, session: &SessionName) -> Result<()> {
+        remove_tree(&self.layout.cache(session))?;
+        remove_file(&self.layout.session(session))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn peer_is_ours(stream: &UnixStream) -> bool {
+    rustix::net::sockopt::socket_peercred(stream)
+        .is_ok_and(|peer| peer.uid == rustix::process::geteuid())
+}
+
+// Elsewhere the directory's mode alone keeps other accounts out.
+#[cfg(not(target_os = "linux"))]
+fn peer_is_ours(_stream: &UnixStream) -> bool {
+    true
+}
+
+async fn accept_loop(server: Arc<Server>, listener: TcpListener) {
+    loop {
+        tokio::select! {
+            () = server.stop.cancelled() => return,
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { continue };
+                let _ = stream.set_nodelay(true);
+                let serving = Arc::clone(&server);
+                server.tasks.spawn(connection(serving, stream));
+            }
+        }
+    }
+}
+
+async fn connection(server: Arc<Server>, stream: TcpStream) {
+    let (mut read, write) = stream.into_split();
+    let write = Arc::new(tokio::sync::Mutex::new(write));
+    let calls = Arc::new(Semaphore::new(CALLS_PER_CONNECTION));
+    let mut records = RecordReader::default();
+    let mut buf = vec![0u8; 256 << 10];
+    loop {
+        let n = tokio::select! {
+            () = server.stop.cancelled() => return,
+            read = read.read(&mut buf) => match read {
+                Ok(0) | Err(_) => return,
+                Ok(n) => n,
+            },
+        };
+        records.push(&buf[..n]);
+        loop {
+            let record = match records.next_record() {
+                Ok(Some(record)) => record,
+                Ok(None) => break,
+                Err(_) => return,
+            };
+            let Ok(permit) = Arc::clone(&calls).acquire_owned().await else {
+                return;
+            };
+            let server = Arc::clone(&server);
+            let write = Arc::clone(&write);
+            let tasks = server.tasks.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                if server.stop.is_cancelled() {
+                    return;
+                }
+                if let Some(reply) = crate::nfs::dispatch(&server.volume, &record).await {
+                    let _ = write.lock().await.write_all(&reply).await;
+                }
+            });
+        }
+    }
+}
+
+async fn write_back(server: Arc<Server>) {
+    loop {
+        tokio::select! {
+            () = server.stop.cancelled() => return,
+            () = tokio::time::sleep(WRITE_BACK_TICK) => {
+                server.volume.flush(false).await;
+            }
+        }
+    }
+}
+
+/// Runs the daemon of `dir` on a runtime of its own until `shutdown`.
+pub fn run(dir: &Path, shutdown: CancellationToken) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("mount-server")
+        .enable_all()
+        .build()
+        .context(IoSnafu {
+            what: "start the mount server's runtime",
+        })?;
+    let daemon = Arc::new(Daemon::open(dir)?);
+    runtime.block_on(async move {
+        let signals = shutdown.clone();
+        tokio::spawn(async move {
+            let mut term =
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(term) => term,
+                    Err(_) => return,
+                };
+            tokio::select! {
+                _ = term.recv() => signals.cancel(),
+                _ = tokio::signal::ctrl_c() => signals.cancel(),
+                () = signals.cancelled() => {}
+            }
+        });
+        daemon.serve(shutdown).await
+    })
+}
+
+#[cfg(test)]
+#[path = "daemon.test.rs"]
+mod tests;

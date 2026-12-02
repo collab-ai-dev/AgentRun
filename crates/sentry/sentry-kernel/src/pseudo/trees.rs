@@ -193,7 +193,7 @@ fn below_reader_root(ctx: &ThreadContext, text: Vec<u8>) -> Vec<u8> {
         return text;
     };
     match text.strip_prefix(&*root) {
-        Some(rest) if rest.is_empty() => b"/".to_vec(),
+        Some([]) => b"/".to_vec(),
         Some(rest) if rest.starts_with(b"/") => rest.to_vec(),
         _ => text,
     }

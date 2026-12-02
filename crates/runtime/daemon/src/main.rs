@@ -1,6 +1,7 @@
 //! `agentrund`: the node's one binary. `--config` runs the control process, `remote` and `net`
-//! the remote and network processes, `egress` an egress worker; `--dev` runs the development
-//! profile; `--check`, `--doctor` and `--setup-host` check, qualify or set the host up and exit.
+//! the remote and network processes, `egress` an egress worker, `mount-server` the live mount
+//! server; `--dev` runs the development profile; `--check`, `--doctor` and `--setup-host` check,
+//! qualify or set the host up and exit.
 
 #![forbid(unsafe_code)]
 
@@ -149,6 +150,11 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
             } else {
                 ExitCode::FAILURE
             })
+        }
+        Command::MountServer { dir } => {
+            agentrun_mount_server::daemon::run(&dir, CancellationToken::new())
+                .map_err(|error| DaemonError::refused(format!("the mount server: {error}")))?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Egress {
             settings,

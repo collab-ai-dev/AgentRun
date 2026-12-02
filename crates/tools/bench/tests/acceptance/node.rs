@@ -753,20 +753,22 @@ impl Node {
     /// The control process dies where it stands: its engine runs and writes nothing again, its
     /// listeners close, and the VMs run on.
     pub fn crash(&mut self) {
-        if let Some(Control::Real(process)) = self.control.take() {
-            process.kill();
-            if let Host::Real(host) = &self.host {
-                host.control.store(0, std::sync::atomic::Ordering::SeqCst);
+        match self.control.take() {
+            Some(Control::Real(process)) => {
+                process.kill();
+                if let Host::Real(host) = &self.host {
+                    host.control.store(0, std::sync::atomic::Ordering::SeqCst);
+                }
             }
-            return;
-        }
-        if let Some(Control::Sim(process)) = self.control.take() {
-            process.engine().halt();
-            // The listeners stop accepting; what holds a thread at a breakpoint stays held.
-            let stopping = self.runtime.spawn(process.stop());
-            let _ = self
-                .runtime
-                .block_on(async { tokio::time::timeout(Duration::from_secs(10), stopping).await });
+            Some(Control::Sim(process)) => {
+                process.engine().halt();
+                // The listeners stop accepting; what holds a thread at a breakpoint stays held.
+                let stopping = self.runtime.spawn(process.stop());
+                let _ = self.runtime.block_on(async {
+                    tokio::time::timeout(Duration::from_secs(10), stopping).await
+                });
+            }
+            None => {}
         }
     }
 
@@ -801,7 +803,11 @@ impl Node {
         agentrun_sdk::Client::builder(format!("http://{}", self.api))
             .token(token)
             // A nested host's guests start slower: a burst waits longer there.
-            .request_timeout(Duration::from_secs(if crate::real::is_real() { 180 } else { 30 }))
+            .request_timeout(Duration::from_secs(if crate::real::is_real() {
+                180
+            } else {
+                30
+            }))
             .build()
             .map_err(|e| e.to_string())
     }

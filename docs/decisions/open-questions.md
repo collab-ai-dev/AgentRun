@@ -1695,8 +1695,8 @@ and each data directory's `tools/`, `decoded/` and `materialized/` (the first on
 
 [node/disks/chains.md](../node/disks/chains.md) names a VM's chain directory `vms/<backend id>/` and
 [node/disks/roots.md](../node/disks/roots.md) gives a pooled VMM a `vms/<id>` in every root, which its ruleset grants. The node lays a
-start's writers out before any process is taken, in `vms/<sandbox>.g<generation>/`, so a VMM's ruleset granted a directory its VM's
-chain was never in. **Reading taken** (until a start takes its process before it lays out its disks): a VMM spawned for a start is
+start's writers out before any process is taken, in `vms/<sandbox>.g<generation>/`, and links `vms/<backend id>` to it only once the
+VM runs, so a VMM's ruleset granted a directory its VM's chain was never in. **Reading taken** (until a start takes its process before it lays out its disks): a VMM spawned for a start is
 granted the chain directory of the start's writable drives; a pooled process, made for no VM, serves only a start that has none. The
 driver gives each writer to the VMM's account at the claim and at every switch to a new writer, and shares the chain directory's
 other files (the sealed deltas) with `account_group` to read.
@@ -1788,6 +1788,29 @@ the pin expect the Linux pty's, so the case passes natively and fails in the sen
 pty's termios: `c_iflag` `ICRNL | IXON` (0x500), `c_cflag` `B38400 | CS8 | CREAD` (0xbf), `c_lflag` with `ECHOKE` (0x8a3b), and the
 control characters `VSTART` ^Q, `VSTOP` ^S, `VREPRINT` ^R and `VDISCARD` ^O. Flow control, `VREPRINT` and `VDISCARD` stay unserved:
 the flags and characters are stored and the bytes are data.
+
+### `RESOLVE_NO_XDEV` through a magic link
+
+The pages refuse every magic link under `RESOLVE_NO_XDEV`; Linux refuses one only where its object lies on another mount than the
+walk's. **Reading taken**: a link to a file of the same pseudo tree (`/proc/self/fd/N` naming `/proc/self/status`) is no crossing; a
+link whose object has a view path crosses where another mount holds that path; any other object (a pipe, a socket, an anonymous file)
+crosses.
+
+### The options of a tenant `tmpfs` in `mounts` and `mountinfo`
+
+The pages show a mount's flags and no filesystem options. **Reading taken**: a tenant `tmpfs` shows the options it was mounted with
+(`mode=`, `size=` and the rest it took), its owner only where it is not root, in the reader's user namespace, as Linux does.
+
+### A zombie's `status` and `exe`
+
+**Reading taken**: a zombie's `Threads:` counts its leader (1), its `exe` link is gone (`ENOENT`), and `SigIgn` and `SigCgt` show the
+process's actions (ignored, caught) rather than zero. A named shared anonymous mapping shows `[anon_shmem:<name>]` in `maps`.
+
+### A confined sentry's own process ID
+
+A confined sentry runs as the child of its own PID namespace, so the process ID read before confining it is not the one `O_ASYNC`
+owners must name (`F_SETOWN_EX` refused `ESRCH`, and no `SIGIO` reached the watcher). **Reading taken**: the host reads the process ID
+again after confinement.
 
 ## Found while building exports, toolkit mounts and live mounts in a guest
 

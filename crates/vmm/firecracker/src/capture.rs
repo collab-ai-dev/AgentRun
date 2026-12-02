@@ -36,19 +36,19 @@ use crate::api::{ApiCall, ApiClient};
 use crate::config::CaptureWrites;
 use crate::driver::{FirecrackerDriver, backend, delete_checkpoint, host_error};
 use crate::error::FirecrackerError;
-use crate::process::VmmHost;
-use agentrun_vmm_driver::jail::account::VmmAccount;
 use crate::manifest::{
     BACKEND, CheckpointManifest, MEMORY_FILE, MemoryForm as ManifestForm, SCHEMA_VERSION,
     SNAPSHOT_FORMAT, SNAPSHOT_MODE, STATE_FILE, Scratch, ScratchFate, WritableDisk, WritableRootfs,
 };
 use crate::memory_layout::MemoryLayout;
 use crate::plan;
+use crate::process::VmmHost;
 use crate::rounds::{
     self, LentSet, ProcessMemory, ROUND_MEMORY_FILE, ROUND_SET_FILE, copy_runs, page_runs,
     set_of_extents,
 };
 use crate::vm::{HeldCapture, Phase, SealedDrive, VmInner, VmState};
+use agentrun_vmm_driver::jail::account::VmmAccount;
 
 /// The name of the writer of a layered guest's next layer, beside its base.
 pub const MEMORY_WRITER: &str = "memory.cow";

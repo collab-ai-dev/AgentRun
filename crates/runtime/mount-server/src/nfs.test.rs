@@ -1,0 +1,166 @@
+use super::*;
+use crate::fake_s3::FakeS3;
+use crate::protocol::{Secret, StoreSpec};
+use crate::rpc::{Xdr, call, reply_body};
+use crate::store::Store;
+use crate::volume::VolumeSettings;
+
+async fn volume(s3: &FakeS3, dir: &std::path::Path, read_only: bool) -> Volume {
+    let store = Store::open(
+        &StoreSpec {
+            endpoint: s3.endpoint(),
+            region: None,
+            product: None,
+            bucket: "b".into(),
+            prefix: String::new(),
+        },
+        Some(&Secret::new(s3.credential())),
+    )
+    .unwrap();
+    Volume::open(
+        store,
+        VolumeSettings {
+            cache: dir.join("cache"),
+            read_only,
+            cache_max_bytes: None,
+            cookie: 77,
+            fsid: 5,
+        },
+    )
+    .await
+    .unwrap()
+    .0
+}
+
+async fn ask(volume: &Volume, program: u32, procedure: u32, args: &[u8]) -> Vec<u8> {
+    let record = call(1, program, 3, procedure, 0, 0, args);
+    let reply = dispatch(volume, &record[4..]).await.unwrap();
+    let (xid, body) = reply_body(&reply[4..]).expect("an accepted success");
+    assert_eq!(xid, 1);
+    body.to_vec()
+}
+
+fn handle_args(handle: &[u8]) -> XdrOut {
+    let mut out = XdrOut::default();
+    out.opaque(handle);
+    out
+}
+
+fn no_sattr(out: &mut XdrOut) {
+    out.bool(false).bool(false).bool(false).bool(false).u32(0).u32(0);
+}
+
+#[tokio::test]
+async fn the_root_mounts_and_a_file_is_made_written_read_and_listed() {
+    let s3 = FakeS3::start("b", "AKNFS");
+    s3.put("seed.txt", b"seed");
+    let dir = tempfile::tempdir().unwrap();
+    let volume = volume(&s3, dir.path(), false).await;
+
+    let mut mnt = XdrOut::default();
+    mnt.opaque(b"/");
+    let body = ask(&volume, MOUNT_PROGRAM, 1, &mnt.into_bytes()).await;
+    let mut x = Xdr::new(&body);
+    assert_eq!(x.u32(), Some(0));
+    let root = x.opaque(64).unwrap().to_vec();
+    assert_eq!((x.u32(), x.u32()), (Some(1), Some(1)));
+    let mut other = XdrOut::default();
+    other.opaque(b"/elsewhere");
+    let body = ask(&volume, MOUNT_PROGRAM, 1, &other.into_bytes()).await;
+    assert_eq!(Xdr::new(&body).u32(), Some(2));
+
+    // CREATE guarded.
+    let mut create = handle_args(&root);
+    create.opaque(b"hello.txt").u32(1);
+    no_sattr(&mut create);
+    let body = ask(&volume, NFS_PROGRAM, 8, &create.into_bytes()).await;
+    let mut x = Xdr::new(&body);
+    assert_eq!(x.u32(), Some(0));
+    assert_eq!(x.bool(), Some(true));
+    let file = x.opaque(64).unwrap().to_vec();
+
+    // WRITE answers FILE_SYNC with the server's verifier.
+    let mut write = handle_args(&file);
+    write.u64(0).u32(5).u32(0).opaque(b"howdy");
+    let body = ask(&volume, NFS_PROGRAM, 7, &write.into_bytes()).await;
+    let mut x = Xdr::new(&body);
+    assert_eq!(x.u32(), Some(0));
+    assert_eq!(x.bool(), Some(false));
+    assert_eq!(x.bool(), Some(true));
+    x.fixed(84).unwrap();
+    assert_eq!((x.u32(), x.u32()), (Some(5), Some(2)));
+    assert_eq!(x.fixed(8), Some(&77u64.to_be_bytes()[..]));
+
+    // READ.
+    let mut read = handle_args(&file);
+    read.u64(1).u32(100);
+    let body = ask(&volume, NFS_PROGRAM, 6, &read.into_bytes()).await;
+    let mut x = Xdr::new(&body);
+    assert_eq!(x.u32(), Some(0));
+    assert_eq!(x.bool(), Some(true));
+    x.fixed(84).unwrap();
+    assert_eq!(x.u32(), Some(4));
+    assert_eq!(x.bool(), Some(true));
+    assert_eq!(x.opaque(100), Some(&b"owdy"[..]));
+
+    // READDIRPLUS lists both files with handles.
+    let mut list = handle_args(&root);
+    list.u64(0).fixed(&[0; 8]).u32(4096).u32(65_536);
+    let body = ask(&volume, NFS_PROGRAM, 17, &list.into_bytes()).await;
+    let mut x = Xdr::new(&body);
+    assert_eq!(x.u32(), Some(0));
+    assert_eq!(x.bool(), Some(true));
+    x.fixed(84).unwrap();
+    x.fixed(8).unwrap();
+    let mut names = Vec::new();
+    while x.bool() == Some(true) {
+        x.u64().unwrap();
+        names.push(x.string(255).unwrap().to_owned());
+        x.u64().unwrap();
+        assert_eq!(x.bool(), Some(true));
+        x.fixed(84).unwrap();
+        assert_eq!(x.bool(), Some(true));
+        x.opaque(64).unwrap();
+    }
+    assert_eq!(x.bool(), Some(true), "the listing ended");
+    assert_eq!(names, [".", "..", "hello.txt", "seed.txt"]);
+
+    // LOOKUP of a missing name, and a stale handle.
+    let mut lookup = handle_args(&root);
+    lookup.opaque(b"missing");
+    let body = ask(&volume, NFS_PROGRAM, 3, &lookup.into_bytes()).await;
+    assert_eq!(Xdr::new(&body).u32(), Some(Status::NoEnt as u32));
+    let mut stale = root.clone();
+    stale[0] ^= 0xff;
+    let body = ask(&volume, NFS_PROGRAM, 1, &handle_args(&stale).into_bytes()).await;
+    assert_eq!(Xdr::new(&body).u32(), Some(Status::Stale as u32));
+
+    // SYMLINK is refused.
+    let mut symlink = handle_args(&root);
+    symlink.opaque(b"l");
+    no_sattr(&mut symlink);
+    symlink.opaque(b"target");
+    let body = ask(&volume, NFS_PROGRAM, 10, &symlink.into_bytes()).await;
+    assert_eq!(Xdr::new(&body).u32(), Some(Status::NotSupp as u32));
+
+    volume.flush(true).await;
+    assert_eq!(s3.get("hello.txt").unwrap(), b"howdy");
+}
+
+#[tokio::test]
+async fn another_program_or_version_is_refused_by_rpc() {
+    let s3 = FakeS3::start("b", "AKNFS2");
+    let dir = tempfile::tempdir().unwrap();
+    let volume = volume(&s3, dir.path(), true).await;
+    let record = call(3, 100_021, 4, 0, 0, 0, &[]);
+    let reply = dispatch(&volume, &record[4..]).await.unwrap();
+    assert!(reply_body(&reply[4..]).is_none());
+    let record = call(3, NFS_PROGRAM, 4, 0, 0, 0, &[]);
+    let reply = dispatch(&volume, &record[4..]).await.unwrap();
+    assert!(reply_body(&reply[4..]).is_none());
+    // A read-only volume's WRITE is ROFS.
+    let mut write = handle_args(&volume.handle(crate::volume::ROOT));
+    write.u64(0).u32(1).u32(2).opaque(b"x");
+    let body = ask(&volume, NFS_PROGRAM, 7, &write.into_bytes()).await;
+    assert_eq!(Xdr::new(&body).u32(), Some(Status::Rofs as u32));
+}

@@ -49,6 +49,37 @@ use crate::{
     NodeIdentity, StartSource, load_or_create_owner_key,
 };
 
+/// A scratch directory on a filesystem that maps a file's extents: on Linux a local assembly reads
+/// a payload's written allocation by them. The first of the temporary directory, `/var/tmp` and
+/// the test binary's own directory where `FileMapping::check_dir` answers (tmpfs, a common
+/// `TMPDIR`, refuses `FS_IOC_FIEMAP`). Where none does, the test fails, naming each refusal, since
+/// the engine cannot run there either.
+pub fn extent_dir(prefix: &str) -> tempfile::TempDir {
+    let mut candidates = vec![std::env::temp_dir(), PathBuf::from("/var/tmp")];
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    {
+        candidates.push(dir);
+    }
+    let mut refusals = Vec::new();
+    for candidate in candidates {
+        match agentrun_block_sys::FileMapping::check_dir(&candidate) {
+            Ok(()) => {
+                return tempfile::Builder::new()
+                    .prefix(prefix)
+                    .tempdir_in(&candidate)
+                    .unwrap();
+            }
+            Err(error) => refusals.push(format!("{}: {error}", candidate.display())),
+        }
+    }
+    panic!(
+        "no scratch directory here maps extents: {}",
+        refusals.join("; ")
+    );
+}
+
 /// The template every test boots.
 pub const TEMPLATE: &str = "t0a1b2c3/base:1";
 /// The wall clock the tests start at.
@@ -2218,7 +2249,12 @@ impl FakeNode {
         mounts: Option<Arc<dyn crate::subsystems::MountPlane>>,
         served: bool,
     ) -> FakeNode {
-        let dir = tempfile::Builder::new().prefix("n").tempdir().unwrap();
+        // A local assembly reads a payload's written allocation by its extents.
+        let dir = if local {
+            extent_dir("n")
+        } else {
+            tempfile::Builder::new().prefix("n").tempdir().unwrap()
+        };
         let devices = dir.path().join("devices");
         fs::create_dir_all(&devices).unwrap();
         let backings = Arc::new(FakeBackings {

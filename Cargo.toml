@@ -72,6 +72,7 @@ agentrun-node-api = { path = "crates/runtime/node-api" }
 agentrun-remote = { path = "crates/runtime/remote" }
 agentrun-daemon = { path = "crates/runtime/daemon" }
 agentrun-mounts = { path = "crates/runtime/mounts" }
+agentrun-mount-server = { path = "crates/runtime/mount-server" }
 agentrun-cp-store = { path = "crates/control-plane/store" }
 agentrun-cp-derived = { path = "crates/control-plane/derived" }
 agentrun-cp-e2b = { path = "crates/control-plane/e2b" }

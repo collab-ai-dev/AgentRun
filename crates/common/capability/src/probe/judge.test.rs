@@ -118,7 +118,11 @@ fn an_arm64_host_s_kvm_is_served_by_the_core_module() {
     );
     let closed = judge_kvm(Err("Permission denied".to_owned()), &arm);
     assert!(!closed.present);
-    assert!(closed.found.contains("Permission denied"), "{}", closed.found);
+    assert!(
+        closed.found.contains("Permission denied"),
+        "{}",
+        closed.found
+    );
     arm.core = false;
     assert_eq!(
         judge_kvm(Ok(()), &arm),

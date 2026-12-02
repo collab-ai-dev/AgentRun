@@ -112,6 +112,11 @@ pub enum Command {
         /// The management socket the worker binds.
         socket: PathBuf,
     },
+    /// Run the node's live mount server over its directory.
+    MountServer {
+        /// The daemon's directory (`<system_dir>/mount-server`).
+        dir: PathBuf,
+    },
 }
 
 impl Command {
@@ -126,6 +131,7 @@ impl Command {
             Command::Remote { .. } => "remote",
             Command::Net { .. } => "net",
             Command::Egress { .. } => "egress",
+            Command::MountServer { .. } => "mount-server",
             Command::WarmUp { .. } => "warm-up",
             Command::ToolkitBuild { .. } => "toolkit-build",
             Command::LayerEncode { .. } => "layer-encode",
@@ -151,6 +157,7 @@ pub const USAGE: &str = "usage: agentrund --config <file>
        agentrund remote --config <file>
        agentrund net --config <file>
        agentrund egress --settings <file> --id <uuid> --socket <path>
+       agentrund mount-server --dir <dir>
        agentrund --dev [<dir>] [--listen <addr>]
        agentrund --check --config <file>
        agentrund --doctor [--json] [--config <file>]
@@ -217,6 +224,7 @@ pub const CONTROL_FLAGS: &[Flag] = &[
 pub const SUBCOMMANDS: &[(&str, &[Flag])] = &[
     ("remote", &[valued("--config")]),
     ("net", &[valued("--config")]),
+    ("mount-server", &[valued("--dir")]),
     (
         "egress",
         &[valued("--settings"), valued("--id"), valued("--socket")],
@@ -337,6 +345,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             }),
             "net" => Ok(Command::Net {
                 config: words.required("--config", "net")?,
+            }),
+            "mount-server" => Ok(Command::MountServer {
+                dir: words.required("--dir", "mount-server")?,
             }),
             "toolkit-build" => Ok(Command::ToolkitBuild {
                 operation: words

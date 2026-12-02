@@ -40,6 +40,13 @@ fn every_form_parses() {
         }
     );
     assert_eq!(
+        parse(args("mount-server --dir /var/lib/agentrun/mount-server")).unwrap(),
+        Command::MountServer {
+            dir: path("/var/lib/agentrun/mount-server")
+        }
+    );
+    assert!(parse(args("mount-server")).is_err());
+    assert_eq!(
         parse(args(&format!("--check --config {node}"))).unwrap(),
         Command::Check { config: path(node) }
     );

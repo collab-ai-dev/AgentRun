@@ -27,6 +27,7 @@ use agentrun_vmm_driver::discovery::{
     AdoptionExpectation, DiscoveredVm, Discovery, check_adoption, classify, remove_run_dir,
     scan_run_dirs, write_owner_manifest,
 };
+use agentrun_vmm_driver::jail::account::AccountConfig;
 use agentrun_vmm_driver::jail::cgroup::{CgroupLeaf, ShareSchedule, owed_share};
 use agentrun_vmm_driver::jail::priority::{POOL_OOM_SCORE_ADJ, Priority};
 use agentrun_vmm_driver::jail::run_dir::{API_SOCKET, RunDir, VMS_DIR, VSOCK_SOCKET};
@@ -300,7 +301,13 @@ impl Inner {
                 self.end_units(vec![taken]);
             }
         }
-        self.spawn(resizable, delta_dir_of(description).as_deref())
+        let taken = self.spawn(resizable, delta_dir_of(description).as_deref())?;
+        give_chain(
+            &self.config.account,
+            description,
+            taken.spawned.process.pid(),
+        )?;
+        Ok(taken)
     }
 
     /// Ends units together: every end starts before any wait.
@@ -1125,6 +1132,57 @@ impl Inner {
     }
 }
 
+/// The files of a VM's chain directory: its writable drives' writers, which its VMM opens to
+/// read and write, and the other regular files (the sealed deltas under them), which it reads.
+pub(crate) fn chain_files(description: &VmDescription) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let writers: Vec<PathBuf> = translate::writable_drives(description)
+        .iter()
+        .map(|slot| translate::writer_of(description, slot))
+        .filter_map(|writer| fs::canonicalize(writer).ok())
+        .filter(|writer| fs::metadata(writer).is_ok_and(|meta| meta.is_file()))
+        .collect();
+    let mut sealed: Vec<PathBuf> = delta_dir_of(description)
+        .and_then(|dir| fs::canonicalize(dir).ok())
+        .and_then(|dir| fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .filter(|path| !writers.contains(path))
+        .collect();
+    sealed.sort();
+    (writers, sealed)
+}
+
+/// Gives a VM's chain to the VMM of `pid` where this process runs as root: each writer the
+/// VMM's account's, each sealed delta readable by every VMM's group (`0640`).
+fn give_chain(account: &AccountConfig, description: &VmDescription, pid: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if !rustix::process::geteuid().is_root() {
+        return Ok(());
+    }
+    let refused = |what: &str, path: &Path, error: std::io::Error| {
+        DriverError::io(
+            "create",
+            Disposition::NotApplied,
+            std::io::Error::new(error.kind(), format!("{what} {}: {error}", path.display())),
+        )
+    };
+    let id = account.base.saturating_add(pid);
+    let (writers, sealed) = chain_files(description);
+    for writer in &writers {
+        std::os::unix::fs::chown(writer, Some(id), Some(id))
+            .map_err(|error| refused("give", writer, error))?;
+    }
+    for file in &sealed {
+        std::os::unix::fs::chown(file, None, Some(account.group_gid))
+            .and_then(|()| fs::set_permissions(file, fs::Permissions::from_mode(0o640)))
+            .map_err(|error| refused("share", file, error))?;
+    }
+    Ok(())
+}
+
 /// The VM's delta directory, where its root is a local chain: the writer's directory.
 pub(crate) fn delta_dir_of(description: &VmDescription) -> Option<PathBuf> {
     translate::writable_drives(description)
@@ -1532,7 +1590,7 @@ impl Driver for CloudHypervisorDriver {
 
 fn log_outcome<T>(operation: &'static str, op: OperationId, result: &Result<T>) {
     if let Err(error) = result {
-        tracing::warn!(operation, op = %op, disposition = %error.disposition(), %error, "a VMM call failed");
+        tracing::warn!(operation, op = %op, disposition = %error.disposition(), error = ?error, "a VMM call failed");
     }
 }
 

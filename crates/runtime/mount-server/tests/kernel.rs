@@ -1,0 +1,196 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![forbid(unsafe_code)]
+
+//! A session's server against Linux's kernel NFS client: the client mounts it from a loopback
+//! port with the options a guest mounts a live mount with (NFS and MOUNT on that one port), and
+//! files, directories, renames, removes, truncates and a large file go through it to a fake S3
+//! store; a second server of the same store, as after a pause, serves them back.
+//!
+//! Needs Linux, root (`mount`) and `mount.nfs` (nfs-common). Skipped, saying why, where one is
+//! missing.
+
+mod support;
+
+#[cfg(target_os = "linux")]
+fn root() -> bool {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().nth(1).map(|id| id == "0"))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn sh(command: &str) -> (bool, String) {
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .output()
+        .unwrap();
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.success(), text.trim().to_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn ok(command: &str) -> String {
+    let (good, text) = sh(command);
+    assert!(good, "`{command}`: {text}");
+    text
+}
+
+// A guest's live mount: NFSv3 and MOUNT on the server's one port, hard, no locks or ACLs, a
+// superblock of its own, synchronous; cached or not as the node's rule says.
+#[cfg(target_os = "linux")]
+fn mount_options(port: u16, read_only: bool, cached: bool) -> String {
+    format!(
+        "vers=3,addr=127.0.0.1,proto=tcp,port={port},mountaddr=127.0.0.1,mountvers=3,mountproto=tcp,mountport={port},hard,nolock,noacl,nosharecache,nodev,nosuid,sync{}{}",
+        if read_only { ",ro" } else { "" },
+        if cached {
+            ",acregmin=3,acregmax=60,acdirmin=30,acdirmax=60,lookupcache=all,nocto"
+        } else {
+            ",noac,lookupcache=none"
+        }
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use agentrun_mount_server::client::Client;
+    use agentrun_mount_server::daemon::Daemon;
+    use agentrun_mount_server::protocol::{Secret, SessionName, StartSession, StoreSpec};
+    use support::s3::FakeS3;
+    use tokio_util::sync::CancellationToken;
+
+    if !root() {
+        eprintln!("skipped: mounting needs root");
+        return;
+    }
+    if !Path::new("/sbin/mount.nfs").exists() && !Path::new("/usr/sbin/mount.nfs").exists() {
+        eprintln!("skipped: mount.nfs is not installed");
+        return;
+    }
+    let s3 = FakeS3::start("volume", "AKKERNEL");
+    s3.put("team/seed/hello.txt", b"from the store\n");
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("mount-server");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let daemon = Arc::new(Daemon::open(&dir).unwrap());
+    let shutdown = CancellationToken::new();
+    runtime.spawn(Arc::clone(&daemon).serve(shutdown.clone()));
+    let client = Client::new(&dir, "/nonexistent");
+    while client.hello().is_err() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let start = |name: &str, read_only: bool| StartSession {
+        session: SessionName::parse(name).unwrap(),
+        store: StoreSpec {
+            endpoint: s3.endpoint(),
+            region: None,
+            product: None,
+            bucket: "volume".into(),
+            prefix: "team/".into(),
+        },
+        read_only,
+        cache_max_bytes: Some(8 << 20),
+        credential: Some(Secret::new(s3.credential())),
+    };
+    let mnt = work.path().join("mnt");
+    std::fs::create_dir_all(&mnt).unwrap();
+    let mnt = mnt.to_str().unwrap().to_owned();
+
+    // An exclusive, uncached mount: the writer.
+    let (port, _) = client
+        .start(start("prov-writer", false), Duration::from_secs(10))
+        .unwrap();
+    ok(&format!(
+        "mount -t nfs -o {} 127.0.0.1:/ {mnt}",
+        mount_options(port, false, false)
+    ));
+    let unmount = scopeguard(&mnt);
+    assert_eq!(ok(&format!("cat {mnt}/seed/hello.txt")), "from the store");
+    ok(&format!("mkdir -p {mnt}/work/deep && echo one > {mnt}/work/a.txt"));
+    ok(&format!("echo two >> {mnt}/work/a.txt"));
+    ok(&format!(
+        "dd if=/dev/urandom of={mnt}/work/deep/big.bin bs=1M count=12 status=none"
+    ));
+    let big = ok(&format!("sha256sum {mnt}/work/deep/big.bin | cut -d' ' -f1"));
+    ok(&format!("echo gone > {mnt}/work/gone.txt && rm {mnt}/work/gone.txt"));
+    ok(&format!("mv {mnt}/seed {mnt}/moved"));
+    ok(&format!("printf 0123456789 > {mnt}/t.txt && truncate -s 4 {mnt}/t.txt"));
+    ok(&format!("mkdir {mnt}/empty"));
+    ok(&format!("chmod 0700 {mnt}/work/a.txt"));
+    assert_eq!(ok(&format!("stat -c %a {mnt}/work/a.txt")), "700");
+    // What the store cannot keep is refused.
+    assert!(!sh(&format!("ln -s a.txt {mnt}/work/link")).0);
+    assert!(!sh(&format!("ln {mnt}/work/a.txt {mnt}/work/hard")).0);
+    assert!(!sh(&format!("rmdir {mnt}/work")).0, "a directory with entries stays");
+    let listing = ok(&format!("cd {mnt} && find . | sort"));
+    assert_eq!(
+        listing,
+        ". ./empty ./moved ./moved/hello.txt ./t.txt ./work ./work/a.txt ./work/deep ./work/deep/big.bin"
+            .replace(' ', "\n")
+    );
+    drop(unmount);
+    let uploaded = client
+        .stop(&SessionName::parse("prov-writer").unwrap())
+        .unwrap();
+    assert!(uploaded >= 5, "{uploaded}");
+    assert_eq!(s3.get("team/work/a.txt").unwrap(), b"one\ntwo\n");
+    assert_eq!(s3.get("team/t.txt").unwrap(), b"0123");
+    assert_eq!(s3.get("team/moved/hello.txt").unwrap(), b"from the store\n");
+    assert!(s3.get("team/seed/hello.txt").is_none());
+    assert!(s3.get("team/work/gone.txt").is_none());
+    assert_eq!(s3.get("team/empty/").unwrap(), b"");
+    assert_eq!(s3.get("team/work/deep/big.bin").unwrap().len(), 12 << 20);
+
+    // A cached, read-only mount of a fresh server: the files come back from the store.
+    let (port, adopted) = client
+        .start(start("prov-reader", true), Duration::from_secs(10))
+        .unwrap();
+    assert!(!adopted);
+    ok(&format!(
+        "mount -t nfs -o {} 127.0.0.1:/ {mnt}",
+        mount_options(port, true, true)
+    ));
+    let unmount = scopeguard(&mnt);
+    assert_eq!(
+        ok(&format!("sha256sum {mnt}/work/deep/big.bin | cut -d' ' -f1")),
+        big
+    );
+    assert_eq!(ok(&format!("cat {mnt}/work/a.txt")), "one\ntwo");
+    assert!(Path::new(&format!("{mnt}/empty")).is_dir());
+    let (wrote, text) = sh(&format!("echo x > {mnt}/new.txt"));
+    assert!(!wrote, "a read-only mount refused the write: {text}");
+    drop(unmount);
+    client
+        .stop(&SessionName::parse("prov-reader").unwrap())
+        .unwrap();
+    shutdown.cancel();
+    assert_eq!(s3.refused.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[cfg(target_os = "linux")]
+struct Unmount(String);
+
+#[cfg(target_os = "linux")]
+impl Drop for Unmount {
+    fn drop(&mut self) {
+        let _ = sh(&format!("umount {}", self.0));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn scopeguard(path: &str) -> Unmount {
+    Unmount(path.to_owned())
+}
