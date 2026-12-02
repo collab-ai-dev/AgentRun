@@ -34,16 +34,35 @@ pub struct NetworkBinding {
     pub policy_digest: String,
 }
 
-/// The row's `network` section: the binding its run's egress is admitted under.
+/// The row's `network` section: the binding its run's egress is admitted under, its revision
+/// (one until a live update moves it) and the live update in flight or last settled.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct NetworkSection {
-    policy_digest: String,
+pub(crate) struct NetworkSection {
+    /// The effective digest the active revision enforces.
+    pub(crate) policy_digest: String,
+    /// The binding revision; none is 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) revision: Option<u64>,
+    /// The live update in flight or last settled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) update: Option<crate::entry::policy_update::UpdateRecord>,
+}
+
+impl NetworkSection {
+    /// The binding revision.
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.unwrap_or(1).max(1)
+    }
+}
+
+/// The row's network section, where it names one.
+pub(crate) fn section_of(entry: &agentrun_node_store::SandboxEntry) -> Option<NetworkSection> {
+    entry.record.network.as_ref()?.decode().ok()
 }
 
 /// The binding a row's run is admitted under, where it names one.
 pub(crate) fn binding_of(entry: &agentrun_node_store::SandboxEntry) -> Option<NetworkBinding> {
-    let section = entry.record.network.as_ref()?;
-    let decoded: NetworkSection = section.decode().ok()?;
+    let decoded = section_of(entry)?;
     Some(NetworkBinding {
         policy_digest: decoded.policy_digest,
     })
@@ -56,6 +75,8 @@ pub(crate) fn network_section(
     match binding {
         Some(binding) => crate::engine::section(&NetworkSection {
             policy_digest: binding.policy_digest.clone(),
+            revision: None,
+            update: None,
         }),
         None => Ok(None),
     }
@@ -64,12 +85,12 @@ pub(crate) fn network_section(
 /// An admission's record beside its row's columns.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct AdmissionRecord {
-    epoch: u64,
-    admission: u64,
-    policy_digest: String,
+pub(crate) struct AdmissionRecord {
+    pub(crate) epoch: u64,
+    pub(crate) admission: u64,
+    pub(crate) policy_digest: String,
     #[serde(default)]
-    forwards: Vec<(u16, u16)>,
+    pub(crate) forwards: Vec<(u16, u16)>,
 }
 
 /// The mark ledger, resumed from the store at its first use.
@@ -126,7 +147,7 @@ fn put_marks<D: Driver + 'static>(
 }
 
 /// Takes a mark of the epoch: a reservation the ledger asks for is recorded first.
-fn take_mark<D: Driver + 'static>(
+pub(crate) fn take_mark<D: Driver + 'static>(
     core: &Core<D>,
     operation: &OperationId,
 ) -> Result<(NetworkEpoch, u32)> {
@@ -189,7 +210,7 @@ fn write_admission<D: Driver + 'static>(
     Ok(())
 }
 
-fn grant(
+pub(crate) fn grant(
     sandbox: SandboxId,
     generation: u64,
     mark: u32,
@@ -225,6 +246,50 @@ pub(crate) fn admission_of<D: Driver + 'static>(
             row.generation,
         ))
     }))
+}
+
+/// The admission a sandbox's record holds: its phase and the admission it names.
+pub(crate) fn standing<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: &SandboxId,
+) -> Result<Option<(AdmissionPhase, EgressAdmission)>> {
+    let stored = core
+        .store
+        .shard_for(sandbox)
+        .read(|view| view.admission(sandbox))
+        .context(StoreSnafu)?;
+    Ok(stored.and_then(|row| {
+        let record = record_of(&row)?;
+        let mark = u32::try_from(row.mark).ok()?;
+        Some((
+            AdmissionPhase::read(&row.phase),
+            grant(*sandbox, row.generation, mark, &record),
+        ))
+    }))
+}
+
+/// Records `admission` in its sandbox's shard at `phase`: the record a live update moves to
+/// its replacement, or back.
+pub(crate) fn record_admission<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    admission: &EgressAdmission,
+    phase: AdmissionPhase,
+) -> Result<()> {
+    write_admission(
+        core,
+        operation,
+        admission.sandbox,
+        admission.generation,
+        admission.mark,
+        phase,
+        &AdmissionRecord {
+            epoch: admission.epoch,
+            admission: admission.admission,
+            policy_digest: admission.policy_digest.clone(),
+            forwards: admission.forwards.clone(),
+        },
+    )
 }
 
 /// Opens an admission of the run of `sandbox` at `generation` under `binding`, with the live

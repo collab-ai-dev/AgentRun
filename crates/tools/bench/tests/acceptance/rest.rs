@@ -360,7 +360,7 @@ fn further() -> Vec<Scenario> {
             "further.11-overlay-templates",
             "R2",
             "Overlay templates and published layers",
-            "EROFS overlays are mounted by the guest kernel",
+            "EROFS overlays are mounted by the guest kernel, and a publication from a sandbox cuts the guest's real ext4 disk with its filesystems frozen and builds the next version's writable disk with `mkfs.ext4` from a tar stream (e2fsprogs 1.47.1 or later): the simulated backend keeps no guest disk and macOS has no `mkfs.ext4`",
         ),
         Scenario::linux(
             "further.12-oci-images",
@@ -1707,7 +1707,9 @@ fn archived_filesystem_pause() -> Outcome {
         client
             .pause_sandbox(
                 &id,
-                &model::<PauseRequest>(json!({"kind": "filesystem_only", "retention": "archived"}))?,
+                &model::<PauseRequest>(
+                    json!({"kind": "filesystem_only", "retention": "archived"}),
+                )?,
             )
             .await
             .ctx("an archived filesystem-only pause")?;

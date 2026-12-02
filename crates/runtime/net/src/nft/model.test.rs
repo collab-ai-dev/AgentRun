@@ -230,3 +230,44 @@ fn a_rule_with_an_anonymous_interval_set_declares_it_first() {
     assert_eq!(list.len(), 3);
     assert_eq!(encoded[2].1 & 0x800, 0x800);
 }
+
+#[test]
+fn an_elements_dump_reads_back_the_keys_and_comments_an_add_wrote() {
+    let mut tx = Transaction::new();
+    tx.push(Command::AddElements {
+        table: table(),
+        set: "binding_states".into(),
+        items: vec![
+            Item::Key {
+                key: Value::mark(0x0100_0002),
+                data: None,
+                comment: Some("2:0000000000000003:80000001:a:00ff".into()),
+            },
+            Item::key(Value::mark(7)),
+        ],
+    });
+    // The kernel answers a dump with the messages an add sends.
+    let encoded = tx.encode();
+    let datagram = &encoded[0];
+    let message = &split(datagram).unwrap()[0];
+    let elements = parse_elements(message.payload).unwrap();
+    assert_eq!(
+        elements,
+        vec![
+            DumpedElement {
+                key: 0x0100_0002u32.to_ne_bytes().to_vec(),
+                comment: Some("2:0000000000000003:80000001:a:00ff".into()),
+            },
+            DumpedElement {
+                key: 7u32.to_ne_bytes().to_vec(),
+                comment: None,
+            },
+        ]
+    );
+    let request = elements_request(&table(), "binding_states", 9);
+    let sent = &split(&request).unwrap()[0];
+    assert_eq!(sent.kind & 0xff, MSG_GETSETELEM);
+    assert_eq!(sent.sequence, 9);
+    let fields = attrs(&sent.payload[4..]).unwrap();
+    assert_eq!(find(&fields, 2).unwrap().str(), Some("binding_states"));
+}

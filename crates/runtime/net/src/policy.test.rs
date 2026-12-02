@@ -318,3 +318,78 @@ fn evidence_round_trips_through_its_comments() {
     assert!(commit.contains("add element inet ar_marks_node-a open { 0x80000009 }"));
     assert!(commit.contains(&format!("comment \"{}\"", evidence.state_comment())));
 }
+
+#[test]
+fn a_close_cuts_both_marks_and_an_abandon_restates_the_binding_that_stands() {
+    let table = PolicyTable::new(settings());
+    let gens = generations(1);
+    let generation = gens[0].mark();
+    let claim = TableRef::inet("ar_marks_node-a");
+    let previous = MarkRange::DEFAULT.mark(8).unwrap();
+    let next = MarkRange::DEFAULT.mark(9).unwrap();
+    let closed = Evidence {
+        fence: [7; 32],
+        operation: [3; 16],
+        revision: 2,
+        mark: next,
+        phase: EvidencePhase::Closed,
+        digest: PolicyDigest::of(b"x"),
+    };
+    let close = table
+        .close_update(&claim, generation, &[previous, next], 4, &closed)
+        .render();
+    assert!(close.contains("destroy element inet ar_marks_node-a open { 0x80000008 }"));
+    assert!(close.contains("destroy element inet ar_marks_node-a open { 0x80000009 }"));
+    assert!(close.contains(&format!(
+        "destroy chain inet ar_policy_node-a hold_{:08x}_0000000000000004",
+        generation.get()
+    )));
+    assert!(close.contains(":c:"));
+    // The evidence is written destroy-then-add, never by a flush.
+    assert!(!close.contains("flush set"));
+    let restored = Evidence {
+        revision: 1,
+        mark: previous,
+        phase: EvidencePhase::Committed,
+        ..closed
+    };
+    let abandon = table
+        .abandon_update(&claim, generation, next, 4, &restored)
+        .render();
+    assert!(abandon.contains("destroy element inet ar_marks_node-a open { 0x80000009 }"));
+    assert!(!abandon.contains("open { 0x80000008 }"));
+    assert!(abandon.contains(&restored.state_comment()));
+}
+
+#[test]
+fn evidence_reads_back_from_a_dump_by_its_generation_mark() {
+    use crate::nft::model::DumpedElement;
+    let gens = generations(2);
+    let mark = MarkRange::DEFAULT.mark(9).unwrap();
+    let evidence = Evidence {
+        fence: [1; 32],
+        operation: [2; 16],
+        revision: 5,
+        mark,
+        phase: EvidencePhase::Staged,
+        digest: PolicyDigest::of(b"y"),
+    };
+    let element = |generation: GenerationMark, comment: String| DumpedElement {
+        key: Value::mark(generation.get()).bytes,
+        comment: Some(comment),
+    };
+    let fences = vec![element(gens[0].mark(), evidence.fence_comment())];
+    let states = vec![
+        element(gens[1].mark(), "2:garbage".into()),
+        element(gens[0].mark(), evidence.state_comment()),
+    ];
+    assert_eq!(
+        read_evidence(gens[0].mark(), &fences, &states, MarkRange::DEFAULT),
+        Some(evidence)
+    );
+    // An element of one set alone, or one that does not parse, proves nothing.
+    assert_eq!(
+        read_evidence(gens[1].mark(), &fences, &states, MarkRange::DEFAULT),
+        None
+    );
+}

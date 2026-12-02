@@ -121,7 +121,11 @@ fn a_disposition_reads_as_a_publication() {
         Publication::Running
     );
     assert!(matches!(
-        judge(&disposition(Disposition::Applied, NodeOperationPhase::Applied, true)),
+        judge(&disposition(
+            Disposition::Applied,
+            NodeOperationPhase::Applied,
+            true
+        )),
         Publication::Applied(_)
     ));
     // An applied publication with no startup checkpoint is the node's fault.
@@ -130,11 +134,7 @@ fn a_disposition_reads_as_a_publication() {
         p.startup = None;
     }
     assert!(matches!(judge(&no_startup), Publication::Failed(e) if !e.retryable));
-    let mut failed = disposition(
-        Disposition::NotApplied,
-        NodeOperationPhase::Failed,
-        false,
-    );
+    let mut failed = disposition(Disposition::NotApplied, NodeOperationPhase::Failed, false);
     failed.error = Some(InternalError {
         code: InternalErrorCode::CapacityUnavailable,
         retryable: true,
@@ -215,7 +215,12 @@ async fn a_publication_runs_through_seal_publication_and_registration() {
     assert_eq!(s.registrations.len(), 1);
     assert_eq!(s.registrations[0].artifact_id, "tpl-v2");
     assert_eq!(
-        s.registrations[0].startup.as_ref().unwrap().class.cpu_template,
+        s.registrations[0]
+            .startup
+            .as_ref()
+            .unwrap()
+            .class
+            .cpu_template,
         "intel-v1"
     );
     assert_eq!(

@@ -252,10 +252,13 @@ pub fn fake_cut(
         &dir.join("drive-0.link"),
     );
     if fs::symlink_metadata(drive.link()).is_err() {
+        // A test may lay the base out first: a disk of its own.
         let base = dir.join("base.img");
-        fs::File::create(&base)
-            .and_then(|file| file.set_len(1 << 30))
-            .map_err(|error| error.to_string())?;
+        if !base.exists() {
+            fs::File::create(&base)
+                .and_then(|file| file.set_len(1 << 30))
+                .map_err(|error| error.to_string())?;
+        }
         drive
             .create(
                 agentrun_chains::BaseSource::File(&base),
@@ -580,10 +583,9 @@ impl Driver for FakeDriver {
     ) -> agentrun_vmm_driver::Result<agentrun_vmm_driver::RootCut> {
         self.call("cut_root");
         self.live(vm, "cut_root")?;
-        fake_cut(&self.system_dir, vm.backend_id, op)
-            .map_err(|error| {
-                agentrun_vmm_driver::DriverError::failed("cut_root", Disposition::NotApplied, error)
-            })
+        fake_cut(&self.system_dir, vm.backend_id, op).map_err(|error| {
+            agentrun_vmm_driver::DriverError::failed("cut_root", Disposition::NotApplied, error)
+        })
     }
 
     fn end(&self, _op: OperationId, vm: &FakeVm) -> agentrun_vmm_driver::Result<()> {

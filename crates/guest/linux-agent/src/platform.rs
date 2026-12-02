@@ -283,9 +283,7 @@ impl GuestPlatform for LinuxGuest {
                 .freezer
                 .quiesce()
                 .map(AgentResponse::GuestQuiesced),
-            AgentRequest::ThawGuest(_) => {
-                self.seed.freezer.thaw().map(AgentResponse::GuestThawed)
-            }
+            AgentRequest::ThawGuest(_) => self.seed.freezer.thaw().map(AgentResponse::GuestThawed),
             request => Err(agentrun_agent_core::unsupported(format!(
                 "this guest does not run `{}` yet",
                 request.operation()

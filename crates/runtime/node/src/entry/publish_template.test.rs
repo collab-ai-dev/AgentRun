@@ -53,7 +53,12 @@ impl PublishTools for Tools {
         direct_out: &Path,
     ) -> Result<LayerReport, BoxError> {
         // The pinned chain and its base stay readable whatever the sandbox does next.
-        assert!(plan.disk.dir.join(plan.disk.head.as_ref().unwrap()).is_file());
+        assert!(
+            plan.disk
+                .dir
+                .join(plan.disk.head.as_ref().unwrap())
+                .is_file()
+        );
         assert!(plan.disk.base.exists());
         self.plans.lock().push(plan.clone());
         fs::write(out, &self.change).unwrap();
@@ -303,7 +308,11 @@ fn a_publication_cuts_frozen_and_uploads_the_next_version() {
     let stored = tools.stored.lock();
     assert_eq!(
         stored.len(),
-        published.copies.iter().filter(|c| c.new == Some(true)).count()
+        published
+            .copies
+            .iter()
+            .filter(|c| c.new == Some(true))
+            .count()
     );
     let root = published
         .durable_location
@@ -311,8 +320,7 @@ fn a_publication_cuts_frozen_and_uploads_the_next_version() {
         .unwrap();
     assert_eq!(stored.last().map(String::as_str), Some(root));
     assert!(node.dir.path().join("origin").join(root).is_file());
-    let upper: serde_json::Value =
-        serde_json::to_value(&published.manifest).unwrap();
+    let upper: serde_json::Value = serde_json::to_value(&published.manifest).unwrap();
     assert_eq!(upper["artifact_id"], order.version.to_string());
 
     // The outcome is journaled and answered from the journal.
@@ -340,7 +348,10 @@ fn a_guest_that_does_not_freeze_refuses_the_publication_untouched() {
         .engine()
         .publish_template(&order(&node, id), &tools)
         .unwrap_err();
-    assert!(matches!(error, EngineError::Unsupported { .. }), "{error:?}");
+    assert!(
+        matches!(error, EngineError::Unsupported { .. }),
+        "{error:?}"
+    );
     assert!(!node.host.calls().contains(&"suspend"));
     assert!(!node.host.calls().contains(&"cut_root"));
     assert_eq!(cut_rows(&node), 0);
@@ -412,4 +423,141 @@ fn a_crash_at_each_point_of_the_frozen_cut_leaves_the_guest_running_and_thawed()
         };
         node.engine().publish_template(&again, &tools).unwrap();
     }
+}
+
+/// The encoder the confined child runs, here in the test's own process, over the pinned chain.
+#[cfg(target_os = "linux")]
+struct RealTools {
+    inner: Tools,
+}
+
+#[cfg(target_os = "linux")]
+struct CutBytes(agentrun_chains::ChainReader);
+
+#[cfg(target_os = "linux")]
+impl agentrun_layer_codec::ByteSource for CutBytes {
+    type Error = agentrun_chains::ChainError;
+
+    fn len(&self) -> u64 {
+        self.0.size()
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
+        self.0.read(offset, buf)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PublishTools for RealTools {
+    fn encode_layer(
+        &self,
+        plan: &LayerPlan,
+        out: &Path,
+        direct_out: &Path,
+    ) -> Result<LayerReport, BoxError> {
+        use agentrun_image_builder::erofs::{ErofsImage, FileSource};
+        let head = plan.disk.head.as_deref().unwrap();
+        let chain = agentrun_chains::DiskChain::from_head(&plan.disk.dir, head).unwrap();
+        let reader = agentrun_chains::ChainReader::open(&chain, &plan.disk.base).unwrap();
+        let disk = agentrun_image_builder::Ext4Reader::open(CutBytes(reader)).unwrap();
+        let layers: Vec<_> = plan
+            .layers
+            .iter()
+            .map(|path| ErofsImage::open(FileSource::open(path).unwrap()).unwrap())
+            .collect();
+        let mut layer = Vec::new();
+        let mut direct = Vec::new();
+        let stats = agentrun_image_builder::SandboxLayer::default()
+            .encode(&disk, &layers, &mut layer, &mut direct)
+            .unwrap();
+        fs::write(out, layer).unwrap();
+        fs::write(direct_out, direct).unwrap();
+        Ok(LayerReport {
+            layer_entries: stats.layer_entries,
+            whiteouts: stats.whiteouts,
+            ..LayerReport::default()
+        })
+    }
+
+    fn build_disk(
+        &self,
+        stream: &Path,
+        out: &Path,
+        size: u64,
+        uuid: &[u8; 16],
+        time: i64,
+    ) -> Result<(), BoxError> {
+        agentrun_image_builder::build_disk_from_stream(stream, out, size, uuid, time)
+            .map(drop)
+            .map_err(BoxError::new)
+    }
+
+    fn store(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        digest: &str,
+        bound: Duration,
+    ) -> Result<(), BoxError> {
+        self.inner.store(key, path, size, digest, bound)
+    }
+}
+
+/// The whole disk path on a real disk (Linux: `mkfs.ext4` builds the guest's disk and the next
+/// writable disk from tar streams): the guest's ext4 cut through a real chain and pinned, its
+/// change encoded in user space as the child encodes it, the images built and uploaded.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_real_ext4_disk_publishes_through_the_encoder() {
+    let node = FakeNode::new();
+    let id = node.create();
+    let backend = node.host.live_of(id)[0].0;
+    let dir = node
+        .dir
+        .path()
+        .join("fake-deltas")
+        .join(backend.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    let tree = node.dir.path().join("guest.tar");
+    fs::write(
+        &tree,
+        stream(&[
+            ("upper/", EntryType::Directory, b"", 3),
+            ("upper/new", EntryType::Regular, b"fresh", 3),
+            ("upper/etc/", EntryType::Directory, b"", 3),
+            ("upper/etc/conf", EntryType::Char, b"", 3),
+            ("work/", EntryType::Directory, b"", 3),
+            ("direct/", EntryType::Directory, b"", 3),
+        ]),
+    )
+    .unwrap();
+    if let Err(error) = agentrun_image_builder::build_disk_from_stream(
+        &tree,
+        &dir.join("base.img"),
+        1 << 30,
+        &[1; 16],
+        3,
+    ) {
+        eprintln!("skipped: mkfs.ext4 does not build from a tar stream here: {error}");
+        return;
+    }
+    let tools = RealTools {
+        inner: Tools::new(&node.dir.path().join("origin"), Vec::new()),
+    };
+    let order = order(&node, id);
+    let published = node.engine().publish_template(&order, &tools).unwrap();
+    assert_eq!(published.images.len(), 4);
+    assert_eq!(published.virtual_size, 1 << 30);
+    let stored = tools.inner.stored.lock();
+    assert_eq!(
+        stored.len(),
+        published
+            .copies
+            .iter()
+            .filter(|c| c.new == Some(true))
+            .count()
+    );
+    assert_eq!(cut_rows(&node), 0);
+    assert_eq!(pins(&node), 0);
 }

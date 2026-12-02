@@ -23,8 +23,11 @@ pub struct Link {
     /// Requests are relayed and their answers dropped, as `tc` drops a path's way back.
     drop_answers: Arc<AtomicBool>,
     /// What each connection relayed while answers were dropped, with when it began.
-    dropped: Arc<Mutex<Vec<(std::time::Instant, Vec<u8>)>>>,
+    dropped: Arc<Mutex<Vec<Relayed>>>,
 }
+
+/// What one connection relayed, with when it began.
+type Relayed = (std::time::Instant, Vec<u8>);
 
 impl Link {
     /// A link on `runtime` from a fresh localhost port to `target`.

@@ -282,7 +282,11 @@ fn publish<D: Driver + 'static>(
         NodeApiError::unsupported("a publication: this node reads no registered template")
     })?;
     let source = resolver
-        .template(&request.source, &request.source.artifact_id, unix_ms(deadline))
+        .template(
+            &request.source,
+            &request.source.artifact_id,
+            unix_ms(deadline),
+        )
         .context(crate::error::ResolveSnafu {
             what: "the source version's documents",
         })?;
@@ -322,7 +326,9 @@ fn publish<D: Driver + 'static>(
         target_instance: None,
         not_after_ms: None,
         budget: BUILD_BUDGET.min(deadline.saturating_duration_since(Instant::now())),
-        digest: SemanticDigest::of_bytes(format!("publish-build:{}", mutation.operation_id).as_bytes()),
+        digest: SemanticDigest::of_bytes(
+            format!("publish-build:{}", mutation.operation_id).as_bytes(),
+        ),
         source: StartSource::Template {
             reference: version.to_string(),
         },

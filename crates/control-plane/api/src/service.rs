@@ -1755,7 +1755,10 @@ impl ApiService {
                 else {
                     return Ok(None);
                 };
-                if let Some(found) = page.templates.into_iter().find(|v| v.artifact_id == artifact)
+                if let Some(found) = page
+                    .templates
+                    .into_iter()
+                    .find(|v| v.artifact_id == artifact)
                 {
                     return Ok(Some(found));
                 }
@@ -1833,7 +1836,10 @@ impl ApiService {
                 "the sandbox has no running guest",
             ));
         }
-        if record.toolkit_mounts.as_ref().is_some_and(|t| !t.is_empty())
+        if record
+            .toolkit_mounts
+            .as_ref()
+            .is_some_and(|t| !t.is_empty())
             || record.export_path.is_some()
         {
             return Err(unsupported(

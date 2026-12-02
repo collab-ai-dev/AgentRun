@@ -20,7 +20,9 @@ use parking_lot::Mutex;
 use crate::mounts::{MountLine, parse_mountinfo};
 
 /// The filesystems a freeze takes: block filesystems whose kernel driver freezes.
-const FREEZABLE: &[&str] = &["ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "vfat", "exfat"];
+const FREEZABLE: &[&str] = &[
+    "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "vfat", "exfat",
+];
 
 /// The system calls a freeze makes.
 pub trait FreezeSystem: Send + Sync + 'static {
@@ -75,7 +77,10 @@ pub fn freeze_points(mounts: &[MountLine]) -> Vec<String> {
     }
     // Outermost first: the fewest components, then the order the mounts were made in.
     points.sort_by_key(|mount| depth(&mount.point));
-    points.into_iter().map(|mount| mount.point.clone()).collect()
+    points
+        .into_iter()
+        .map(|mount| mount.point.clone())
+        .collect()
 }
 
 fn depth(point: &str) -> usize {
@@ -211,7 +216,9 @@ mod kernel {
     pub fn open(point: &str) -> io::Result<OwnedFd> {
         rustix::fs::open(
             point,
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         )
         .map_err(io::Error::from)

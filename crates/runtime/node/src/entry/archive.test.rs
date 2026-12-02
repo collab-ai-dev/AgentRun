@@ -159,7 +159,11 @@ fn a_commit_that_runs_to_its_timeout_waits_from_its_failure() {
     assert_eq!(next(&node), 2_000, "the wait counts from the failure");
     let sent = node.archives.commits.lock().len();
     settle(&node);
-    assert_eq!(node.archives.commits.lock().len(), sent, "sent again at once");
+    assert_eq!(
+        node.archives.commits.lock().len(),
+        sent,
+        "sent again at once"
+    );
     node.clock.advance(2_000);
     settle(&node);
     assert_eq!(next(&node), 4_000, "the wait doubles from the failure");

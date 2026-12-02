@@ -141,6 +141,14 @@ mod portable {
     pub fn write_sysctl(_sysctl: &Sysctl) -> Result<()> {
         UnsupportedSnafu { what: "sysctls" }.fail()
     }
+
+    /// Dumps a set's elements: this system has no nf_tables.
+    pub fn set_elements(
+        _table: &crate::nft::model::TableRef,
+        _set: &str,
+    ) -> Result<Vec<crate::nft::model::DumpedElement>> {
+        UnsupportedSnafu { what: "nf_tables" }.fail()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -382,6 +390,20 @@ mod linux {
     pub fn sweep_hub(pass: &SweepPass) -> Result<()> {
         sweep_hub_sockets(&mut NetlinkQuery::sock_diag()?, pass)?;
         sweep_hub_conntrack(&mut NetlinkQuery::conntrack()?, pass)
+    }
+
+    /// The elements of `set` in `table` of the calling thread's namespace, with their
+    /// comments: one netlink dump.
+    pub fn set_elements(
+        table: &crate::nft::model::TableRef,
+        set: &str,
+    ) -> Result<Vec<crate::nft::model::DumpedElement>> {
+        let mut query = NetlinkQuery::over(netfilter()?);
+        let answers = query.dump(
+            |sequence| crate::nft::model::elements_request(table, set, sequence),
+            crate::nft::model::parse_elements,
+        )?;
+        Ok(answers.into_iter().flatten().collect())
     }
 
     /// The root's part of a sweep pass, over the root namespace's conntrack table.

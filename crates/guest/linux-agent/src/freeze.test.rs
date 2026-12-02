@@ -124,7 +124,10 @@ fn a_freeze_that_fails_thaws_what_it_took_and_answers_an_error() {
     let calls = Arc::clone(&fake.calls);
     let freezer = Freezer::new(Box::new(fake));
     let error = freezer.quiesce().unwrap_err();
-    assert!(error.message.contains("/run/agentrun-storage/root"), "{error:?}");
+    assert!(
+        error.message.contains("/run/agentrun-storage/root"),
+        "{error:?}"
+    );
     assert_eq!(calls.lock().thawed, vec!["/mnt/scratch"]);
     assert!(!freezer.holds());
 }
@@ -135,7 +138,10 @@ fn a_guest_with_nothing_to_freeze_answers_unsupported() {
         "22 1 0:20 / / rw - virtiofs root rw\n23 22 0:21 / /proc rw - proc proc rw\n",
     )));
     let error = freezer.quiesce().unwrap_err();
-    assert_eq!(error.code, agentrun_guest_wire::operations::AgentErrorCode::Unsupported);
+    assert_eq!(
+        error.code,
+        agentrun_guest_wire::operations::AgentErrorCode::Unsupported
+    );
 }
 
 #[test]

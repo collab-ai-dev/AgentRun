@@ -197,3 +197,134 @@ fn a_version_of_no_layer_or_past_four_is_refused() {
         assert!(error.to_string().contains("layers"), "{error}");
     }
 }
+
+/// The whole path on a real ext4 disk (Linux: `mkfs.ext4` reads tar streams since e2fsprogs
+/// 1.47.1): a sandbox's disk made by `mkfs.ext4` from a tree, its change encoded in user space,
+/// the next version's images built over the version, and its writable disk built from the direct
+/// stream, each checked by `fsck.erofs` and `e2fsck` where installed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_sandboxs_real_ext4_disk_publishes_its_next_version() {
+    use crate::erofs::FileSource as Source;
+    use crate::ext4read::Ext4Reader;
+    use crate::sandbox::SandboxLayer;
+    use crate::upper::build_disk_from_stream;
+
+    let mut kit = Kit::new();
+    let base = base_layer(&mut kit);
+    let layers = version(&kit, &kit.path("version"), &[base]);
+    // The sandbox's disk as its guest left it: a new file, a whiteout of `/keep`, and a direct
+    // subtree with a file.
+    let mut tree = tar::Builder::new(Vec::new());
+    for (path, kind, data) in [
+        ("upper/", EntryType::Directory, &b""[..]),
+        ("upper/new", EntryType::Regular, &b"fresh"[..]),
+        ("upper/keep", EntryType::Char, &b""[..]),
+        ("work/", EntryType::Directory, &b""[..]),
+        ("direct/", EntryType::Directory, &b""[..]),
+        ("direct/data/", EntryType::Directory, &b""[..]),
+        (
+            "direct/data/note",
+            EntryType::Regular,
+            &b"kept on the disk"[..],
+        ),
+    ] {
+        let mut header = Header::new_ustar();
+        header.set_entry_type(kind);
+        header.set_mode(if kind == EntryType::Directory {
+            0o755
+        } else {
+            0o644
+        });
+        header.set_uid(1000);
+        header.set_gid(1000);
+        header.set_mtime(5);
+        header.set_size(data.len() as u64);
+        if kind == EntryType::Char {
+            header.set_device_major(0).unwrap();
+            header.set_device_minor(0).unwrap();
+        }
+        tree.append_data(&mut header, path, data).unwrap();
+    }
+    let source_tar = kit.path("source.tar");
+    std::fs::write(&source_tar, tree.into_inner().unwrap()).unwrap();
+    let disk = kit.path("disk.ext4");
+    if let Err(error) = build_disk_from_stream(&source_tar, &disk, 64 << 20, &[7; 16], 5) {
+        eprintln!("skipped: mkfs.ext4 does not build from a tar stream here: {error}");
+        return;
+    }
+    let reader = Ext4Reader::open(Source::open(&disk).unwrap()).unwrap();
+    let lowers = [open(&layers[0])];
+    let mut change = Vec::new();
+    let mut direct = Vec::new();
+    let stats = SandboxLayer::default()
+        .encode(&reader, &lowers, &mut change, &mut direct)
+        .unwrap();
+    assert_eq!(stats.whiteouts, 1);
+    let out = kit.path("out");
+    std::fs::create_dir(&out).unwrap();
+    let mut store = ContentStore::create(&kit.path("spill2")).unwrap();
+    let next = NextVersion {
+        input: "publication",
+        layers: &layers,
+        direct: &[],
+    }
+    .build(&mut change.as_slice(), &mut store, &out)
+    .unwrap();
+    let devices: Vec<_> = next.layers.iter().map(|l| open(l.path())).collect();
+    let merged = describe_image(&open(&next.metadata.path), &devices);
+    assert_eq!(merged["new"].data, b"fresh");
+    assert!(!merged.contains_key("keep"));
+    assert_eq!(merged["etc/conf"].data, b"conf");
+    let paths: Vec<&Path> = next.layers.iter().map(NextLayer::path).collect();
+    crate::testkit::kernel::fsck(&next.metadata.path, &paths);
+    // The next version's writable disk: `upper/` and `work/` empty, the direct subtree whole.
+    let direct_tar = kit.path("direct.tar");
+    std::fs::write(&direct_tar, &direct).unwrap();
+    let upper = kit.path("upper.ext4");
+    build_disk_from_stream(&direct_tar, &upper, 64 << 20, &[9; 16], 5).unwrap();
+    let built = Ext4Reader::open(Source::open(&upper).unwrap()).unwrap();
+    let names = |reader: &Ext4Reader<Source>, inode| -> Vec<Vec<u8>> {
+        let mut names: Vec<Vec<u8>> = reader
+            .read_dir(&inode)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .filter(|n| {
+                n.as_slice() != b"." && n.as_slice() != b".." && n.as_slice() != b"lost+found"
+            })
+            .collect();
+        names.sort();
+        names
+    };
+    let root = built.root().unwrap();
+    assert_eq!(
+        names(&built, root.clone()),
+        [b"direct".to_vec(), b"upper".to_vec(), b"work".to_vec()]
+    );
+    let entries = built.read_dir(&root).unwrap();
+    let find = |name: &[u8]| entries.iter().find(|e| e.name == name).unwrap().ino;
+    assert!(names(&built, built.inode(find(b"upper")).unwrap()).is_empty());
+    let data = built
+        .read_dir(&built.inode(find(b"direct")).unwrap())
+        .unwrap();
+    let data = data.iter().find(|e| e.name == b"data").unwrap().ino;
+    let note = built.read_dir(&built.inode(data).unwrap()).unwrap();
+    let note = built
+        .inode(note.iter().find(|e| e.name == b"note").unwrap().ino)
+        .unwrap();
+    assert_eq!(built.read_all(&note, 1 << 20).unwrap(), b"kept on the disk");
+    assert_eq!((note.uid, note.gid), (1000, 1000));
+    match std::process::Command::new("e2fsck")
+        .args(["-fn"])
+        .arg(&upper)
+        .output()
+    {
+        Ok(out) => assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        ),
+        Err(_) => eprintln!("skipped: e2fsck is not installed"),
+    }
+}

@@ -291,3 +291,150 @@ fn a_hub_and_a_slot_are_built_in_a_scratch_namespace_and_a_generation_binds() {
     }
     result.unwrap();
 }
+
+/// Needs Linux (network namespaces, nf_tables 6.3 or later) and root: in a throwaway namespace,
+/// a live update's stage, commit, evidence read-back and close apply to the policy and claim
+/// tables, and the evidence a commit wrote is what a dump reads back. Skipped where not root.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_live_update_stages_commits_reads_its_evidence_back_and_closes() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use agentrun_identity::NodeId;
+    use agentrun_net::sys::{NetNamespace, NfSocket, apply_alone, set_elements};
+    use agentrun_net::{
+        Binding, Evidence, EvidencePhase, HostNames, Ipam, IpamSettings, MarkRange, PolicyTable,
+        PolicyTableSettings, read_evidence,
+    };
+    use agentrun_network_policy::{CanonicalPolicy, Cidr, DenySet};
+
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: the kernel test needs root");
+        return;
+    }
+    let name = format!("artest-update-{}", std::process::id());
+    let namespace = NetNamespace::create(&name).unwrap();
+    let names = HostNames::new(NodeId::parse("update-test").unwrap());
+    let pools = vec![
+        Cidr::parse("10.240.0.0/16").unwrap(),
+        Cidr::parse("fd42:7362:6e61::/48").unwrap(),
+    ];
+    let mut ipam = Ipam::new(&IpamSettings {
+        ipv4_pool: Some(pools[0]),
+        ipv6_pool: Some(pools[1]),
+        max_network_slots: 8,
+        pooled_jails: 0,
+        reuse_delay: Duration::from_secs(30),
+    })
+    .unwrap();
+    let generation = ipam.allocate(Instant::now()).unwrap();
+    let settings = PolicyTableSettings {
+        names: names.clone(),
+        pools,
+        masquerade_v4: true,
+        masquerade_v6: true,
+        nat64: Vec::new(),
+        deny: Arc::new(DenySet::new(&[], &[]).unwrap()),
+    };
+    let result = namespace.run(move || {
+        let mut nf = NfSocket::root();
+        let mut table = PolicyTable::new(settings);
+        apply_alone(&mut nf, &table.install(), "the policy table").unwrap();
+        let claim = agentrun_net::Claim {
+            node: names.node().clone(),
+            range: MarkRange::DEFAULT,
+            net_uid: 991,
+        };
+        apply_alone(
+            &mut nf,
+            &agentrun_net::claim_install(&names, &claim),
+            "the claim table",
+        )
+        .unwrap();
+        let open = CanonicalPolicy::from_json(br#"{"allow": {"mode": "unrestricted"}, "deny": []}"#)
+            .unwrap();
+        let narrow = CanonicalPolicy::from_json(
+            br#"{"allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": ["198.51.100.0/24"], "ports": [{"first": 443, "last": 443}]}]}, "deny": []}"#,
+        )
+        .unwrap();
+        let first = Binding {
+            generation,
+            digest: *open.digest(),
+            restrictions: vec![Arc::new(open)],
+            grants: None,
+        };
+        apply_alone(&mut nf, &table.plan_bind(&first).full, "a bind").unwrap();
+        table.bound(&first);
+        let previous = MarkRange::DEFAULT.mark(1).unwrap();
+        let next = MarkRange::DEFAULT.mark(2).unwrap();
+        apply_alone(
+            &mut nf,
+            &agentrun_net::host_gate(&names, previous, true),
+            "the gate",
+        )
+        .unwrap();
+        let update = Binding {
+            generation,
+            digest: *narrow.digest(),
+            restrictions: vec![Arc::new(narrow)],
+            grants: None,
+        };
+        let staged = Evidence {
+            fence: [5; 32],
+            operation: [6; 16],
+            revision: 2,
+            mark: next,
+            phase: EvidencePhase::Staged,
+            digest: update.digest,
+        };
+        let policy_table = table.table().clone();
+        let read = |generation| {
+            let fences = set_elements(&policy_table, "binding_fences").unwrap();
+            let states = set_elements(&policy_table, "binding_states").unwrap();
+            read_evidence(generation, &fences, &states, MarkRange::DEFAULT)
+        };
+        apply_alone(&mut nf, &table.stage(&update, 1, &staged), "a stage").unwrap();
+        assert_eq!(read(generation.mark()), Some(staged.clone()));
+        // A stage sent again over what it wrote applies (the hold flushed and rewritten).
+        apply_alone(&mut nf, &table.stage(&update, 1, &staged), "a stage again").unwrap();
+        let committed = Evidence {
+            phase: EvidencePhase::Committed,
+            ..staged.clone()
+        };
+        let claim_table = agentrun_net::nft::model::TableRef::inet(names.claim_table());
+        apply_alone(
+            &mut nf,
+            &table.commit_update(&claim_table, &update, previous, &committed),
+            "a commit",
+        )
+        .unwrap();
+        table.bound(&update);
+        assert_eq!(read(generation.mark()), Some(committed.clone()));
+        let marks: Vec<_> = set_elements(&claim_table, "open")
+            .unwrap()
+            .into_iter()
+            .map(|element| element.key)
+            .collect();
+        assert_eq!(marks, vec![next.get().to_ne_bytes().to_vec()]);
+        // The hold goes once the update settled.
+        apply_alone(&mut nf, &table.drop_hold(generation.mark(), 1), "the hold").unwrap();
+        // A close cuts both marks and records `closed`.
+        let closed = Evidence {
+            phase: EvidencePhase::Closed,
+            ..committed
+        };
+        apply_alone(
+            &mut nf,
+            &table.close_update(&claim_table, generation.mark(), &[previous, next], 1, &closed),
+            "a close",
+        )
+        .unwrap();
+        assert_eq!(read(generation.mark()), Some(closed));
+        assert!(set_elements(&claim_table, "open").unwrap().is_empty());
+    });
+    let path = format!("/run/netns/{name}");
+    let _ = rustix::mount::unmount(path.as_str(), rustix::mount::UnmountFlags::DETACH);
+    let _ = std::fs::remove_file(&path);
+    result.unwrap();
+}

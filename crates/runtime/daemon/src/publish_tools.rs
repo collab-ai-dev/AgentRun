@@ -97,3 +97,7 @@ impl PublishTools for DaemonPublishTools {
             .map_err(BoxError::new)
     }
 }
+
+#[cfg(test)]
+#[path = "publish_tools.test.rs"]
+mod tests;

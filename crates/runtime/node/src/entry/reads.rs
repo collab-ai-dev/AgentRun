@@ -48,7 +48,7 @@ pub enum BindingPhase {
 }
 
 /// A run's network binding as the row keeps it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BindingView {
     /// The run.
     pub run_id: ExecutionId,
@@ -132,24 +132,6 @@ pub struct SnapshotView {
     pub created_at_ms: i64,
 }
 
-/// The binding revision a row records: one until a live update moves it.
-#[derive(Clone, Debug, Default, Deserialize)]
-struct RevisionOf {
-    #[serde(default)]
-    revision: Option<u64>,
-    #[serde(default)]
-    policy_digest: Option<String>,
-}
-
-fn binding_of(entry: &SandboxEntry) -> RevisionOf {
-    entry
-        .record
-        .network
-        .as_ref()
-        .and_then(|section| section.decode::<RevisionOf>().ok())
-        .unwrap_or_default()
-}
-
 fn running_run(entry: &SandboxEntry, what: &'static str) -> Result<ExecutionId> {
     if entry.state != NodeState::Running {
         return Err(EngineError::conflict(entry.sandbox_id, entry.state, what));
@@ -182,22 +164,8 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         core.check_alive()?;
         let entry = live_row(core, sandbox)?;
-        let run_id = running_run(&entry, "a network binding read")?;
-        let held = binding_of(&entry);
-        let revision = held.revision.unwrap_or(1).max(1);
-        Ok(BindingView {
-            run_id,
-            operation_id: None,
-            desired_revision: revision,
-            prepared_revision: None,
-            active_revision: Some(revision),
-            last_applied_revision: revision,
-            recorded_revision: revision,
-            phase: BindingPhase::Applied,
-            active_digest: held.policy_digest,
-            observed_at_ms: core.now_ms(),
-            failure: None,
-        })
+        running_run(&entry, "a network binding read")?;
+        crate::entry::policy_update::view_of(core, &entry)
     }
 
     /// One usage reading of a running sandbox.

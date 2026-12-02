@@ -48,12 +48,12 @@ use sha2::{Digest, Sha256};
 use snafu::ResultExt;
 
 use crate::engine::{Access, Core, Engine, ErrorRecord, OperationRequest, applied, begin, failed};
-use snafu::IntoError;
 use crate::entry::registered::{RegisteredRoot, decoded_path};
 use crate::entry::{Command, Mutation, check_accepts, check_run, live_row};
 use crate::error::{ChainSnafu, EngineError, Result, StoreSnafu, SubsystemSnafu};
 use crate::kp;
 use crate::subsystems::GuestTarget;
+use snafu::IntoError;
 
 /// The table a cut's record is encoded for.
 const CUTS: &str = "rootfs_cuts";
@@ -319,7 +319,7 @@ fn source_root(data_dir: &Path, source: &RegisteredRoot) -> Result<SourceRoot> {
     Ok(SourceRoot {
         layers: layers.clone(),
         direct: direct.clone(),
-        runtime: runtime.clone(),
+        runtime: *runtime,
         layer_paths,
         virtual_size: root.virtual_size,
     })
@@ -342,7 +342,8 @@ impl<D: Driver + 'static> Engine<D> {
         let entry = live_row(core, sandbox)?;
         check_accepts(&entry, Command::Snapshot)?;
         check_run(&entry, order.mutation.run)?;
-        if entry.record.start.template_version.as_deref() != Some(order.source.template.artifact.as_str())
+        if entry.record.start.template_version.as_deref()
+            != Some(order.source.template.artifact.as_str())
         {
             return Err(EngineError::invalid(format!(
                 "sandbox {sandbox} did not boot version {}",
@@ -382,8 +383,8 @@ impl<D: Driver + 'static> Engine<D> {
         let version = order.version.to_string();
         let images = work.join("images");
         std::fs::create_dir(&images).map_err(io("create the images' directory", &images))?;
-        let mut store = ContentStore::create(&work.join("spill"))
-            .map_err(builder("open the content store"))?;
+        let mut store =
+            ContentStore::create(&work.join("spill")).map_err(builder("open the content store"))?;
         let mut stream =
             std::fs::File::open(&layer).map_err(io("open the layer's stream", &layer))?;
         let next = NextVersion {
@@ -577,16 +578,20 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             });
         }
-        let cut = core
+        // What the cut left: its outcome, and whether the vCPUs run (none paused them, or they
+        // resumed).
+        let (cut, runs) = core
             .live
             .with(&sandbox, |live| {
-                core.driver
-                    .suspend(operation, &live.vm)
-                    .map_err(|source| EngineError::Driver {
+                if let Err(source) = core.driver.suspend(operation, &live.vm) {
+                    let runs = source.disposition() == Disposition::NotApplied;
+                    let error = EngineError::Driver {
                         operation: "pause the vCPUs",
                         source,
                         location: snafu::location!(),
-                    })?;
+                    };
+                    return (Err(error), runs);
+                }
                 kp::kp_tp2(&operation);
                 let cut = core.driver.cut_root(operation, &live.vm).map_err(|source| {
                     EngineError::Driver {
@@ -596,43 +601,34 @@ impl<D: Driver + 'static> Engine<D> {
                     }
                 });
                 kp::kp_tp3(&operation);
-                let resumed = core.driver.unsuspend(operation, &live.vm);
-                match (cut, resumed) {
-                    (Ok(cut), Ok(())) => Ok(cut),
-                    (Err(error), _) => {
-                        // The cut failed; whether the vCPUs run again is the row's to mend.
-                        Err(error)
+                match core.driver.unsuspend(operation, &live.vm) {
+                    Ok(()) => (cut, true),
+                    Err(source) => {
+                        let error = EngineError::Driver {
+                            operation: "resume the vCPUs",
+                            source,
+                            location: snafu::location!(),
+                        };
+                        (cut.and(Err(error)), false)
                     }
-                    (Ok(_), Err(source)) => Err(EngineError::Driver {
-                        operation: "resume the vCPUs",
-                        source,
-                        location: snafu::location!(),
-                    }),
                 }
             })
             .unwrap_or_else(|| {
-                Err(EngineError::recovering(format!(
+                let error = EngineError::recovering(format!(
                     "sandbox {sandbox}: the node does not hold its VM"
-                )))
+                ));
+                (Err(error), true)
             });
-        let resumed = match &cut {
-            Ok(_) => true,
-            Err(EngineError::Driver { source, .. }) => {
-                source.disposition() == Disposition::NotApplied
-            }
-            Err(_) => false,
-        };
         thaw(core, &target, operation);
-        if resumed || cut.is_ok() {
+        if runs {
             discharge(core, operation);
         } else {
             tracing::warn!(%sandbox, %operation, "a frozen cut left its guest owed a resume and a thaw; the next start mends it");
         }
         let cut = cut?;
-        if let Some(Err(error)) = core
-            .live
-            .with(&sandbox, |live| core.driver.index_disks(operation, &live.vm))
-        {
+        if let Some(Err(error)) = core.live.with(&sandbox, |live| {
+            core.driver.index_disks(operation, &live.vm)
+        }) {
             tracing::debug!(%sandbox, %error, "the cut's chain is not indexed; the next capture indexes it");
         }
         drop(_lock);
@@ -720,11 +716,13 @@ impl<D: Driver + 'static> Engine<D> {
         let ended = match outcome {
             Ok(published) => applied(
                 &draft,
-                Some(serde_json::to_value(published).map_err(|error| EngineError::Record {
-                    what: "a publication's result",
-                    error,
-                    location: snafu::location!(),
-                })?),
+                Some(
+                    serde_json::to_value(published).map_err(|error| EngineError::Record {
+                        what: "a publication's result",
+                        error,
+                        location: snafu::location!(),
+                    })?,
+                ),
                 now,
             ),
             Err(error) => failed(&draft, error.disposition(), &ErrorRecord::of(error), now)?,
@@ -840,10 +838,9 @@ fn thaw<D: Driver + 'static>(core: &Core<D>, target: &GuestTarget, operation: Op
 
 /// Drops a cut row: the node owes its guest nothing more.
 fn discharge<D: Driver + 'static>(core: &Core<D>, operation: OperationId) {
-    let dropped = core
-        .store
-        .node()
-        .write(WriterUse::DiskRecords, |txn| txn.delete_rootfs_cut(&operation));
+    let dropped = core.store.node().write(WriterUse::DiskRecords, |txn| {
+        txn.delete_rootfs_cut(&operation)
+    });
     if let Err(error) = dropped {
         tracing::warn!(%operation, %error, "a cut row was not dropped; the next start drops it");
     }
@@ -947,7 +944,10 @@ impl<'a> Uploads<'a> {
         }
         let copy = CopyId::new_v7().to_string();
         let key = format!("objects/{name}.{copy}");
-        let bound = self.order.deadline.saturating_duration_since(Instant::now());
+        let bound = self
+            .order
+            .deadline
+            .saturating_duration_since(Instant::now());
         if bound.is_zero() {
             return Err(EngineError::BudgetExhausted {
                 what: "the publication ran past its deadline".to_owned(),

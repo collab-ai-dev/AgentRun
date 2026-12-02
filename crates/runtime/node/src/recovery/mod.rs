@@ -84,6 +84,8 @@ enum Deferred {
         directory: PathBuf,
     },
     Resize(Arc<SandboxEntry>, OperationEntry),
+    /// A live network policy update, settled by the kernel's evidence.
+    PolicyUpdate(Arc<SandboxEntry>, OperationEntry),
 }
 
 impl<D: Driver + 'static> Engine<D> {
@@ -435,6 +437,9 @@ impl<D: Driver + 'static> Engine<D> {
                     }
                     (Some(OperationRequest::Resize { .. }), Some(operation)) => {
                         deferred.push(Deferred::Resize(Arc::clone(entry), operation));
+                    }
+                    (Some(OperationRequest::NetworkPolicy { .. }), Some(operation)) => {
+                        deferred.push(Deferred::PolicyUpdate(Arc::clone(entry), operation));
                     }
                     (Some(_), Some(operation)) => {
                         self.fail_operation(&operation, Disposition::Indeterminate)?;
@@ -815,7 +820,8 @@ impl<D: Driver + 'static> Engine<D> {
         let sandbox = match &work {
             Deferred::Pause(entry, _)
             | Deferred::Snapshot(entry, _)
-            | Deferred::Resize(entry, _) => entry.sandbox_id,
+            | Deferred::Resize(entry, _)
+            | Deferred::PolicyUpdate(entry, _) => entry.sandbox_id,
             Deferred::Restore { row, .. } => row.sandbox_id,
         };
         let Ok(_lock) = core.lock(sandbox, Access::Recovery) else {
@@ -825,6 +831,9 @@ impl<D: Driver + 'static> Engine<D> {
             Deferred::Pause(entry, run) => run_pause(&self.core, &entry, &run).map(|_| ()),
             Deferred::Snapshot(entry, run) => run_snapshot(&self.core, &entry, &run).map(|_| ()),
             Deferred::Resize(entry, operation) => self.rerun_resize(&entry, &operation),
+            Deferred::PolicyUpdate(entry, operation) => {
+                self.settle_interrupted_update(&entry, &operation)
+            }
             Deferred::Restore {
                 row,
                 operation,

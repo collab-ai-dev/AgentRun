@@ -1029,6 +1029,71 @@ impl Transaction {
     }
 }
 
+/// One element an elements dump answered: its key's bytes and its comment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DumpedElement {
+    /// The key's bytes.
+    pub key: Vec<u8>,
+    /// The element's comment, where it has one.
+    pub comment: Option<String>,
+}
+
+/// The dump request of the elements of `set` in `table`, numbered `sequence`.
+pub fn elements_request(table: &TableRef, set: &str, sequence: u32) -> Vec<u8> {
+    let mut attrs = Attrs::new();
+    attrs.strz(NFTA_SET_ELEM_LIST_TABLE, &table.name);
+    attrs.strz(NFTA_SET_ELEM_LIST_SET, set);
+    let mut out = nft(
+        MSG_GETSETELEM,
+        NLM_F_REQUEST | crate::nft::netlink::NLM_F_DUMP,
+        table.family,
+        &attrs,
+    );
+    crate::nft::netlink::set_sequence(&mut out, sequence);
+    out
+}
+
+/// The elements one answer of an elements dump carries, from its payload (the netfilter
+/// header, then the attributes); `None` where it does not parse.
+pub fn parse_elements(payload: &[u8]) -> Option<Vec<DumpedElement>> {
+    use crate::nft::netlink::{attrs, find};
+    let top = attrs(payload.get(4..)?)?;
+    let Some(list) = find(&top, NFTA_SET_ELEM_LIST_ELEMENTS) else {
+        return Some(Vec::new());
+    };
+    let mut out = Vec::new();
+    for element in attrs(list.value)? {
+        if element.kind != NFTA_LIST_ELEM {
+            continue;
+        }
+        let fields = attrs(element.value)?;
+        let Some(key) = find(&fields, NFTA_SET_ELEM_KEY) else {
+            continue;
+        };
+        let value = find(&attrs(key.value)?, 1)?;
+        let comment = find(&fields, NFTA_SET_ELEM_USERDATA).and_then(|udata| comment_of(udata.value));
+        out.push(DumpedElement {
+            key: value.value.to_vec(),
+            comment,
+        });
+    }
+    Some(out)
+}
+
+/// The comment of an element's user data: type-length-value records, the comment's type 0.
+fn comment_of(mut udata: &[u8]) -> Option<String> {
+    while udata.len() >= 2 {
+        let (kind, len) = (udata[0], usize::from(udata[1]));
+        let value = udata.get(2..2 + len)?;
+        if kind == UDATA_ELEM_COMMENT {
+            let end = value.iter().position(|b| *b == 0).unwrap_or(value.len());
+            return std::str::from_utf8(&value[..end]).ok().map(str::to_owned);
+        }
+        udata = &udata[2 + len..];
+    }
+    None
+}
+
 #[cfg(test)]
 #[path = "model.test.rs"]
 mod tests;

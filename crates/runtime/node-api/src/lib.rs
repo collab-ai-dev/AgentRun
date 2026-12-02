@@ -17,6 +17,8 @@
 //! - [`PlacementServer`]: `NodePlacement`: the placement channel (hello, wait tickets, ready
 //!   offers, settled creates, the node's facts) and the unary create calls.
 //! - [`cell`]: the bodies of the node-to-cell calls of an archive, from what the node holds.
+//! - [`publish`]: the node's template publications from running sandboxes, each on a thread of its
+//!   own, answered from memory while they run and from the journal once they ended.
 //!
 //! Every error answers the node's wire answer of its closed code ([`node_answer`]): the
 //! internal error body with its status and `Retry-After`. Every route but health answers `503`

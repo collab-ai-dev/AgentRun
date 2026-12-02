@@ -246,8 +246,7 @@ pub(crate) fn fold_into(dst: &mut StagingTree, src: &StagingTree) -> Result<()> 
                     let was_opaque = is_opaque(&dst.node(existing)?.meta);
                     let mut meta = snode.meta.clone();
                     if was_opaque {
-                        meta.xattrs
-                            .insert(OVERLAY_OPAQUE.to_vec(), b"y".to_vec());
+                        meta.xattrs.insert(OVERLAY_OPAQUE.to_vec(), b"y".to_vec());
                     }
                     *dst.meta_mut(existing)? = meta;
                     pending.push((existing, sid));

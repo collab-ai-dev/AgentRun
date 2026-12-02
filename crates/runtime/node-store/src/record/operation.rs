@@ -37,6 +37,8 @@ text_enum! {
         Environment => "environment",
         /// A restart of the template's application, recorded with its outcome.
         Application => "application",
+        /// A live network policy update, journaled before its first kernel change.
+        NetworkPolicy => "network_policy",
     }
 }
 

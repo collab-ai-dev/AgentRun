@@ -26,6 +26,67 @@ pub struct EgressAdmission {
     pub forwards: Vec<(u16, u16)>,
 }
 
+/// A live policy update of one run as the network plane carries it out: the admission that
+/// stands, the one that replaces it (another mark of the same run, under the new digest), and
+/// the kernel evidence's fields.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyTransfer {
+    /// The update's operation, 16 bytes.
+    pub operation: [u8; 16],
+    /// The run's fence, 32 bytes.
+    pub fence: [u8; 32],
+    /// The binding revision the update moves to.
+    pub revision: u64,
+    /// The binding revision that stands, which an abandoned update states again.
+    pub previous_revision: u64,
+    /// The serial of the update's hold chain.
+    pub serial: u64,
+    /// The admission that stands.
+    pub previous: EgressAdmission,
+    /// The admission that replaces it.
+    pub next: EgressAdmission,
+    /// When every step must have answered.
+    pub deadline: std::time::Instant,
+}
+
+/// A step of a live policy update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PolicyStep {
+    /// Write the next digest's chains where absent, the hold chain, and the evidence `staged`.
+    Stage,
+    /// Have the worker prepare the transfer, and wait for its acknowledgement.
+    Prepare,
+    /// Transfer the hub gate, then commit the root transaction (evidence `committed`); a lost
+    /// or refused answer reads the evidence back.
+    Commit,
+    /// Have the worker publish the replacement, and wait for its acknowledgement.
+    Publish,
+    /// Release the hold once the update settled.
+    Settle,
+    /// Undo an update the kernel did not commit: the next mark cut, the hold released, the
+    /// worker told to close the transfer, the evidence restating the binding that stands.
+    Abandon,
+    /// Cut both marks (the hub's and the host's gates) and record the evidence `closed`.
+    Close,
+}
+
+/// The kernel evidence of a run's binding as the network plane reads it back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyEvidence {
+    /// The operation that wrote it, 16 bytes.
+    pub operation: [u8; 16],
+    /// The run's fence.
+    pub fence: [u8; 32],
+    /// The binding revision.
+    pub revision: u64,
+    /// The admission mark.
+    pub mark: u32,
+    /// `s` (staged), `a` (committed) or `c` (closed).
+    pub phase: char,
+    /// The effective digest.
+    pub digest: String,
+}
+
 /// The native network as the lifecycle drives it: a slot's egress closes before a capture or a
 /// kill and opens again where the guest runs on; the network is handed to a started VM and
 /// released after its VMM exited.
@@ -55,6 +116,31 @@ pub trait NetworkPlane: Send + Sync {
     /// start is refused as retryable, and nothing was opened.
     fn assign(&self, _admission: &EgressAdmission) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Whether this plane carries a live policy update: a node whose admissions no egress
+    /// worker serves refuses one before any side effect.
+    fn transfers_policy(&self) -> bool {
+        false
+    }
+
+    /// Runs one step of a live policy update of `sandbox`; the refusal says why it did not
+    /// apply.
+    fn policy_step(
+        &self,
+        _sandbox: SandboxId,
+        _transfer: &PolicyTransfer,
+        _step: PolicyStep,
+    ) -> Result<(), BoxError> {
+        Err(BoxError::new(crate::error::EngineError::Unsupported {
+            what: "a live policy update on a node whose egress no worker serves".to_owned(),
+            location: snafu::location!(),
+        }))
+    }
+
+    /// The kernel evidence of the binding of `sandbox`'s slot generation, where any stands.
+    fn policy_evidence(&self, _sandbox: SandboxId) -> Result<Option<PolicyEvidence>, BoxError> {
+        Ok(None)
     }
 
     /// Lends a VM about to start for run `generation` of `sandbox` the network its NIC takes:

@@ -18,6 +18,7 @@ pub(crate) mod handoff;
 mod kill;
 mod patch;
 pub(crate) mod pause;
+pub(crate) mod policy_update;
 mod probe;
 pub(crate) mod publish;
 pub(crate) mod publish_template;
@@ -64,6 +65,7 @@ pub use fork::{ForkOutcome, ForkRequest};
 pub use handoff::{HandoffFailure, HandoffOutcome};
 pub use kill::KillOutcome;
 pub use patch::PatchRequest;
+pub use policy_update::{MAX_BUDGET as MAX_POLICY_BUDGET, MAX_PREPARATIONS, PolicyUpdate};
 pub use probe::ProbeReport;
 pub use publish::{JobPhase, PublicationKind, PublicationOrder, PublicationStatus};
 pub use publish_template::{

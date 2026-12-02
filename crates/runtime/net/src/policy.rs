@@ -1121,6 +1121,61 @@ impl PolicyTable {
         out
     }
 
+    /// A live update's close, one transaction: every mark of `marks` destroyed in the claim
+    /// table's `open` set, the hold chain released, and the evidence `closed`.
+    pub fn close_update(
+        &self,
+        claim: &TableRef,
+        generation: GenerationMark,
+        marks: &[AdmissionMark],
+        serial: u64,
+        evidence: &Evidence,
+    ) -> Transaction {
+        let mut tx = Transaction::new();
+        for mark in marks {
+            tx.push(Command::DestroyElements {
+                table: claim.clone(),
+                set: "open".into(),
+                items: vec![Item::key(Value::mark(mark.get()))],
+            });
+        }
+        tx.push(Command::DestroyChain {
+            table: self.table.clone(),
+            name: hold_chain(generation, serial),
+        });
+        for command in self.evidence(generation, evidence) {
+            tx.push(command);
+        }
+        tx
+    }
+
+    /// The undo of a live update the kernel never committed, one transaction: the next mark
+    /// destroyed in the claim table's `open` set, the hold chain released, and the evidence
+    /// written back as `restored` states the binding that stands.
+    pub fn abandon_update(
+        &self,
+        claim: &TableRef,
+        generation: GenerationMark,
+        next: AdmissionMark,
+        serial: u64,
+        restored: &Evidence,
+    ) -> Transaction {
+        let mut tx = Transaction::new();
+        tx.push(Command::DestroyElements {
+            table: claim.clone(),
+            set: "open".into(),
+            items: vec![Item::key(Value::mark(next.get()))],
+        });
+        tx.push(Command::DestroyChain {
+            table: self.table.clone(),
+            name: hold_chain(generation, serial),
+        });
+        for command in self.evidence(generation, restored) {
+            tx.push(command);
+        }
+        tx
+    }
+
     /// Whether a digest's chains are written in this process.
     pub fn written(&self, digest: &PolicyDigest) -> bool {
         self.digests.contains_key(digest)
@@ -1130,6 +1185,25 @@ impl PolicyTable {
     pub fn digests(&self) -> impl Iterator<Item = &PolicyDigest> {
         self.digests.keys()
     }
+}
+
+/// The evidence of `generation` among the elements of the `binding_fences` and
+/// `binding_states` sets as a dump read them; `None` where either element is absent or does
+/// not parse.
+pub fn read_evidence(
+    generation: GenerationMark,
+    fences: &[crate::nft::model::DumpedElement],
+    states: &[crate::nft::model::DumpedElement],
+    range: crate::marks::MarkRange,
+) -> Option<Evidence> {
+    let key = Value::mark(generation.get()).bytes;
+    let comment = |elements: &[crate::nft::model::DumpedElement]| {
+        elements
+            .iter()
+            .find(|element| element.key == key)
+            .and_then(|element| element.comment.clone())
+    };
+    Evidence::parse(&comment(fences)?, &comment(states)?, range)
 }
 
 fn suffix(family: Family) -> char {

@@ -50,7 +50,8 @@ pub use net::{
 pub use planes::{
     ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, EgressAdmission, LentNetwork, LiveMounts,
     MountPlane, MountRefusal, MountedLive, NetworkPlane, NoArchives, NoMounts, NoNetwork,
-    NoPublication, NoSessions, Publication, ReplicaAnswer, ReplicaRound, SessionActivity,
+    NoPublication, NoSessions, PolicyEvidence, PolicyStep, PolicyTransfer, Publication,
+    ReplicaAnswer, ReplicaRound, SessionActivity,
 };
 pub use published::{
     KEPT_ROOT_BYTES, PublicationReads, PublishedCheckpoint, PublishedReader, SEED_LIFE_SECS,

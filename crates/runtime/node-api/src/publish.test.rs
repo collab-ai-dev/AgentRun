@@ -35,7 +35,10 @@ fn a_publication_is_answered_from_memory_while_it_runs_and_once_it_ended() {
     let operation = Uuid::now_v7();
     assert!(publications.disposition(operation).is_none());
     assert!(publications.admit(operation).unwrap());
-    assert!(!publications.admit(operation).unwrap(), "one publication an operation");
+    assert!(
+        !publications.admit(operation).unwrap(),
+        "one publication an operation"
+    );
     let running = publications.disposition(operation).unwrap();
     assert_eq!(running.disposition, internal::Disposition::Indeterminate);
     assert_eq!(running.phase, internal::NodeOperationPhase::Checkpointing);

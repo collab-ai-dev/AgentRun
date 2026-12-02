@@ -195,6 +195,10 @@ pub struct LocalAssembly {
     base_data: BaseDataCache,
 }
 
+/// A base file's identity and the memory's size: device, inode, length, change time (seconds
+/// and nanoseconds), size.
+type BaseIdentity = (u64, u64, u64, i64, i64, u64);
+
 /// The memory bases' data cached at most: one per base a node's restores stand on.
 const BASE_DATA_CACHED: usize = 256;
 
@@ -203,7 +207,7 @@ const BASE_DATA_CACHED: usize = 256;
 /// data once, not at every seal of every guest over it.
 #[derive(Debug, Default)]
 struct BaseDataCache {
-    known: Mutex<AHashMap<(u64, u64, u64, i64, i64, u64), Arc<Vec<std::ops::Range<u64>>>>>,
+    known: Mutex<AHashMap<BaseIdentity, Arc<Vec<std::ops::Range<u64>>>>>,
     /// The seeks made: a cache that missed.
     sought: std::sync::atomic::AtomicU64,
 }

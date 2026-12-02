@@ -261,7 +261,11 @@ fn a_discard_of_a_sandbox_the_node_does_not_run_has_ended_already() {
     );
     assert_eq!(
         node.engine()
-            .discard_superseded_run(sandbox(), Tenancy(1), agentrun_identity::ExecutionId::new_v7())
+            .discard_superseded_run(
+                sandbox(),
+                Tenancy(1),
+                agentrun_identity::ExecutionId::new_v7()
+            )
             .unwrap(),
         crate::DiscardOutcome::AlreadyEnded
     );

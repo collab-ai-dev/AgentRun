@@ -73,7 +73,7 @@ pub use plan::{
 pub use policy::{
     BindPlan, Binding, CT_ESTABLISHED_RELATED, CT_INVALID_UNTRACKED, Evidence, EvidencePhase,
     IDLE_DIGESTS, PURGE_BATCH, PolicyTable, PolicyTableSettings, compile_rule, component_chain,
-    deny_chain, filter_chain, hold_chain,
+    deny_chain, filter_chain, hold_chain, read_evidence,
 };
 pub use stock::{
     DESTROY_PACE, DESTROY_URGENT, RELEASE_READY, ReleaseTicket, SLOW_BUILD, START_QUIET, SlotStock,

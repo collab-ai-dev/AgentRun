@@ -211,6 +211,21 @@ pub enum OperationRequest {
     },
     /// A template publication, recorded only once it ended.
     TemplatePublish,
+    /// A live network policy update: the admission it replaces and its replacement.
+    NetworkPolicy {
+        /// The binding revision it moves to.
+        revision: u64,
+        /// The revision that stood.
+        previous_revision: u64,
+        /// The admission that stood: its epoch, mark and count within the run.
+        previous: (u64, u32, u64),
+        /// The digest that stood.
+        previous_digest: String,
+        /// The replacement: its epoch, mark and count within the run.
+        next: (u64, u32, u64),
+        /// The digest it binds.
+        next_digest: String,
+    },
 }
 
 impl OperationRequest {
@@ -228,6 +243,7 @@ impl OperationRequest {
             OperationRequest::Environment { .. } => OperationKind::Environment,
             OperationRequest::Application { .. } => OperationKind::Application,
             OperationRequest::TemplatePublish => OperationKind::TemplatePublish,
+            OperationRequest::NetworkPolicy { .. } => OperationKind::NetworkPolicy,
         }
     }
 

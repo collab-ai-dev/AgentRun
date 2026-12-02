@@ -24,10 +24,10 @@ use agentrun_metrics::Registry;
 use agentrun_node::{
     ApplicationRestartRequest, ArchiveOwner, ArchivePlan, ArchivedLease, CancelOutcome,
     CondemnationMode, CreateOutcome, CreateRequest, DiscardOutcome, Engine, EnvironmentChange,
-    EnvironmentUpdate, FenceOutcome, JobPhase, KillOutcome, LaneKind, Mutation, PatchRequest, PauseRequest,
-    PublicationKind, PublicationOrder, PublicationStatus, ResizeRequest, RestoreStatus,
-    ResumeRequest, RollbackRequest, SandboxView, StartOptions, StartSource, TakeRequest,
-    WarmKillOutcome,
+    EnvironmentUpdate, FenceOutcome, JobPhase, KillOutcome, LaneKind, Mutation, PatchRequest,
+    PauseRequest, PublicationKind, PublicationOrder, PublicationStatus, ResizeRequest,
+    RestoreStatus, ResumeRequest, RollbackRequest, SandboxView, StartOptions, StartSource,
+    TakeRequest, WarmKillOutcome,
 };
 use agentrun_node_store::{NodeState, OperationPhase};
 use agentrun_vmm_driver::Driver;
@@ -1208,24 +1208,24 @@ async fn discard_superseded_run<D: Driver + 'static>(
     let tenancy = tenancy(&request.tenancy)?;
     let execution = agentrun_identity::ExecutionId::from_uuid(request.execution_id);
     // A discard names the exact incarnation: another one's run is not this node's.
-    let outcome = if InstanceId::from_uuid(request.instance_uid) != shared.engine.identity().instance()
-    {
-        internal::NodeDiscardRunOutcome::Stale
-    } else {
-        shared
-            .run(LaneKind::Mutations, move |engine| {
-                Ok(
-                    match engine.discard_superseded_run(sandbox, tenancy, execution)? {
-                        DiscardOutcome::Discarded => internal::NodeDiscardRunOutcome::Discarded,
-                        DiscardOutcome::AlreadyEnded => {
-                            internal::NodeDiscardRunOutcome::AlreadyEnded
-                        }
-                        DiscardOutcome::Stale => internal::NodeDiscardRunOutcome::Stale,
-                    },
-                )
-            })
-            .await?
-    };
+    let outcome =
+        if InstanceId::from_uuid(request.instance_uid) != shared.engine.identity().instance() {
+            internal::NodeDiscardRunOutcome::Stale
+        } else {
+            shared
+                .run(LaneKind::Mutations, move |engine| {
+                    Ok(
+                        match engine.discard_superseded_run(sandbox, tenancy, execution)? {
+                            DiscardOutcome::Discarded => internal::NodeDiscardRunOutcome::Discarded,
+                            DiscardOutcome::AlreadyEnded => {
+                                internal::NodeDiscardRunOutcome::AlreadyEnded
+                            }
+                            DiscardOutcome::Stale => internal::NodeDiscardRunOutcome::Stale,
+                        },
+                    )
+                })
+                .await?
+        };
     Ok(json(
         StatusCode::OK,
         &internal::NodeDiscardRunAnswer { outcome },

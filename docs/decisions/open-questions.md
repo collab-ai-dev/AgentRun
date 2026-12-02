@@ -1338,7 +1338,12 @@ gap with no base data merge for nothing), and fills the writer's spans through t
 for each covered zero) before the writer is sealed; a chain that stands on a remote or filled part is sealed as the VMM wrote it. The
 table counts a layer's zero pages between its data in the layer's run, and zero runs apart only by holes of the base as one, as the
 derivation's rules say. The base's data is sought once per base file (keyed by its device, inode, length and change time, at most
-256 kept) and reused by every later seal over it.
+256 kept) and reused by every later seal over it. **Still open**: the Firecracker driver records the given-back ranges in its
+checkpoint manifest (`discarded`), but step 3's hand-back of given-back spans over base data to the base would have the table map the base
+under a lower layer that owns those pages, which no ownership map expresses and the table, a function of the maps, cannot derive: the
+hand-back needs either a writer mark that reads through to the base or a table that is not the maps' function. Until that is decided
+the plan does not take given-back ranges. A chain over a remote part stays unplanned on this build: its merge's pages are read from the
+part's device, which only the remote process serves (Linux).
 
 ### Where a running guest's memory fold waits
 
@@ -1548,3 +1553,48 @@ tenancy and execution), best effort: the reverted owner on the anchor is the pos
 the tenancy (a paused handoff's target) as restored. The node's discard follows the six steps of the obsolete-run check; a repeat of a
 discard that ended the run answers `discarded` from its internal kill's record.
 
+
+## Found while building template publication from a sandbox
+
+### The digest of `:template`
+
+[contracts/api/sandboxes.md](../contracts/api/sandboxes.md#template-publication) gives `POST /v1/sandboxes/{id}:template` an idempotency key,
+while the operation names of [contracts/identity.md](../contracts/identity.md#canonical-request-digest) list no route for it.
+**Reading taken**: its operation name is `sandboxes.template`, beside the other sandbox verbs, and its operation derives from the tenant,
+the sandbox and the key as every keyed sandbox mutation does.
+
+### What a publication order and its outcome carry
+
+[artifacts/template-images.md](../artifacts/template-images.md#layers-from-a-sandbox) has the node keep the version's layers it does not
+change and name the source's objects, but the node keeps no manifest or copy of a registered template once it pulled it, and the
+`template_published` disposition named neither the uploads' copies nor the root's durable location. **Resolved in `specs/`**:
+`NodeTemplatePublishRequest.source` is the source version's `RegisteredTemplateRef` (the node reads its documents through its resolver,
+refuses a sandbox that did not boot it and an origin that is not its), and `NodeTemplatePublished` carries `copies` (`new` for what the
+publication stored, the source's copy for what it keeps), `durable_location`, `virtual_size` and `startup`, the sealed descriptor of the
+version's startup checkpoint. The worker seals, publishes and readies that checkpoint, then registers the version with it in one
+registration (`startup` of `StoreTemplateRegistration`), with the source's tools release and no mount slot (the request names none).
+
+### Which version a sandbox booted
+
+The store reads a template by owner and name, while a sandbox's record names its version by artifact. **Reading taken**: the API server
+looks for the artifact among the versions the caller may read of the name the publication registers, then among the names of the
+artifact's owner (at most 1,024); a sandbox of a node's own template booted no registered version and is refused
+`unsupported_combination`.
+
+### The writable disk of a published version
+
+Step 6 builds the writable disk "from the child's second stream". **Reading taken**: `mkfs.ext4 -d` reads the tar stream itself
+(e2fsprogs 1.47.1 and later), each entry's owner taken from its header, with the image builder's recipe (UUID and hash seed of the
+version's identity, times of the guest's `/`); a host whose `mkfs.ext4` reads no tar stream (macOS) refuses the publication there.
+
+### The frozen cut's row, its kill points and a start that finds one
+
+[node/disks/chains.md](../node/disks/chains.md#frozen-cuts) has the cut row record the obligation to resume and thaw the guest and
+"maintenance or the next start" mend it, without the row's home or the kill points of the steps.
+**Reading taken**: the row is a `rootfs_cuts` row of kind `template_publish` in phase `guest_pending` (the backend and generation of the
+run); a start mends every such row after its inventory and before it asks its guests (a guest whose vCPUs are paused answers no settling
+ask): the vCPUs resume, the guest thaws, the row goes. The node's kill points are `TP1` (row written), `TP2` (frozen and paused), `TP3`
+(cut), `TP4` (row discharged, chain pinned) and `TP5` (uploaded). **Meanwhile**: maintenance does not mend a row between starts; the free
+extent sweep the page asks before the cut is not asked (the guest wire offers no trim of its own); a build sandbox carries no `build`
+role on its row and a start's inventory does not end one, the node ending it at once after its capture; `memory: source` is refused
+`unsupported_combination`.

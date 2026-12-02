@@ -1071,3 +1071,51 @@ async fn a_node_asks_which_names_have_a_present_copy_on_its_origin() {
         assert_eq!(refused.body["code"], "invalid_request");
     }
 }
+
+#[tokio::test]
+async fn a_template_publication_is_refused_before_anything_is_staged() {
+    let cell = Cell::new().await;
+    let id = cell.create().await;
+    let publish = |body: serde_json::Value, k: &'static str| {
+        let cell = &cell;
+        async move {
+            cell.call_with(
+                Method::POST,
+                &format!("/v1/sandboxes/{id}:template"),
+                Some(TENANT_TOKEN),
+                Some(body),
+                &key(k),
+            )
+            .await
+        }
+    };
+    // A sandbox of a node's own template booted no registered version.
+    let bare = publish(json!({"name": "python", "origin": "o"}), "p-1").await;
+    assert_eq!(
+        bare.body["code"], "unsupported_combination",
+        "{}",
+        bare.body
+    );
+    let memory = publish(
+        json!({"name": "python", "origin": "o", "memory": "source"}),
+        "p-2",
+    )
+    .await;
+    assert_eq!(
+        memory.body["code"], "unsupported_combination",
+        "{}",
+        memory.body
+    );
+    let audience = publish(
+        json!({"name": "python", "origin": "o", "published": true, "grants": ["t0b1c2d3"]}),
+        "p-3",
+    )
+    .await;
+    assert_eq!(
+        audience.body["code"], "invalid_request",
+        "{}",
+        audience.body
+    );
+    let name = publish(json!({"name": "-bad", "origin": "o"}), "p-4").await;
+    assert_eq!(name.body["code"], "invalid_request", "{}", name.body);
+}
