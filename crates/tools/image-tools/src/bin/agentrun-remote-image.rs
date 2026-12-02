@@ -53,7 +53,7 @@ struct Encoding {
     /// Every tenant of the cell may read the images.
     #[arg(long)]
     published: bool,
-    /// How layer files are stored: `lz4` or `none`.
+    /// How layer files are stored: `lz4`, `zstd:N` (N from 1 to 22) or `none`.
     #[arg(long, default_value = "lz4")]
     object_compression: String,
     /// The ZFile block size, KiB.

@@ -35,3 +35,64 @@ fn a_page_limit_is_one_to_a_thousand() {
     assert!(page_limit(Some(0)).is_err());
     assert!(page_limit(Some(1_001)).is_err());
 }
+
+fn registration(copies: Vec<public::ObjectCopy>) -> public::TemplateRegistration {
+    let root = public::ObjectCopy::new(
+        format!("sha256:{}", "ab".repeat(32)),
+        "0190f000aaaa7bbb8ccc000000000001".to_owned(),
+    );
+    public::TemplateRegistration {
+        backend: public::Backend::Simulated,
+        manifest_digest: String::new(),
+        manifest: serde_json::json!({"kind": "acceptance"}),
+        lower_manifests: None,
+        origin: "origin-a".to_owned(),
+        root,
+        copies,
+        start: None,
+        mount_slots: None,
+        published: None,
+        grants: None,
+        tools_release: None,
+    }
+}
+
+#[test]
+fn a_manifest_is_checked_against_the_digest_of_its_canonical_json() {
+    let manifest = serde_json::json!({"kind": "acceptance"});
+    assert!(
+        check_manifest(
+            &manifest,
+            "sha256:f18908d9247d01a71c0f42aee6c7fddbfbdac607ccb23c219169a1bd9f11e011"
+        )
+        .is_ok()
+    );
+    assert!(check_manifest(&manifest, &format!("sha256:{}", "ab".repeat(32))).is_err());
+    assert!(check_manifest(&serde_json::json!([1]), "sha256:00").is_err());
+}
+
+#[test]
+fn a_registration_binds_one_new_copy_of_each_object_its_root_first() {
+    let other = format!("sha256:{}", "cd".repeat(32));
+    let copy = "0190f000aaaa7bbb8ccc000000000002".to_owned();
+    let copies = registration_copies(&registration(vec![
+        public::ObjectCopy::new(other.clone(), copy.clone()),
+        public::ObjectCopy::new(other.clone(), copy.clone()),
+    ]))
+    .unwrap();
+    assert_eq!(copies.len(), 2, "the root and each object once");
+    assert!(copies.iter().all(|c| c.new == Some(true)));
+    assert_eq!(copies[1].name, other);
+    // A name with two copies, a copy that is no UUIDv7, a name that is no object, none at all.
+    for bad in [
+        vec![
+            public::ObjectCopy::new(other.clone(), copy.clone()),
+            public::ObjectCopy::new(other.clone(), "0190f000aaaa7bbb8ccc000000000003".into()),
+        ],
+        vec![public::ObjectCopy::new(other.clone(), "c1".into())],
+        vec![public::ObjectCopy::new("blob".into(), copy.clone())],
+        Vec::new(),
+    ] {
+        assert!(registration_copies(&registration(bad)).is_err());
+    }
+}

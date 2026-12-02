@@ -44,7 +44,7 @@ use agentrun_chains::{
     WriterOptions, ensure_parent_index, fold::fold_window, lay_out,
 };
 use agentrun_cow::DriveUpdate;
-use agentrun_cow::delta::ParentKind;
+use agentrun_cow::delta::{MAX_LAYERS, ParentKind, PartKind};
 use agentrun_cow::engine::{CowEngine, EngineOptions};
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
@@ -859,6 +859,8 @@ impl LocalAssembly {
             hold.link_paused(dir, MEMORY_WRITER, &head)
                 .map_err(chain_error("hold a memory chain"))?;
         }
+        self.fold_memory_at_the_limit(hold, &head)
+            .map_err(chain_error("fold a memory chain"))?;
         let (table, _, _) =
             runs::of_chain(hold.dir(), &head).map_err(chain_error("derive a run table"))?;
         let bytes = table.encode().map_err(|error| invalid(error.to_string()))?;
@@ -873,6 +875,27 @@ impl LocalAssembly {
                 .map_err(chain_error("link a memory base into its checkpoint"))?;
         }
         Ok(head)
+    }
+
+    /// Folds a hold's memory chain once it is `MAX_LAYERS` deep, so the next restore's writer
+    /// stands on it: the local layers above the newest remote part (or filled part), folded by
+    /// the hold's tiers. Nothing a VMM maps changes: the folds replace names in the hold only.
+    fn fold_memory_at_the_limit(&self, hold: &Hold, head: &str) -> agentrun_chains::Result<()> {
+        let mut chain = hold.chain(head)?;
+        if chain.sealed().len() < MAX_LAYERS {
+            return Ok(());
+        }
+        let local = chain
+            .sealed()
+            .iter()
+            .position(|s| s.header.part_kind != PartKind::Payload || s.header.remote.is_some())
+            .unwrap_or(chain.sealed().len());
+        let levels: Vec<u8> = chain.sealed()[..local].iter().map(|s| s.level()).collect();
+        for window in self.settings.fold.plan(&levels) {
+            fold_window(&self.root.merging(), hold.dir(), &chain, window)?;
+            chain = hold.chain(head)?;
+        }
+        Ok(())
     }
 
     /// Lays out a published disk under its closure's directory: the image, one sealed delta of

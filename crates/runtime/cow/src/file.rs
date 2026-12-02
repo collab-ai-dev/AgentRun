@@ -161,8 +161,8 @@ fn recorded_data(recorded: &[u8], blocks: u64) -> Vec<Range<u64>> {
     runs
 }
 
-/// Loads a sealed delta's complete map: one seek for data to the next map page that holds
-/// data, one read of that page and up to 15 after it, each page's CRC checked as it loads; a
+/// Loads a sealed delta's complete map, after its exact length: one seek for data to the next
+/// map page that holds data, one read of that page and up to 15 after it, each page's CRC checked as it loads; a
 /// page passed over is a hole, whose CRC must be the CRC of a page of zeros.
 pub fn load_sealed_map(file: &File, io: &dyn FileIo, header: &DeltaHeader) -> Result<OwnershipMap> {
     ensure!(
@@ -171,6 +171,7 @@ pub fn load_sealed_map(file: &File, io: &dyn FileIo, header: &DeltaHeader) -> Re
             reason: "the file is a writer, not a sealed delta",
         }
     );
+    check_length(file, header)?;
     let layout = header.layout();
     let mut crcs = vec![0u8; layout.crc_len as usize];
     read_full(io, &mut crcs, layout.crc_offset(), "read the map CRC table")?;
@@ -324,16 +325,60 @@ pub fn seal_file(file: &File, io: &dyn FileIo) -> Result<DeltaHeader> {
     write_seal_tail(io, &header, &map.encode_crc_table())
 }
 
-/// Unseals a sealed writer no other chain links (the caller holds its lock): rewrites the header
-/// with `sealed = 0` and zeroes the map CRC table. The complete map stays: it is a valid
-/// writer's map.
-pub fn unseal_file(io: &dyn FileIo) -> Result<DeltaHeader> {
+/// Unseals a sealed writer no other chain links (the caller holds its lock): gives back any
+/// allocation under a block that is not `data`, then rewrites the header with `sealed = 0` and
+/// zeroes the map CRC table. The complete map stays: with nothing allocated under its `zero`
+/// and `inherit` blocks it is a valid writer's map, and the writer's rebuild reads as the
+/// sealed file did.
+pub fn unseal_file(file: &File, io: &dyn FileIo) -> Result<DeltaHeader> {
     let header = read_header(io)?;
     if !header.sealed {
         return Ok(header);
     }
     check_writer(&header)?;
+    let map = load_sealed_map(file, io, &header)?;
+    clear_stray(file, io, &header.layout(), |block| {
+        map.get(block) == Some(crate::delta::Ownership::Data)
+    })?;
     write_unseal(io, &header)
+}
+
+/// Punches the payload of each allocated block that `is_data` does not call `data`: a failed
+/// punch or a failed write may have left allocation there, which a writer's rebuild would read
+/// as data. Where the map records data writes too ([`RECORDS_DATA`]), a rebuild does not read
+/// the allocation, and nothing is punched.
+pub(crate) fn clear_stray(
+    file: &File,
+    io: &dyn FileIo,
+    layout: &DeltaLayout,
+    is_data: impl Fn(u64) -> bool,
+) -> Result<()> {
+    if RECORDS_DATA {
+        return Ok(());
+    }
+    let payload = layout.payload_offset..layout.file_length();
+    for run in DataExtents::collect(file, payload).context(BlockSnafu)? {
+        let first = (run.start - layout.payload_offset) / BLOCK;
+        let end = (run.end - layout.payload_offset)
+            .div_ceil(BLOCK)
+            .min(layout.blocks);
+        let mut block = first;
+        while block < end {
+            if is_data(block) {
+                block += 1;
+                continue;
+            }
+            let start = block;
+            while block < end && !is_data(block) {
+                block += 1;
+            }
+            io.punch_hole(layout.block_offset(start), (block - start) * BLOCK)
+                .context(IoSnafu {
+                    op: "punch a stray allocation",
+                })?;
+        }
+    }
+    Ok(())
 }
 
 /// Writes an unseal: the header with `sealed = 0`, then a zero map CRC table.

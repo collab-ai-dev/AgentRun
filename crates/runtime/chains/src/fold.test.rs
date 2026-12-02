@@ -1,3 +1,5 @@
+use std::fs;
+
 use super::*;
 use crate::chain::ChainReader;
 use crate::cut::Cut;
@@ -113,6 +115,14 @@ fn a_fold_reads_as_the_deltas_it_folds() {
     assert_eq!(middle.folded, ["d2.d0.cow", "d1.d0.cow"]);
     assert_eq!(middle.level, 1);
     assert!(!hold.dir().join("d1.d0.cow").exists());
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(hold.dir().join("d2.d0.cow"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o440);
+    }
     assert_eq!(read_hold(&node, &hold, "d3.d0.cow"), expected);
     let chain = hold.chain("d3.d0.cow").unwrap();
     let levels: Vec<u8> = chain.sealed().iter().map(|s| s.level()).collect();
@@ -169,4 +179,104 @@ fn a_failed_fold_leaves_the_hold_as_it_was() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn a_fold_keeps_a_data_block_of_zeros_a_hole_and_reads_it_zero() {
+    let node = node(16);
+    let drive = node.drive("zeros");
+    let mut updater = EngineUpdater::open(&drive);
+    // The guest writes zeros as data (not a discard) over base blocks that hold bytes.
+    updater
+        .engine
+        .write(2 * BLOCK, &[0; 2 * BLOCK as usize])
+        .unwrap();
+    updater
+        .engine
+        .write(6 * BLOCK, &[7; BLOCK as usize])
+        .unwrap();
+    Cut::run(&drive, "z0.d0.cow", false, &mut updater).unwrap();
+    updater
+        .engine
+        .write(4 * BLOCK, &[0; BLOCK as usize])
+        .unwrap();
+    Cut::run(&drive, "z1.d0.cow", false, &mut updater).unwrap();
+    let expected = updater.read_all();
+    assert!(
+        expected[2 * BLOCK as usize..5 * BLOCK as usize]
+            .iter()
+            .all(|b| *b == 0)
+    );
+    let hold = Hold::create(&node.root, "hz", &node.checkpoint("hz")).unwrap();
+    hold.link_chain(drive.vm().path(), "z1.d0.cow").unwrap();
+    let chain = hold.chain("z1.d0.cow").unwrap();
+    let fold = fold_window(
+        &node.root.merging(),
+        hold.dir(),
+        &chain,
+        FoldWindow {
+            newest: 0,
+            oldest: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(read_hold(&node, &hold, "z1.d0.cow"), expected);
+    let map = crate::index::sealed_map(&hold.dir().join(&fold.name)).unwrap();
+    for block in [2, 3, 4, 6] {
+        assert_eq!(map.get(block), Some(agentrun_cow::Ownership::Data));
+    }
+    // Only the block of bytes holds an allocation (where the platform reports holes exactly).
+    #[cfg(target_os = "linux")]
+    {
+        let file = std::fs::File::open(hold.dir().join(&fold.name)).unwrap();
+        let header = crate::chain::header_of(&hold.dir().join(&fold.name)).unwrap();
+        let payload = header.payload_offset();
+        let runs =
+            agentrun_block_sys::DataExtents::collect(&file, payload..header.file_length()).unwrap();
+        let blocks: u64 = runs.iter().map(|r| (r.end - r.start) / BLOCK).sum();
+        assert_eq!(blocks, 1, "{runs:?}");
+    }
+}
+
+#[test]
+fn a_fold_interrupted_at_each_step_leaves_the_hold_reading_the_same() {
+    let node = node(16);
+    let (hold, expected) = four_deltas(&node);
+    let chain = hold.chain("d3.d0.cow").unwrap();
+    let window = FoldWindow {
+        newest: 1,
+        oldest: 3,
+    };
+    // Died while the fold was written: a partial file in `merging/`, which the start sweeps.
+    let partial = node.root.merging().join(".d2.d0.cow.fold.0.0.tmp");
+    fs::write(&partial, [0u8; 100]).unwrap();
+    assert_eq!(read_hold(&node, &hold, "d3.d0.cow"), expected);
+    assert_eq!(crate::recovery::sweep_merging(&node.root).unwrap().len(), 1);
+    // Died after the rename, before the folded names went: the hold's names reach the fold,
+    // which stands for the deltas it folded; the stale names are not on the chain.
+    let kept: Vec<Vec<u8>> = ["d1.d0.cow", "d0.d0.cow"]
+        .iter()
+        .map(|name| fs::read(hold.dir().join(name)).unwrap())
+        .collect();
+    fold_window(&node.root.merging(), hold.dir(), &chain, window).unwrap();
+    for (name, bytes) in ["d1.d0.cow", "d0.d0.cow"].iter().zip(&kept) {
+        fs::write(hold.dir().join(name), bytes).unwrap();
+    }
+    let folded = hold.chain("d3.d0.cow").unwrap();
+    assert_eq!(folded.sealed().len(), 2);
+    assert_eq!(read_hold(&node, &hold, "d3.d0.cow"), expected);
+    // No index names the folded chain: one is built from its maps.
+    assert!(crate::index::ensure_index(&folded).unwrap());
+    assert!(crate::index::index_matches(
+        &hold.chain("d3.d0.cow").unwrap()
+    ));
+    // The checkpoint was never published: its hold has no owner and the sweep removes it.
+    fs::remove_dir(node.checkpoints.join("h")).unwrap();
+    let removed = crate::recovery::sweep_orphan_holds(
+        &node.root,
+        std::time::Duration::ZERO,
+        std::time::SystemTime::now(),
+    )
+    .unwrap();
+    assert_eq!(removed, ["h"]);
 }

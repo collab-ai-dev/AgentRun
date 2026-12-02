@@ -228,7 +228,7 @@ pub fn open_cgroup() -> Option<i32> {
     )
     .ok()?;
     match sys::fstatfs(fd) {
-        Ok(s) if s.f_type as i64 == 0x6367_7270 => Some(fd),
+        Ok(s) if s.f_type == 0x6367_7270 => Some(fd),
         _ => {
             let _ = sys::close(fd);
             None
@@ -408,7 +408,7 @@ impl Platform for LinuxPlatform {
         .map_err(|e| e.0)?;
         let fs = sys::fstatfs(fd).map_err(|e| e.0)?;
         let flags = crate::plan::view_flags(fs.f_flags as u64, None);
-        Ok((fd, flags, fs_name(fs.f_type as i64).as_bytes().to_vec()))
+        Ok((fd, flags, fs_name(fs.f_type).as_bytes().to_vec()))
     }
 
     fn own_usage(&self) -> (Option<u64>, Option<u64>, Option<u64>) {

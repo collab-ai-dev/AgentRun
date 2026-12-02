@@ -25,9 +25,9 @@ pub mod target;
 pub use error::{FailureClass, PublicationError, Result, SourceError};
 pub use metrics::{ENCODE_METRICS, EncodeMetrics, METRICS, PublicationMetrics};
 pub use record::{
-    ArtifactRow, Compression, CutDisk, DiskBase, DiskPlan, EncodeOrder, EncodedContent, FlatDisk,
-    LayoutEntry, LocalDisk, MemoryImage, MemoryPlan, PublicationOutcome, PublicationStep,
-    SendOrder, SentCopy, StepClass, StepKind, StepRecord, ToolsDrive,
+    AnyCompressor, ArtifactRow, Compression, CutDisk, DiskBase, DiskPlan, EncodeOrder,
+    EncodedContent, FlatDisk, LayoutEntry, LocalDisk, MemoryImage, MemoryPlan, PublicationOutcome,
+    PublicationStep, SendOrder, SentCopy, StepClass, StepKind, StepRecord, ToolsDrive,
 };
 pub use stop::Stop;
 

@@ -42,6 +42,69 @@ use crate::policy::TenantCaller;
 use crate::quota::QuotaGate;
 use crate::tickets::TicketIssue;
 
+#[path = "warm.rs"]
+pub mod warm;
+
+/// The most mounts one create declares.
+const MOUNTS_MAX: usize = 16;
+
+/// Binds a create's live mounts to its start, and asks placement for a node with room for each
+/// provider's mounts. A start that restores a startup checkpoint takes them as a boot does.
+fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Result<()> {
+    let mounts: Option<Vec<internal::NodeMountDeclaration>> = request
+        .mounts
+        .as_ref()
+        .filter(|m| !m.is_empty())
+        .map(|m| same_shape("mounts", m))
+        .transpose()?;
+    let live_fs: Option<internal::NodeLiveFs> = request
+        .live_fs
+        .as_ref()
+        .map(|l| same_shape("live filesystem", l))
+        .transpose()?;
+    if mounts.is_none() && live_fs.is_none() {
+        return Ok(());
+    }
+    let mut demand: BTreeMap<String, u32> = BTreeMap::new();
+    for mount in mounts.iter().flatten() {
+        if let Some(provider) = &mount.source.provider {
+            *demand.entry(provider.clone()).or_insert(0) += 1;
+        }
+    }
+    start.constraints.mounts = demand
+        .into_iter()
+        .map(|(provider, count)| agentrun_scheduling::MountDemand { provider, count })
+        .collect();
+    match &mut start.start {
+        internal::NodeStart::NodeBootConfigured(s) => {
+            s.mounts = mounts;
+            s.live_fs = live_fs;
+        }
+        internal::NodeStart::NodeBootRegistered(s) => {
+            s.mounts = mounts;
+            s.live_fs = live_fs;
+        }
+        internal::NodeStart::NodeRestoreStartupLocal(s) => {
+            s.mounts = mounts;
+            s.live_fs = live_fs;
+        }
+        internal::NodeStart::NodeRestoreSnapshotConfigured(s) => {
+            s.mounts = mounts;
+            s.live_fs = live_fs;
+        }
+        internal::NodeStart::NodeRestoreSnapshotRegistered(s) => {
+            s.mounts = mounts;
+            s.live_fs = live_fs;
+        }
+        internal::NodeStart::NodeRestoreStartupRegistered(_) => {
+            return Err(unsupported(
+                "live mounts on a start from a registered template's startup checkpoint",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The largest encoded start a node takes.
 pub const WORKLOAD_MAX_BYTES: usize = 64 << 10;
 
@@ -115,6 +178,8 @@ pub struct CreateBoundary {
     tickets: Arc<TicketIssue>,
     clock: Arc<dyn Clock>,
     meanings: BTreeMap<String, ResourceMeaning>,
+    /// The warm profiles and the node client a take reads and sends; none takes nothing.
+    warm: Option<warm::WarmParts>,
 }
 
 impl CreateBoundary {
@@ -148,6 +213,7 @@ impl CreateBoundary {
             tickets,
             clock,
             meanings,
+            warm: None,
         })
     }
 
@@ -161,6 +227,18 @@ impl CreateBoundary {
         &self,
         caller: &TenantCaller,
         request: public::CreateSandboxRequest,
+    ) -> Result<public::Sandbox> {
+        self.create_as(caller, request, warm::CreateMode::default())
+            .await
+    }
+
+    /// [`Self::create`] as `mode` says: an ordinary create (which takes stock first where it can),
+    /// or a build of warm stock under its operation and key.
+    async fn create_as(
+        &self,
+        caller: &TenantCaller,
+        mut request: public::CreateSandboxRequest,
+        mode: warm::CreateMode,
     ) -> Result<public::Sandbox> {
         let received_ns = self.clock.monotonic_ns();
         let arrival_ms = self.clock.unix_ms();
@@ -176,7 +254,17 @@ impl CreateBoundary {
         let timeout_ms = timeout_secs.saturating_mul(1_000);
         let policy = &caller.policy;
         self.refuse_unserved(&request)?;
-        let start = self.start(caller, &request).await?;
+        let covering = self.covering_profile(caller.tenant, &request);
+        if request.network.is_none()
+            && let Some(network) = covering.as_ref().and_then(|p| p.network.clone())
+        {
+            request.network = Some(same_shape("network", &network)?);
+        }
+        let mut start = self.start(caller, &request).await?;
+        bind_mounts(&mut start, &request)?;
+        if let Some(spec) = &mode.warm {
+            warm::set_warm(&mut start.start, spec.clone())?;
+        }
         if start.vcpus > policy.sandbox_vcpus_max || start.mem_mib > policy.sandbox_mem_mib_max {
             return Err(invalid(format!(
                 "a sandbox of the tenant has at most {} vCPUs and {} MiB",
@@ -261,7 +349,23 @@ impl CreateBoundary {
             .normalize()
             .map_err(|e| invalid(format!("the placement constraints: {e}")))?;
         let (resources, meanings) = self.resources(&start, network.native)?;
-        let operation = OperationId::new_create();
+        let operation = mode.operation.unwrap_or_else(OperationId::new_create);
+        if mode.warm.is_none()
+            && let Some(profile) = &covering
+            && let Some(taken) = self
+                .take_first(
+                    caller,
+                    &request,
+                    &start,
+                    profile,
+                    &workload,
+                    operation,
+                    Duration::from_millis(timeout_ms.saturating_sub(spent_ms)),
+                )
+                .await
+        {
+            return Ok(taken);
+        }
         let place = PlaceRequest {
             operation,
             tenant: caller.tenant,
@@ -275,7 +379,10 @@ impl CreateBoundary {
             meanings,
             constraints,
             workload: encoded,
-            warm_key: None,
+            warm_key: mode
+                .warm
+                .as_ref()
+                .and_then(|spec| agentrun_scheduling::WarmKeyText::parse(&spec.key).ok()),
         };
         let charge = self.quota.acquire(caller.tenant, &caller.policy).await?;
         let wait = Duration::from_millis(timeout_ms.saturating_sub(spent_ms));
@@ -295,10 +402,16 @@ impl CreateBoundary {
         Err(refusal(&why.reason).with_sandbox_ids(attempts))
     }
 
-    /// The fields this cell does not serve: live mounts, toolkit mounts and exports.
+    /// The fields this cell does not serve: toolkit mounts and exports.
     fn refuse_unserved(&self, request: &public::CreateSandboxRequest) -> Result<()> {
-        if request.mounts.as_ref().is_some_and(|m| !m.is_empty()) || request.live_fs.is_some() {
-            return Err(unsupported("live mounts are not offered by this cell"));
+        if request
+            .mounts
+            .as_ref()
+            .is_some_and(|m| m.len() > MOUNTS_MAX)
+        {
+            return Err(invalid(format!(
+                "a create declares at most {MOUNTS_MAX} mounts"
+            )));
         }
         if request.toolkits.as_ref().is_some_and(|t| !t.is_empty()) || request.exports.is_some() {
             return Err(unsupported(
@@ -344,12 +457,92 @@ impl CreateBoundary {
                         PublicCode::SnapshotNotReady,
                         "no startup checkpoint of the template is ready for this cell",
                     )),
-                    (public::RestoreFrom::SnapshotRestore(_), _) => Err(unsupported(
-                        "a create from a snapshot is not offered by this cell",
-                    )),
+                    (public::RestoreFrom::SnapshotRestore(from), pin) => {
+                        self.snapshot_start(caller, &from.snapshot, pin).await
+                    }
                 }
             }
         }
+    }
+
+    /// A create by restore of a ready snapshot the caller may read: the node that holds it
+    /// restores it as it lies, any other fetches its publication. The size is the snapshot's.
+    async fn snapshot_start(
+        &self,
+        caller: &TenantCaller,
+        snapshot: &str,
+        pin: TemplatePin,
+    ) -> Result<Start> {
+        let record: internal::InternalArtifactRecord = self
+            .catalog
+            .store()
+            .find(&format!(
+                "/internal/v1/artifacts/{snapshot}?reader={}",
+                caller.tenant
+            ))
+            .await?
+            .ok_or_else(|| {
+                ApiError::refused(
+                    PublicCode::NotFound,
+                    "the snapshot is not the caller's to read",
+                )
+            })?;
+        if record.kind != internal::ArtifactKind::Snapshot || record.recovery.is_some() {
+            return Err(ApiError::refused(
+                PublicCode::NotFound,
+                "the snapshot is not the caller's to read",
+            ));
+        }
+        let ready = convert::ready_descriptor(&record).ok_or_else(|| {
+            ApiError::refused(PublicCode::SnapshotNotReady, "the snapshot is not ready")
+        })?;
+        let source = internal::AuthorizedArtifactDescriptor {
+            kind: internal::AuthorizedArtifactKind::Ready,
+            sealed: None,
+            committed: None,
+            ready: Some(ready),
+            held: None,
+        };
+        let start = match pin {
+            TemplatePin::Local(name) => internal::NodeStart::NodeRestoreSnapshotConfigured(
+                internal::NodeRestoreSnapshotConfigured {
+                    kind:
+                        internal::node_restore_snapshot_configured::Kind::RestoreSnapshotConfigured,
+                    template_ref: name.as_str().to_owned(),
+                    application: None,
+                    source,
+                    mounts: None,
+                    live_fs: None,
+                },
+            ),
+            registered => {
+                let pin = registered
+                    .registered()
+                    .map_err(|e| invalid(format!("template: {e}")))?;
+                let template = self.catalog.template(caller.tenant, &pin).await?;
+                internal::NodeStart::NodeRestoreSnapshotRegistered(
+                    internal::NodeRestoreSnapshotRegistered {
+                        kind: internal::node_restore_snapshot_registered::Kind::RestoreSnapshotRegistered,
+                        registered: registered_ref(&template),
+                        source,
+                        application: None,
+                        mounts: None,
+                        live_fs: None,
+                    },
+                )
+            }
+        };
+        Ok(Start {
+            start,
+            vcpus: record.vcpus.unwrap_or(self.settings.default_vcpus),
+            mem_mib: record.mem_mib.unwrap_or(self.settings.default_mem_mib),
+            disk_mib: record.disk_mib.unwrap_or(self.settings.default_disk_mib),
+            served_from: public::ServedFrom::Snapshot,
+            constraints: PlacementConstraints {
+                cpu_template: record.cpu_template.clone(),
+                ..PlacementConstraints::default()
+            },
+        })
     }
 
     async fn boot(&self, caller: &TenantCaller, boot: &public::BootSource) -> Result<Start> {
@@ -553,6 +746,68 @@ impl CreateBoundary {
         })
     }
 
+    /// The pin of one active version of `tenant`'s network policy.
+    async fn pin(
+        &self,
+        tenant: TenantId,
+        reference: &public::NetworkPolicyReference,
+    ) -> Result<internal::NetworkPolicyPin> {
+        let metadata = self
+            .catalog
+            .policy_version(tenant, &reference.policy_id, &reference.version)
+            .await?;
+        if metadata.state != internal::NetworkPolicyVersionState::Active {
+            return Err(ApiError::refused(
+                PublicCode::LifecycleConflict,
+                format!(
+                    "the network policy {}@{} is not active",
+                    reference.policy_id, reference.version
+                ),
+            ));
+        }
+        Ok(internal::NetworkPolicyPin {
+            reference: internal::NetworkPolicyReference {
+                policy_id: reference.policy_id.clone(),
+                version: reference.version.clone(),
+            },
+            content_digest: metadata.content_digest.clone(),
+        })
+    }
+
+    /// The tenant's ceiling, pinned; none where its policy names none.
+    async fn ceiling(
+        &self,
+        tenant: TenantId,
+        policy: &internal::TenantPolicy,
+    ) -> Result<Option<internal::NetworkPolicyPin>> {
+        match &policy.network_ceiling {
+            Some(reference) => Ok(Some(
+                self.pin(
+                    tenant,
+                    &public::NetworkPolicyReference {
+                        policy_id: reference.policy_id.clone(),
+                        version: reference.version.clone(),
+                    },
+                )
+                .await?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// The tenant's current network authority a node holds its runs to: the mandatory epoch
+    /// (the tenant's credential epoch, which never moves backwards) and its ceiling, pinned.
+    pub async fn network_authority(
+        &self,
+        tenant: TenantId,
+        policy: &internal::TenantPolicy,
+    ) -> Result<internal::NodeNetworkAuthority> {
+        Ok(internal::NodeNetworkAuthority {
+            mandatory_epoch: policy.auth_epoch,
+            ceiling: self.ceiling(tenant, policy).await?,
+        })
+    }
+
     async fn network(
         &self,
         tenant: TenantId,
@@ -565,28 +820,8 @@ impl CreateBoundary {
         if named > 16 {
             return Err(invalid("a selection names at most 16 policy versions"));
         }
-        let pin = async |reference: &public::NetworkPolicyReference| -> Result<internal::NetworkPolicyPin> {
-            let metadata = self
-                .catalog
-                .policy_version(tenant, &reference.policy_id, &reference.version)
-                .await?;
-            if metadata.state != internal::NetworkPolicyVersionState::Active {
-                return Err(ApiError::refused(
-                    PublicCode::LifecycleConflict,
-                    format!(
-                        "the network policy {}@{} is not active",
-                        reference.policy_id, reference.version
-                    ),
-                ));
-            }
-            Ok(internal::NetworkPolicyPin {
-                reference: internal::NetworkPolicyReference {
-                    policy_id: reference.policy_id.clone(),
-                    version: reference.version.clone(),
-                },
-                content_digest: metadata.content_digest.clone(),
-            })
-        };
+        let pin =
+            async |reference: &public::NetworkPolicyReference| self.pin(tenant, reference).await;
         let mut restrictions = Vec::with_capacity(selection.restrictions.len());
         for reference in &selection.restrictions {
             restrictions.push(pin(reference).await?);
@@ -601,16 +836,7 @@ impl CreateBoundary {
             }
             None => None,
         };
-        let ceiling = match &policy.network_ceiling {
-            Some(reference) => Some(
-                pin(&public::NetworkPolicyReference {
-                    policy_id: reference.policy_id.clone(),
-                    version: reference.version.clone(),
-                })
-                .await?,
-            ),
-            None => None,
-        };
+        let ceiling = self.ceiling(tenant, policy).await?;
         let inline: Option<internal::NetworkPolicyDocument> = selection
             .inline
             .as_ref()
@@ -638,7 +864,7 @@ impl CreateBoundary {
                 adapter_profile_version: input.adapter_profile_version,
                 inspection: same_shape("inspection", &input.inspection)?,
                 policy: internal::NetworkPolicyBinding {
-                    mandatory_epoch: 0,
+                    mandatory_epoch: policy.auth_epoch,
                     ceiling,
                     restrictions,
                     grants,
@@ -747,6 +973,8 @@ pub fn registered_ref(record: &internal::StoreTemplateRecord) -> internal::Regis
         flat_memory: record.flat_memory,
         tools: record.tools.as_ref().map(|t| t.image.clone()),
         kernel: record.tools.as_ref().and_then(|t| t.kernel.clone()),
+        durable_location: record.durable_location.clone(),
+        copies: record.copies.clone(),
     }
 }
 

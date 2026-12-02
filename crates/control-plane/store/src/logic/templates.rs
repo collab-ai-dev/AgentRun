@@ -590,6 +590,9 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         std::slice::from_ref(&request.durable_location),
         None,
     )?;
+    if let Some(copies) = &request.copies {
+        super::copies::bind(tx, &request.origin, copies, &request.artifact_id)?;
+    }
     artifacts::add_ref(
         tx,
         &request.artifact_id,
@@ -605,6 +608,8 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         backend: request.backend,
         manifest_digest: request.manifest_digest.clone(),
         origin: request.origin.clone(),
+        durable_location: Some(request.durable_location.clone()),
+        copies: request.copies.clone(),
         virtual_size: request.virtual_size,
         distribution: None,
         flat_disk: false,
@@ -1033,6 +1038,8 @@ pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
             flat_memory: body.flat_memory,
             tools: record.tools.as_ref().map(|t| t.image.clone()),
             kernel: record.tools.as_ref().and_then(|t| t.kernel.clone()),
+            durable_location: record.durable_location.clone(),
+            copies: record.copies.clone(),
         });
     }
     Ok(StoreDistributedTemplates { templates: out })

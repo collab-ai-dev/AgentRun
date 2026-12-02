@@ -78,8 +78,28 @@ fn a_pin_retains_its_chain_and_its_file_base() {
             .unwrap(),
         LinkOutcome::Existing
     );
+    // A base whose time changed (another file in the same inode) is never taken for the
+    // retained one.
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&node.base)
+        .unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+        .unwrap();
+    let third = Pin::create(&node.root, "cut-3").unwrap();
+    assert_eq!(
+        third
+            .retain_base(&node.data, &node.base, "drive-0.base")
+            .unwrap(),
+        LinkOutcome::Linked
+    );
+    assert_ne!(
+        std::fs::canonicalize(third.dir().join("drive-0.base")).unwrap(),
+        retained
+    );
     pin.release().unwrap();
     other.release().unwrap();
+    third.release().unwrap();
 }
 
 #[test]

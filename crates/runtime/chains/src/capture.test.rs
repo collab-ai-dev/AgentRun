@@ -148,3 +148,41 @@ fn a_fold_kept_apart_is_put_in_place() {
     assert_eq!(fs::read(drive.vm().file("x.d0.cow")).unwrap(), b"fold");
     assert!(Rebase::place_kept_folds(drive.vm(), 0).unwrap().is_empty());
 }
+
+#[test]
+fn a_pause_at_the_depth_limit_seals_holds_folds_and_indexes() {
+    let node = node(16);
+    let drive = node.drive("deep");
+    let mut updater = EngineUpdater::open(&drive);
+    // 31 cuts: the writer stands on 31 sealed deltas, the deepest chain a writer may have.
+    for cut in 0..31u64 {
+        updater
+            .engine
+            .write((cut % 16) * BLOCK, &[cut as u8 + 1; BLOCK as usize])
+            .unwrap();
+        Cut::run(&drive, &format!("c{cut}.d0.cow"), false, &mut updater).unwrap();
+    }
+    assert_eq!(drive.chain().unwrap().sealed().len(), 31);
+    assert!(Cut::run(&drive, "c31.d0.cow", false, &mut updater).is_err());
+    updater.engine.write(3 * BLOCK, &[0xEE; 512]).unwrap();
+    let expected = updater.read_all();
+    // The pause seals the writer in place: 32 sealed files, which the hold folds.
+    let owner = node.checkpoint("deep-ck");
+    let done = capture_paused(
+        &node.root,
+        &drive,
+        "deep-ck",
+        &owner,
+        &mut updater,
+        FoldPolicy::default(),
+    )
+    .unwrap();
+    assert!(done.chain.sealed().len() <= crate::hold::HOLD_MOST);
+    assert!(crate::index::index_matches(&done.chain));
+    assert_eq!(read_chain(&node, &done.chain), expected);
+    // The VM's own sealed chain reads as a chain of 32 sealed files.
+    let sealed = drive.writer_name().unwrap();
+    let vm_chain = DiskChain::from_head(drive.vm().path(), &sealed).unwrap();
+    assert_eq!(vm_chain.sealed().len(), 32);
+    assert_eq!(read_chain(&node, &vm_chain), expected);
+}

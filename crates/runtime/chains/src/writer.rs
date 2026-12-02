@@ -167,7 +167,14 @@ pub fn unseal(path: &Path) -> Result<DeltaHeader> {
             reason: "another chain links the sealed writer: it is never unsealed",
         }
     );
-    unseal_file(&PositionalIo::new(file)).context(DeltaSnafu)
+    unseal_file(
+        &file,
+        &PositionalIo::new(file.try_clone().context(IoSnafu {
+            op: "duplicate a descriptor",
+            path,
+        })?),
+    )
+    .context(DeltaSnafu)
 }
 
 #[cfg(test)]

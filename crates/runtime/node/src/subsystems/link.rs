@@ -26,6 +26,31 @@ use crate::subsystems::{
 /// How often a readiness wait looks at its cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(10);
 
+/// The longest step budget of a guest reclaim the agent wire takes.
+const STEP_BUDGET_MAX_MS: u32 = 60_000;
+
+/// The shed of a guest's memory before a capture: a `sync`, then the drop of its clean page
+/// cache where asked, each step within `step_budget`, which the wire bounds to 1 ms to 60 s.
+fn reclaim_request(
+    generation: u64,
+    drop_page_cache: bool,
+    step_budget: Duration,
+) -> ReclaimGuestRequest {
+    let mut steps = vec![ReclaimStep::Sync];
+    if drop_page_cache {
+        steps.push(ReclaimStep::DropCaches);
+    }
+    let step_budget_ms = u32::try_from(step_budget.as_millis())
+        .unwrap_or(u32::MAX)
+        .clamp(1, STEP_BUDGET_MAX_MS);
+    ReclaimGuestRequest {
+        generation,
+        steps,
+        step_budget_ms,
+        trim_round: None,
+    }
+}
+
 /// The guest seam over the agent link.
 #[derive(Clone)]
 pub struct LinkedGuest {
@@ -214,26 +239,16 @@ impl GuestAgent for LinkedGuest {
         &self,
         target: &GuestTarget,
         drop_page_cache: bool,
-        bound: Duration,
+        step_budget: Duration,
     ) -> Result<(), GuestError> {
-        let mut steps = vec![ReclaimStep::Sync];
-        if drop_page_cache {
-            steps.push(ReclaimStep::DropCaches);
-        }
-        let step_budget_ms = u32::try_from(bound.as_millis()).unwrap_or(u32::MAX);
+        let request = reclaim_request(target.generation.0, drop_page_cache, step_budget);
+        // Every step within its budget, and one budget more for the exchange itself.
+        let steps = u32::try_from(request.steps.len()).unwrap_or(u32::MAX);
+        let bound = Duration::from_millis(u64::from(request.step_budget_ms))
+            .saturating_mul(steps.saturating_add(1));
         let key = format!("{}:{}:reclaim", target.sandbox_id, target.generation.0);
-        self.ask(
-            target,
-            &key,
-            AgentRequest::ReclaimGuest(ReclaimGuestRequest {
-                generation: target.generation.0,
-                steps,
-                step_budget_ms,
-                trim_round: None,
-            }),
-            bound,
-        )
-        .map(|_| ())
+        self.ask(target, &key, AgentRequest::ReclaimGuest(request), bound)
+            .map(|_| ())
     }
 
     fn apply_size(
@@ -401,4 +416,37 @@ impl GuestAgent for LinkedGuest {
             other => Err(unexpected(&other)),
         }
     }
+
+    fn sentry_dumps(
+        &self,
+        target: &GuestTarget,
+        containers: Option<Vec<String>>,
+        bound: Duration,
+    ) -> Result<Vec<agentrun_guest_wire::operations::SentryDiagnostics>, GuestError> {
+        let key = format!("{}:{}:sentry-dumps", target.sandbox_id, target.generation.0);
+        let request =
+            AgentRequest::GetSentryDumps(agentrun_guest_wire::operations::GetSentryDumpsRequest {
+                containers,
+            });
+        match self.ask(target, &key, request, bound)? {
+            AgentResponse::SentryDumps(dumps) => Ok(dumps.sentries),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn metrics(
+        &self,
+        target: &GuestTarget,
+        bound: Duration,
+    ) -> Result<agentrun_guest_wire::operations::MetricsResponse, GuestError> {
+        let key = format!("{}:{}:metrics", target.sandbox_id, target.generation.0);
+        match self.ask(target, &key, AgentRequest::GetMetrics, bound)? {
+            AgentResponse::Metrics(metrics) => Ok(metrics),
+            other => Err(unexpected(&other)),
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "link.test.rs"]
+mod tests;

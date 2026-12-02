@@ -14,7 +14,7 @@ use agentrun_daemon::command::{self, Command};
 use agentrun_daemon::control;
 use agentrun_daemon::start::RunMode;
 use agentrun_daemon::systemd::Manager;
-use agentrun_daemon::{DaemonError, egress, net, remote, setup};
+use agentrun_daemon::{DaemonError, children, egress, net, remote, setup, warmup};
 use agentrun_node_config::{DevProfile, NodeConfiguration};
 use agentrun_vmm_cloud_hypervisor::CloudHypervisorDriver;
 use agentrun_vmm_firecracker::FirecrackerDriver;
@@ -108,6 +108,48 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
             )?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::ToolkitBuild {
+            operation,
+            out,
+            work,
+            owner,
+            max_image_bytes,
+            confinement,
+        } => {
+            children::confine(&confinement)?;
+            let report = children::toolkit_build(
+                &mut std::io::stdin().lock(),
+                operation,
+                &out,
+                &work,
+                owner,
+                max_image_bytes,
+            )?;
+            print_report(&report)
+        }
+        Command::LayerEncode {
+            plan,
+            out,
+            direct_out,
+            confinement,
+        } => {
+            children::confine(&confinement)?;
+            let report = children::layer_encode(&plan, &out, &direct_out)?;
+            print_report(&report)
+        }
+        Command::WarmUp {
+            config,
+            templates,
+            toolkits,
+        } => {
+            let report = warmup::run(&control::load(&config)?, templates, toolkits)?;
+            print_report(&report)?;
+            Ok(if report.complete {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            })
+        }
         Command::Egress {
             settings,
             id,
@@ -124,6 +166,14 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+/// Prints a child's report as one JSON line.
+fn print_report<T: serde::Serialize>(report: &T) -> Result<ExitCode, DaemonError> {
+    let line = serde_json::to_string(report)
+        .map_err(|error| DaemonError::refused(format!("the report: {error}")))?;
+    println!("{line}");
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Runs the control process over the backend the node file names until a stop signal.

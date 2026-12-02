@@ -230,3 +230,77 @@ fn recording_a_present_copy_is_idempotent_and_never_revives_a_condemned_one() {
     .unwrap_err();
     assert_eq!(refused.refusal(), Some(Refusal::LifecycleConflict));
 }
+
+fn bound(name: &ObjectName, copy: &CopyId, new: bool) -> ObjectCopyRef {
+    ObjectCopyRef {
+        name: name.to_string(),
+        copy: copy.to_string(),
+        new: Some(new),
+    }
+}
+
+#[test]
+fn a_transition_binds_its_new_copies_present_and_refuses_a_reused_one_not_present() {
+    let db = database();
+    let (a, b) = (name(1), name(2));
+    let (first, second) = (copy(1_000, 1), copy(2_000, 2));
+    // A new copy gets a present row; binding it again keeps it.
+    for _ in 0..2 {
+        run(&db, Access::Write, &|tx| {
+            bind(tx, "origin-a", &[bound(&a, &first, true)], "art-1")
+        })
+        .unwrap();
+    }
+    assert_eq!(ask(&db, "origin-a", &[a]), vec![Some(first.to_string())]);
+    // A reused copy that is present binds; one with no row, or condemned, refuses.
+    run(&db, Access::Write, &|tx| {
+        bind(tx, "origin-a", &[bound(&a, &first, false)], "art-2")
+    })
+    .unwrap();
+    assert!(
+        run(&db, Access::Write, &|tx| {
+            bind(tx, "origin-a", &[bound(&b, &second, false)], "art-2")
+        })
+        .is_err()
+    );
+    row(
+        &db,
+        "origin-a",
+        &copy_key(&b.to_string(), &second),
+        &b.to_string(),
+        "condemned",
+    );
+    assert!(
+        run(&db, Access::Write, &|tx| {
+            bind(tx, "origin-a", &[bound(&b, &second, true)], "art-3")
+        })
+        .is_err(),
+        "a condemned copy never comes back"
+    );
+    // One object bound twice, and a copy that is no UUID, refuse.
+    assert!(
+        run(&db, Access::Write, &|tx| {
+            bind(
+                tx,
+                "origin-a",
+                &[bound(&a, &first, true), bound(&a, &second, true)],
+                "art-4",
+            )
+        })
+        .is_err()
+    );
+    let bad = ObjectCopyRef {
+        name: a.to_string(),
+        copy: "c1".to_owned(),
+        new: Some(true),
+    };
+    assert!(
+        run(&db, Access::Write, &|tx| bind(
+            tx,
+            "origin-a",
+            std::slice::from_ref(&bad),
+            "art-5"
+        ))
+        .is_err()
+    );
+}

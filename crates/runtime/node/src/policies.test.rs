@@ -641,3 +641,88 @@ fn an_empty_selection_binds_the_deny_set_alone_and_bindings_are_kept_across_a_re
             .is_err()
     );
 }
+
+#[test]
+fn a_binding_names_the_pins_its_tenant_s_scope_misses() {
+    let egress = document("10.0.0.0/8");
+    let grant = document("192.168.0.0/16");
+    let catalog = catalog_with(&egress, &grant);
+    let binding = internal::NetworkPolicyBinding {
+        mandatory_epoch: 0,
+        ceiling: Some(pin("absent-ceiling", &egress)),
+        restrictions: vec![pin("egress", &egress), pin("absent", &egress)],
+        grants: Some(vec![pin("grant", &grant)]),
+        inline_digest: None,
+    };
+    let missing = catalog.missing_pins(&tenant(), &binding);
+    assert_eq!(
+        missing,
+        vec![reference("absent", "v1"), reference("absent-ceiling", "v1")]
+    );
+    let held = internal::NetworkPolicyBinding {
+        ceiling: None,
+        restrictions: vec![pin("egress", &egress)],
+        ..binding
+    };
+    assert!(catalog.missing_pins(&tenant(), &held).is_empty());
+}
+
+#[tokio::test]
+async fn a_start_waits_in_the_gate_for_its_tenant_s_sync_and_past_its_deadline_is_refused() {
+    let catalog = PolicyCatalog::in_memory();
+    let running = catalog.begin_sync(tenant()).unwrap();
+    let waiter = {
+        let catalog = catalog.clone();
+        tokio::spawn(async move {
+            catalog
+                .wait_sync(
+                    tenant(),
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                )
+                .await
+                .map(drop)
+        })
+    };
+    tokio::task::yield_now().await;
+    assert_eq!(catalog.sync_waiters(), 1);
+    drop(running);
+    waiter.await.unwrap().unwrap();
+    assert_eq!(catalog.sync_waiters(), 0);
+
+    let held = catalog.begin_sync(tenant()).unwrap();
+    let late = catalog
+        .wait_sync(
+            tenant(),
+            tokio::time::Instant::now() + std::time::Duration::from_millis(100),
+        )
+        .await;
+    assert!(late.is_err(), "a waiter whose deadline passes is refused");
+    assert_eq!(catalog.sync_waiters(), 0);
+    drop(held);
+}
+
+#[tokio::test]
+async fn the_gate_refuses_a_waiter_past_its_bound() {
+    let catalog = PolicyCatalog::in_memory();
+    let _held = catalog.begin_sync(tenant()).unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut waiters = Vec::new();
+    for _ in 0..MAX_WAITERS {
+        let catalog = catalog.clone();
+        waiters.push(tokio::spawn(async move {
+            catalog.wait_sync(tenant(), deadline).await.map(drop)
+        }));
+    }
+    while catalog.sync_waiters() < MAX_WAITERS {
+        tokio::task::yield_now().await;
+    }
+    let refused = catalog.wait_sync(tenant(), deadline).await;
+    assert!(
+        refused
+            .err()
+            .is_some_and(|error| error.to_string().contains("waiter limit reached"))
+    );
+    for waiter in waiters {
+        waiter.abort();
+    }
+}

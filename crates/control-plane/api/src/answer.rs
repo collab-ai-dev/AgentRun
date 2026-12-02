@@ -60,6 +60,16 @@ impl Answer {
         })
     }
 
+    /// `204` with no body.
+    pub fn no_content() -> Self {
+        Answer {
+            status: StatusCode::NO_CONTENT,
+            body: Vec::new(),
+            replayed: false,
+            location: None,
+        }
+    }
+
     /// `200` with `body`.
     pub fn ok<T: Serialize>(body: &T) -> Result<Self> {
         Self::json(StatusCode::OK, body)

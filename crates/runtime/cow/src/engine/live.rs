@@ -36,9 +36,25 @@ pub(crate) enum Hold {
 #[derive(Debug)]
 pub(crate) struct PageBits(Box<[AtomicU64]>);
 
+/// `len` atomic words, zero, from zeroed memory: the allocator hands out pages the kernel fills
+/// on first touch, so a word costs no resident memory until it changes.
+#[allow(unsafe_code)]
+fn zeroed_words(len: usize) -> Box<[AtomicU64]> {
+    const _: () = assert!(
+        std::mem::size_of::<AtomicU64>() == std::mem::size_of::<u64>()
+            && std::mem::align_of::<AtomicU64>() == std::mem::align_of::<u64>()
+    );
+    let words: Box<[u64]> = vec![0u64; len].into_boxed_slice();
+    // SAFETY: `AtomicU64` has the size and bit validity of `u64`, and the assertion above
+    // checks that its alignment is the same on this target, so the allocation of `len` zero
+    // `u64`s is a valid allocation of `len` zero `AtomicU64`s with the same layout, and the
+    // box frees it with that layout.
+    unsafe { Box::from_raw(Box::into_raw(words) as *mut [AtomicU64]) }
+}
+
 impl PageBits {
     fn new(pages: u64) -> Self {
-        PageBits((0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect())
+        PageBits(zeroed_words(pages.div_ceil(64) as usize))
     }
 
     fn set(&self, page: u64) {
@@ -93,9 +109,7 @@ impl LiveMap {
     pub(crate) fn new(blocks: u64) -> Self {
         let pages = blocks.div_ceil(MAP_PAGE);
         LiveMap {
-            words: (0..blocks.div_ceil(LANES))
-                .map(|_| AtomicU64::new(0))
-                .collect(),
+            words: zeroed_words(blocks.div_ceil(LANES) as usize),
             blocks,
             owned: PageBits::new(pages),
             changed: PageBits::new(pages),
@@ -109,7 +123,11 @@ impl LiveMap {
         for (word, chunk) in live.words.iter().zip(map.as_bytes().chunks(LANES as usize)) {
             let mut bytes = [0u8; 8];
             bytes[..chunk.len()].copy_from_slice(chunk);
-            word.store(u64::from_le_bytes(bytes) & rep(OWN), Ordering::Relaxed);
+            let value = u64::from_le_bytes(bytes) & rep(OWN);
+            // A word every block of which inherits stays untouched, so unresident.
+            if value != 0 {
+                word.store(value, Ordering::Relaxed);
+            }
         }
         for (block, _) in map.owned() {
             live.owned.set(block / MAP_PAGE);

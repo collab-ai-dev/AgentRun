@@ -224,6 +224,21 @@ async fn delete_kills_and_its_repeat_replays_the_final_record() {
     .await;
     assert_eq!(again.status, StatusCode::OK);
     assert!(again.replayed());
+    // A repeat under another key answers the final record again.
+    let other = self::key();
+    let repeat = call(
+        &router,
+        "DELETE",
+        &format!("/v1/sandboxes/{id}"),
+        Some(TENANT_TOKEN),
+        &[("idempotency-key", &other)],
+        None,
+    )
+    .await;
+    assert_eq!(repeat.status, StatusCode::OK, "{:#}", repeat.body);
+    valid::<public::Sandbox>(&repeat.body);
+    assert_eq!(repeat.body["state"], "killing");
+    // A read of the ended sandbox answers `gone` while its row exists.
     let gone = call(
         &router,
         "GET",
@@ -233,7 +248,8 @@ async fn delete_kills_and_its_repeat_replays_the_final_record() {
         None,
     )
     .await;
-    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+    assert_eq!(gone.status, StatusCode::GONE, "{:#}", gone.body);
+    assert_eq!(gone.code(), "gone");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -432,18 +448,21 @@ async fn what_a_standalone_node_cannot_do_answers_unsupported_and_an_unknown_act
             format!("/v1/sandboxes/{id}:fork"),
             Some(json!({"count": 1, "publish": true})),
         ),
-        ("GET", format!("/v1/sandboxes/{id}/usage"), None),
-        ("GET", format!("/v1/sandboxes/{id}/diagnostics"), None),
-        ("GET", "/v1/snapshots".to_owned(), None),
         (
             "GET",
             format!("/v1/operations/{}", agentrun_identity::Uuid::now_v7()),
             None,
         ),
-        ("GET", "/v1/templates".to_owned(), None),
-        ("GET", "/v1/templates/acme/base".to_owned(), None),
-        ("GET", "/v1/toolkits".to_owned(), None),
-        ("GET", "/v1/network-policies".to_owned(), None),
+        (
+            "PUT",
+            "/v1/templates/acme/base".to_owned(),
+            Some(json!({"backend": "firecracker"})),
+        ),
+        (
+            "POST",
+            "/v1/toolkits".to_owned(),
+            Some(json!({"name": "t"})),
+        ),
     ] {
         let answer = call(
             &router,
@@ -689,4 +708,100 @@ async fn the_environment_is_read_updated_and_the_application_restarted() {
     .await;
     assert_eq!(restarted.status, StatusCode::OK, "{:#}", restarted.body);
     assert_eq!(restarted.body["phase"], "ready");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_catalogs_and_a_sandbox_s_reads_answer_as_described() {
+    let node = TestNode::new();
+    let router = node.router();
+    let id = create(&router).await;
+    let read = |path: String| {
+        let router = router.clone();
+        async move {
+            let answer = call(&router, "GET", &path, Some(TENANT_TOKEN), &[], None).await;
+            assert_eq!(answer.status, StatusCode::OK, "{path}: {:#}", answer.body);
+            answer.body
+        }
+    };
+    // The catalogs a standalone node keeps nothing in are empty pages.
+    let templates = read("/v1/templates".to_owned()).await;
+    valid::<public::TemplateList>(&templates);
+    assert_eq!(templates["templates"], json!([]));
+    let toolkits = read("/v1/toolkits".to_owned()).await;
+    valid::<public::ToolkitList>(&toolkits);
+    let policies = read("/v1/network-policies".to_owned()).await;
+    valid::<public::NetworkPolicyVersionList>(&policies);
+    let missing = call(
+        &router,
+        "GET",
+        "/v1/templates/acme/base",
+        Some(TENANT_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    // A running sandbox's binding, usage and exports.
+    let binding = read(format!("/v1/sandboxes/{id}/network-policy")).await;
+    valid::<public::NetworkBindingStatus>(&binding);
+    assert_eq!(binding["phase"], "applied");
+    let usage = read(format!("/v1/sandboxes/{id}/usage")).await;
+    valid::<public::SandboxUsage>(&usage);
+    assert_eq!(usage["sandbox_id"], json!(id));
+    let dumps = call(
+        &router,
+        "POST",
+        &format!("/v1/sandboxes/{id}/diagnostics/sentry-dumps"),
+        Some(TENANT_TOKEN),
+        &[],
+        Some(json!({})),
+    )
+    .await;
+    // The test node's guest reads no sentry: it answers as an owner whose guest did not.
+    assert_ne!(dumps.status, StatusCode::OK, "{:#}", dumps.body);
+    assert_ne!(dumps.code(), "unsupported_combination", "{:#}", dumps.body);
+    let exports = read(format!("/v1/sandboxes/{id}/exports")).await;
+    valid::<public::SandboxExports>(&exports);
+    assert_eq!(exports["exports"], json!([]));
+    // A snapshot is listed, read and deleted by its tenant only.
+    let snapshot = call(
+        &router,
+        "POST",
+        &format!("/v1/sandboxes/{id}:snapshot"),
+        Some(TENANT_TOKEN),
+        &[("idempotency-key", &key())],
+        None,
+    )
+    .await;
+    assert_eq!(snapshot.status, StatusCode::OK, "{:#}", snapshot.body);
+    let artifact = snapshot.body["artifact_id"].as_str().unwrap().to_owned();
+    let listed = read("/v1/snapshots".to_owned()).await;
+    valid::<public::SnapshotList>(&listed);
+    assert_eq!(listed["snapshots"][0]["artifact_id"], json!(artifact));
+    let one = read(format!("/v1/snapshots/{artifact}")).await;
+    valid::<public::Snapshot>(&one);
+    let foreign = call(
+        &router,
+        "GET",
+        &format!("/v1/snapshots/{artifact}"),
+        Some(OTHER_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND);
+    let deleted = call(
+        &router,
+        "DELETE",
+        &format!("/v1/snapshots/{artifact}"),
+        Some(TENANT_TOKEN),
+        &[("idempotency-key", &key())],
+        None,
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{:#}", deleted.body);
+    valid::<public::Snapshot>(&deleted.body);
+    assert_eq!(deleted.body["state"], "purged");
+    let listed = read("/v1/snapshots".to_owned()).await;
+    assert_eq!(listed["snapshots"], json!([]));
 }

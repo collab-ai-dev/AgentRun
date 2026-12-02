@@ -3,7 +3,8 @@
 //! A handle is filed while no operation holds it; an operation takes it for its call and files it
 //! again where the VM may still exist. A launch (its launch ledger lease, its host memory
 //! reservation, what the start laid out) is the VMM's until the VMM exits: a release worker gives
-//! it back then, never before.
+//! it back then, never before. A capture that ends its VMM holds the release until it sealed what
+//! the VMM wrote: an exit during the seal only marks the launch, and the seal releases it.
 
 use agentrun_identity::{BackendId, ExecutionGeneration, SandboxId};
 use agentrun_launch::{LaunchLease, MemoryReservation};
@@ -32,6 +33,8 @@ pub struct Launch {
     pub reservation: Option<MemoryReservation>,
     /// Whether the VMM exited.
     pub exited: bool,
+    /// Whether a seal holds the release: the capture's disks are still read from the layout.
+    pub sealing: bool,
 }
 
 /// The handles and launches.
@@ -39,6 +42,7 @@ pub struct Launch {
 pub struct Live<V> {
     vms: Mutex<AHashMap<SandboxId, LiveVm<V>>>,
     launches: Mutex<AHashMap<BackendId, Launch>>,
+    outliving: Mutex<AHashMap<BackendId, LiveVm<V>>>,
 }
 
 impl<V> Default for Live<V> {
@@ -46,6 +50,7 @@ impl<V> Default for Live<V> {
         Live {
             vms: Mutex::new(AHashMap::new()),
             launches: Mutex::new(AHashMap::new()),
+            outliving: Mutex::new(AHashMap::new()),
         }
     }
 }
@@ -85,17 +90,59 @@ impl<V> Live<V> {
             .collect()
     }
 
+    /// Keeps the handle of a VMM that has its `SIGKILL` and outlives it, until its exit.
+    pub fn outlive(&self, vm: LiveVm<V>) {
+        self.outliving.lock().insert(vm.backend_id, vm);
+    }
+
+    /// Takes the kept handle of a VMM that outlived its `SIGKILL`, where `exited` says it ended.
+    pub fn outlived(
+        &self,
+        backend_id: &BackendId,
+        exited: impl FnOnce(&LiveVm<V>) -> bool,
+    ) -> Option<LiveVm<V>> {
+        let mut outliving = self.outliving.lock();
+        if !exited(outliving.get(backend_id)?) {
+            return None;
+        }
+        outliving.remove(backend_id)
+    }
+
     /// Records the launch a started VMM holds.
     pub fn launched(&self, backend_id: BackendId, launch: Launch) {
         self.launches.lock().insert(backend_id, launch);
     }
 
-    /// Marks a VMM exited and takes its launch out for its release.
+    /// Marks a VMM exited and takes its launch out for its release; a launch a seal holds stays
+    /// for the seal to release.
     pub fn exited(&self, backend_id: &BackendId) -> Option<Launch> {
-        self.launches.lock().remove(backend_id).map(|mut launch| {
-            launch.exited = true;
-            launch
-        })
+        let mut launches = self.launches.lock();
+        let launch = launches.get_mut(backend_id)?;
+        launch.exited = true;
+        if launch.sealing {
+            return None;
+        }
+        launches.remove(backend_id)
+    }
+
+    /// Holds a VMM's launch release for a seal; `false` where no launch is held.
+    pub fn hold_release(&self, backend_id: &BackendId) -> bool {
+        self.launches
+            .lock()
+            .get_mut(backend_id)
+            .map(|launch| launch.sealing = true)
+            .is_some()
+    }
+
+    /// Ends a seal's hold: the launch of a VMM that exited meanwhile is taken out for its release.
+    pub fn let_release(&self, backend_id: &BackendId) -> Option<Launch> {
+        let mut launches = self.launches.lock();
+        let launch = launches.get_mut(backend_id)?;
+        launch.sealing = false;
+        if !launch.exited {
+            return None;
+        }
+        launches.remove(backend_id)
     }
 
     /// Runs `f` on a VMM's launch.

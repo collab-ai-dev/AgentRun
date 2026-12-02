@@ -141,6 +141,19 @@ impl CellClient {
         self.post_bounded(path, body, MAX_ANSWER_BYTES).await
     }
 
+    /// GETs `path`; answers the body of a success, at most [`MAX_ANSWER_BYTES`], and refuses
+    /// any other status.
+    pub async fn get(&self, path: &str) -> std::result::Result<Bytes, BoxError> {
+        let (status, body) = self.send(Method::GET, path, None, MAX_ANSWER_BYTES).await?;
+        if !status.is_success() {
+            return Err(BoxError::new(DaemonError::refused(format!(
+                "the cell answered {status}: {}",
+                String::from_utf8_lossy(&body)
+            ))));
+        }
+        Ok(body)
+    }
+
     /// POSTs `body` as JSON to `path`; answers the status and the body, at most `limit` bytes.
     pub async fn post_bounded<T: serde::Serialize>(
         &self,
@@ -149,18 +162,29 @@ impl CellClient {
         limit: usize,
     ) -> std::result::Result<(StatusCode, Bytes), BoxError> {
         let bytes = serde_json::to_vec(body).map_err(|error| unanswered(error.to_string()))?;
+        self.send(Method::POST, path, Some(Bytes::from(bytes)), limit)
+            .await
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        json: Option<Bytes>,
+        limit: usize,
+    ) -> std::result::Result<(StatusCode, Bytes), BoxError> {
         let uri: Uri = format!("{}{path}", self.base)
             .parse()
             .map_err(|error: http::uri::InvalidUri| unanswered(error.to_string()))?;
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri(uri)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header(
-                http::header::AUTHORIZATION,
-                format!("Bearer {}", self.token),
-            )
-            .body(Full::new(Bytes::from(bytes)))
+        let mut builder = Request::builder().method(method).uri(uri).header(
+            http::header::AUTHORIZATION,
+            format!("Bearer {}", self.token),
+        );
+        if json.is_some() {
+            builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+        }
+        let request = builder
+            .body(Full::new(json.unwrap_or_default()))
             .map_err(|error| unanswered(error.to_string()))?;
         let exchange = async {
             let response = match &self.transport {
@@ -802,6 +826,76 @@ pub async fn sync_tenant(
             "tenant {tenant} synchronizes already, or the gate is full"
         ));
     };
+    tokio::time::timeout(
+        policies::SYNC_DEADLINE,
+        sync_held(catalog, client, registration, tenant, required),
+    )
+    .await
+    .map_err(|_| format!("the sync of {tenant} took longer than its deadline"))?
+}
+
+/// A start's synchronization of its tenant's catalog where its binding misses, over the cell's
+/// client: the same visit as the maintenance pass's, under the place the start took in the
+/// sync gate and within the start's deadline.
+#[derive(Debug, Clone)]
+pub struct CellPolicySync {
+    catalog: PolicyCatalog,
+    client: CellClient,
+    registration: Arc<Registration>,
+}
+
+impl CellPolicySync {
+    /// The sync of `catalog` over `client`, reporting a lost registration to `registration`.
+    pub fn new(
+        catalog: PolicyCatalog,
+        client: CellClient,
+        registration: Arc<Registration>,
+    ) -> Self {
+        CellPolicySync {
+            catalog,
+            client,
+            registration,
+        }
+    }
+}
+
+impl agentrun_node_api::PolicySync for CellPolicySync {
+    fn sync<'a>(
+        &'a self,
+        _place: &'a policies::SyncPlace,
+        tenant: TenantId,
+        required: Vec<internal::NetworkPolicyReference>,
+        deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            tokio::time::timeout_at(
+                deadline,
+                sync_held(
+                    &self.catalog,
+                    &self.client,
+                    &self.registration,
+                    tenant,
+                    &required,
+                ),
+            )
+            .await
+            .map_err(|_| format!("the sync of {tenant} took longer than the start's deadline"))?
+        })
+    }
+}
+
+/// One visit of a tenant whose place in the sync gate the caller holds: its catalog from where
+/// the node stands (asking for `required`), page after page, then up to
+/// [`policies::CONTENTS_PER_VISIT`] contents it lacks.
+async fn sync_held(
+    catalog: &PolicyCatalog,
+    client: &CellClient,
+    registration: &Registration,
+    tenant: TenantId,
+    required: &[internal::NetworkPolicyReference],
+) -> std::result::Result<(), String> {
     let visit = async {
         let mut asked = required;
         for _ in 0..SYNC_PAGES {
@@ -854,9 +948,7 @@ pub async fn sync_tenant(
         }
         Ok(())
     };
-    tokio::time::timeout(policies::SYNC_DEADLINE, visit)
-        .await
-        .map_err(|_| format!("the sync of {tenant} took longer than its deadline"))?
+    visit.await
 }
 
 /// What one maintenance pass did.

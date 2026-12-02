@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use agentrun_artifact_format::ObjectName;
 use agentrun_identity::CopyId;
 use agentrun_internal_api::models::{
-    OriginCopiesAnswer, OriginCopiesAnswerCopiesItem, OriginCopiesRequest,
+    ObjectCopyRef, OriginCopiesAnswer, OriginCopiesAnswerCopiesItem, OriginCopiesRequest,
 };
 
 use crate::backend::{Cond, Lock, Row, Select, Tx, Value};
@@ -146,6 +146,69 @@ pub fn record_present(
             ],
         )?),
     }
+}
+
+/// Binds a transition's copies on `origin` to `artifact_id`: a copy named new gets a `present`
+/// row (one already `present` stays), and a reused copy must be `present`. A copy that is
+/// condemned or deleted refuses the transition, so its writer stores a new copy and asks again.
+pub fn bind(
+    tx: &mut dyn Tx,
+    origin: &str,
+    copies: &[ObjectCopyRef],
+    artifact_id: &str,
+) -> Result<()> {
+    if copies.len() > MAX_NAMES {
+        return refuse(
+            Refusal::InvalidRequest,
+            format!("a transition binds at most {MAX_NAMES} copies"),
+        );
+    }
+    let mut names = BTreeSet::new();
+    for entry in copies {
+        if !names.insert(entry.name.as_str()) {
+            return refuse(
+                Refusal::InvalidRequest,
+                format!("{} is bound twice", entry.name),
+            );
+        }
+        let Ok(copy) = CopyId::parse(&entry.copy) else {
+            return refuse(
+                Refusal::InvalidRequest,
+                format!("{:?} is not a copy", entry.copy),
+            );
+        };
+        if entry.new.unwrap_or(false) {
+            record_present(tx, origin, &entry.name, &copy, artifact_id)?;
+            continue;
+        }
+        let key = [
+            Value::text(origin),
+            Value::text(copy_key(&entry.name, &copy)),
+        ];
+        match tx.get(Table::ArtifactCopies, &key, Lock::Share)? {
+            Some(row) if row.text("state")? == "present" => {}
+            Some(row) => {
+                return refuse(
+                    Refusal::LifecycleConflict,
+                    format!(
+                        "reused copy {} is {}, not present",
+                        copy_key(&entry.name, &copy),
+                        row.text("state")?
+                    ),
+                );
+            }
+            None => {
+                return refuse(
+                    Refusal::LifecycleConflict,
+                    format!(
+                        "reused copy {} has no present row",
+                        copy_key(&entry.name, &copy)
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -19,9 +19,9 @@ use agentrun_domain::IdempotencyKey;
 use agentrun_error::{InternalCode, OperationKind};
 use agentrun_identity::{DigestRoute, OperationId, SandboxId, TenantId, request_digest};
 use agentrun_node::{
-    ApplicationRestartRequest, CreateOutcome, CreateRequest, Engine, ForkRequest, KillOutcome,
-    LaneKind, LifecyclePolicy, Mutation, PatchRequest, PauseRequest, ResizeRequest, ResumeRequest,
-    RollbackRequest, SandboxView, SnapshotRequest, StartSource,
+    ApplicationRestartRequest, CreateOutcome, CreateRequest, Engine, EngineError, ForkRequest,
+    KillOutcome, LaneKind, LifecyclePolicy, Mutation, PatchRequest, PauseRequest, ResizeRequest,
+    ResumeRequest, RollbackRequest, SandboxView, SnapshotRequest, StartSource,
 };
 use agentrun_node_store::NodeState;
 use agentrun_vmm_driver::Driver;
@@ -80,20 +80,35 @@ impl PublicRoutes {
             )
             .route(
                 "/v1/sandboxes/{target}/network-policy",
-                any(sub_resource::<D>),
+                get(network_policy_read::<D>).put(sub_resource::<D>),
             )
-            .route("/v1/sandboxes/{target}/usage", any(sub_resource::<D>))
+            .route("/v1/sandboxes/{target}/usage", get(usage_read::<D>))
             .route("/v1/sandboxes/{target}/diagnostics", any(sub_resource::<D>))
             .route(
                 "/v1/sandboxes/{target}/diagnostics/sentry-dumps",
-                any(sub_resource::<D>),
+                post(sentry_dumps::<D>),
             )
-            .route("/v1/sandboxes/{target}/exports", any(sub_resource::<D>))
+            .route(
+                "/v1/sandboxes/{target}/exports",
+                get(exports_read::<D>).post(sub_resource::<D>),
+            )
             .route("/v1/operations/{*rest}", any(not_offered::<D>))
-            .route("/v1/snapshots", any(not_offered::<D>))
-            .route("/v1/snapshots/{*rest}", any(not_offered::<D>))
-            .route("/v1/templates", any(not_offered::<D>))
-            .route("/v1/templates/{first}/{second}", any(not_offered::<D>))
+            .route("/v1/snapshots", get(list_snapshots::<D>))
+            .route(
+                "/v1/snapshots/{artifact}",
+                get(get_snapshot::<D>).delete(delete_snapshot::<D>),
+            )
+            .route("/v1/templates", get(empty_catalog::<D>))
+            .route(
+                "/v1/templates/{first}/{second}",
+                get(no_registered_template::<D>)
+                    .delete(no_registered_template::<D>)
+                    .put(not_offered::<D>),
+            )
+            .route(
+                "/v1/templates/{first}/{second}/versions",
+                get(no_registered_template::<D>),
+            )
             .route(
                 "/v1/templates/{first}/{second}/{*rest}",
                 any(not_offered::<D>),
@@ -105,9 +120,12 @@ impl PublicRoutes {
                     .put(put_profile::<D>)
                     .delete(delete_profile::<D>),
             )
-            .route("/v1/network-policies", any(not_offered::<D>))
+            .route("/v1/network-policies", get(empty_catalog::<D>))
             .route("/v1/network-policies/{*rest}", any(not_offered::<D>))
-            .route("/v1/toolkits", any(not_offered::<D>))
+            .route(
+                "/v1/toolkits",
+                get(empty_catalog::<D>).post(not_offered::<D>),
+            )
             .route("/v1/toolkits/{*rest}", any(not_offered::<D>))
             .route_layer(from_fn_with_state(shared.clone(), gate::<D>))
             .with_state(shared)
@@ -387,7 +405,7 @@ async fn get_one<D: Driver + 'static>(
             .run(LaneKind::Reads, move |engine| {
                 let view = engine.get(sandbox)?;
                 if view.state() == NodeState::Ended {
-                    return Err(NodeApiError::not_found(format!("sandbox {sandbox}")));
+                    return Err(NodeApiError::gone(format!("sandbox {sandbox}")));
                 }
                 sandbox_answer(engine, &view, &owner)
             })
@@ -456,9 +474,12 @@ async fn delete<D: Driver + 'static>(
             LaneKind::Mutations,
             sandbox,
             mutation,
-            move |engine| match engine.kill(sandbox, mutation)? {
-                KillOutcome::Ended(view) => Ok(view),
-                KillOutcome::Unrecorded(_) => Ok(engine.get(sandbox)?),
+            move |engine| match engine.kill(sandbox, mutation) {
+                Ok(KillOutcome::Ended(view)) => Ok(view),
+                Ok(KillOutcome::Unrecorded(_)) => Ok(engine.get(sandbox)?),
+                // A repeat under another key of an ended sandbox answers its final record.
+                Err(EngineError::NotHeld { .. }) => Ok(engine.get(sandbox)?),
+                Err(error) => Err(error.into()),
             },
         )
         .await
@@ -1094,6 +1115,252 @@ async fn application_restart<D: Driver + 'static>(
         Ok(replayable(StatusCode::OK, &status, replayed))
     };
     answer(result.await, OperationKind::Other)
+}
+
+async fn network_policy_read<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+) -> Response {
+    let result = async {
+        let (_, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let view = shared
+            .run(LaneKind::Reads, move |engine| {
+                Ok(engine.network_binding(sandbox)?)
+            })
+            .await?;
+        let status: public::NetworkBindingStatus =
+            crate::reads::public_of("a network binding", &crate::reads::binding_status(&view)?)?;
+        Ok(replayable(StatusCode::OK, &status, false))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn usage_read<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+) -> Response {
+    let result = async {
+        let (_, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let view = shared
+            .run(LaneKind::Reads, move |engine| Ok(engine.usage(sandbox)?))
+            .await?;
+        let usage: public::SandboxUsage =
+            crate::reads::public_of("a usage reading", &crate::reads::usage_status(&view))?;
+        Ok(replayable(StatusCode::OK, &usage, false))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn exports_read<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+) -> Response {
+    let result = async {
+        let (_, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let view = shared
+            .run(LaneKind::Reads, move |engine| Ok(engine.exports(sandbox)?))
+            .await?;
+        let exports: public::SandboxExports =
+            crate::reads::public_of("the exports", &crate::reads::exports_status(&view))?;
+        Ok(replayable(StatusCode::OK, &exports, false))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn sentry_dumps<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let (_, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let request: public::SandboxSentryDumpsRequest = decode(&body, true)?;
+        let answer = crate::control::sentry_dumps_of(&shared, sandbox, request.containers).await?;
+        let dumps: public::SandboxSentryDumps = crate::reads::public_of("a sentry dump", &answer)?;
+        Ok(replayable(StatusCode::OK, &dumps, false))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+// ---- snapshots: the tenant's checkpoints this node sealed
+
+/// A page's `limit` (1 to 1,000, 100 by default) and `cursor`.
+fn page_of(raw: Option<&str>) -> Result<(usize, Option<String>)> {
+    let params = query_params(raw);
+    let limit = match param(&params, "limit") {
+        Some(text) => text
+            .parse::<usize>()
+            .ok()
+            .filter(|limit| (1..=1_000).contains(limit))
+            .ok_or_else(|| NodeApiError::invalid("limit is 1 to 1,000"))?,
+        None => 100,
+    };
+    Ok((limit, param(&params, "cursor").map(str::to_owned)))
+}
+
+async fn list_snapshots<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let result = async {
+        let tenant = shared.credentials.tenant(&headers)?;
+        let (limit, after) = page_of(raw.as_deref())?;
+        let views = shared
+            .run(LaneKind::Reads, move |engine| Ok(engine.snapshots(tenant)?))
+            .await?;
+        let mut snapshots: Vec<public::Snapshot> = views
+            .iter()
+            .map(crate::reads::snapshot_answer)
+            .filter(|snapshot| {
+                after
+                    .as_ref()
+                    .is_none_or(|after| snapshot.artifact_id.as_str() > after.as_str())
+            })
+            .collect();
+        let more = snapshots.len() > limit;
+        snapshots.truncate(limit);
+        let next_cursor = more
+            .then(|| snapshots.last().map(|last| last.artifact_id.clone()))
+            .flatten();
+        Ok(replayable(
+            StatusCode::OK,
+            &public::SnapshotList {
+                snapshots,
+                next_cursor,
+            },
+            false,
+        ))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+/// The tenant's snapshot a path names; another tenant's, or one the node does not hold, is not
+/// found.
+fn snapshot_target<D: Driver + 'static>(
+    shared: &Shared<D>,
+    headers: &HeaderMap,
+    artifact: &str,
+) -> Result<(TenantId, agentrun_identity::ArtifactId)> {
+    let tenant = shared.credentials.tenant(headers)?;
+    let id = agentrun_identity::ArtifactId::parse(artifact)
+        .map_err(|_| NodeApiError::not_found(format!("snapshot {artifact}")))?;
+    if id.tenant() != tenant {
+        return Err(NodeApiError::not_found(format!("snapshot {artifact}")));
+    }
+    Ok((tenant, id))
+}
+
+async fn get_snapshot<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(artifact): Path<String>,
+) -> Response {
+    let result = async {
+        let (tenant, id) = snapshot_target(&shared, &headers, &artifact)?;
+        let view = shared
+            .run(LaneKind::Reads, move |engine| {
+                Ok(engine.snapshot_of(tenant, id)?)
+            })
+            .await?
+            .ok_or_else(|| NodeApiError::not_found(format!("snapshot {artifact}")))?;
+        Ok(replayable(
+            StatusCode::OK,
+            &crate::reads::snapshot_answer(&view),
+            false,
+        ))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+/// A delete of a snapshot: the node drops its checkpoint and answers the final record,
+/// `purged`. A snapshot a sandbox still stands on, or a publication runs on, is refused.
+async fn delete_snapshot<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(artifact): Path<String>,
+) -> Response {
+    let result = async {
+        let (tenant, id) = snapshot_target(&shared, &headers, &artifact)?;
+        keyed(
+            &headers,
+            DigestRoute::SnapshotsDelete,
+            &serde_json::Map::new(),
+        )?;
+        let view = shared
+            .run(LaneKind::Mutations, move |engine| {
+                let Some(view) = engine.snapshot_of(tenant, id)? else {
+                    return Ok(None);
+                };
+                match engine.release_artifact(tenant, id) {
+                    Ok(_) => Ok(Some(view)),
+                    // A sandbox that stands on it, an archive or a publication holds it.
+                    Err(EngineError::Unsupported { what, .. }) => {
+                        Err(NodeApiError::refused(InternalCode::Conflict, what))
+                    }
+                    Err(error) => Err(error.into()),
+                }
+            })
+            .await?
+            .ok_or_else(|| NodeApiError::not_found(format!("snapshot {artifact}")))?;
+        let mut answer = crate::reads::snapshot_answer(&view);
+        answer.state = public::ArtifactState::Purged;
+        answer.updated_at_ms = u64::try_from(now_secs()).unwrap_or(0).saturating_mul(1_000);
+        Ok(replayable(StatusCode::OK, &answer, false))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+// ---- catalogs a standalone node keeps nothing in
+
+/// The caller's own registered templates, network policy versions and toolkits: a standalone
+/// node keeps none of these catalogs (its templates are bare names of its own configuration,
+/// its policies inline documents, and a toolkit is built only for a cell), so each list is an
+/// empty page; a write answers `unsupported_combination`.
+async fn empty_catalog<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
+    let result = (|| {
+        shared.credentials.tenant(&headers)?;
+        page_of(request.uri().query())?;
+        let body = match request.uri().path() {
+            "/v1/templates" => serde_json::to_value(public::TemplateList {
+                templates: Vec::new(),
+                next_cursor: None,
+            }),
+            "/v1/toolkits" => serde_json::to_value(public::ToolkitList {
+                toolkits: Vec::new(),
+                next_cursor: None,
+            }),
+            _ => serde_json::to_value(public::NetworkPolicyVersionList {
+                versions: Vec::new(),
+                next_cursor: None,
+            }),
+        }
+        .map_err(|error| NodeApiError::invalid(error.to_string()))?;
+        Ok(replayable(StatusCode::OK, &body, false))
+    })();
+    answer(result, OperationKind::Other)
+}
+
+/// A registered template (`owner/name`) on a standalone node: it holds none.
+async fn no_registered_template<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path((owner, name)): Path<(String, String)>,
+) -> Response {
+    let result = shared.credentials.tenant(&headers).and_then(|_| {
+        Err::<Response, _>(NodeApiError::not_found(format!(
+            "template {owner}/{name}: a standalone node holds no registered template"
+        )))
+    });
+    answer(result, OperationKind::Other)
 }
 
 async fn sub_resource<D: Driver + 'static>(

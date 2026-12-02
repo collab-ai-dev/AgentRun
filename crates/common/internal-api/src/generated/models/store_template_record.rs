@@ -22,6 +22,12 @@ pub struct StoreTemplateRecord {
     pub manifest_digest: String,
     #[serde(rename = "origin")]
     pub origin: String,
+    /// The version's durable location as its registration recorded it: the copy of its root.
+    #[serde(rename = "durable_location", skip_serializing_if = "Option::is_none")]
+    pub durable_location: Option<String>,
+    /// The copy of every object the version's manifests name, as its registration bound it.
+    #[serde(rename = "copies", skip_serializing_if = "Option::is_none")]
+    pub copies: Option<Vec<models::ObjectCopyRef>>,
     #[serde(rename = "virtual_size")]
     pub virtual_size: u64,
     #[serde(rename = "distribution", deserialize_with = "Option::deserialize")]
@@ -75,6 +81,8 @@ impl StoreTemplateRecord {
             backend,
             manifest_digest,
             origin,
+            durable_location: None,
+            copies: None,
             virtual_size,
             distribution,
             flat_disk,

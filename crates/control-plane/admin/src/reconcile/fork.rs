@@ -260,6 +260,40 @@ pub fn completion(children: &[InternalOperationChild]) -> (OperationStatus, Opti
     (OperationStatus::Failed, Some(error))
 }
 
+/// How a fork of no children (a snapshot) ends: completed once its checkpoint is sealed and,
+/// where it publishes, ready; failed with the fork source's own error, or `publication_failed`.
+pub fn snapshot_completion(
+    progress: Option<ArtifactProgressState>,
+    publish: bool,
+    source_error: Option<InternalError>,
+) -> (OperationStatus, Option<InternalError>) {
+    if let Some(error) = source_error {
+        return (OperationStatus::Failed, Some(error));
+    }
+    match progress {
+        Some(ArtifactProgressState::Ready) => (OperationStatus::Completed, None),
+        Some(ArtifactProgressState::Sealed | ArtifactProgressState::Publishing) if !publish => {
+            (OperationStatus::Completed, None)
+        }
+        Some(ArtifactProgressState::PublicationFailed) => (
+            OperationStatus::Failed,
+            Some(internal_error(
+                InternalErrorCode::PublicationFailed,
+                "the snapshot's checkpoint was not published",
+                true,
+            )),
+        ),
+        _ => (
+            OperationStatus::Failed,
+            Some(internal_error(
+                InternalErrorCode::Internal,
+                "the snapshot's checkpoint was not sealed",
+                true,
+            )),
+        ),
+    }
+}
+
 /// The network a child starts under: the parent's effective network, with its inline policy.
 pub fn child_network(
     parent: &NodeSandboxRecord,
@@ -430,6 +464,7 @@ pub async fn pass<P: Ports>(
     let parent_target = registry.target(&parent_node);
     let mut sources = None;
     let mut source = Source::Waiting;
+    let mut source_error = None;
     if let Some(target) = &parent_target {
         let operation = fork_source.mutation.operation_id;
         match ctx.nodes.disposition(target, operation).await {
@@ -455,6 +490,7 @@ pub async fn pass<P: Ports>(
                         child.state = OperationChildState::Rejected;
                         child.error = Some(error.clone());
                     }
+                    source_error = Some(error);
                 } else if let (Some(sealed), Some(parent)) = (d.fork_source_sealed, d.sandbox) {
                     sources = Some(Sources {
                         parent,
@@ -658,7 +694,15 @@ pub async fn pass<P: Ports>(
             return Ok(());
         }
     }
-    let (status, error) = completion(&view.children);
+    let (status, error) = if view.children.is_empty() {
+        snapshot_completion(
+            view.artifact_progress.as_ref().map(|p| p.state),
+            publish,
+            source_error,
+        )
+    } else {
+        completion(&view.children)
+    };
     milestone(&ctx.store, lease, &view, |u| {
         u.status = status;
         u.phase = OperationPhase::Finalizing;

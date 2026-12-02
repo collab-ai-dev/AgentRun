@@ -134,3 +134,76 @@ fn each_form_names_itself() {
     assert_eq!(parse(args("--config /c")).unwrap().form(), "control");
     assert_eq!(parse(args("--dev")).unwrap().form(), "dev");
 }
+
+#[test]
+fn the_confined_children_and_the_warm_up_parse() {
+    let operation = "0190f3a27c4e7d1a9a7b2f1c3d4e5f60";
+    assert_eq!(
+        parse(args(&format!(
+            "toolkit-build --operation {operation} --out /t/image --work /t/work --owner 1000:1000 --user 65534:65534 --heap-mib 512"
+        )))
+        .unwrap(),
+        Command::ToolkitBuild {
+            operation: operation.parse().unwrap(),
+            out: path("/t/image"),
+            work: path("/t/work"),
+            owner: (1000, 1000),
+            max_image_bytes: None,
+            confinement: super::Confinement {
+                netns: None,
+                user: Some((65534, 65534)),
+                heap_mib: Some(512),
+            },
+        }
+    );
+    assert!(parse(args("toolkit-build --out /t/image --work /t/work")).is_err());
+    assert!(
+        parse(args(&format!(
+            "toolkit-build --operation {operation} --out /t/i --work /w --owner 1000"
+        )))
+        .is_err()
+    );
+    assert_eq!(
+        parse(args(
+            "layer-encode --plan /p.json --out /l.tar --direct-out /d.tar --netns /run/netns/empty"
+        ))
+        .unwrap(),
+        Command::LayerEncode {
+            plan: path("/p.json"),
+            out: path("/l.tar"),
+            direct_out: path("/d.tar"),
+            confinement: super::Confinement {
+                netns: Some(path("/run/netns/empty")),
+                user: None,
+                heap_mib: None,
+            },
+        }
+    );
+    let node = "/etc/agentrun/config.toml";
+    // The runbook's form: both sets, read from the cell.
+    assert_eq!(
+        parse(args(&format!(
+            "--warm-up-templates --warm-up-toolkits --config {node}"
+        )))
+        .unwrap(),
+        Command::WarmUp {
+            config: path(node),
+            templates: Some(None),
+            toolkits: Some(None),
+        }
+    );
+    // The control process page's form: a set from its file.
+    assert_eq!(
+        parse(args(&format!(
+            "--warm-up-templates /t.json --config {node}"
+        )))
+        .unwrap(),
+        Command::WarmUp {
+            config: path(node),
+            templates: Some(Some(path("/t.json"))),
+            toolkits: None,
+        }
+    );
+    assert!(parse(args("--warm-up-toolkits")).is_err());
+    assert!(parse(args(&format!("--warm-up-toolkits --dev --config {node}"))).is_err());
+}

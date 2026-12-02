@@ -148,6 +148,11 @@ async fn a_missing_program_is_refused_before_any_child_exists() {
         .await
         .unwrap_err();
     assert_eq!(error.error.code, AgentErrorCode::InvalidRequest);
+    assert!(
+        error.error.message.contains("No such file or directory"),
+        "{}",
+        error.error.message
+    );
     assert!(!error.indeterminate);
     assert!(launcher.children.lock().is_empty());
 }

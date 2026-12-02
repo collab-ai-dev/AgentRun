@@ -31,6 +31,7 @@ fn the_defaults_are_the_documented_ones_and_valid() {
     let snapshot = SnapshotSettings::default();
     assert_eq!(snapshot.mode, SnapshotMode::SoftDirty);
     assert_eq!(snapshot.disk_object_compression, Compression::Lz4);
+    assert_eq!(snapshot.memory_object_compression, Compression::Zstd(1));
     assert_eq!(snapshot.encode_threads, 4);
     let reclaim = ReclaimSettings::default();
     assert_eq!(reclaim.steps, ["sync"]);
@@ -293,4 +294,22 @@ fn hydration_dirs_are_absolute_and_publication_runs_jobs() {
             "publication.retry_after_secs"
         ]
     );
+}
+
+#[test]
+fn object_compression_spells_lz4_zstd_and_none() {
+    let snapshot: SnapshotSettings =
+        toml::from_str("disk_object_compression = \"zstd:3\"\nmemory_object_compression = \"lz4\"")
+            .unwrap();
+    assert_eq!(snapshot.disk_object_compression, Compression::Zstd(3));
+    assert_eq!(snapshot.memory_object_compression, Compression::Lz4);
+    let none: SnapshotSettings = toml::from_str("memory_object_compression = \"none\"").unwrap();
+    assert_eq!(none.memory_object_compression, Compression::None);
+    for bad in ["zstd:0", "zstd:23", "zstd", "gzip"] {
+        assert!(
+            toml::from_str::<SnapshotSettings>(&format!("disk_object_compression = \"{bad}\""))
+                .is_err(),
+            "{bad}"
+        );
+    }
 }

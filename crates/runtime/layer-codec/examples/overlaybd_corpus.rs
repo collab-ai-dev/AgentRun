@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agentrun_layer_codec::{
-    ChainReader, LayerEncoder, OpenLayer, ReadScratch, SECTOR, ZFile, ZFileEncoder,
+    ChainReader, LayerEncoder, OpenLayer, ReadScratch, SECTOR, ZFile, ZFileEncoder, ZstdCompressor,
 };
 use sha2::{Digest, Sha256};
 
@@ -78,21 +78,41 @@ fn sha256_hex(data: &[u8]) -> String {
         .collect()
 }
 
-fn zfile_of(raw: &[u8], block: u32) -> Outcome<Vec<u8>> {
-    let mut encoder = ZFileEncoder::new(Vec::new(), block)?;
-    encoder.push(raw)?;
-    Ok(encoder.finish()?.0)
+/// A ZFile's codec: LZ4, or zstd at a level.
+#[derive(Clone, Copy)]
+enum Codec {
+    Lz4,
+    Zstd(u8),
+}
+
+fn zfile_of(raw: &[u8], block: u32, codec: Codec) -> Outcome<Vec<u8>> {
+    match codec {
+        Codec::Lz4 => {
+            let mut encoder = ZFileEncoder::new(Vec::new(), block)?;
+            encoder.push(raw)?;
+            Ok(encoder.finish()?.0)
+        }
+        Codec::Zstd(level) => {
+            let compressor = ZstdCompressor::new(level)?;
+            let mut encoder =
+                ZFileEncoder::with_compressor(Vec::new(), block, compressor, u64::MAX)?;
+            encoder.push(raw)?;
+            Ok(encoder.finish()?.0)
+        }
+    }
 }
 
 /// The corpus file names and what each holds.
-const LAYERS: [(&str, Option<u32>); 3] = [
+const LAYERS: [(&str, Option<(u32, Codec)>); 4] = [
     ("agentrun.lsmt", None),
-    ("agentrun.lz4-4k.zfile", Some(4096)),
-    ("agentrun.lz4-64k.zfile", Some(65_536)),
+    ("agentrun.lz4-4k.zfile", Some((4096, Codec::Lz4))),
+    ("agentrun.lz4-64k.zfile", Some((65_536, Codec::Lz4))),
+    ("agentrun.zstd-16k.zfile", Some((16_384, Codec::Zstd(3)))),
 ];
 
-/// Writes `disk.img` (the expected disk, made without the codec), the disk as a raw LSMT layer
-/// and as ZFile LZ4 layers of 4 and 64 KiB blocks, and `SHA256SUMS` of them all.
+/// Writes `disk.img` (the expected disk, made without the codec), the disk as a raw LSMT layer,
+/// as ZFile LZ4 layers of 4 and 64 KiB blocks and as a ZFile zstd layer of 16 KiB blocks, and
+/// `SHA256SUMS` of them all.
 fn write(dir: &Path) -> Outcome {
     std::fs::create_dir_all(dir)?;
     let mut disk = vec![0u8; DISK as usize];
@@ -118,7 +138,7 @@ fn write(dir: &Path) -> Outcome {
     for (name, block) in LAYERS {
         match block {
             None => put(name, &raw)?,
-            Some(block) => put(name, &zfile_of(&raw, block)?)?,
+            Some((block, codec)) => put(name, &zfile_of(&raw, block, codec)?)?,
         }
     }
     std::fs::write(dir.join("SHA256SUMS"), sums)?;

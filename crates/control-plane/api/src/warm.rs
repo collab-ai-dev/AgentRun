@@ -1,0 +1,666 @@
+//! Warm stock in a cell's API servers: the key a profile's stock is built under, the warm
+//! controller's routes (resolve a source to its key, build one sandbox of stock, list and kill
+//! idle stock on the nodes that hold it), the counts a profile read answers, and the take-first
+//! create path.
+//!
+//! A registered template's stock is keyed by the domain's warm key (the template's artifact, its
+//! start, the size, the guest network shape, the class and the limits' scope). A bare name a
+//! cell's nodes configure themselves is keyed as a standalone node keys its own stock,
+//! `local:{name}:{vcpus}x{mem_mib}:{class}:{scope}`, with frozen stock under `…:frozen`: the
+//! node builds and takes it under the key the cell names, and no node of another cell reads it.
+//!
+//! The take goes before quota and placement: on the live nodes that report ready stock of the
+//! create's key (running first, then frozen), most stock first, at most three asks within a
+//! quarter of the caller's wait and 3 s. A taken sandbox is answered `served_from: warm`; any
+//! other outcome goes on as an ordinary create under the same operation.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentrun_api::models as public;
+use agentrun_domain::{GuestNetworkShape, SandboxClass, SandboxLimits, Size, StartDigest};
+use agentrun_domain::{WarmKey, WarmScope};
+use agentrun_error::PublicCode;
+use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
+use agentrun_internal_api::models as internal;
+use http::Method;
+
+use super::{CreateBoundary, Start, invalid};
+use crate::answer::same_shape;
+use crate::error::{ApiError, Result};
+use crate::nodes::NodeClient;
+use crate::policy::{PolicyHolder, TenantCaller};
+
+/// How long a take may take at most.
+const TAKE_WAIT_MAX: Duration = Duration::from_secs(3);
+
+/// The nodes a take asks at most.
+const TAKE_ASKS: usize = 3;
+
+/// The suffix of a bare template's frozen stock key.
+const FROZEN_SUFFIX: &str = ":frozen";
+
+/// What a create's warm stock reads: the replica's policy snapshot (the profiles) and the node
+/// client a take, a listing and a kill go through.
+#[derive(Debug, Clone)]
+pub struct WarmParts {
+    /// The policy snapshot.
+    pub policies: Arc<PolicyHolder>,
+    /// The node client.
+    pub client: Arc<NodeClient>,
+}
+
+/// How a create runs: an ordinary create, or a build of stock under the warm controller's
+/// operation and key.
+#[derive(Debug, Clone, Default)]
+pub struct CreateMode {
+    /// The operation; none mints a fresh one.
+    pub operation: Option<OperationId>,
+    /// The stock it builds.
+    pub warm: Option<internal::NodeWarmSpec>,
+}
+
+/// The keys a source's stock is built under: its running key and its frozen key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StockKeys {
+    /// Running stock.
+    pub running: String,
+    /// Frozen stock.
+    pub frozen: String,
+}
+
+/// The counts a profile read answers, as the replica last heard the nodes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StockCounts {
+    /// Running stock ready to take.
+    pub ready: u64,
+    /// Running stock being built.
+    pub creating: u64,
+    /// Frozen stock ready to take.
+    pub frozen_ready: u64,
+    /// Frozen stock being built.
+    pub frozen_creating: u64,
+}
+
+/// Sets the warm specification on a boot's start; any other start builds no stock.
+pub fn set_warm(start: &mut internal::NodeStart, spec: internal::NodeWarmSpec) -> Result<()> {
+    match start {
+        internal::NodeStart::NodeBootConfigured(boot) => boot.warm = Some(spec),
+        internal::NodeStart::NodeBootRegistered(boot) => boot.warm = Some(spec),
+        _ => return Err(invalid("warm stock is built by a boot")),
+    }
+    Ok(())
+}
+
+/// The running key of a bare template's stock, as a standalone node keys its own.
+pub fn local_key(template: &str, size: Size, class: SandboxClass, scope: WarmScope) -> String {
+    format!("local:{template}:{size}:{}:{scope}", class.as_str())
+}
+
+/// The frozen key of a running key: a domain key's frozen form, else the running text and
+/// `:frozen`.
+pub fn frozen_of(running: &str) -> String {
+    match WarmKey::parse(running).and_then(|key| key.frozen()) {
+        Ok(frozen) => frozen.as_str().to_owned(),
+        Err(_) => format!("{running}{FROZEN_SUFFIX}"),
+    }
+}
+
+/// The scope of stock under `limits`: with the profile's network where it names one.
+fn scope_of(
+    limits: &internal::SandboxLimits,
+    network: Option<&public::NetworkInput>,
+) -> Result<WarmScope> {
+    let public_limits: public::SandboxLimits = same_shape("limits", limits)?;
+    let limits = SandboxLimits::try_from(&public_limits).map_err(|e| invalid(e.to_string()))?;
+    match network {
+        Some(network) => {
+            let value = serde_json::to_value(network).map_err(|error| ApiError::Encode {
+                what: "network",
+                error,
+                location: snafu::location!(),
+            })?;
+            WarmScope::of_network(&limits, &value).map_err(|e| invalid(e.to_string()))
+        }
+        None => Ok(WarmScope::of_limits(&limits)),
+    }
+}
+
+fn class_of(class: &public::SandboxClass) -> Result<SandboxClass> {
+    let text = serde_json::to_value(class)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default();
+    SandboxClass::parse(&text).map_err(|e| invalid(e.to_string()))
+}
+
+impl CreateBoundary {
+    /// The boundary reading `parts` for warm stock.
+    pub fn with_warm(mut self, parts: WarmParts) -> Self {
+        self.warm = Some(parts);
+        self
+    }
+
+    /// The profiles of `tenant`, as the replica's snapshot holds them.
+    pub fn profiles(&self, tenant: TenantId) -> Vec<internal::StoreWarmProfile> {
+        let Some(parts) = &self.warm else {
+            return Vec::new();
+        };
+        parts
+            .policies
+            .view()
+            .iter()
+            .flat_map(|view| view.snapshot().warm_profiles.iter())
+            .filter(|profile| profile.tenant_id == tenant.as_str())
+            .cloned()
+            .collect()
+    }
+
+    /// The profile of `tenant` whose boot source names the template a create boots, where a
+    /// take may serve it: a boot that does not refuse warm delivery, asks no resize, binds no
+    /// live mount and sets no environment without an application restart.
+    pub(super) fn covering_profile(
+        &self,
+        tenant: TenantId,
+        request: &public::CreateSandboxRequest,
+    ) -> Option<internal::StoreWarmProfile> {
+        if request
+            .delivery
+            .as_ref()
+            .and_then(|delivery| delivery.warm)
+            .is_some_and(|warm| warm == public::delivery::Warm::Never)
+        {
+            return None;
+        }
+        let public::CreateSource::BootSource(boot) = &request.source else {
+            return None;
+        };
+        if boot.vcpus_resize.is_some() || boot.mem_resize.is_some() {
+            return None;
+        }
+        if request.mounts.as_ref().is_some_and(|m| !m.is_empty())
+            || (request.env.is_some() && request.restart_application != Some(true))
+        {
+            return None;
+        }
+        self.profiles(tenant).into_iter().find(|profile| {
+            matches!(&profile.source, internal::WarmSource::BootStart(start) if start.template == boot.template)
+        })
+    }
+
+    /// The keys a boot of `boot` builds and takes stock under, for `caller`, at `class`, under
+    /// `limits` and the profile's network where it names one. None where the source names a
+    /// template the caller may not read.
+    pub async fn stock_keys(
+        &self,
+        caller: &TenantCaller,
+        boot: &public::BootSource,
+        class: &public::SandboxClass,
+        limits: &internal::SandboxLimits,
+        profile_network: Option<&public::NetworkInput>,
+        network: &public::NetworkInput,
+    ) -> Result<StockKeys> {
+        let vcpus = boot.vcpus.unwrap_or(self.settings.default_vcpus);
+        let mem_mib = boot.mem_mib.unwrap_or(self.settings.default_mem_mib);
+        let size = Size::new(vcpus, mem_mib).map_err(|e| invalid(e.to_string()))?;
+        let scope = scope_of(limits, profile_network)?;
+        let class = class_of(class)?;
+        let pin = agentrun_domain::TemplatePin::parse(&boot.template)
+            .map_err(|e| invalid(format!("template: {e}")))?;
+        let running = match pin {
+            agentrun_domain::TemplatePin::Local(name) => {
+                local_key(name.as_str(), size, class, scope)
+            }
+            registered => {
+                let pin = registered
+                    .registered()
+                    .map_err(|e| invalid(format!("template: {e}")))?;
+                let record = self.catalog.template(caller.tenant, &pin).await?;
+                let template = ArtifactId::parse(&record.artifact_id).map_err(|e| {
+                    ApiError::refused(PublicCode::Internal, format!("a template's artifact: {e}"))
+                })?;
+                let start = record
+                    .start
+                    .as_ref()
+                    .map(|start| {
+                        serde_json::to_value(start)
+                            .map_err(|error| ApiError::Encode {
+                                what: "start",
+                                error,
+                                location: snafu::location!(),
+                            })
+                            .and_then(|value| {
+                                StartDigest::of_start(&value).map_err(|e| invalid(e.to_string()))
+                            })
+                    })
+                    .transpose()?;
+                let mode = serde_json::to_value(network.egress_mode)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let egress = agentrun_domain::parse_egress_mode(&mode)
+                    .map_err(|e| invalid(e.to_string()))?;
+                let shape = GuestNetworkShape::new(egress, network.adapter_profile_version)
+                    .map_err(|e| invalid(e.to_string()))?;
+                WarmKey::boot(template, start, size, shape, class, scope)
+                    .as_str()
+                    .to_owned()
+            }
+        };
+        Ok(StockKeys {
+            frozen: frozen_of(&running),
+            running,
+        })
+    }
+
+    /// The keys of a profile's stock, for `caller` under the tenant's defaults.
+    pub async fn profile_keys(
+        &self,
+        caller: &TenantCaller,
+        profile: &internal::StoreWarmProfile,
+    ) -> Result<Option<StockKeys>> {
+        let internal::WarmSource::BootStart(start) = &profile.source else {
+            return Ok(None);
+        };
+        let boot: public::BootSource = same_shape("boot", start)?;
+        let class = self.class(&caller.policy, None)?;
+        let vcpus = boot.vcpus.unwrap_or(self.settings.default_vcpus);
+        let limits = self.limits(&class, vcpus, None)?;
+        let profile_network: Option<public::NetworkInput> = profile
+            .network
+            .as_ref()
+            .map(|n| same_shape("network", n))
+            .transpose()?;
+        let network = profile_network
+            .clone()
+            .unwrap_or_else(super::default_network);
+        self.stock_keys(
+            caller,
+            &boot,
+            &class,
+            &limits,
+            profile_network.as_ref(),
+            &network,
+        )
+        .await
+        .map(Some)
+    }
+
+    /// The stock of a profile the live nodes last reported.
+    pub async fn profile_counts(
+        &self,
+        caller: &TenantCaller,
+        profile: &internal::StoreWarmProfile,
+    ) -> StockCounts {
+        let Ok(Some(keys)) = self.profile_keys(caller, profile).await else {
+            return StockCounts::default();
+        };
+        let mut counts = StockCounts::default();
+        for held in self.placer.warm_stock(caller.tenant) {
+            if held.key == keys.running {
+                counts.ready += held.ready;
+                counts.creating += held.creating;
+            } else if held.key == keys.frozen {
+                counts.frozen_ready += held.ready;
+                counts.frozen_creating += held.creating;
+            }
+        }
+        counts
+    }
+
+    /// `warm-stock:resolve`: the key a profile's source builds its stock under now.
+    pub async fn resolve_stock(
+        &self,
+        caller: &TenantCaller,
+        source: &internal::WarmSource,
+    ) -> Result<internal::WarmResolution> {
+        let internal::WarmSource::BootStart(_) = source else {
+            return Ok(internal::WarmResolution {
+                state: internal::WarmResolutionState::SnapshotNotReady,
+                key: None,
+                message: "no startup checkpoint of the template is ready for this cell".to_owned(),
+            });
+        };
+        let profile = self
+            .profiles(caller.tenant)
+            .into_iter()
+            .find(|profile| profile.source == *source)
+            .unwrap_or_else(|| internal::StoreWarmProfile {
+                tenant_id: caller.tenant.to_string(),
+                id: String::new(),
+                source: source.clone(),
+                count: 1,
+                frozen_count: None,
+                network: None,
+                last_failure: None,
+                created_at: 0,
+                updated_at: 0,
+            });
+        match self.profile_keys(caller, &profile).await {
+            Ok(Some(keys)) => Ok(internal::WarmResolution {
+                state: internal::WarmResolutionState::Ready,
+                key: Some(keys.running),
+                message: String::new(),
+            }),
+            Ok(None) => Ok(internal::WarmResolution {
+                state: internal::WarmResolutionState::TemplateUnavailable,
+                key: None,
+                message: "the source is not a boot".to_owned(),
+            }),
+            Err(error) => Ok(internal::WarmResolution {
+                state: internal::WarmResolutionState::TemplateUnavailable,
+                key: None,
+                message: error.public_message(agentrun_error::OperationKind::Other),
+            }),
+        }
+    }
+
+    /// `warm-stock:create`: one sandbox of stock under `key` (the running key or its frozen
+    /// form), placed as a create of the profile's source under the warm controller's operation.
+    pub async fn create_stock(
+        &self,
+        caller: &TenantCaller,
+        operation: OperationId,
+        source: &internal::WarmSource,
+        key: &str,
+    ) -> Result<SandboxId> {
+        let internal::WarmSource::BootStart(start) = source else {
+            return Err(ApiError::refused(
+                PublicCode::SnapshotNotReady,
+                "no startup checkpoint of the template is ready for this cell",
+            ));
+        };
+        let profile = self
+            .profiles(caller.tenant)
+            .into_iter()
+            .find(|profile| profile.source == *source);
+        let keys = match &profile {
+            Some(profile) => self.profile_keys(caller, profile).await?,
+            None => None,
+        };
+        let frozen = keys.as_ref().is_some_and(|keys| keys.frozen == key);
+        if let Some(keys) = &keys
+            && keys.running != key
+            && keys.frozen != key
+        {
+            return Err(ApiError::refused(
+                PublicCode::LifecycleConflict,
+                "the key is not the one the profile's source resolves to now",
+            ));
+        }
+        let boot: public::BootSource = same_shape("boot", start)?;
+        let mut request = public::CreateSandboxRequest::new(public::CreateSource::BootSource(boot));
+        request.network = profile
+            .as_ref()
+            .and_then(|p| p.network.as_ref())
+            .map(|n| same_shape("network", n))
+            .transpose()?;
+        let network_open = request.network.is_some();
+        let created = self
+            .create_as(
+                caller,
+                request,
+                CreateMode {
+                    operation: Some(operation),
+                    warm: Some(internal::NodeWarmSpec {
+                        key: key.to_owned(),
+                        frozen: Some(frozen),
+                        network_open: Some(network_open),
+                    }),
+                },
+            )
+            .await?;
+        SandboxId::parse(&created.sandbox_id)
+            .map_err(|e| ApiError::refused(PublicCode::Internal, e.to_string()))
+    }
+
+    /// `warm-stock:list`: the idle stock of `key` on every live node that reports any.
+    pub async fn list_stock(
+        &self,
+        caller: &TenantCaller,
+        key: &str,
+    ) -> Result<internal::WarmStockList> {
+        let client = self.warm_client()?;
+        let view = self.nodes.view();
+        let mut sandboxes = Vec::new();
+        let mut truncated = false;
+        let mut asked = std::collections::BTreeSet::new();
+        for held in self.placer.warm_stock(caller.tenant) {
+            if held.key != key || !asked.insert(held.node.node_id.to_string()) {
+                continue;
+            }
+            let Some(node) = view.get(&held.node.node_id) else {
+                continue;
+            };
+            let body = crate::store::encode(
+                "warm list",
+                &internal::NodeWarmListRequest {
+                    tenant_id: caller.tenant.to_string(),
+                    key: key.to_owned(),
+                },
+            )?;
+            let Ok(answer) = client
+                .verb::<internal::NodeWarmListResponse>(
+                    node,
+                    Method::POST,
+                    "/internal/v1/warm:list",
+                    Some(body),
+                    crate::nodes::FAST,
+                )
+                .await
+            else {
+                continue;
+            };
+            truncated |= answer.body.truncated;
+            sandboxes.extend(answer.body.sandboxes.into_iter().map(|listed| {
+                internal::WarmStockListed {
+                    sandbox_id: listed.sandbox_id,
+                    node: node.node_id.to_string(),
+                    ready_age_secs: listed.ready_age_secs,
+                    held_for_offer: listed.held_for_offer,
+                }
+            }));
+        }
+        sandboxes.truncate(1024);
+        Ok(internal::WarmStockList {
+            sandboxes,
+            truncated,
+        })
+    }
+
+    /// `warm-stock:kill`: each named sandbox on the node its ID's tag names, only while it is
+    /// unclaimed idle stock.
+    pub async fn kill_stock(
+        &self,
+        caller: &TenantCaller,
+        sandboxes: &[String],
+    ) -> Result<internal::WarmStockKilled> {
+        let client = self.warm_client()?;
+        let view = self.nodes.view();
+        let mut results = Vec::with_capacity(sandboxes.len());
+        for text in sandboxes {
+            let outcome = match SandboxId::parse(text) {
+                Ok(sandbox) if sandbox.tenant() == caller.tenant => {
+                    match view.nodes().find(|node| node.tag == sandbox.tag()) {
+                        Some(node) => {
+                            let body = crate::store::encode(
+                                "warm kill",
+                                &internal::NodeWarmKillRequest {
+                                    tenant_id: caller.tenant.to_string(),
+                                    sandbox_id: text.clone(),
+                                },
+                            )?;
+                            match client
+                                .verb::<internal::NodeWarmKillResponse>(
+                                    node,
+                                    Method::POST,
+                                    "/internal/v1/warm:kill",
+                                    Some(body),
+                                    crate::nodes::FAST,
+                                )
+                                .await
+                            {
+                                Ok(answer) => kill_outcome(answer.body.outcome),
+                                Err(_) => internal::WarmStockKillOutcome::Unavailable,
+                            }
+                        }
+                        None => internal::WarmStockKillOutcome::Unavailable,
+                    }
+                }
+                _ => internal::WarmStockKillOutcome::NotFound,
+            };
+            results.push(internal::WarmStockKillResult {
+                sandbox_id: text.clone(),
+                outcome,
+            });
+        }
+        Ok(internal::WarmStockKilled { results })
+    }
+
+    fn warm_client(&self) -> Result<&Arc<NodeClient>> {
+        self.warm
+            .as_ref()
+            .map(|parts| &parts.client)
+            .ok_or_else(|| {
+                ApiError::refused(
+                    PublicCode::UnsupportedCombination,
+                    "this replica keeps no warm stock",
+                )
+            })
+    }
+
+    /// The take of a create its profile covers: answered where a node handed over a sandbox of
+    /// the create's key, none where the create goes on.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn take_first(
+        &self,
+        caller: &TenantCaller,
+        request: &public::CreateSandboxRequest,
+        start: &Start,
+        profile: &internal::StoreWarmProfile,
+        workload: &internal::NodeWorkload,
+        operation: OperationId,
+        wait: Duration,
+    ) -> Option<public::Sandbox> {
+        let client = self.warm.as_ref()?.client.clone();
+        let public::CreateSource::BootSource(boot) = &request.source else {
+            return None;
+        };
+        let class: public::SandboxClass = same_shape("class", &workload.class).ok()?;
+        let profile_network: Option<public::NetworkInput> = profile
+            .network
+            .as_ref()
+            .and_then(|n| same_shape("network", n).ok());
+        let network = request
+            .network
+            .clone()
+            .unwrap_or_else(super::default_network);
+        let keys = self
+            .stock_keys(
+                caller,
+                boot,
+                &class,
+                &workload.limits,
+                profile_network.as_ref(),
+                &network,
+            )
+            .await
+            .ok()?;
+        let mut held: Vec<_> = self
+            .placer
+            .warm_stock(caller.tenant)
+            .into_iter()
+            .filter(|held| held.ready > 0 && (held.key == keys.running || held.key == keys.frozen))
+            .collect();
+        if held.is_empty() {
+            return None;
+        }
+        held.sort_by_key(|held| (held.key != keys.running, std::cmp::Reverse(held.ready)));
+        let deadline = tokio::time::Instant::now() + (wait / 4).min(TAKE_WAIT_MAX);
+        let view = self.nodes.view();
+        for held in held.into_iter().take(TAKE_ASKS) {
+            let node = view.get(&held.node.node_id)?.clone();
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            let take = internal::NodeTakeRequest {
+                restart_application: request.restart_application,
+                env: request.env.clone(),
+                budget_ms: Some(u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1)),
+                request_id: agentrun_telemetry::request_id_or_new().uuid(),
+                expected_instance: internal::NodeInstanceKey {
+                    node_id: node.node_id.to_string(),
+                    instance_uid: node.instance,
+                },
+                operation_id: operation.uuid(),
+                tenant_id: caller.tenant.to_string(),
+                key: held.key.clone(),
+                resources: internal::ResourceRequest {
+                    vcpus: start.vcpus,
+                    mem_mib: start.mem_mib,
+                    disk_mib: start.disk_mib.max(1),
+                },
+                effective_lifecycle: workload.effective_lifecycle.clone(),
+                network: workload.network.clone(),
+                labels: workload.labels.clone(),
+                source_policy: None,
+                replica_period_secs: None,
+                diagnostics: None,
+                memory_guard: None,
+                mounts: None,
+                live_fs: None,
+                toolkit_mounts: None,
+                export_path: None,
+            };
+            let Ok(body) = crate::store::encode("warm take", &take) else {
+                return None;
+            };
+            let Ok(answer) = client
+                .verb::<internal::NodeTakeResponse>(
+                    &node,
+                    Method::POST,
+                    "/internal/v1/warm:take",
+                    Some(body),
+                    left,
+                )
+                .await
+            else {
+                continue;
+            };
+            let Some(record) = answer
+                .body
+                .sandbox
+                .filter(|_| answer.body.outcome == internal::NodeTakeOutcome::Taken)
+            else {
+                continue;
+            };
+            if record.tenant_id != caller.tenant.as_str() {
+                continue;
+            }
+            self.owner.publish(&node, &record);
+            let Ok(mut sandbox) = crate::convert::record(&record, Some(&node.data_plane_address))
+            else {
+                continue;
+            };
+            let Ok(id) = SandboxId::parse(&record.sandbox_id) else {
+                continue;
+            };
+            let ticket = self.tickets.first(id);
+            sandbox.served_from = Some(public::ServedFrom::Warm);
+            sandbox.connect_ticket = Some(ticket.token);
+            sandbox.ticket_expires_at = Some(ticket.expires_at_ms);
+            return Some(sandbox);
+        }
+        None
+    }
+}
+
+fn kill_outcome(outcome: internal::NodeWarmKillOutcome) -> internal::WarmStockKillOutcome {
+    let text = serde_json::to_value(outcome).unwrap_or_default();
+    serde_json::from_value(text).unwrap_or(internal::WarmStockKillOutcome::Unavailable)
+}
+
+#[cfg(test)]
+#[path = "warm.test.rs"]
+mod tests;

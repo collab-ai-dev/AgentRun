@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The reader-independent half of the OverlayBD conformance corpus. It needs no OverlayBD binary:
 #   1. AgentRun's encoder writes the corpus (an expected disk made without the codec, the disk
-#      as a raw LSMT layer and as ZFile LZ4 layers of 4 and 64 KiB blocks);
+#      as a raw LSMT layer, as ZFile LZ4 layers of 4 and 64 KiB blocks and as a ZFile zstd
+#      layer of 16 KiB blocks);
 #   2. AgentRun's reader reads every corpus layer back and must give the expected disk, and each
 #      ZFile must decode to the raw layer;
 #   3. a second write gives the same bytes, and the expected disk and the raw layer have their

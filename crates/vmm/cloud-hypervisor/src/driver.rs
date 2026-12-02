@@ -1401,6 +1401,10 @@ impl Driver for CloudHypervisorDriver {
         self.inner.index_disks(vm)
     }
 
+    fn checkpoint_manifest_file(&self) -> Option<&'static str> {
+        Some(crate::restore::SANDBOX_MANIFEST_FILE)
+    }
+
     fn describe_snapshot(&self, dir: &Path) -> Result<Option<SnapshotDescription>> {
         Ok(
             crate::manifest::SandboxManifest::read(dir)?.map(|manifest| SnapshotDescription {

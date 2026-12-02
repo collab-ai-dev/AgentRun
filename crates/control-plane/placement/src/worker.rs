@@ -184,6 +184,19 @@ impl<D: NodeDialer> Drop for PlacementWorker<D> {
     }
 }
 
+/// One node's warm stock of one key of a tenant, as the node last reported it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmHeld {
+    /// The node.
+    pub node: NodeKey,
+    /// The key.
+    pub key: String,
+    /// Idle stock ready to take.
+    pub ready: u64,
+    /// Stock being built.
+    pub creating: u64,
+}
+
 /// The parts a worker runs over.
 pub struct WorkerParts<D> {
     /// The transport.
@@ -267,6 +280,34 @@ impl<D: NodeDialer> PlacementWorker<D> {
             self.shared.config.settings.round_interval_ms,
             self.shared.applier_running.load(Ordering::Acquire),
         )
+    }
+
+    /// The warm stock of `tenant` each live, undrained node last reported, by key.
+    pub fn warm_stock(&self, tenant: agentrun_identity::TenantId) -> Vec<WarmHeld> {
+        let core = self.shared.core.lock();
+        let mut held = Vec::new();
+        for node in core.view.membership() {
+            if !core.view.is_live(node) {
+                continue;
+            }
+            let Some(state) = core.view.state(node) else {
+                continue;
+            };
+            if state.host().is_some_and(|host| host.draining) {
+                continue;
+            }
+            for ((owner, key), stock) in state.warm() {
+                if *owner == tenant {
+                    held.push(WarmHeld {
+                        node: node.clone(),
+                        key: key.as_str().to_owned(),
+                        ready: stock.ready,
+                        creating: stock.creating,
+                    });
+                }
+            }
+        }
+        held
     }
 
     /// The nodes the worker holds a channel to.

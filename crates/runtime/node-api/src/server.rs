@@ -47,6 +47,8 @@ pub(crate) struct Shared<D: Driver + 'static> {
     pub(crate) actor: Arc<agentrun_node::PlacementActor<D>>,
     pub(crate) streams: Arc<AtomicUsize>,
     pub(crate) inventory_revision: u64,
+    /// The template targets the cell pushed last and this node accepted.
+    pub(crate) targets: parking_lot::Mutex<crate::targets::Targets>,
 }
 
 impl<D: Driver + 'static> Shared<D> {
@@ -135,6 +137,12 @@ impl<D: Driver + 'static> std::fmt::Debug for NodeApi<D> {
 }
 
 impl<D: Driver + 'static> NodeApi<D> {
+    /// The registered templates the cell's last accepted push names: what the node should hold
+    /// ahead of its starts.
+    pub fn template_targets(&self) -> Vec<agentrun_internal_api::models::RegisteredTemplateRef> {
+        self.shared.targets.lock().templates().to_vec()
+    }
+
     /// The interfaces of `engine`. A standalone node signs data-plane tickets with `tickets`;
     /// a managed node passes none and serves no public route.
     pub fn new(
@@ -181,6 +189,7 @@ impl<D: Driver + 'static> NodeApi<D> {
                 placement,
                 streams: Arc::new(AtomicUsize::new(0)),
                 inventory_revision,
+                targets: parking_lot::Mutex::new(crate::targets::Targets::default()),
             }),
         })
     }

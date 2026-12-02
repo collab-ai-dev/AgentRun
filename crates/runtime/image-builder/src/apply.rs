@@ -24,6 +24,8 @@ use crate::tree::{
 
 /// The prefix of a whiteout's name.
 pub const WHITEOUT_PREFIX: &[u8] = b".wh.";
+/// The attribute that makes an overlay directory opaque.
+pub const OVERLAY_OPAQUE: &[u8] = b"trusted.overlay.opaque";
 /// The name of an opaque marker.
 pub const OPAQUE_MARKER: &[u8] = b".wh..wh..opq";
 /// The prefix of aufs's own records.
@@ -130,6 +132,27 @@ pub fn apply_layer(
     reader: &mut dyn Read,
     compression: LayerCompression,
 ) -> Result<LayerStats> {
+    apply(tree, store, reader, compression, false)
+}
+
+/// Applies an overlay layer's own tar stream (a sandbox's change, whose whiteouts are 0/0
+/// character devices) to `tree`: as [`apply_layer`], keeping each directory's
+/// `trusted.overlay.opaque`, which the layer image carries for the overlay above it.
+pub fn apply_overlay_layer(
+    tree: &mut StagingTree,
+    store: &mut ContentStore,
+    reader: &mut dyn Read,
+) -> Result<LayerStats> {
+    apply(tree, store, reader, LayerCompression::None, true)
+}
+
+fn apply(
+    tree: &mut StagingTree,
+    store: &mut ContentStore,
+    reader: &mut dyn Read,
+    compression: LayerCompression,
+    keep_opaque: bool,
+) -> Result<LayerStats> {
     let decoded: Box<dyn Read + '_> = match compression {
         LayerCompression::None => Box::new(reader),
         LayerCompression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(reader)),
@@ -143,6 +166,7 @@ pub fn apply_layer(
         store,
         touched: HashSet::new(),
         stats: LayerStats::default(),
+        keep_opaque,
     };
     for entry in archive.entries().context(TarSnafu)? {
         let mut entry = entry.context(TarSnafu)?;
@@ -166,6 +190,8 @@ struct Layer<'a> {
     /// Every path this layer placed, and each of its parents: what its own whiteouts keep.
     touched: HashSet<Vec<u8>>,
     stats: LayerStats,
+    /// Whether a directory keeps `trusted.overlay.opaque`.
+    keep_opaque: bool,
 }
 
 impl Layer<'_> {
@@ -396,7 +422,10 @@ impl Layer<'_> {
     }
 
     fn xattr(&mut self, xattrs: &mut BTreeMap<Vec<u8>, Vec<u8>>, name: Vec<u8>, value: Vec<u8>) {
-        if name.starts_with(OVERLAY_XATTR_PREFIX) || !representable_xattr(&name, &value) {
+        let kept_opaque = self.keep_opaque && name == OVERLAY_OPAQUE;
+        if (name.starts_with(OVERLAY_XATTR_PREFIX) && !kept_opaque)
+            || !representable_xattr(&name, &value)
+        {
             self.stats.dropped_xattrs += 1;
             return;
         }

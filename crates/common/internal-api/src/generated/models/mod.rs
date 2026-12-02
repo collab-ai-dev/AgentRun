@@ -587,6 +587,8 @@ pub mod node_workload;
 pub use self::node_workload::NodeWorkload;
 pub mod object_compression;
 pub use self::object_compression::ObjectCompression;
+pub mod object_copy_ref;
+pub use self::object_copy_ref::ObjectCopyRef;
 pub mod object_reach_answer;
 pub use self::object_reach_answer::ObjectReachAnswer;
 pub mod object_reach_query;

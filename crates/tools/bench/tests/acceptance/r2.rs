@@ -119,7 +119,21 @@ print("e2b flow: ok")
 "#;
 
 fn warm_frozen() -> Outcome {
-    let cell = cell(2, 1)?;
+    // The warm controller's round every 2 s rather than 10: a shortfall is built after two
+    // rounds see it, well within the wait below.
+    let cell = Cell::new(&CellSetup {
+        nodes: 2,
+        replicas: 1,
+        admin_flags: [
+            "--warm-interval-secs",
+            "2",
+            "--warm-resolve-spread-secs",
+            "1",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        ..CellSetup::default()
+    })?;
     let client = cell.client(0)?;
     cell.block_on(async {
         let request = model(json!({"source": {"kind": "boot", "template": crate::node::TEMPLATE}, "count": 2, "frozen_count": 2}))?;
@@ -130,11 +144,15 @@ fn warm_frozen() -> Outcome {
         let deadline = tokio::time::Instant::now() + SETTLE;
         loop {
             let profile = client.get_warm_profile("frozen-pool").await.ctx("read the profile")?;
-            let ready = serde_json::to_value(&profile).ctx("profile")?["ready"].as_u64().unwrap_or(0);
+            let value = serde_json::to_value(&profile).ctx("profile")?;
+            let ready = value["ready"].as_u64().unwrap_or(0);
             if ready >= 2 {
                 break;
             }
-            ensure!(tokio::time::Instant::now() < deadline, "the frozen profile holds {ready} ready stock, not 2");
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "the frozen profile holds {ready} ready stock, not 2: {value}"
+            );
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         let request: CreateSandboxRequest = model(json!({
@@ -327,8 +345,9 @@ async fn snapshot(client: &Client, id: &SandboxId) -> Result<String, String> {
             let value = serde_json::to_value(&done).ctx("operation")?;
             ensure!(
                 value["state"] == json!("succeeded"),
-                "the snapshot's operation ends {}",
-                value["state"]
+                "the snapshot's operation ends {}: {}",
+                value["state"],
+                value["error"]
             );
             value["result"]["artifact_id"]
                 .as_str()
@@ -681,10 +700,7 @@ fn archived_resume_replay() -> Outcome {
             matches!(archived.as_str(), "archiving" | "paused"),
             "the archived pause answers `{archived}`"
         );
-        let read = until_state(&client, &id, &["paused"], SETTLE)
-            .await?
-            .ok_or("the archived sandbox is gone")?;
-        ensure!(read.archived, "the record is not archived");
+        crate::steps::until_archived(&client, &id, SETTLE).await?;
         let resume_key = agentrun_sdk::IdempotencyKey::parse("r-1").ctx("key")?;
         let keyed = client.with_idempotency_key(resume_key);
         let first = keyed

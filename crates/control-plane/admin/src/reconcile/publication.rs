@@ -48,6 +48,7 @@ pub fn judge(
                 memory_chain: status.memory_chain.clone(),
                 rootfs_chain: status.rootfs_chain.clone(),
                 object_digests: status.object_digests.clone(),
+                copies: status.copies.clone(),
                 vcpus: status.vcpus,
                 mem_mib: status.mem_mib,
                 disk_mib: status.disk_mib,

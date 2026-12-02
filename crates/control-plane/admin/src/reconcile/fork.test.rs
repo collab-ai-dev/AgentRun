@@ -172,6 +172,26 @@ fn a_fork_completes_with_a_ready_child_and_fails_with_none() {
     assert_eq!(error.unwrap().code, InternalErrorCode::AttemptExpired);
 }
 
+#[test]
+fn a_snapshot_completes_once_ready_and_fails_with_its_source_or_publication() {
+    use ArtifactProgressState as P;
+    assert_eq!(
+        snapshot_completion(Some(P::Ready), true, None).0,
+        OperationStatus::Completed
+    );
+    assert_eq!(
+        snapshot_completion(Some(P::Sealed), false, None).0,
+        OperationStatus::Completed
+    );
+    let (status, error) = snapshot_completion(Some(P::PublicationFailed), true, None);
+    assert_eq!(status, OperationStatus::Failed);
+    assert_eq!(error.unwrap().code, InternalErrorCode::PublicationFailed);
+    let source = internal_error(InternalErrorCode::LifecycleConflict, "paused", false);
+    let (status, error) = snapshot_completion(None, true, Some(source));
+    assert_eq!(status, OperationStatus::Failed);
+    assert_eq!(error.unwrap().code, InternalErrorCode::LifecycleConflict);
+}
+
 fn fork_rig(children: Vec<InternalOperationChild>) -> (Rig, InternalOperationView, Registry) {
     let rig = Rig::new();
     let mut view = operation(OperationKind::Fork, 11);

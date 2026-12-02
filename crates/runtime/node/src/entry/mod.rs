@@ -17,6 +17,7 @@ pub(crate) mod pause;
 mod probe;
 pub(crate) mod publish;
 pub(crate) mod pull;
+mod reads;
 mod register;
 pub(crate) mod remote;
 mod resize;
@@ -25,6 +26,7 @@ mod rollback;
 pub(crate) mod snapshot;
 mod startup;
 mod sweep;
+pub mod toolkits;
 mod touch;
 pub(crate) mod unarchive;
 pub(crate) mod warm;
@@ -55,6 +57,10 @@ pub use patch::PatchRequest;
 pub use probe::ProbeReport;
 pub use publish::{JobPhase, PublicationKind, PublicationOrder, PublicationStatus};
 pub use pull::{TemplateDisk, TemplatePull};
+pub use reads::{
+    BindingPhase, BindingView, ExportEntry, ExportsView, GuestMetrics, GuestSentry,
+    GuestSentryLauncher, SnapshotView, UsageView,
+};
 pub use register::{
     ConfiguredDrive, GuestKit, RegisterOutcome, TemplateIdentity, TemplateRegistration,
     check_template_name, configured_registrations, kernel_switcher, read_tools_drive,
@@ -64,6 +70,7 @@ pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk
 pub use resume::{ResumeRequest, resume_size};
 pub use startup::{StartupCheckpoint, node_tenant};
 pub use sweep::SweepReport;
+pub use toolkits::ToolkitImageRef;
 pub use unarchive::{FenceOutcome, RestoreStatus};
 pub use warm::{
     StockBuild, TakeRequest, WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport,
@@ -275,6 +282,8 @@ pub struct ArchivedLease {
     pub tenancy: agentrun_identity::Tenancy,
     /// When the restore's lease ends, Unix milliseconds on this node's clock.
     pub lease_until_ms: i64,
+    /// The restored run's execution, derived from the attempt; none mints one.
+    pub execution: Option<agentrun_identity::ExecutionId>,
 }
 
 impl StartOptions {

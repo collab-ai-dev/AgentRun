@@ -452,6 +452,10 @@ impl<D: Driver + 'static> Engine<D> {
                     .and_then(|vm| self.adopt(&vm, generation));
                 if sealed_on_disk(core, &run.directory, &run.staging) {
                     let mut exiting = None;
+                    // A VMM the seal ends keeps its layout until the seal took the disks.
+                    let _release = adopted
+                        .as_ref()
+                        .map(|live| core.hold_release(live.backend_id));
                     if let Some(live) = adopted {
                         let backend = live.backend_id;
                         if let Err((handle, _)) = core.end_vm(run.operation.operation_id, live) {

@@ -30,6 +30,7 @@ impl<D: Driver + 'static> Engine<D> {
             return;
         }
         core.release_exit(&exit);
+        core.release_outlived(&exit.backend_id);
         let Ok(_lock) = core.lock(exit.sandbox, Access::Recovery) else {
             return;
         };

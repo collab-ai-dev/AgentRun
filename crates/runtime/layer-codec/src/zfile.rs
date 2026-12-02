@@ -1,5 +1,6 @@
 //! ZFile: a byte stream as fixed-size blocks, each compressed alone, with a jump table.
 
+use std::cell::RefCell;
 use std::io::{self, Write};
 
 use crate::crc::{BLOCK_SALT, crc32c_raw};
@@ -356,11 +357,11 @@ impl ZFile {
                 ),
             );
         }
-        if record.codec != CODEC_LZ4 {
+        if record.codec != CODEC_LZ4 && record.codec != CODEC_ZSTD {
             return refuse(
                 "a ZFile",
                 Refusal::Codec,
-                format!("codec {} (only LZ4 is decoded here)", record.codec),
+                format!("codec {} (LZ4 and zstd are decoded here)", record.codec),
             );
         }
         if record.original_size.div_ceil(u64::from(block)) != record.index_entries {
@@ -480,15 +481,23 @@ impl ZFile {
         let Some(target) = out.get_mut(..want) else {
             return bad_input("an output shorter than the block");
         };
-        match lz4_flex::block::decompress_into(payload, target) {
-            Ok(n) if n == want => Ok(n),
-            Ok(n) => refuse(
+        let decoded = if self.record.codec == CODEC_ZSTD {
+            zstd_into(payload, target).or_else(|error| {
+                refuse("a ZFile", Refusal::Zstd, format!("block {block}: {error}"))
+            })?
+        } else {
+            lz4_flex::block::decompress_into(payload, target).or_else(|error| {
+                refuse("a ZFile", Refusal::Lz4, format!("block {block}: {error}"))
+            })?
+        };
+        if decoded != want {
+            return refuse(
                 "a ZFile",
                 Refusal::OriginalSize,
-                format!("block {block} decodes to {n} bytes, not {want}"),
-            ),
-            Err(error) => refuse("a ZFile", Refusal::Lz4, format!("block {block}: {error}")),
+                format!("block {block} decodes to {decoded} bytes, not {want}"),
+            );
         }
+        Ok(decoded)
     }
 
     fn read_block<S: ByteSource + ?Sized>(
@@ -595,6 +604,74 @@ impl BlockCompressor for Lz4Compressor {
     }
 }
 
+thread_local! {
+    /// A zstd decoding context per thread, kept across blocks so a read allocates none.
+    static ZSTD_DECODER: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
+/// Decodes one zstd block into `target`; a block that decodes past it is refused.
+fn zstd_into(payload: &[u8], target: &mut [u8]) -> io::Result<usize> {
+    ZSTD_DECODER.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut slot) => {
+            if slot.is_none() {
+                *slot = Some(zstd::bulk::Decompressor::new()?);
+            }
+            match slot.as_mut() {
+                Some(decoder) => decoder.decompress_to_buffer(payload, target),
+                None => zstd::bulk::decompress_to_buffer(payload, target),
+            }
+        }
+        Err(_) => zstd::bulk::decompress_to_buffer(payload, target),
+    })
+}
+
+/// zstd block compression at a level from 1 to 22, each block a frame of its own.
+pub struct ZstdCompressor {
+    level: u8,
+    context: zstd::bulk::Compressor<'static>,
+}
+
+impl ZstdCompressor {
+    /// A compressor at `level` (1 to 22).
+    pub fn new(level: u8) -> Result<Self> {
+        if !(1..=22).contains(&level) {
+            return bad_input(format!("zstd level {level}, not 1 to 22"));
+        }
+        match zstd::bulk::Compressor::new(i32::from(level)) {
+            Ok(context) => Ok(ZstdCompressor { level, context }),
+            Err(error) => bad_input(format!("a zstd context: {error}")),
+        }
+    }
+}
+
+impl std::fmt::Debug for ZstdCompressor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ZstdCompressor")
+            .field("level", &self.level)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BlockCompressor for ZstdCompressor {
+    fn codec(&self) -> u8 {
+        CODEC_ZSTD
+    }
+
+    fn level(&self) -> u8 {
+        self.level
+    }
+
+    fn compress(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<()> {
+        output.clear();
+        output.reserve(zstd::compress_bound(input.len()));
+        match self.context.compress_to_buffer(input, output) {
+            Ok(_) => Ok(()),
+            Err(error) => bad_input(format!("a block zstd cannot compress: {error}")),
+        }
+    }
+}
+
 /// What a finished ZFile is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ZFileSummary {
@@ -698,6 +775,10 @@ impl<W: Write, C: BlockCompressor> ZFileEncoder<W, C> {
         let mut frame = std::mem::take(&mut self.frame);
         self.compressor.compress(&self.pending, &mut frame)?;
         if frame.len() as u64 + 4 > u64::from(max_frame(self.block_size)) {
+            if self.compressor.codec() != CODEC_LZ4 {
+                self.frame = frame;
+                return bad_input("a block the codec grew past the reader's frame bound");
+            }
             // A block the codec grew past the reader's bound is stored as LZ4 literals, which
             // always fit.
             lz4_literals(&self.pending, &mut frame);

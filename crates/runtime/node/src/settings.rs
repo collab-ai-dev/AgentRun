@@ -95,8 +95,13 @@ pub struct EngineSettings {
     pub launch_release_workers: usize,
     /// The bound of a resize.
     pub resize_bound: Duration,
+    /// How long a kill waits for its VMM's exit after `SIGKILL` before it ends the run
+    /// logically and leaves the VMM's handle to its exit.
+    pub kill_exit_bound: Duration,
     /// The bound of a capture's hook where the request names none.
     pub hook_bound: Duration,
+    /// `reclaim.step_budget_ms`: each step of the guest's shed of memory before a capture.
+    pub reclaim_step_budget: Duration,
     /// The bound of an `after_restore` hook.
     pub after_restore_bound: Duration,
     /// The longest wait between two discoveries that failed retryably.
@@ -150,6 +155,9 @@ pub struct EngineSettings {
     /// The guest kit a node-configured template's VM is built from; none refuses a template
     /// registration.
     pub guest: Option<crate::entry::GuestKit>,
+    /// The artifact root (`artifact_storage.root`): toolkit images live under it; none keeps
+    /// them under the data directory.
+    pub artifact_root: Option<PathBuf>,
 }
 
 impl EngineSettings {
@@ -189,7 +197,9 @@ impl EngineSettings {
             own_pause_retry_max: Duration::from_secs(300),
             launch_release_workers: 32,
             resize_bound: Duration::from_secs(60),
+            kill_exit_bound: Duration::from_secs(2),
             hook_bound: Duration::from_secs(600),
+            reclaim_step_budget: Duration::from_millis(500),
             after_restore_bound: Duration::from_secs(60),
             discovery_retry_max: Duration::from_secs(30),
             ceiling,
@@ -218,6 +228,7 @@ impl EngineSettings {
             archive_retry_max: Duration::from_secs(300),
             fork_max: 16,
             guest: None,
+            artifact_root: None,
         }
     }
 
@@ -256,6 +267,7 @@ impl EngineSettings {
             Duration::from_secs(lifecycle.create_operation_lifetime_secs);
         settings.publication_deadline = Duration::from_secs(lifecycle.publication_deadline_secs);
         settings.kept_copy_max_age = Duration::from_secs(lifecycle.kept_copy_max_age_secs);
+        settings.reclaim_step_budget = Duration::from_millis(control.reclaim.step_budget_ms.max(1));
         let overhead = Overhead {
             memory_base_mib: capacity.overhead.memory_base_mib,
             memory_per_guest_gib_mib: capacity.overhead.memory_per_guest_gib_mib,
@@ -283,6 +295,14 @@ impl EngineSettings {
     /// The directory of the checkpoints.
     pub fn snapshots_dir(&self) -> PathBuf {
         self.data_dir.join("snapshots")
+    }
+
+    /// The directory of the toolkit images: `toolkits/` under the artifact root.
+    pub fn toolkits_dir(&self) -> PathBuf {
+        self.artifact_root
+            .as_ref()
+            .unwrap_or(&self.data_dir)
+            .join("toolkits")
     }
 
     /// The directory of the kills the store could not record.

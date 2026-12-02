@@ -547,16 +547,22 @@ impl ApiServer {
         if let Err(error) = tools.refresh(&store).await {
             tracing::info!(error = %error, "the tools catalog waits for the store");
         }
-        let create = Arc::new(CreateBoundary::new(
-            create_settings(&config)?,
-            Arc::clone(&placer),
-            quota,
-            Arc::clone(&catalog),
-            Arc::clone(&nodes),
-            Arc::clone(&owner),
-            Arc::clone(&tickets),
-            Arc::clone(&parts.clock),
-        )?);
+        let create = Arc::new(
+            CreateBoundary::new(
+                create_settings(&config)?,
+                Arc::clone(&placer),
+                quota,
+                Arc::clone(&catalog),
+                Arc::clone(&nodes),
+                Arc::clone(&owner),
+                Arc::clone(&tickets),
+                Arc::clone(&parts.clock),
+            )?
+            .with_warm(crate::create::warm::WarmParts {
+                policies: Arc::clone(&policies),
+                client: Arc::clone(&client),
+            }),
+        );
         let service = Arc::new(ApiService::new(
             Arc::clone(&owner),
             Arc::clone(&nodes),

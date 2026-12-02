@@ -10,7 +10,12 @@
 # Cases:
 #   upstream reads AgentRun's layers   overlaybd-commit --commit_sealed over the raw corpus layer
 #                                      (raw, ZFile LZ4 4 and 64 KiB, ZFile zstd), each read back
-#                                      by AgentRun; overlaybd-zfile -x over AgentRun's ZFiles
+#                                      by AgentRun; overlaybd-zfile -x over AgentRun's ZFiles (LZ4
+#                                      4 and 64 KiB, zstd 16 KiB). Upstream holds a frame in a
+#                                      65,536-byte buffer, so at 64 KiB it refuses a block that
+#                                      does not compress whoever wrote it: where it refuses
+#                                      AgentRun's ZFile, the case passes only if it refuses its
+#                                      own ZFile of the same layer and block size alike.
 #   AgentRun reads upstream's layers   overlaybd-zfile (LZ4 4 and 64 KiB) of the raw layer
 #   create, apply, commit, resize      an ext4 base AgentRun encoded; overlaybd-create, -apply,
 #                                      -commit and -resize over it; AgentRun flattens the chain;
@@ -156,6 +161,15 @@ up() {
         /bin/sh -c 'cd /work && exec "$@"' sh "$@"
 }
 
+# Runs e2fsprogs inside the chroot as the unprivileged user, in /work, with the distribution's own
+# libext2fs: the OverlayBD package ships a patched libext2fs under /opt/overlaybd/lib that makes
+# and judges another filesystem than the distribution's tools do.
+fs() {
+    chroot --userspec="$UNPRIVILEGED" "$root" /usr/bin/env -i HOME=/work \
+        PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+        /bin/sh -c 'cd /work && exec "$@"' sh "$@"
+}
+
 # Runs AgentRun's tool on the host over files of /work, owned by the unprivileged user after.
 ours() {
     "$tool" "$@"
@@ -199,12 +213,38 @@ commit_case lz4-4k -z --bs 4
 commit_case lz4-64k -z --bs 64
 commit_case zstd -z --algorithm zstd --bs 4
 
-for zf in lz4-4k lz4-64k; do
-    if log="$(up overlaybd-zfile -x "corpus/agentrun.$zf.zfile" "corpus/extracted.$zf" 2>&1)" \
-        && cmp -s "$w/corpus/extracted.$zf" "$w/corpus/agentrun.lsmt"; then
+# The frame upstream's reader cannot hold, as its log names it.
+readonly FRAME_OVERFLOW='inner buffer offset ([0-9]*) + compressed size ([0-9]*) overflow'
+
+for zf in lz4-4k lz4-64k zstd-16k; do
+    if log="$(up overlaybd-zfile -x "corpus/agentrun.$zf.zfile" "corpus/extracted.$zf" 2>&1)"; then
+        if cmp -s "$w/corpus/extracted.$zf" "$w/corpus/agentrun.lsmt"; then
+            case_pass "zfile-extract-$zf"
+        else
+            case_fail "zfile-extract-$zf" "upstream's extraction of AgentRun's ZFile is not the raw layer"
+        fi
+        continue
+    fi
+    ours_refusal="$(grep -o "$FRAME_OVERFLOW" <<<"$log" | head -1 || true)"
+    if [ -z "$ours_refusal" ]; then
+        case_fail "zfile-extract-$zf" "upstream refuses AgentRun's ZFile: $log"
+        continue
+    fi
+    # Upstream's own ZFile of the same layer at the same block size and codec.
+    bs="${zf#*-}"
+    bs="${bs%k}"
+    algorithm="${zf%%-*}"
+    if ! log="$(up overlaybd-zfile --bs "$bs" --algorithm "$algorithm" corpus/agentrun.lsmt "corpus/own.$zf.zfile" 2>&1)"; then
+        case_fail "zfile-extract-$zf" "overlaybd-zfile cannot write its own ZFile to compare: $log"
+        continue
+    fi
+    if log="$(up overlaybd-zfile -x "corpus/own.$zf.zfile" "corpus/own-extracted.$zf" 2>&1)"; then
+        case_fail "zfile-extract-$zf" "upstream refuses AgentRun's ZFile ($ours_refusal) but reads its own"
+    elif own_refusal="$(grep -o "$FRAME_OVERFLOW" <<<"$log" | head -1)"; then
+        echo "zfile-extract-$zf: upstream refuses its own ZFile of the layer alike: $own_refusal (AgentRun's: $ours_refusal)"
         case_pass "zfile-extract-$zf"
     else
-        case_fail "zfile-extract-$zf" "upstream's extraction of AgentRun's ZFile is not the raw layer: ${log:-}"
+        case_fail "zfile-extract-$zf" "upstream refuses AgentRun's ZFile ($ours_refusal), and its own otherwise: $log"
     fi
 done
 
@@ -229,8 +269,9 @@ ext4_case() {
     local base="$1" block="${2:-}"
     local name="ext4-$base"
     local content="agentrun overlaybd differential"
-    up truncate -s 1G base.img || { case_fail "$name" "cannot make the base image"; return; }
-    up mkfs.ext4 -F -q -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 base.img \
+    rm -f "$w/base.img"
+    fs truncate -s 1G base.img || { case_fail "$name" "cannot make the base image"; return; }
+    fs mkfs.ext4 -F -q -b 4096 -E lazy_itable_init=0,lazy_journal_init=0 base.img \
         || { case_fail "$name" "mkfs.ext4 failed"; return; }
     # shellcheck disable=SC2086
     ours encode "$w/base.img" "$w/$base" $block || { case_fail "$name" "AgentRun cannot encode the base"; return; }
@@ -262,14 +303,14 @@ JSON
     log="$("$tool" flatten "$w/flat.img" "$w/$base" "$w/applied.lsmt" "$w/resized.lsmt" 2>&1)" \
         || { case_fail "$name" "AgentRun's reader over the chain: $log"; return; }
     chown "$UNPRIVILEGED" "$w/flat.img"
-    log="$(up e2fsck -fn flat.img 2>&1)" \
+    log="$(fs e2fsck -fn flat.img 2>&1)" \
         || { case_fail "$name" "e2fsck judges the disk AgentRun read unsound: $log"; return; }
     local got
-    got="$(up debugfs -R 'cat /hello.txt' flat.img 2>/dev/null)" || got=""
+    got="$(fs debugfs -R 'cat /hello.txt' flat.img 2>/dev/null)" || got=""
     [ "$got" = "$content" ] \
         || { case_fail "$name" "debugfs does not find the applied file in the disk AgentRun read"; return; }
     local blocks
-    blocks="$(up dumpe2fs -h flat.img 2>/dev/null | sed -n 's/^Block count: *//p')"
+    blocks="$(fs dumpe2fs -h flat.img 2>/dev/null | sed -n 's/^Block count: *//p')"
     [ "${blocks:-0}" -gt 262144 ] \
         || { case_fail "$name" "the resized filesystem is not larger than 1 GiB in the disk AgentRun read"; return; }
     rm -f "$w/flat.img"

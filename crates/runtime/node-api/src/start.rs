@@ -13,6 +13,7 @@
 //! refuse warm delivery tries a take of the tenant's stock first.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentrun_api::models as public;
@@ -142,7 +143,7 @@ pub(crate) fn limits(limits: &internal::SandboxLimits) -> Result<SandboxLimits> 
     SandboxLimits::try_from(&public).context(DomainSnafu)
 }
 
-fn class(class: internal::SandboxClass) -> SandboxClass {
+pub(crate) fn class(class: internal::SandboxClass) -> SandboxClass {
     match class {
         internal::SandboxClass::LatencySensitive => SandboxClass::LatencySensitive,
         internal::SandboxClass::BestEffort => SandboxClass::BestEffort,
@@ -266,6 +267,60 @@ impl From<bool> for Native {
     }
 }
 
+/// What synchronizes one tenant's policy catalog from the cell, holding the sync gate's place
+/// for the tenant, asking for `required` (the versions a start's binding misses), before
+/// `deadline`.
+pub trait PolicySync: Send + Sync + std::fmt::Debug {
+    /// Synchronizes `tenant` under `place`.
+    fn sync<'a>(
+        &'a self,
+        place: &'a agentrun_node::policies::SyncPlace,
+        tenant: TenantId,
+        required: Vec<internal::NetworkPolicyReference>,
+        deadline: tokio::time::Instant,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send + 'a>,
+    >;
+}
+
+/// A create miss: a native start whose binding names a version the tenant's scope does not hold
+/// synchronizes the tenant within the start's own `budget`, waiting in the sync gate's queue
+/// while the tenant synchronizes already (whose answer may fill the miss). A start that misses
+/// nothing calls nothing; one whose sync fails or runs out its budget is refused
+/// `network_unavailable`, and the binding then names what is still missing.
+pub(crate) async fn ensure_policies(
+    native: &Native,
+    sync: Option<&Arc<dyn PolicySync>>,
+    tenant: &TenantId,
+    network: &internal::NodeNetworkInput,
+    budget: Duration,
+) -> Result<()> {
+    let (true, Some(catalog), Some(sync)) = (native.enabled, &native.catalog, sync) else {
+        return Ok(());
+    };
+    if catalog.missing_pins(tenant, &network.policy).is_empty() {
+        return Ok(());
+    }
+    let deadline = tokio::time::Instant::now() + budget;
+    let place = catalog
+        .wait_sync(*tenant, deadline)
+        .await
+        .map_err(policy_refusal)?;
+    // The sync this start waited behind may have filled the miss.
+    let missing = catalog.missing_pins(tenant, &network.policy);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    sync.sync(&place, *tenant, missing, deadline)
+        .await
+        .map_err(|why| {
+            NodeApiError::refused(
+                InternalCode::NetworkUnavailable,
+                format!("the policies of tenant {tenant} were not synchronized: {why}"),
+            )
+        })
+}
+
 /// The node's answer to a network its catalog does not bind.
 fn policy_refusal(error: PolicyError) -> NodeApiError {
     match error.status_code() {
@@ -367,6 +422,8 @@ pub(crate) fn workload_start(
                 warm,
             )
         }
+        // The node that holds the snapshot restores it as it lies; any other fetches its
+        // publication, as a restore of a registered template's snapshot does.
         internal::NodeStart::NodeRestoreSnapshotConfigured(restore) => (
             StartSource::Checkpoint {
                 artifact_id: descriptor_artifact(&restore.source)?,
@@ -374,7 +431,7 @@ pub(crate) fn workload_start(
             None,
             None,
             live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
-            None,
+            Some(Registered::Snapshot(Box::new(restore.source.clone()))),
             None,
         ),
         internal::NodeStart::NodeBootRegistered(boot) => {

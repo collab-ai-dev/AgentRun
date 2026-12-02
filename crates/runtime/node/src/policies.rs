@@ -52,6 +52,9 @@ pub const MAX_REQUIRED: usize = 16;
 /// The most tenants that synchronize at once.
 pub const MAX_SYNCS: usize = 8;
 
+/// The most starts that wait at once for a place in the sync gate.
+pub const MAX_WAITERS: usize = 128;
+
 /// The changes one sync call asks for.
 pub const SYNC_LIMIT: u64 = 128;
 
@@ -221,6 +224,20 @@ pub struct SyncPlace {
 impl Drop for SyncPlace {
     fn drop(&mut self) {
         self.catalog.syncing.lock().remove(&self.tenant);
+        self.catalog.freed.notify_waiters();
+    }
+}
+
+/// A start's place among the waiters of the sync gate; dropping it leaves the queue.
+#[derive(Debug)]
+struct Waiting<'a> {
+    waiters: &'a std::sync::atomic::AtomicUsize,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.waiters
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -321,6 +338,10 @@ struct CatalogInner {
     unpersisted: Mutex<VecDeque<PolicyDigest>>,
     hints: Mutex<Hints>,
     syncing: Mutex<AHashSet<TenantId>>,
+    /// Woken whenever a place in the sync gate frees.
+    freed: tokio::sync::Notify,
+    /// The starts that wait for a place in the sync gate.
+    waiters: std::sync::atomic::AtomicUsize,
     bindings: Mutex<AHashMap<PolicyDigest, KeptBinding>>,
     unpersisted_bindings: Mutex<VecDeque<PolicyDigest>>,
     /// The digest of the node's deny set, which every effective digest names.
@@ -396,6 +417,8 @@ impl PolicyCatalog {
                 unpersisted: Mutex::new(VecDeque::new()),
                 hints: Mutex::new(Hints::default()),
                 syncing: Mutex::new(AHashSet::new()),
+                freed: tokio::sync::Notify::new(),
+                waiters: std::sync::atomic::AtomicUsize::new(0),
                 bindings: Mutex::new(AHashMap::new()),
                 unpersisted_bindings: Mutex::new(VecDeque::new()),
                 deny_set: Mutex::new([0; 32]),
@@ -634,6 +657,65 @@ impl PolicyCatalog {
             catalog: Arc::clone(&self.inner),
             tenant,
         })
+    }
+
+    /// A place in the sync gate for `tenant`, waited for until `deadline`: a start whose binding
+    /// misses synchronizes its tenant within its own deadline. It waits while the tenant
+    /// synchronizes already or the gate is full, among at most [`MAX_WAITERS`] waiters; one past
+    /// that, and one whose deadline passes, is refused `network_unavailable`.
+    pub async fn wait_sync(
+        &self,
+        tenant: TenantId,
+        deadline: tokio::time::Instant,
+    ) -> Result<SyncPlace> {
+        if let Some(place) = self.begin_sync(tenant) {
+            return Ok(place);
+        }
+        let waiters = &self.inner.waiters;
+        if waiters.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= MAX_WAITERS {
+            waiters.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            return Err(PolicyError::unavailable("waiter limit reached"));
+        }
+        let _waiting = Waiting { waiters };
+        loop {
+            let freed = self.inner.freed.notified();
+            tokio::pin!(freed);
+            // Registered before the check, so a place freed in between wakes this waiter.
+            freed.as_mut().enable();
+            if let Some(place) = self.begin_sync(tenant) {
+                return Ok(place);
+            }
+            if tokio::time::timeout_at(deadline, freed).await.is_err() {
+                return Err(PolicyError::unavailable(format!(
+                    "the policy sync of tenant {tenant} found no place before the start's deadline"
+                )));
+            }
+        }
+    }
+
+    /// The starts that wait for a place in the sync gate now.
+    pub fn sync_waiters(&self) -> usize {
+        self.inner
+            .waiters
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The references a binding pins that the tenant's scope does not hold for binding: what a
+    /// start whose binding misses asks its sync for (at most [`MAX_REQUIRED`]).
+    pub fn missing_pins(
+        &self,
+        tenant: &TenantId,
+        binding: &internal::NetworkPolicyBinding,
+    ) -> Vec<internal::NetworkPolicyReference> {
+        binding
+            .restrictions
+            .iter()
+            .chain(binding.grants.iter().flatten())
+            .chain(binding.ceiling.iter())
+            .filter(|pin| self.pin(tenant, pin).is_err())
+            .map(|pin| pin.reference.clone())
+            .take(MAX_REQUIRED)
+            .collect()
     }
 
     /// The next `most` tenants the maintenance pass visits, round-robin.

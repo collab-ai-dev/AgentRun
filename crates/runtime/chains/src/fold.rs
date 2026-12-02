@@ -17,7 +17,7 @@ use crate::chain::{DiskChain, read_exact};
 use crate::error::{DeltaSnafu, FormatSnafu, IoSnafu, RefusedSnafu, Result};
 use crate::index::sealed_map;
 use crate::names::temporary_name;
-use crate::root::{remove_name, rename};
+use crate::root::{make_read_only, remove_name, rename};
 
 /// The default fan-in of a fold tier (`local_cow.fold_fanin`).
 pub const FOLD_FANIN: usize = 4;
@@ -185,6 +185,8 @@ pub fn fold_window(
                 path: &staged,
             })?
             .ino();
+        // A fold is a sealed delta: read-only, as every sealed writer is.
+        make_read_only(&staged)?;
         rename(&staged, &dir.join(&newest.name))?;
         Ok((inode, copied_blocks))
     });
@@ -221,6 +223,10 @@ fn write_fold(path: &Path, header: &DeltaHeader, sources: &[Source]) -> Result<u
     let mut buffer = vec![0u8; (COPY_BLOCKS * BLOCK) as usize];
     let mut copied = 0;
     for page in 0..layout.map_pages() {
+        // A page every folded delta inherits whole owns nothing in the fold.
+        if sources.iter().all(|s| s.map.page_is_inherit(page)) {
+            continue;
+        }
         let first = page * MAP_PAGE;
         let end = (first + MAP_PAGE).min(layout.blocks);
         // The newest owner of each block, and the runs of data to copy from one source.
@@ -291,12 +297,28 @@ fn copy_run(
         op: "read a folded delta",
         path: &source.path,
     })?;
-    out.file()
-        .write_all_at(bytes, layout.payload_offset + start * BLOCK)
-        .context(IoSnafu {
-            op: "write a fold",
-            path: out_path,
-        })
+    // A `data` block of zeros stays a hole: a sealed file reads a `data` block it holds no
+    // allocation for as zero, and the fold costs no disk for it.
+    let blocks: Vec<&[u8]> = bytes.chunks(BLOCK as usize).collect();
+    let mut at = 0;
+    while at < blocks.len() {
+        if blocks[at].iter().all(|b| *b == 0) {
+            at += 1;
+            continue;
+        }
+        let from = at;
+        while at < blocks.len() && blocks[at].iter().any(|b| *b != 0) {
+            at += 1;
+        }
+        let run = &bytes[from * BLOCK as usize..at * BLOCK as usize];
+        out.file()
+            .write_all_at(run, layout.payload_offset + (start + from as u64) * BLOCK)
+            .context(IoSnafu {
+                op: "write a fold",
+                path: out_path,
+            })?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

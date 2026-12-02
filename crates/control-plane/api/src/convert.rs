@@ -273,6 +273,64 @@ pub fn operation_kind(kind: internal::OperationKind) -> public::OperationKind {
     }
 }
 
+/// The descriptor a restore of a ready artifact reads: its record as the store readied it, read
+/// from its durable location. None where the record is not ready or lacks what a restore checks.
+pub fn ready_descriptor(
+    record: &internal::InternalArtifactRecord,
+) -> Option<internal::ReadyArtifactDescriptor> {
+    if record.state != internal::ArtifactState::Ready {
+        return None;
+    }
+    Some(internal::ReadyArtifactDescriptor {
+        artifact_id: record.artifact_id.clone(),
+        kind: record.kind,
+        manifest_digest: record.manifest_digest.clone()?,
+        tenant_id: record.tenant_id.clone(),
+        compatibility_fingerprint: record.compatibility_fingerprint.clone()?,
+        cpu_template: record.cpu_template.clone()?,
+        restore_format: record.restore_format.clone()?,
+        agent_wire: record.agent_wire.clone()?,
+        memory_base: record.memory_base.clone(),
+        boot_fingerprint: record.boot_fingerprint.clone()?,
+        vcpus: record.vcpus,
+        mem_mib: record.mem_mib,
+        disk_mib: record.disk_mib,
+        ready_revision: record.ready_revision?,
+        object_url: record.durable_locations.first()?.clone(),
+        object_access_expires_at: 0,
+        memory_chain: record.memory_chain.clone(),
+        rootfs_chain: record.rootfs_chain.clone(),
+        holders: None,
+    })
+}
+
+/// The result a fork operation answers when the store recorded none: its checkpoint and the
+/// children that started.
+fn fork_result(
+    view: &internal::InternalOperationView,
+) -> Option<std::collections::HashMap<String, serde_json::Value>> {
+    if view.kind != internal::OperationKind::Fork {
+        return None;
+    }
+    let mut result = std::collections::HashMap::new();
+    if let Some(stage) = &view.artifact_stage {
+        result.insert(
+            "artifact_id".to_owned(),
+            serde_json::Value::String(stage.artifact_id.clone()),
+        );
+    }
+    let children: Vec<serde_json::Value> = view
+        .children
+        .iter()
+        .filter(|c| c.state == internal::OperationChildState::Ready)
+        .filter_map(|c| c.sandbox_id.clone().map(serde_json::Value::String))
+        .collect();
+    if !view.children.is_empty() {
+        result.insert("sandbox_ids".to_owned(), serde_json::Value::Array(children));
+    }
+    Some(result)
+}
+
 /// The public snapshot of a cluster operation.
 pub fn operation(view: &internal::InternalOperationView) -> Result<public::Operation> {
     let resource = match (view.kind, &view.sandbox_id) {
@@ -324,8 +382,9 @@ pub fn operation(view: &internal::InternalOperationView) -> Result<public::Opera
         resource,
         result: view
             .result
-            .as_ref()
-            .map(|r| serde_json::Value::Object(r.clone().into_iter().collect())),
+            .clone()
+            .or_else(|| fork_result(view))
+            .map(|r| serde_json::Value::Object(r.into_iter().collect())),
         error,
         created_at_ms: millis(view.created_at),
         updated_at_ms: millis(view.updated_at),

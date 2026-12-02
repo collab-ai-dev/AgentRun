@@ -146,7 +146,7 @@ fn an_unseal_keeps_the_map_and_zeroes_the_crcs() {
     let (file, io) = open(&path);
     write_block(&file, &header, 0, 1);
     seal_file(&file, &io).unwrap();
-    let writer = unseal_file(&io).unwrap();
+    let writer = unseal_file(&file, &io).unwrap();
     assert!(!writer.sealed);
     let layout = header.layout();
     let mut crcs = vec![1u8; layout.crc_len as usize];
@@ -155,7 +155,7 @@ fn an_unseal_keeps_the_map_and_zeroes_the_crcs() {
     let map = rebuild_writer_map(&file, &io, &writer).unwrap();
     assert_eq!(map.get(0), Some(Ownership::Data));
     // An unseal of a writer changes nothing.
-    assert_eq!(unseal_file(&io).unwrap(), writer);
+    assert_eq!(unseal_file(&file, &io).unwrap(), writer);
 }
 
 #[test]

@@ -70,7 +70,7 @@ impl ControlVerbs {
         let mut router = Router::new()
             .route("/internal/v1/sandboxes", post(create::<D>))
             .route("/internal/v1/sandboxes/query", post(query::<D>))
-            .route("/internal/v1/sandboxes:materialize", post(materialize))
+            .route("/internal/v1/sandboxes:materialize", post(materialize::<D>))
             .route(
                 "/internal/v1/sandboxes/{target}",
                 get(get_one::<D>)
@@ -92,15 +92,15 @@ impl ControlVerbs {
             )
             .route(
                 "/internal/v1/sandboxes/{target}/network-policy",
-                get(read_unsupported).put(network_policy_update),
+                get(network_policy_read::<D>).put(network_policy_update),
             )
             .route(
                 "/internal/v1/sandboxes/{target}/exports",
-                get(read_unsupported).post(export),
+                get(exports_read::<D>).post(export),
             )
             .route(
                 "/internal/v1/sandboxes/{target}/usage",
-                get(read_unsupported),
+                get(usage_read::<D>),
             )
             .route(
                 "/internal/v1/sandboxes/{target}/diagnostics",
@@ -108,12 +108,12 @@ impl ControlVerbs {
             )
             .route(
                 "/internal/v1/sandboxes/{target}/diagnostics/sentry-dumps",
-                post(sentry_dumps),
+                post(sentry_dumps::<D>),
             )
             .route("/internal/v1/warm:take", post(warm_take::<D>))
             .route("/internal/v1/warm:kill", post(warm_kill::<D>))
             .route("/internal/v1/warm:list", post(warm_list::<D>))
-            .route("/internal/v1/template-targets", put(template_targets))
+            .route("/internal/v1/template-targets", put(template_targets::<D>))
             .route(
                 "/internal/v1/templates:prepare-startup",
                 post(prepare_startup),
@@ -323,6 +323,14 @@ async fn create_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -> R
     let sandbox =
         SandboxId::create_attempt(tenant, operation, identity.instance(), identity.node_tag());
     let digest = crate::start::digest_of("a create", &request)?;
+    crate::start::ensure_policies(
+        &shared.settings.native(),
+        shared.settings.policy_sync.as_ref(),
+        &tenant,
+        &request.workload.network,
+        Duration::from_millis(request.workload.budget_ms),
+    )
+    .await?;
     let not_after_ms = request
         .not_after
         .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX));
@@ -696,10 +704,7 @@ async fn action_inner<D: Driver + 'static>(
             decode::<internal::NodeRootfsCheckpointRequest>(body)?;
             Err(NodeApiError::unsupported("a root disk checkpoint"))
         }
-        "fork-source" => {
-            decode::<internal::NodeForkSourceRequest>(body)?;
-            Err(NodeApiError::unsupported("the capture of a fork's source"))
-        }
+        "fork-source" => fork_source(shared, sandbox, body).await,
         "hold-inbound" => {
             decode::<internal::NodeInboundHoldRequest>(body)?;
             Err(NodeApiError::unsupported("an inbound hold of a migration"))
@@ -876,10 +881,50 @@ async fn resume<D: Driver + 'static>(
         mem_mib: request.mem_mib,
         restart_application: request.restart_application == Some(true),
     };
+    let owner = shared.owner.clone();
+    let restored = shared
+        .run(LaneKind::Reads, move |engine| {
+            let Ok(view) = engine.get(sandbox) else {
+                return Ok(None);
+            };
+            match archived_replay(&view, &mutation) {
+                Some(Ok(())) => Ok(Some(resume_ready(&view, &owner, disk_mib(engine, &view))?)),
+                Some(Err(error)) => Err(error),
+                None => Ok(None),
+            }
+        })
+        .await?;
+    if let Some(ready) = restored {
+        return Ok(replayable(StatusCode::OK, &ready, true));
+    }
     ready_verb(shared, sandbox, mutation, move |engine| {
         Ok(engine.resume_with(sandbox, resume)?)
     })
     .await
+}
+
+/// A resume that replays an archived resume this node restored: the row's run is the execution
+/// derived from an attempt of the resume's operation at the row's tenancy. The same digest answers
+/// the run; another is `idempotency_conflict`. None where the row is no such run.
+fn archived_replay(view: &SandboxView, mutation: &Mutation) -> Option<Result<()>> {
+    let record = &view.entry().record;
+    if view.state() != NodeState::Running || record.tenancy == Tenancy::BIRTH {
+        return None;
+    }
+    let attempt = OperationId::resume_attempt(mutation.operation_id, record.tenancy.0);
+    if record.execution_id != Some(ExecutionId::resume_execution(attempt)) {
+        return None;
+    }
+    if record.create_digest == Some(mutation.digest) {
+        Some(Ok(()))
+    } else {
+        Some(Err(NodeApiError::from(
+            agentrun_node::EngineError::IdempotencyConflict {
+                operation: mutation.operation_id,
+                location: snafu::location!(),
+            },
+        )))
+    }
 }
 
 async fn rollback<D: Driver + 'static>(
@@ -989,6 +1034,7 @@ async fn restore<D: Driver + 'static>(
     let lease = ArchivedLease {
         tenancy: tenancy(&request.tenancy)?,
         lease_until_ms: request.lease_expires_at,
+        execution: Some(ExecutionId::from_uuid(request.execution_id)),
     };
     let spec = &request.restore_spec;
     let options = StartOptions {
@@ -1153,6 +1199,16 @@ async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
     }
     let tenant = TenantId::parse(&request.tenant_id).context(IdentitySnafu { what: "tenant" })?;
     let max = shared.engine.settings().max_create_budget;
+    crate::start::ensure_policies(
+        &shared.settings.native(),
+        shared.settings.policy_sync.as_ref(),
+        &tenant,
+        &request.network,
+        request
+            .budget_ms
+            .map_or(max, |ms| Duration::from_millis(ms.max(1)).min(max)),
+    )
+    .await?;
     let take = TakeRequest {
         operation_id: OperationId::from_uuid(request.operation_id),
         target_instance: Some(identity.instance()),
@@ -1513,11 +1569,191 @@ fn sealed_of<D: Driver + 'static>(
     }
 }
 
-// ---- verbs of subsystems the engine does not run yet
+// ---- a cell's fork: its source and its children
 
-async fn materialize(body: Bytes) -> Response {
-    unsupported::<internal::NodeMaterializeRequest>(&body, "a fork or batch child's materialize")
+/// A cell's fork source: an online capture of the parent under the fork's operation, as a
+/// snapshot is, whose checkpoint is the artifact the operation derives. A redelivery replays the
+/// sealed checkpoint. Answered `202`: the coordinator reads the seal from the disposition.
+async fn fork_source<D: Driver + 'static>(
+    shared: &Shared<D>,
+    sandbox: SandboxId,
+    body: &[u8],
+) -> Result<Response> {
+    let request: internal::NodeForkSourceRequest = decode(body)?;
+    let mutation = mutation_of(&request.mutation, &sandbox, None)?;
+    let expected = ArtifactId::of_operation(
+        false,
+        sandbox.tenant(),
+        mutation.operation_id,
+        agentrun_identity::ArtifactPurpose::ForkSource,
+    );
+    if request.artifact_id != expected.to_string() {
+        return Err(NodeApiError::invalid(format!(
+            "a fork source of operation {} seals {expected}, not {}",
+            mutation.operation_id, request.artifact_id
+        )));
+    }
+    let snapshot = agentrun_node::SnapshotRequest {
+        mutation,
+        hook_timeout_ms: request.hook_timeout_ms.map(u64::from),
+    };
+    shared
+        .run(LaneKind::Mutations, move |engine| {
+            engine.snapshot(sandbox, snapshot)?;
+            Ok(())
+        })
+        .await?;
+    let operation = mutation.operation_id.uuid();
+    Ok(json(
+        StatusCode::ACCEPTED,
+        &internal::NodeOperationAccepted {
+            operation_id: operation,
+            // The node by its ID: the cell reaches it at the address its table holds.
+            disposition_url: format!(
+                "node://{}/internal/v1/operations/{operation}/disposition",
+                shared.engine.identity().node_id()
+            ),
+            current_phase: internal::NodeOperationPhase::Applied,
+        },
+    ))
 }
+
+async fn materialize<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    body: Bytes,
+) -> Response {
+    answer(
+        materialize_inner(&shared, &body).await,
+        OperationKind::Create,
+    )
+}
+
+/// A cell fork's child: an ordinary restore of the fork's checkpoint under the child's derived
+/// ID, from the sealed checkpoint where this node holds it, else from its publication. The
+/// child's create digest derives from the fork's operation and the slot, so a redelivery answers
+/// the child already restored. A refusal answers `rejected` with its error (the coordinator
+/// moves a retryable one to its next candidate); a start whose outcome the node cannot say is
+/// an error, which the coordinator holds unknown.
+async fn materialize_inner<D: Driver + 'static>(
+    shared: &Shared<D>,
+    body: &[u8],
+) -> Result<Response> {
+    let request: internal::NodeMaterializeRequest = decode(body)?;
+    let identity = shared.engine.identity();
+    if request.expected_instance.node_id != identity.node_id().as_str()
+        || request.expected_instance.instance_uid != identity.instance().uuid()
+    {
+        return StaleInstanceSnafu.fail();
+    }
+    let sandbox = sandbox_id(&request.sandbox_id)?;
+    check_tenant(&sandbox, &request.tenant_id)?;
+    crate::start::ensure_policies(
+        &shared.settings.native(),
+        shared.settings.policy_sync.as_ref(),
+        &sandbox.tenant(),
+        &request.network,
+        shared.engine.settings().max_create_budget,
+    )
+    .await?;
+    let network = network_binding(
+        &request.network,
+        &sandbox.tenant(),
+        &shared.settings.native(),
+    )?;
+    let slot = request.slot;
+    let create = CreateRequest {
+        sandbox_id: sandbox,
+        placement_operation_id: None,
+        target_instance: Some(identity.instance()),
+        not_after_ms: None,
+        budget: shared.engine.settings().max_create_budget,
+        digest: SemanticDigest::of_bytes(format!("{}:{slot}", request.operation_id).as_bytes()),
+        source: StartSource::Checkpoint {
+            artifact_id: descriptor_artifact(&request.source)?,
+        },
+        size: None,
+        vcpus_resize: None,
+        mem_resize: None,
+        class: crate::start::class(request.class),
+        limits: limits(&request.limits)?,
+        lifecycle: lifecycle_policy(&request.effective_lifecycle),
+        labels: request.labels.clone().into_iter().collect(),
+        metadata: std::collections::BTreeMap::new(),
+        disk_mib: None,
+    };
+    let start = WorkloadStart {
+        create,
+        options: StartOptions {
+            network,
+            archive_target: Some(request.archive_target.to_string()),
+            fork_child: true,
+            ..StartOptions::default()
+        },
+        registered: Some(Registered::Snapshot(Box::new(request.source.clone()))),
+        warm: None,
+    };
+    let resolver = shared.settings.resolver.clone();
+    let owner = shared.owner.clone();
+    let started = shared
+        .run(LaneKind::Starts, move |engine| {
+            let outcome = start_workload(engine, resolver.as_deref(), start, None)?;
+            record_of(engine, &outcome.sandbox, &owner)
+        })
+        .await;
+    let result = match started {
+        Ok(record) => internal::NodeMaterializeResult {
+            outcome: internal::NodeMaterializeOutcome::Ready,
+            slot,
+            sandbox: Some(record),
+            error: None,
+        },
+        Err(error) if refused_before_start(&error) => {
+            let wire = node_answer(&error, OperationKind::Create);
+            internal::NodeMaterializeResult {
+                outcome: internal::NodeMaterializeOutcome::Rejected,
+                slot,
+                sandbox: None,
+                error: Some(internal::InternalError {
+                    code: wire.code,
+                    message: wire.message,
+                    retryable: wire.retryable,
+                    request_id: crate::answer::request_id(),
+                }),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(json(StatusCode::OK, &result))
+}
+
+/// Whether a child's start was refused before it took any effect: a refusal the node answers
+/// with a closed code that is not ambiguous. Anything else leaves the child unknown.
+fn refused_before_start(error: &NodeApiError) -> bool {
+    use agentrun_error::ErrorExt;
+    match error.status_code() {
+        agentrun_error::StatusCode::Internal(code) => {
+            use agentrun_error::InternalCode as C;
+            !matches!(
+                code,
+                C::Ambiguous
+                    | C::VmmFailed
+                    | C::StartFailed
+                    | C::GuestNotReady
+                    | C::BudgetExhausted
+                    | C::StoreFailed
+                    | C::BackingFailed
+            )
+        }
+        agentrun_error::StatusCode::Public(answer) => !matches!(
+            answer.code,
+            agentrun_error::PublicCode::Internal
+                | agentrun_error::PublicCode::CreateOutcomeAmbiguous
+                | agentrun_error::PublicCode::OperationOutcomeAmbiguous
+        ),
+    }
+}
+
+// ---- verbs of subsystems the engine does not run yet
 
 async fn read_unsupported(Path(target): Path<String>, RawQuery(raw): RawQuery) -> Response {
     let result = (|| {
@@ -1529,6 +1765,62 @@ async fn read_unsupported(Path(target): Path<String>, RawQuery(raw): RawQuery) -
         ))
     })();
     answer(result, OperationKind::Other)
+}
+
+// ---- reads of a sandbox's network binding, usage and exports
+
+/// The sandbox a read's path names, checked against the tenant its query names.
+fn read_target(target: &str, raw: Option<&str>) -> Result<SandboxId> {
+    let sandbox = sandbox_id(target)?;
+    check_tenant(&sandbox, tenant_of(&query_params(raw))?.as_str())?;
+    Ok(sandbox)
+}
+
+async fn network_policy_read<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(target): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let result = async {
+        let sandbox = read_target(&target, raw.as_deref())?;
+        let view = shared
+            .run(LaneKind::Reads, move |engine| {
+                Ok(engine.network_binding(sandbox)?)
+            })
+            .await?;
+        Ok(json(StatusCode::OK, &crate::reads::binding_status(&view)?))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn usage_read<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(target): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let result = async {
+        let sandbox = read_target(&target, raw.as_deref())?;
+        let view = shared
+            .run(LaneKind::Reads, move |engine| Ok(engine.usage(sandbox)?))
+            .await?;
+        Ok(json(StatusCode::OK, &crate::reads::usage_status(&view)))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn exports_read<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(target): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let result = async {
+        let sandbox = read_target(&target, raw.as_deref())?;
+        let view = shared
+            .run(LaneKind::Reads, move |engine| Ok(engine.exports(sandbox)?))
+            .await?;
+        Ok(json(StatusCode::OK, &crate::reads::exports_status(&view)))
+    };
+    answer(result.await, OperationKind::Other)
 }
 
 // ---- the environment and the application
@@ -1742,12 +2034,55 @@ async fn export(body: Bytes) -> Response {
     unsupported::<internal::NodeExportRequest>(&body, "an export")
 }
 
-async fn sentry_dumps(body: Bytes) -> Response {
-    unsupported::<agentrun_internal_api::models::SandboxSentryDumpsRequest>(&body, "a sentry dump")
+async fn sentry_dumps<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(target): Path<String>,
+    RawQuery(raw): RawQuery,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let sandbox = read_target(&target, raw.as_deref())?;
+        let request: internal::SandboxSentryDumpsRequest = decode(&body)?;
+        let answer = sentry_dumps_of(&shared, sandbox, request.containers).await?;
+        Ok(json(StatusCode::OK, &answer))
+    };
+    answer(result.await, OperationKind::Other)
 }
 
-async fn template_targets(body: Bytes) -> Response {
-    unsupported::<internal::TemplateTargetPush>(&body, "pushed template targets")
+/// A dump of each sentry of a running sandbox's guest, at most 64 containers named.
+pub(crate) async fn sentry_dumps_of<D: Driver + 'static>(
+    shared: &Shared<D>,
+    sandbox: SandboxId,
+    containers: Option<Vec<String>>,
+) -> Result<internal::SandboxSentryDumps> {
+    if containers
+        .as_ref()
+        .is_some_and(|names| names.len() > crate::reads::MAX_SENTRIES)
+    {
+        return Err(NodeApiError::invalid("at most 64 containers"));
+    }
+    let sentries = shared
+        .run(LaneKind::Reads, move |engine| {
+            Ok(engine.sentry_dumps(sandbox, containers)?)
+        })
+        .await?;
+    crate::reads::sentry_dumps_status(&sandbox.to_string(), &sentries)
+}
+
+async fn template_targets<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    body: Bytes,
+) -> Response {
+    let result = (|| {
+        let push: internal::TemplateTargetPush = decode(&body)?;
+        let answer =
+            shared
+                .targets
+                .lock()
+                .accept(push, shared.owner.backend, &shared.settings.origins)?;
+        Ok(json(StatusCode::OK, &answer))
+    })();
+    answer(result, OperationKind::Other)
 }
 
 async fn prepare_startup(body: Bytes) -> Response {
@@ -1832,6 +2167,9 @@ fn publication_wire(
             .iter()
             .map(|copy| copy.name.to_string())
             .collect(),
+        copies: crate::cell::copy_list(&status.copies, |c| {
+            (c.name.to_string(), c.copy.to_string(), c.new)
+        }),
         failure,
         holder: None,
     }

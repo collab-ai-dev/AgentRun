@@ -223,6 +223,11 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         };
         return Err(end_after_failure(core, input.operation, live, error));
     }
+    // The restored run takes the network and the data plane a capture held, as a boot does.
+    if let Err(error) = core.network.hand_over(input.sandbox) {
+        let error = Core::<D>::subsystem("network", "hand the network over", error);
+        return Err(end_after_failure(core, input.operation, live, error));
+    }
     let target = GuestTarget {
         sandbox_id: input.sandbox,
         tenancy: input.tenancy,

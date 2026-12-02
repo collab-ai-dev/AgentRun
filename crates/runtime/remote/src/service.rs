@@ -386,8 +386,10 @@ impl RemoteService {
             Err(error) => return Reply::Answer(refuse(error.to_string(), false)),
         };
         Reply::Background(Box::pin(async move {
+            // The channel carries the step's outcome alone; the record is the remote
+            // process's own.
             match publications.publish(fence, step).await {
-                Ok(outcome) => answer::Answer::Published(record(&outcome)),
+                Ok(step) => answer::Answer::Published(record(&step.outcome)),
                 Err(error) => refused(&error),
             }
         }))

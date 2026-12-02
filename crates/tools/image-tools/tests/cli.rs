@@ -163,13 +163,13 @@ fn bad_inputs_fail_with_a_reason() {
             "--tenant",
             "t0a1b2c3",
             "--object-compression",
-            "zstd:3",
+            "zstd:23",
         ],
     );
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.starts_with("agentrun-remote-image: "), "{stderr}");
-    assert!(stderr.contains("LZ4"), "{stderr}");
+    assert!(stderr.contains("zstd level"), "{stderr}");
 
     let output = run(
         REMOTE_IMAGE,

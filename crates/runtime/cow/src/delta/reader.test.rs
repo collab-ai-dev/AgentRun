@@ -196,10 +196,17 @@ fn a_chain_refuses_a_parent_of_another_size_or_kind() {
 }
 
 #[test]
-fn a_chain_holds_at_most_31_sealed_files() {
+fn a_writer_stands_on_at_most_31_sealed_files_and_a_sealed_chain_holds_32() {
+    // A writer counts as a layer: at most 31 sealed files below it.
     check_chain_depth(MAX_LAYERS - 1).unwrap();
     assert_eq!(
         check_chain_depth(MAX_LAYERS).unwrap_err().refused(),
+        "depth"
+    );
+    // Once that writer is sealed, its chain is 32 sealed files, as its index may name.
+    check_sealed_depth(MAX_LAYERS).unwrap();
+    assert_eq!(
+        check_sealed_depth(MAX_LAYERS + 1).unwrap_err().refused(),
         "depth"
     );
 
@@ -219,7 +226,8 @@ fn a_chain_holds_at_most_31_sealed_files() {
         Chain::new(layers, &base)
     };
     assert_eq!(stack(31).unwrap().layers().len(), 31);
-    assert_eq!(stack(32).unwrap_err().refused(), "depth");
+    assert_eq!(stack(32).unwrap().layers().len(), 32);
+    assert_eq!(stack(33).unwrap_err().refused(), "depth");
 }
 
 #[test]

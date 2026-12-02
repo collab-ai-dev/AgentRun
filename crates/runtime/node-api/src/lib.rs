@@ -36,11 +36,13 @@ mod facts;
 mod placement;
 mod profiles;
 mod public;
+mod reads;
 mod record;
 mod resolve;
 mod server;
 mod settings;
 mod start;
+mod targets;
 
 pub use admin::OperatorRoutes;
 pub use answer::{IDEMPOTENCY_REPLAYED, WireAnswer, node_answer, public_answer};
@@ -55,3 +57,4 @@ pub use public::PublicRoutes;
 pub use resolve::{ArtifactResolver, PublishedResolver};
 pub use server::NodeApi;
 pub use settings::{HostFacts, NodeApiSettings, PeerKey, PlacementBounds};
+pub use start::PolicySync;

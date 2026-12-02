@@ -12,6 +12,9 @@
 //! | `--check --config FILE` | validate the node file and exit |
 //! | `--doctor [--json] [--config FILE]` | qualify the host, print the report and exit |
 //! | `--setup-host [--config FILE]` | set the host up once, as root, and exit |
+//! | `--warm-up-templates [FILE] --warm-up-toolkits [FILE] --config FILE` | hold a cell's pushed set once and exit |
+//! | `toolkit-build --operation UUID --out FILE --work DIR [...]` | a confined toolkit build: the source's tar on standard input |
+//! | `layer-encode --plan FILE --out FILE --direct-out FILE [...]` | a confined encode of a sandbox's disk cut as a layer's tar stream |
 //!
 //! The parser is strict: a flag a form does not take, a repeated flag or a stray word refuses the
 //! command line, so a unit that passes one fails its check.
@@ -64,6 +67,42 @@ pub enum Command {
         /// The node file.
         config: PathBuf,
     },
+    /// Hold a cell's pushed set once, before the node joins its cell, and exit: each set read
+    /// from its file, or, where none is named, from the cell.
+    WarmUp {
+        /// The node file.
+        config: PathBuf,
+        /// Warm up the pushed templates; their file where one is named.
+        templates: Option<Option<PathBuf>>,
+        /// Warm up the pushed toolkits; their file where one is named.
+        toolkits: Option<Option<PathBuf>>,
+    },
+    /// Build a toolkit image from the source's tar stream on standard input.
+    ToolkitBuild {
+        /// The build operation, whose UUID names the image's bytes.
+        operation: Uuid,
+        /// The image to write; it must not exist.
+        out: PathBuf,
+        /// A directory for the build's spill files.
+        work: PathBuf,
+        /// The owner every entry is written with.
+        owner: (u32, u32),
+        /// The largest image.
+        max_image_bytes: Option<u64>,
+        /// How the child confines itself before it reads its input.
+        confinement: Confinement,
+    },
+    /// Encode a sandbox's disk cut as a layer's tar stream and its direct subtrees' stream.
+    LayerEncode {
+        /// The encode's plan: the disk's chain, the version's images, the direct subtrees.
+        plan: PathBuf,
+        /// The layer's tar stream.
+        out: PathBuf,
+        /// The direct subtrees' tar stream.
+        direct_out: PathBuf,
+        /// How the child confines itself before it reads its input.
+        confinement: Confinement,
+    },
     /// Run an egress worker of one group.
     Egress {
         /// The version's settings file.
@@ -87,8 +126,24 @@ impl Command {
             Command::Remote { .. } => "remote",
             Command::Net { .. } => "net",
             Command::Egress { .. } => "egress",
+            Command::WarmUp { .. } => "warm-up",
+            Command::ToolkitBuild { .. } => "toolkit-build",
+            Command::LayerEncode { .. } => "layer-encode",
         }
     }
+}
+
+/// How a confined child gives up what it does not need, before it reads its input: the node's
+/// empty network namespace, an unprivileged account, and a bounded heap. New privileges are
+/// always given up.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Confinement {
+    /// The network namespace to enter (a bind mount of one).
+    pub netns: Option<PathBuf>,
+    /// The account to run as: user and group.
+    pub user: Option<(u32, u32)>,
+    /// The heap bound, in MiB.
+    pub heap_mib: Option<u64>,
 }
 
 /// The usage text.
@@ -99,7 +154,10 @@ pub const USAGE: &str = "usage: agentrund --config <file>
        agentrund --dev [<dir>] [--listen <addr>]
        agentrund --check --config <file>
        agentrund --doctor [--json] [--config <file>]
-       agentrund --setup-host [--config <file>]";
+       agentrund --setup-host [--config <file>]
+       agentrund --warm-up-templates [<file>] --warm-up-toolkits [<file>] --config <file>
+       agentrund toolkit-build --operation <uuid> --out <file> --work <dir> [--owner <uid:gid>] [--max-image-bytes <n>] [--netns <path>] [--user <uid:gid>] [--heap-mib <n>]
+       agentrund layer-encode --plan <file> --out <file> --direct-out <file> [--netns <path>] [--user <uid:gid>] [--heap-mib <n>]";
 
 /// The development profile's control listener.
 pub const DEV_LISTEN: &str = "127.0.0.1:7070";
@@ -114,12 +172,15 @@ pub struct Flag {
     pub name: &'static str,
     /// Whether the next word is its value.
     pub takes_value: bool,
+    /// Whether its value may be left out: the next word is its value unless it is a flag.
+    pub value_optional: bool,
 }
 
 const fn flag(name: &'static str) -> Flag {
     Flag {
         name,
         takes_value: false,
+        value_optional: false,
     }
 }
 
@@ -127,6 +188,15 @@ const fn valued(name: &'static str) -> Flag {
     Flag {
         name,
         takes_value: true,
+        value_optional: false,
+    }
+}
+
+const fn optional(name: &'static str) -> Flag {
+    Flag {
+        name,
+        takes_value: true,
+        value_optional: true,
     }
 }
 
@@ -139,6 +209,8 @@ pub const CONTROL_FLAGS: &[Flag] = &[
     flag("--setup-host"),
     flag("--dev"),
     valued("--listen"),
+    optional("--warm-up-templates"),
+    optional("--warm-up-toolkits"),
 ];
 
 /// Each subcommand and the flags it takes.
@@ -148,6 +220,30 @@ pub const SUBCOMMANDS: &[(&str, &[Flag])] = &[
     (
         "egress",
         &[valued("--settings"), valued("--id"), valued("--socket")],
+    ),
+    (
+        "toolkit-build",
+        &[
+            valued("--operation"),
+            valued("--out"),
+            valued("--work"),
+            valued("--owner"),
+            valued("--max-image-bytes"),
+            valued("--netns"),
+            valued("--user"),
+            valued("--heap-mib"),
+        ],
+    ),
+    (
+        "layer-encode",
+        &[
+            valued("--plan"),
+            valued("--out"),
+            valued("--direct-out"),
+            valued("--netns"),
+            valued("--user"),
+            valued("--heap-mib"),
+        ],
     ),
 ];
 
@@ -182,12 +278,14 @@ impl Words {
                 return Err(format!("{} is given twice", known.name));
             }
             let value = if known.takes_value {
-                let value = args
-                    .get(at)
-                    .filter(|value| !value.starts_with("--"))
-                    .ok_or_else(|| format!("{} needs a value", known.name))?;
-                at += 1;
-                Some(value.clone())
+                match args.get(at).filter(|value| !value.starts_with("--")) {
+                    Some(value) => {
+                        at += 1;
+                        Some(value.clone())
+                    }
+                    None if known.value_optional => None,
+                    None => return Err(format!("{} needs a value", known.name)),
+                }
             } else {
                 None
             };
@@ -240,6 +338,30 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "net" => Ok(Command::Net {
                 config: words.required("--config", "net")?,
             }),
+            "toolkit-build" => Ok(Command::ToolkitBuild {
+                operation: words
+                    .value("--operation")
+                    .ok_or("toolkit-build needs --operation <uuid>")?
+                    .parse::<Uuid>()
+                    .map_err(|error| format!("--operation: {error}"))?,
+                out: words.required("--out", "toolkit-build")?,
+                work: words.required("--work", "toolkit-build")?,
+                owner: match words.value("--owner") {
+                    Some(text) => account("--owner", text)?,
+                    None => (0, 0),
+                },
+                max_image_bytes: words
+                    .value("--max-image-bytes")
+                    .map(|text| number("--max-image-bytes", text))
+                    .transpose()?,
+                confinement: confinement(&words)?,
+            }),
+            "layer-encode" => Ok(Command::LayerEncode {
+                plan: words.required("--plan", "layer-encode")?,
+                out: words.required("--out", "layer-encode")?,
+                direct_out: words.required("--direct-out", "layer-encode")?,
+                confinement: confinement(&words)?,
+            }),
             _ => {
                 let id = words
                     .value("--id")
@@ -273,6 +395,20 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             .map(|config| Command::Check { config })
             .ok_or_else(|| "--check needs --config <file>".to_owned());
     }
+    if words.has("--warm-up-templates") || words.has("--warm-up-toolkits") {
+        words.only(
+            "a warm-up",
+            &["--warm-up-templates", "--warm-up-toolkits", "--config"],
+        )?;
+        let set = |name: &str| words.has(name).then(|| words.path(name));
+        return config
+            .map(|config| Command::WarmUp {
+                config,
+                templates: set("--warm-up-templates"),
+                toolkits: set("--warm-up-toolkits"),
+            })
+            .ok_or_else(|| "a warm-up needs --config <file>".to_owned());
+    }
     if words.has("--dev") {
         words.only("--dev", &["--dev", "--listen"])?;
         let listen = words
@@ -289,6 +425,39 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     config
         .map(|config| Command::Run { config })
         .ok_or_else(|| USAGE.to_owned())
+}
+
+/// A whole number of a flag.
+fn number(flag: &str, text: &str) -> Result<u64, String> {
+    text.parse::<u64>()
+        .map_err(|error| format!("{flag}: {error}"))
+}
+
+/// An account of a flag, `uid:gid`.
+fn account(flag: &str, text: &str) -> Result<(u32, u32), String> {
+    let (uid, gid) = text
+        .split_once(':')
+        .ok_or_else(|| format!("{flag} is <uid:gid>"))?;
+    let id = |text: &str| {
+        text.parse::<u32>()
+            .map_err(|error| format!("{flag}: {error}"))
+    };
+    Ok((id(uid)?, id(gid)?))
+}
+
+/// The confinement a child's flags name.
+fn confinement(words: &Words) -> Result<Confinement, String> {
+    Ok(Confinement {
+        netns: words.path("--netns"),
+        user: words
+            .value("--user")
+            .map(|text| account("--user", text))
+            .transpose()?,
+        heap_mib: words
+            .value("--heap-mib")
+            .map(|text| number("--heap-mib", text))
+            .transpose()?,
+    })
 }
 
 #[cfg(test)]

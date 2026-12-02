@@ -110,6 +110,14 @@ fn a_layer_encodes_and_reads_back_as_its_image() {
     for compression in [
         ObjectCompression::Lz4 { block_kib: 16 },
         ObjectCompression::Lz4 { block_kib: 4 },
+        ObjectCompression::Zstd {
+            level: 1,
+            block_kib: 16,
+        },
+        ObjectCompression::Zstd {
+            level: 19,
+            block_kib: 64,
+        },
         ObjectCompression::None,
     ] {
         let mut kit = Kit::new();
@@ -160,6 +168,10 @@ fn the_bootstrap_extents_alone_open_the_layer() {
     for compression in [
         ObjectCompression::Lz4 { block_kib: 16 },
         ObjectCompression::Lz4 { block_kib: 64 },
+        ObjectCompression::Zstd {
+            level: 3,
+            block_kib: 16,
+        },
         ObjectCompression::None,
     ] {
         let mut kit = Kit::new();
@@ -348,7 +360,7 @@ fn images_the_encode_cannot_take_are_refused() {
 }
 
 #[test]
-fn object_compression_parses_lz4_and_none() {
+fn object_compression_parses_lz4_zstd_and_none() {
     assert_eq!(
         ObjectCompression::parse("lz4", 16).unwrap(),
         ObjectCompression::Lz4 { block_kib: 16 }
@@ -359,8 +371,17 @@ fn object_compression_parses_lz4_and_none() {
     );
     assert!(ObjectCompression::parse("lz4", 3).is_err());
     assert!(ObjectCompression::parse("lz4", 128).is_err());
-    let error = ObjectCompression::parse("zstd:3", 16).unwrap_err();
-    assert!(error.to_string().contains("LZ4"), "{error}");
+    assert_eq!(
+        ObjectCompression::parse("zstd:3", 16).unwrap(),
+        ObjectCompression::Zstd {
+            level: 3,
+            block_kib: 16
+        }
+    );
+    assert!(ObjectCompression::parse("zstd:0", 16).is_err());
+    assert!(ObjectCompression::parse("zstd:23", 16).is_err());
+    assert!(ObjectCompression::parse("zstd", 16).is_err());
+    assert!(ObjectCompression::parse("zstd:3", 3).is_err());
     assert!(ObjectCompression::parse("gzip", 16).is_err());
 }
 

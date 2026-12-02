@@ -11,6 +11,10 @@
 //!   tree and `mkfs.ext4` recipe.
 //! - [`RemoteImage`] encodes an image as a layer object (LSMT, stored as a ZFile, wrapped in
 //!   tar), its disk chain document and its manifest, into a directory of complete objects.
+//! - [`Ext4Reader`] reads an ext4 disk in user space, with no mount; [`SandboxLayer`] encodes
+//!   what a sandbox wrote over its overlay root as the next version's layer stream.
+//! - [`ToolkitImage`] filters a toolkit's source into one tar stream ([`filter_toolkit`]) and
+//!   builds it as a read-only EROFS image whose bytes the build operation names.
 
 #![forbid(unsafe_code)]
 
@@ -20,24 +24,28 @@ mod content;
 pub mod erofs;
 mod error;
 mod ext4;
+mod ext4read;
 mod hosts;
 mod overlay;
 mod recipe;
 mod remote;
+mod sandbox;
 #[cfg(test)]
 #[path = "testkit.test.rs"]
 mod testkit;
+mod toolkit;
 mod tree;
 mod upper;
 
 pub use apply::{
-    DigestReader, LayerCompression, LayerStats, OPAQUE_MARKER, OVERLAY_XATTR_PREFIX,
-    WHITEOUT_PREFIX, apply_layer, representable_xattr,
+    DigestReader, LayerCompression, LayerStats, OPAQUE_MARKER, OVERLAY_OPAQUE,
+    OVERLAY_XATTR_PREFIX, WHITEOUT_PREFIX, apply_layer, apply_overlay_layer, representable_xattr,
 };
 pub use base::{ExplicitBase, diff_from_base};
 pub use content::{Content, ContentStore};
 pub use error::{BuildError, Result};
 pub use ext4::{EXT4_ACCEPTED_INCOMPAT, Ext4Superblock};
+pub use ext4read::{Ext4DirEntry, Ext4Inode, Ext4Reader, Extent as Ext4Extent, ROOT_INO};
 pub use hosts::{HostsSource, LOOPBACK_NAMES, ensure_loopback_names, names_localhost};
 pub use overlay::{
     DirectSubtree, LayerImage, OverlayBuild, OverlayOutput, OverlayRoot, prepare_direct,
@@ -46,6 +54,11 @@ pub use recipe::{ImageRole, LABEL_NOINLINE, PRODUCER, Recipe};
 pub use remote::{
     DISK_CHAIN_MEDIA_TYPE, EncodeOptions, EncodedImage, LAYER_MEDIA_TYPE, ObjectCompression,
     RemoteImage, StoredObject,
+};
+pub use sandbox::{SandboxLayer, SandboxLayerBounds, SandboxLayerStats};
+pub use toolkit::{
+    FilterStats, TOOLKIT_ENTRIES, TOOLKIT_IMAGE_BYTES, TOOLKIT_SOURCE_BYTES, ToolkitBounds,
+    ToolkitBuilt, ToolkitImage, ToolkitOwner, filter_toolkit,
 };
 pub use tree::{
     FileData, MAX_NAME_BYTES, MAX_NODES, MAX_PATH_BYTES, MAX_SYMLINK_FOLLOWS, Metadata, Node,

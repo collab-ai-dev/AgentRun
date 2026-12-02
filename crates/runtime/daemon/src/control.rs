@@ -779,6 +779,7 @@ impl<B: Backend> ControlProcess<B> {
         // The node's own templates boot from its guest kit: its tools drive and its kernel,
         // read and checked against their attestations once, at start.
         settings.guest = guest_kit(&configuration, B::KIND)?;
+        settings.artifact_root = configuration.artifact_storage.root.clone();
 
         progress.enter("raise the open-descriptor limit");
         match raise_descriptor_limit(descriptor_need(&configuration, &settings)) {
@@ -946,7 +947,15 @@ impl<B: Backend> ControlProcess<B> {
         // the engine does.
         let interfaces: Arc<OnceLock<NodeApi<B>>> = Arc::new(OnceLock::new());
         // One client of the cell, which the archive calls and the control-plane link share.
-        let cell = crate::cell::cell_client(&configuration)?;
+        let cell = crate::cell::cell_client(&configuration)?.map(|client| {
+            // One registration the archive calls, a start's policy sync and the control-plane
+            // link all report a lost registration to.
+            if client.registration().is_some() {
+                client
+            } else {
+                client.with_registration(Arc::new(crate::cell::Registration::default()))
+            }
+        });
         let archives =
             cell_archives::<B>(cell.clone(), &settings.system_dir, Arc::clone(&interfaces));
         let mounts = Arc::new(crate::mounts::NodeMounts::compose(
@@ -1006,6 +1015,15 @@ impl<B: Backend> ControlProcess<B> {
             ..NodeApiSettings::default()
         };
         crate::cell::fill_settings(&mut api_settings, &configuration, &mounts, policies.clone());
+        if let (Some(catalog), Some(client)) = (&policies, &cell)
+            && let Some(registration) = client.registration().cloned()
+        {
+            api_settings.policy_sync = Some(Arc::new(crate::cell::CellPolicySync::new(
+                catalog.clone(),
+                client.clone(),
+                registration,
+            )));
+        }
         api_settings.resolver = Some(Arc::new(
             PublishedResolver::new(published)
                 .with_node(&api_settings.agent_wires, &api_settings.cpu_template),

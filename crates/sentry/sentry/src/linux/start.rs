@@ -590,9 +590,7 @@ fn launcher_bind(root: i32, stat_fd: i32, b: &Collected) -> Result<LauncherBind,
         root,
         file: b.file.clone(),
         flags,
-        fs_type: super::platform::fs_name(fs.f_type as i64)
-            .as_bytes()
-            .to_vec(),
+        fs_type: super::platform::fs_name(fs.f_type).as_bytes().to_vec(),
         source: b.dest.clone(),
     })
 }

@@ -26,6 +26,9 @@ pub struct StoreTemplateRegistration {
     pub durable_location: String,
     #[serde(rename = "object_digests")]
     pub object_digests: Vec<String>,
+    /// The copy of each object the manifests name, as the operator's tool uploaded it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+    #[serde(rename = "copies", skip_serializing_if = "Option::is_none")]
+    pub copies: Option<Vec<models::ObjectCopyRef>>,
     #[serde(rename = "virtual_size")]
     pub virtual_size: u64,
     #[serde(rename = "grants", skip_serializing_if = "Option::is_none")]
@@ -65,6 +68,7 @@ impl StoreTemplateRegistration {
             origin,
             durable_location,
             object_digests,
+            copies: None,
             virtual_size,
             grants: None,
             start: None,

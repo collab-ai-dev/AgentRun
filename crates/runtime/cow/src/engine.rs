@@ -47,8 +47,8 @@ use crate::delta::{
     PayloadCache,
 };
 use crate::file::{
-    check_length, check_writer, lock_exclusive, read_full, rebuild_writer_map, unlock, write_full,
-    write_map_pages, write_seal_tail, write_unseal,
+    check_length, check_writer, clear_stray, lock_exclusive, read_full, rebuild_writer_map, unlock,
+    write_full, write_map_pages, write_seal_tail, write_unseal,
 };
 
 /// Every request's offset and length are multiples of this.
@@ -269,8 +269,10 @@ impl Generation {
 struct Image {
     gate: Gate,
     current: RwLock<Arc<Generation>>,
-    /// A zero failed: every later zero writes its map bytes and punches again.
-    zero_failed: AtomicBool,
+    /// A zero or a data write failed after it may have reached the payload: a block that is not
+    /// `data` may hold allocated payload, which a rebuilt map would read as data. Every later
+    /// zero writes its map bytes and punches again, and an unseal punches such blocks.
+    stray: AtomicBool,
     /// A sync failed: every request fails, and no update runs.
     fatal: AtomicBool,
     /// Counts the updates applied or failed, so a leaving engine knows whether its update ran.
@@ -364,7 +366,7 @@ impl CowEngine {
         let image = Arc::new(Image {
             gate: Gate::new(),
             current: RwLock::new(generation.clone()),
-            zero_failed: AtomicBool::new(false),
+            stray: AtomicBool::new(false),
             fatal: AtomicBool::new(false),
             updates: AtomicU64::new(0),
             generations: AtomicU64::new(0),
@@ -554,12 +556,21 @@ impl CowEngine {
         }
         self.begin_change()?;
         let end = offset + total;
-        if offset.is_multiple_of(B) && end.is_multiple_of(B) {
-            self.write_whole(offset, bufs)?;
+        let result = if offset.is_multiple_of(B) && end.is_multiple_of(B) {
+            self.write_whole(offset, bufs)
         } else {
-            self.write_partial(offset, end, Some(bufs))?;
+            self.write_partial(offset, end, Some(bufs))
+        };
+        self.after_change(result).map(|()| total)
+    }
+
+    /// A change that failed may have allocated payload under blocks whose owner it left as it
+    /// was: the image remembers it, so every later zero punches and an unseal clears them.
+    fn after_change(&self, result: Result<()>) -> Result<()> {
+        if result.is_err() {
+            self.image.stray.store(true, Ordering::Release);
         }
-        Ok(total)
+        result
     }
 
     /// A write of whole blocks: holds them shared, writes the guest's data into the payload,
@@ -672,21 +683,23 @@ impl CowEngine {
         }
         self.begin_change()?;
         let end = offset + len;
-        if offset.is_multiple_of(B) && end.is_multiple_of(B) {
+        let result = if offset.is_multiple_of(B) && end.is_multiple_of(B) {
             let generation = self.generation.clone();
             self.zero_whole(&generation, offset / B..end / B, true)
         } else {
             self.write_partial(offset, end, None)
-        }
+        };
+        self.after_change(result)
     }
 
     /// An owned zero of whole blocks: sets them `zero` in the live map, writes their map bytes
-    /// only, then punches the payload where a block was `data` or after a zero failed. A failed
-    /// zero reads as zero, and marks the image so every later zero writes and punches again.
+    /// only, then punches the payload where a block was `data` or after a change failed. A
+    /// failed zero reads as zero, and marks the image so every later zero writes and punches
+    /// again.
     fn zero_whole(&self, generation: &Generation, blocks: Range<u64>, hold: bool) -> Result<()> {
         let _hold = hold
             .then(|| HoldGuard::take(&self.image, &generation.map, blocks.clone(), Hold::Shared));
-        let failed_before = self.image.zero_failed.load(Ordering::Acquire);
+        let failed_before = self.image.stray.load(Ordering::Acquire);
         if !failed_before && generation.map.all_are(blocks.clone(), Ownership::Zero) {
             return Ok(());
         }
@@ -712,7 +725,7 @@ impl CowEngine {
             Ok(())
         })();
         if result.is_err() {
-            self.image.zero_failed.store(true, Ordering::Release);
+            self.image.stray.store(true, Ordering::Release);
         }
         result
     }
@@ -720,13 +733,13 @@ impl CowEngine {
     /// Joins `update`. The last attached engine to join applies it and answers
     /// [`UpdateOutcome::Applied`]; the others answer [`UpdateOutcome::Joined`]. Every engine
     /// leaves the update ([`CowEngine::leave`]) before its next request.
+    ///
+    /// An engine that joined an earlier update and served no request since leaves it first:
+    /// a VMM hands each update to every queue, idle or not.
     pub fn join(&mut self, update: &DriveUpdate) -> Result<UpdateOutcome> {
-        ensure!(
-            self.joined.is_none(),
-            UpdateSnafu {
-                reason: "the engine joined an update it has not left",
-            }
-        );
+        if self.joined.is_some() {
+            self.leave();
+        }
         ensure!(
             !self.is_fatal(),
             UpdateSnafu {
@@ -741,8 +754,10 @@ impl CowEngine {
         }
         let result = self.apply(update);
         let sealed = result.is_ok() && *update != DriveUpdate::Unseal;
-        self.image.gate.applied(sealed);
+        // The count moves before the round closes, so an engine that leaves meanwhile knows the
+        // round applied and does not take back a join the close already cleared.
         self.image.updates.fetch_add(1, Ordering::AcqRel);
+        self.image.gate.applied(sealed);
         result.map(|()| UpdateOutcome::Applied)
     }
 
@@ -794,15 +809,25 @@ impl CowEngine {
     fn apply(&mut self, update: &DriveUpdate) -> Result<()> {
         let generation = self.image.current();
         match update {
-            DriveUpdate::Seal => {
-                if generation.sealed.load(Ordering::Acquire) && !self.image.gate.mutated() {
-                    return Ok(());
-                }
-                seal_generation(&generation)
+            DriveUpdate::Seal => self.apply_seal(&generation),
+            // A switch to the writer the drive serves is its seal: a queue that joined the
+            // update before computes it from the writer it served then.
+            DriveUpdate::Switch { child } if names_writer(child, &generation.writer) => {
+                self.apply_seal(&generation)
             }
             DriveUpdate::Unseal => {
                 if !generation.sealed.load(Ordering::Acquire) {
                     return Ok(());
+                }
+                if self.image.stray.load(Ordering::Acquire) {
+                    // The writer's next rebuild must read as its sealed map: no allocation under
+                    // a block that is not `data`.
+                    clear_stray(
+                        &generation.writer.lock,
+                        generation.writer.io.as_ref(),
+                        &generation.layout,
+                        |block| generation.map.get(block) == Ownership::Data,
+                    )?;
                 }
                 write_unseal(generation.writer.io.as_ref(), &generation.writer.header)?;
                 generation.sealed.store(false, Ordering::Release);
@@ -821,9 +846,18 @@ impl CowEngine {
                     .current
                     .write()
                     .unwrap_or_else(PoisonError::into_inner) = Arc::new(next);
+                // The child is new: nothing of a failed change lies in its payload.
+                self.image.stray.store(false, Ordering::Release);
                 Ok(())
             }
         }
+    }
+
+    fn apply_seal(&self, generation: &Generation) -> Result<()> {
+        if generation.sealed.load(Ordering::Acquire) && !self.image.gate.mutated() {
+            return Ok(());
+        }
+        seal_generation(generation)
     }
 
     /// Opens and checks the child of a switch, and builds what it stands on; writes nothing.
@@ -921,6 +955,11 @@ impl Drop for CowEngine {
         self.leave();
         self.image.gate.detach();
     }
+}
+
+/// Whether `path` names the writer `writer` itself (same device and inode).
+fn names_writer(path: &Path, writer: &WriterFile) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.dev() == writer.device && meta.ino() == writer.inode)
 }
 
 /// Copies the guest's bytes (or zeros, with no buffers) of the request `offset..end` that fall

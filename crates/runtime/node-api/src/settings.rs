@@ -143,6 +143,10 @@ pub struct NodeApiSettings {
     /// With none, a preparation hint is refused `network_unavailable`, and a native start's
     /// binding is named by its selection's digest alone.
     pub policies: Option<PolicyCatalog>,
+    /// What synchronizes a tenant's catalog from the cell within a start's deadline, where a
+    /// start's binding names a version the catalog does not hold; none refuses such a start
+    /// `network_unavailable` at once.
+    pub policy_sync: Option<Arc<dyn crate::start::PolicySync>>,
 }
 
 impl NodeApiSettings {
@@ -178,6 +182,7 @@ impl Default for NodeApiSettings {
             templates: None,
             peer_key: PeerKey::default(),
             policies: None,
+            policy_sync: None,
         }
     }
 }

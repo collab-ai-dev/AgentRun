@@ -61,9 +61,11 @@ pub use entry::{
     check_template_name, configured_registrations,
 };
 pub use entry::{
-    ApplicationRestartRequest, ApplicationView, ConfiguredDrive, EnvironmentChange,
-    EnvironmentUpdate, EnvironmentView, ResumeRequest, StartupCheckpoint, check_environment,
-    kernel_switcher, node_tenant, read_tools_drive, resume_size, sentry_boot_line, sentry_of,
+    ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, ConfiguredDrive,
+    EnvironmentChange, EnvironmentUpdate, EnvironmentView, ExportEntry, ExportsView, GuestMetrics,
+    GuestSentry, GuestSentryLauncher, ResumeRequest, SnapshotView, StartupCheckpoint,
+    ToolkitImageRef, UsageView, check_environment, kernel_switcher, node_tenant, read_tools_drive,
+    resume_size, sentry_boot_line, sentry_of, toolkits,
 };
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};

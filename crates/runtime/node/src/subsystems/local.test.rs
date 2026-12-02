@@ -483,3 +483,141 @@ fn the_engine_lays_out_every_start_over_real_chains_and_releases_them() {
     node.engine().run_chores();
     assert!(run_dirs(&node).is_empty(), "{:?}", run_dirs(&node));
 }
+
+#[test]
+fn a_vmm_exit_released_before_the_seal_keeps_the_disk_for_the_seal() {
+    use agentrun_node_store::NodeState;
+
+    use crate::kp::{Point, hook};
+
+    let node = crate::testing::FakeNode::local();
+    let id = crate::testing::sandbox();
+    node.engine().create(node.boot_request(id)).unwrap();
+
+    // The exit watch releases the pause's VMM as soon as it exits, before the pause seals.
+    let engine = node.engine().clone();
+    hook::arm(move |point, _| {
+        if point == Point::Named("P3") {
+            for exit in engine.core.chores.take_all() {
+                engine.core.release_exit(&exit);
+                engine.core.chores.push(exit);
+            }
+        }
+        false
+    });
+    let paused = node.engine().pause(id, pause());
+    hook::disarm();
+    let paused = paused.unwrap();
+    assert_eq!(paused.state(), NodeState::Paused);
+    let chain = paused
+        .entry()
+        .record
+        .snapshot
+        .as_ref()
+        .unwrap()
+        .disk_chain
+        .clone();
+    assert!(chain.is_some(), "the seal held no disk");
+    node.engine().run_chores();
+    assert!(run_dirs(&node).is_empty(), "{:?}", run_dirs(&node));
+
+    let resumed = node
+        .engine()
+        .resume(id, crate::testing::mutation())
+        .unwrap();
+    assert_eq!(resumed.state(), NodeState::Running);
+}
+
+/// Writes `byte` into page `page` of the memory writer at `path` as a VMM's diff does (and its
+/// map byte, which a platform whose allocation does not record writes reads instead).
+fn write_memory_page(path: &std::path::Path, page: u64, byte: u8) {
+    use std::os::unix::fs::FileExt;
+    let file = fs::File::options().write(true).open(path).unwrap();
+    let header = agentrun_cow::DeltaHeader::decode(&fs::read(path).unwrap()[..4096]).unwrap();
+    file.write_all_at(&[byte; 4096], header.payload_offset() + page * 4096)
+        .unwrap();
+    file.write_all_at(&[1], 4096 + page).unwrap();
+}
+
+#[test]
+fn a_layered_guest_paused_and_restored_past_the_depth_limit_keeps_a_chain_it_can_stand_on() {
+    const PAGES: u64 = 64;
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let mut spec = fixture.boot(sandbox, 1);
+    let mut generation = 1;
+    // A layered guest's first memory writer, over a base of holes.
+    let vm = root_writer(&spec).parent().unwrap().to_path_buf();
+    let base = fixture.dir.path().join("memory-base.img");
+    fs::File::create(&base)
+        .unwrap()
+        .set_len(PAGES * 4096)
+        .unwrap();
+    std::os::unix::fs::symlink(&base, vm.join(super::MEMORY_BASE)).unwrap();
+    agentrun_chains::Writer::create(
+        &vm,
+        super::MEMORY_WRITER,
+        agentrun_cow::delta::ParentKind::RawFile,
+        super::MEMORY_BASE,
+        PAGES * 4096,
+        agentrun_chains::WriterOptions {
+            payload_cache: agentrun_cow::delta::PayloadCache::PageCache,
+            allocate_ahead: 0,
+            ..agentrun_chains::WriterOptions::default()
+        },
+    )
+    .unwrap();
+    let mut expected = vec![0u8; (PAGES * 4096) as usize];
+    for cycle in 0..40u64 {
+        let vm = root_writer(&spec).parent().unwrap().to_path_buf();
+        let page = (cycle * 7) % PAGES;
+        write_memory_page(&vm.join(super::MEMORY_WRITER), page, cycle as u8 + 1);
+        expected[(page * 4096) as usize..((page + 1) * 4096) as usize].fill(cycle as u8 + 1);
+        let name = format!("mp-{cycle}");
+        let mut capture = fixture.capture(&name, &spec, CaptureForm::Ends);
+        capture.memory = MemoryForm::Layered;
+        let held: HeldChains =
+            serde_json::from_value(fixture.assembly.seal(sandbox, &capture).unwrap().unwrap())
+                .unwrap();
+        let head = held.memory.clone().unwrap();
+        let hold = Hold::open(fixture.assembly.delta_root(), &name).unwrap();
+        let chain = hold.chain(&head).unwrap();
+        // A writer stands on the chain at the next restore.
+        assert!(
+            chain.sealed().len() < agentrun_cow::delta::MAX_LAYERS,
+            "cycle {cycle}: {} layers",
+            chain.sealed().len()
+        );
+        let reader = agentrun_chains::ChainReader::open(&chain, &base).unwrap();
+        let mut memory = vec![0u8; (PAGES * 4096) as usize];
+        reader.read(0, &mut memory).unwrap();
+        assert_eq!(memory, expected, "cycle {cycle}");
+        let table = agentrun_cow::RunTable::decode(
+            &fs::read(hold.dir().join(format!("{head}.runs"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(table.layers as usize, chain.sealed().len());
+        fixture
+            .assembly
+            .unwind(sandbox, ExecutionGeneration(generation))
+            .unwrap();
+        generation += 1;
+        let saved = VmDescription::new(spec.clone()).unwrap();
+        spec = fixture
+            .assembly
+            .lay_out_restore(
+                sandbox,
+                ExecutionGeneration(generation),
+                &capture.dir,
+                &saved,
+            )
+            .unwrap()
+            .spec;
+        assert!(
+            fixture
+                .assembly
+                .memory_layers(sandbox, ExecutionGeneration(generation))
+                .is_some()
+        );
+    }
+}

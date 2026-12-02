@@ -26,7 +26,7 @@ use crate::error::{
     ExtentsSnafu, FormatSnafu, GoneSnafu, IoSnafu, LayerSnafu, Result, TooLargeSnafu, VerifySnafu,
     refused,
 };
-use crate::record::Compression;
+use crate::record::{AnyCompressor, Compression};
 use crate::stop::Stop;
 use crate::store::{PublicationStore, StoredObject};
 
@@ -129,7 +129,7 @@ pub struct SeedInput<'a> {
 /// The data of a generation in the making.
 enum DataSink {
     Raw(BufWriter<File>),
-    Frames(ZFileEncoder<BufWriter<File>>),
+    Frames(ZFileEncoder<BufWriter<File>, AnyCompressor>),
 }
 
 impl DataSink {
@@ -173,7 +173,7 @@ pub fn encode_seed(
             "a memory image of {size} bytes for regions of {pages} pages"
         ));
     }
-    if input.compression == Compression::Lz4
+    if input.compression != Compression::None
         && (pages * PAGE_SIZE).div_ceil(FRAME_BYTES) > MAX_FRAMES
     {
         return TooLargeSnafu {
@@ -202,13 +202,22 @@ fn encode_pages(
             *word |= 1 << (page % 64);
         }
     };
-    let mut sink = match input.compression {
-        Compression::None => DataSink::Raw(BufWriter::with_capacity(1 << 20, file)),
-        Compression::Lz4 => DataSink::Frames(
-            ZFileEncoder::new(BufWriter::with_capacity(1 << 20, file), FRAME_BYTES as u32)
-                .context(LayerSnafu {
-                    what: "a generation's frames",
-                })?,
+    let codec = match input.compression {
+        Compression::Zstd(_) => FrameCodec::Zstd,
+        Compression::Lz4 | Compression::None => FrameCodec::Lz4,
+    };
+    let mut sink = match input.compression.compressor()? {
+        None => DataSink::Raw(BufWriter::with_capacity(1 << 20, file)),
+        Some(compressor) => DataSink::Frames(
+            ZFileEncoder::with_compressor(
+                BufWriter::with_capacity(1 << 20, file),
+                FRAME_BYTES as u32,
+                compressor,
+                u64::MAX,
+            )
+            .context(LayerSnafu {
+                what: "a generation's frames",
+            })?,
         ),
     };
     let mut packed = Sha256::new();
@@ -293,7 +302,7 @@ fn encode_pages(
             let object = commit_content(store, staged, DATA_MEDIA_TYPE)?;
             let index = put_content(store, &index, FRAME_INDEX_MEDIA_TYPE)?;
             GenerationData::Zfile {
-                codec: FrameCodec::Lz4,
+                codec,
                 object: object.chain_object(),
                 index: index.chain_object(),
             }

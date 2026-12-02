@@ -17,7 +17,7 @@ use agentrun_node_channel::remote::v1;
 use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
-use crate::error::{EncodeSnafu, FailureClass, PublicationError, Result, refused};
+use crate::error::{EncodeSnafu, FailureClass, LayerSnafu, PublicationError, Result, refused};
 
 /// The kind of a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -244,8 +244,8 @@ pub struct MemoryImage {
     pub snapshot_format: String,
     /// The CPU template.
     pub cpu_template: String,
-    /// How the generation's data is stored.
-    #[serde(default)]
+    /// How the generation's data is stored: zstd at level 1 where the record names none.
+    #[serde(default = "Compression::memory_default")]
     pub compression: Compression,
 }
 
@@ -337,23 +337,107 @@ pub enum DiskBase {
     Image(PathBuf),
 }
 
-/// How a layer or a generation's data is stored.
+/// How a layer or a generation's data is stored, spelled `lz4`, `zstd:N` or `none`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(try_from = "String", into = "String")]
 pub enum Compression {
-    /// A ZFile of LZ4 blocks, each with its CRC32C.
+    /// A ZFile of LZ4 blocks, each with its CRC32C: a disk layer's default.
     #[default]
     Lz4,
+    /// A ZFile of zstd blocks at a level from 1 to 22, each with its CRC32C.
+    Zstd(u8),
     /// As it is.
     None,
 }
 
 impl Compression {
+    /// A memory generation's default: zstd at level 1.
+    pub const MEMORY_DEFAULT: Compression = Compression::Zstd(1);
+
+    /// A memory generation's default, for a record that names none.
+    pub const fn memory_default() -> Compression {
+        Compression::MEMORY_DEFAULT
+    }
+
     /// The compression's text.
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> String {
         match self {
-            Compression::Lz4 => "lz4",
-            Compression::None => "none",
+            Compression::Lz4 => "lz4".to_owned(),
+            Compression::Zstd(level) => format!("zstd:{level}"),
+            Compression::None => "none".to_owned(),
+        }
+    }
+
+    /// Parses `lz4`, `zstd:N` (N from 1 to 22) or `none`.
+    pub fn parse(text: &str) -> std::result::Result<Self, String> {
+        match text {
+            "lz4" => Ok(Compression::Lz4),
+            "none" => Ok(Compression::None),
+            other => match other.strip_prefix("zstd:").map(str::parse::<u8>) {
+                Some(Ok(level)) if (1..=22).contains(&level) => Ok(Compression::Zstd(level)),
+                _ => Err(format!(
+                    "compression `{other}`: `lz4`, `zstd:N` (N from 1 to 22) or `none`"
+                )),
+            },
+        }
+    }
+
+    /// The block compressor of a ZFile of this compression; none for data stored as it is.
+    pub fn compressor(self) -> Result<Option<AnyCompressor>> {
+        Ok(match self {
+            Compression::None => None,
+            Compression::Lz4 => Some(AnyCompressor::Lz4(agentrun_layer_codec::Lz4Compressor)),
+            Compression::Zstd(level) => Some(AnyCompressor::Zstd(
+                agentrun_layer_codec::ZstdCompressor::new(level).context(LayerSnafu {
+                    what: "a zstd compressor",
+                })?,
+            )),
+        })
+    }
+}
+
+impl TryFrom<String> for Compression {
+    type Error = String;
+
+    fn try_from(text: String) -> std::result::Result<Self, String> {
+        Compression::parse(&text)
+    }
+}
+
+impl From<Compression> for String {
+    fn from(compression: Compression) -> String {
+        compression.as_str()
+    }
+}
+
+/// The block compressor a [`Compression`] names.
+#[derive(Debug)]
+pub enum AnyCompressor {
+    /// LZ4.
+    Lz4(agentrun_layer_codec::Lz4Compressor),
+    /// zstd at its level.
+    Zstd(agentrun_layer_codec::ZstdCompressor),
+}
+
+impl agentrun_layer_codec::BlockCompressor for AnyCompressor {
+    fn codec(&self) -> u8 {
+        match self {
+            AnyCompressor::Lz4(c) => c.codec(),
+            AnyCompressor::Zstd(c) => c.codec(),
+        }
+    }
+
+    fn level(&self) -> u8 {
+        match self {
+            AnyCompressor::Lz4(c) => c.level(),
+            AnyCompressor::Zstd(c) => c.level(),
+        }
+    }
+
+    fn compress(&mut self, input: &[u8], output: &mut Vec<u8>) -> agentrun_layer_codec::Result<()> {
+        match self {
+            AnyCompressor::Lz4(c) => c.compress(input, output),
+            AnyCompressor::Zstd(c) => c.compress(input, output),
         }
     }
 }

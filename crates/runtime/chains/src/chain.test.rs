@@ -64,3 +64,50 @@ fn the_room_for_a_cut_counts_the_sealed_writer_and_its_child() {
         Err(crate::ChainError::ChainFull { .. })
     ));
 }
+
+#[test]
+fn a_reader_refuses_the_data_of_a_remote_part_descriptor() {
+    use agentrun_cow::delta::{FlushPolicy, PayloadCache, RemotePart};
+    use agentrun_cow::file::{create_delta, write_map_pages, write_seal_tail};
+
+    let node = crate::testing::node(16);
+    let vm = node.root.vm("parts").unwrap();
+    std::os::unix::fs::symlink(&node.base, vm.file("memory.base")).unwrap();
+    let header = DeltaHeader {
+        size: 16 * crate::testing::BLOCK,
+        sealed: true,
+        parent_kind: ParentKind::RawFile,
+        parent_name: "memory.base".to_owned(),
+        flush_policy: FlushPolicy::Order,
+        payload_cache: PayloadCache::PageCache,
+        level: 0,
+        part_kind: PartKind::RemoteDescriptor,
+        allocate_ahead: 0,
+        rebase: false,
+        remote: Some(RemotePart {
+            digest: [7; 32],
+            first: 1,
+            last: 2,
+        }),
+    };
+    let path = vm.file("part.c.1-2.m.cow");
+    create_delta(&path, &header).unwrap();
+    let mut map = OwnershipMap::new(header.size).unwrap();
+    map.set(3, Ownership::Data).unwrap();
+    map.set(4, Ownership::Zero).unwrap();
+    let io =
+        agentrun_cow::PositionalIo::new(std::fs::File::options().write(true).open(&path).unwrap());
+    write_map_pages(&io, &header.layout(), [0], |p, out| {
+        out.copy_from_slice(map.page(p).unwrap());
+    })
+    .unwrap();
+    write_seal_tail(&io, &header, &map.encode_crc_table()).unwrap();
+    let chain = DiskChain::from_head(vm.path(), "part.c.1-2.m.cow").unwrap();
+    let reader = ChainReader::open(&chain, &node.base).unwrap();
+    let mut block = vec![0u8; crate::testing::BLOCK as usize];
+    reader.read_block(4, &mut block).unwrap();
+    assert!(block.iter().all(|b| *b == 0));
+    reader.read_block(5, &mut block).unwrap();
+    assert_eq!(block[0], crate::testing::base_byte(5));
+    assert!(reader.read_block(3, &mut block).is_err());
+}

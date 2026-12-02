@@ -16,7 +16,7 @@ use super::query::{self, boolean, number, only, pairs, single};
 use super::{State, idempotency_key, tenant_route};
 use crate::answer::{Answer, decode_public};
 use crate::error::{ApiError, Result};
-use crate::service::{ListQuery, Paused};
+use crate::service::{ForkPlan, ListQuery, Paused};
 
 const OTHER: OperationKind = OperationKind::Other;
 
@@ -26,6 +26,14 @@ fn sandbox_id(text: &str) -> Result<SandboxId> {
 
 fn no_route() -> ApiError {
     ApiError::refused(PublicCode::NotFound, "no such route")
+}
+
+/// A `202` with the operation a mutation started, located at its route.
+fn operation_answer(reply: crate::service::Reply<public::Operation>) -> Result<Answer> {
+    let location = format!("/v1/operations/{}", reply.body.operation_id);
+    Ok(Answer::json(reply.status, &reply.body)?
+        .replayed(reply.replayed)
+        .located(location))
 }
 
 fn record(reply: crate::service::Reply<public::Sandbox>) -> Result<Answer> {
@@ -302,7 +310,7 @@ async fn action(
                     record(s.service.touch(&caller, sandbox, &key).await?)
                 }
                 "snapshot" => {
-                    idempotency_key(&headers)?;
+                    let key = idempotency_key(&headers)?;
                     let request: public::SnapshotRequest = decode_public(&body)?;
                     if request.publish == Some(false) {
                         return Err(ApiError::refused(
@@ -310,10 +318,23 @@ async fn action(
                             "a cell's snapshot is always published",
                         ));
                     }
-                    Err(not_offered("a snapshot"))
+                    let plan = ForkPlan {
+                        route: agentrun_identity::DigestRoute::SandboxesSnapshot,
+                        body: serde_json::to_value(&request).unwrap_or_default(),
+                        count: 0,
+                        publish: true,
+                        labels: None,
+                        spread: None,
+                        memory_compression: request.memory_compression,
+                        remote_memory: None,
+                        root: None,
+                        hook_timeout_ms: request.hook_timeout_ms,
+                        drop_page_cache: request.drop_page_cache,
+                    };
+                    operation_answer(s.service.fork(&caller, sandbox, plan, &key).await?)
                 }
                 "fork" => {
-                    idempotency_key(&headers)?;
+                    let key = idempotency_key(&headers)?;
                     let request: public::ForkRequest = decode_public(&body)?;
                     if request.count == 0 || request.count > caller.policy.fork_max {
                         return Err(ApiError::refused(
@@ -321,12 +342,25 @@ async fn action(
                             format!("count is not 1 to {}", caller.policy.fork_max),
                         ));
                     }
-                    Err(not_offered("a fork"))
+                    let plan = ForkPlan {
+                        route: agentrun_identity::DigestRoute::SandboxesFork,
+                        body: serde_json::to_value(&request).unwrap_or_default(),
+                        count: request.count,
+                        publish: request.publish.unwrap_or(false),
+                        labels: request.labels.clone(),
+                        spread: request.spread.clone(),
+                        memory_compression: request.memory_compression,
+                        remote_memory: request.remote_memory.clone(),
+                        root: request.root.clone(),
+                        hook_timeout_ms: request.hook_timeout_ms,
+                        drop_page_cache: request.drop_page_cache,
+                    };
+                    operation_answer(s.service.fork(&caller, sandbox, plan, &key).await?)
                 }
                 "rollback" => {
-                    idempotency_key(&headers)?;
-                    let _: public::RollbackRequest = decode_public(&body)?;
-                    Err(not_offered("a rollback"))
+                    let key = idempotency_key(&headers)?;
+                    let request: public::RollbackRequest = decode_public(&body)?;
+                    record(s.service.rollback(&caller, sandbox, request, &key).await?)
                 }
                 "template" => {
                     idempotency_key(&headers)?;
@@ -769,7 +803,7 @@ async fn list_templates(Axum(s): Axum<State>, headers: HeaderMap, uri: Uri) -> R
 async fn register_template(
     Axum(s): Axum<State>,
     headers: HeaderMap,
-    Path((_owner, _name)): Path<(String, String)>,
+    Path((owner, name)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
     tenant_route(
@@ -777,9 +811,11 @@ async fn register_template(
         &headers,
         |_| RateGroup::Mutate,
         OTHER,
-        async |_caller| {
-            let _: public::TemplateRegistration = decode_public(&body)?;
-            Err(not_offered("template registration"))
+        async |caller| {
+            let request: public::TemplateRegistration = decode_public(&body)?;
+            s.resources
+                .register_template(&caller, &owner, &name, request)
+                .await
         },
     )
     .await
@@ -944,7 +980,9 @@ async fn list_warm_profiles(Axum(s): Axum<State>, headers: HeaderMap, uri: Uri) 
         OTHER,
         async |caller| {
             page(&uri, &[])?;
-            s.resources.warm_profiles(&caller, None)
+            s.resources
+                .warm_profiles(&caller, None, s.service.creator())
+                .await
         },
     )
     .await
@@ -960,7 +998,11 @@ async fn get_warm_profile(
         &headers,
         |_| RateGroup::Read,
         OTHER,
-        async |caller| s.resources.warm_profiles(&caller, Some(&id)),
+        async |caller| {
+            s.resources
+                .warm_profiles(&caller, Some(&id), s.service.creator())
+                .await
+        },
     )
     .await
 }

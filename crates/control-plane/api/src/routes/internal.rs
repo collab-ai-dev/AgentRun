@@ -35,7 +35,7 @@ pub fn internal_router() -> Router<State> {
         .route("/internal/v1/archives:commit", post(archive_commit))
         .route("/internal/v1/archives:handoff", post(archive_handoff))
         .route("/internal/v1/archives:abandon", post(archive_abandon))
-        .route("/internal/v1/archives:fail", post(node_not_offered))
+        .route("/internal/v1/archives:fail", post(archive_fail))
         .route(
             "/internal/v1/archives:handoff-round",
             post(node_not_offered),
@@ -59,10 +59,10 @@ pub fn internal_router() -> Router<State> {
             "/internal/v1/nodes/network-policy-content:read",
             post(policy_content),
         )
-        .route("/internal/v1/warm-stock:resolve", post(warm_not_offered))
-        .route("/internal/v1/warm-stock:create", post(warm_not_offered))
-        .route("/internal/v1/warm-stock:list", post(warm_not_offered))
-        .route("/internal/v1/warm-stock:kill", post(warm_not_offered))
+        .route("/internal/v1/warm-stock:resolve", post(warm_resolve))
+        .route("/internal/v1/warm-stock:create", post(warm_create))
+        .route("/internal/v1/warm-stock:list", post(warm_list))
+        .route("/internal/v1/warm-stock:kill", post(warm_kill))
         .route("/internal/v1/migrations", post(migration_not_offered))
         .route(
             "/internal/v1/migrations/{segment}",
@@ -296,6 +296,74 @@ async fn archive_abandon(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) 
     )
 }
 
+/// A node tells an archived pause's operation why its archive did not commit: the operation,
+/// which must be the sandbox's pause, ends failed with the reason's error. An ended operation
+/// stays as it ended.
+async fn archive_fail(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+    internal_respond(
+        async {
+            let node = s.auth.node(&headers)?;
+            caller_of(&s, &node)?;
+            let request: internal::ArchiveFailRequest = decode_internal("archive failure", &body)?;
+            let sandbox = SandboxId::parse(&request.sandbox_id)
+                .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
+            let view = s
+                .store
+                .operation(request.operation_id)
+                .await?
+                .ok_or_else(|| ApiError::refused(PublicCode::NotFound, "no such operation"))?;
+            if view.kind != internal::OperationKind::Pause
+                || view.sandbox_id.as_deref() != Some(request.sandbox_id.as_str())
+                || view.tenant_id != sandbox.tenant().as_str()
+            {
+                return Err(ApiError::refused(
+                    PublicCode::NotFound,
+                    "no such archived pause of the sandbox",
+                ));
+            }
+            let error = archive_failure_error(&request);
+            s.store
+                .call::<internal::InternalOperationView>(
+                    Method::POST,
+                    &format!("/internal/v1/operations/{}/failure", request.operation_id),
+                    Some(encode(
+                        "operation failure",
+                        &internal::OperationFailureRequest { error },
+                    )?),
+                )
+                .await?;
+            Ok(Answer::no_content())
+        }
+        .await,
+    )
+}
+
+/// The error an archived pause's operation ends with, by the reason its archive failed.
+fn archive_failure_error(request: &internal::ArchiveFailRequest) -> internal::InternalError {
+    let (code, retryable) = match request.failure {
+        internal::ArchiveFailure::PublicationFailed => {
+            (internal::InternalErrorCode::PublicationFailed, true)
+        }
+        internal::ArchiveFailure::Expired => (internal::InternalErrorCode::AttemptExpired, true),
+        internal::ArchiveFailure::Resumed => {
+            (internal::InternalErrorCode::LifecycleConflict, false)
+        }
+        internal::ArchiveFailure::NotConverging | internal::ArchiveFailure::TargetFailed => {
+            (internal::InternalErrorCode::CapacityUnavailable, true)
+        }
+    };
+    internal::InternalError {
+        code,
+        message: if request.message.is_empty() {
+            format!("the archive did not commit: {:?}", request.failure)
+        } else {
+            request.message.clone()
+        },
+        retryable,
+        request_id: agentrun_telemetry::request_id_or_new().uuid(),
+    }
+}
+
 async fn replica_commit(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
     internal_respond(
         async {
@@ -429,13 +497,25 @@ async fn copies_present(
     )
 }
 
+/// A node synchronizes one tenant scope: the store's catalog answer, wrapped with the tenant's
+/// authority as this replica's policy snapshot holds it (its credential epoch as the mandatory
+/// epoch, whether it is revoked, and its ceiling pinned).
 async fn policy_sync(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
     internal_respond(
         async {
             s.auth.node(&headers)?;
             let request: internal::NetworkPolicySyncRequest =
                 decode_internal("policy sync", &body)?;
-            let (_, answer): (_, internal::NetworkPolicySyncResponse) = s
+            let tenant = agentrun_identity::TenantId::parse(&request.tenant_id)
+                .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
+            let policy = s.auth.policies().get(tenant).ok_or_else(|| {
+                ApiError::refused_when(
+                    PublicCode::Internal,
+                    agentrun_error::Condition::RetryableDependency,
+                    format!("the policy of tenant {tenant} has not arrived"),
+                )
+            })?;
+            let (_, catalog): (_, internal::NetworkPolicySyncResponse) = s
                 .store
                 .call(
                     Method::POST,
@@ -443,7 +523,17 @@ async fn policy_sync(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> R
                     Some(encode("policy sync", &request)?),
                 )
                 .await?;
-            Answer::ok(&answer)
+            let authority = s
+                .service
+                .creator()
+                .network_authority(tenant, &policy)
+                .await?;
+            Answer::ok(&internal::NodeNetworkPolicySyncResponse {
+                catalog,
+                mandatory_epoch: authority.mandatory_epoch,
+                revoked: policy.revoked,
+                ceiling: authority.ceiling,
+            })
         }
         .await,
     )
@@ -478,11 +568,106 @@ async fn node_not_offered(Axum(s): Axum<State>, headers: HeaderMap) -> Response 
     })())
 }
 
-async fn warm_not_offered(Axum(s): Axum<State>, headers: HeaderMap) -> Response {
-    internal_respond((|| {
-        s.auth.role(&headers, &[Role::WarmController])?;
-        Err(not_offered("the warm controller's stock"))
-    })())
+/// The tenant a warm controller's call acts for, under its policy as this replica holds it.
+fn warm_tenant(s: &State, tenant: &str) -> Result<crate::policy::TenantCaller> {
+    let tenant = agentrun_identity::TenantId::parse(tenant)
+        .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
+    let policy = s.auth.policies().get(tenant).ok_or_else(|| {
+        ApiError::refused_when(
+            PublicCode::Internal,
+            agentrun_error::Condition::RetryableDependency,
+            format!("the policy of tenant {tenant} has not arrived"),
+        )
+    })?;
+    if policy.revoked {
+        return Err(ApiError::refused(
+            PublicCode::Forbidden,
+            "the tenant is revoked",
+        ));
+    }
+    Ok(crate::policy::TenantCaller {
+        tenant,
+        epoch: policy.auth_epoch,
+        policy,
+    })
+}
+
+async fn warm_resolve(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+    internal_respond(
+        async {
+            s.auth.role(&headers, &[Role::WarmController])?;
+            let request: internal::WarmResolveRequest = decode_internal("warm resolve", &body)?;
+            let caller = warm_tenant(&s, &request.tenant_id)?;
+            let resolution = s
+                .service
+                .creator()
+                .resolve_stock(&caller, &request.source)
+                .await?;
+            Answer::ok(&resolution)
+        }
+        .await,
+    )
+}
+
+async fn warm_create(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+    internal_respond(
+        async {
+            s.auth.role(&headers, &[Role::WarmController])?;
+            let request: internal::WarmCreateRequest = decode_internal("warm create", &body)?;
+            let caller = warm_tenant(&s, &request.tenant_id)?;
+            let sandbox = s
+                .service
+                .creator()
+                .create_stock(
+                    &caller,
+                    agentrun_identity::OperationId::from_uuid(request.operation_id),
+                    &request.source,
+                    &request.key,
+                )
+                .await?;
+            Answer::json(
+                StatusCode::CREATED,
+                &internal::WarmCreated {
+                    sandbox_id: sandbox.to_string(),
+                },
+            )
+        }
+        .await,
+    )
+}
+
+async fn warm_list(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+    internal_respond(
+        async {
+            s.auth.role(&headers, &[Role::WarmController])?;
+            let request: internal::WarmStockListRequest = decode_internal("warm list", &body)?;
+            let caller = warm_tenant(&s, &request.tenant_id)?;
+            let list = s
+                .service
+                .creator()
+                .list_stock(&caller, &request.key)
+                .await?;
+            Answer::ok(&list)
+        }
+        .await,
+    )
+}
+
+async fn warm_kill(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+    internal_respond(
+        async {
+            s.auth.role(&headers, &[Role::WarmController])?;
+            let request: internal::WarmStockKillRequest = decode_internal("warm kill", &body)?;
+            let caller = warm_tenant(&s, &request.tenant_id)?;
+            let killed = s
+                .service
+                .creator()
+                .kill_stock(&caller, &request.sandbox_ids)
+                .await?;
+            Answer::ok(&killed)
+        }
+        .await,
+    )
 }
 
 async fn migration_not_offered(Axum(s): Axum<State>, headers: HeaderMap) -> Response {

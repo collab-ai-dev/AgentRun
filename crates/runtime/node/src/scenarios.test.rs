@@ -335,6 +335,52 @@ fn a_kill_that_cannot_stop_the_vm_leaves_a_healthy_run_running() {
 }
 
 #[test]
+fn a_kill_whose_vmm_outlives_its_sigkill_ends_the_run_and_keeps_the_charge_until_the_exit() {
+    let node = FakeNode::with(TemplateHooks::default(), |settings| {
+        settings.kill_exit_bound = Duration::from_millis(20);
+    });
+    let engine = node.engine();
+    let id = node.create();
+    let backend = engine.get(id).unwrap().backend_id().unwrap();
+    node.host.inject(FakeFault::KillOutlived);
+    let ended = match engine.kill(id, mutation()).unwrap() {
+        KillOutcome::Ended(view) => view,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ended.state(), NodeState::Ended);
+    assert!(
+        node.host.live().contains(&backend),
+        "the VMM outlives its kill"
+    );
+    engine.run_chores();
+    assert!(
+        !engine.ledger_view().exiting.is_zero(),
+        "the charge goes back before the VMM's exit"
+    );
+    node.host.crash(backend, false);
+    engine.run_chores();
+    assert!(engine.ledger_view().exiting.is_zero());
+    assert!(engine.ledger_view().committed.is_zero());
+    assert!(
+        engine.launches_held().is_empty(),
+        "the launch is released at the exit"
+    );
+}
+
+#[test]
+fn a_resumed_guest_takes_sessions_again() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = node.create();
+    engine.pause(id, pause()).unwrap();
+    engine.resume(id, mutation()).unwrap();
+    assert!(
+        !node.network.held.lock().contains(&id),
+        "the resumed run's data plane stays held"
+    );
+}
+
+#[test]
 fn a_resume_whose_restore_failed_stays_paused_or_is_quarantined() {
     let node = FakeNode::new();
     let engine = node.engine();

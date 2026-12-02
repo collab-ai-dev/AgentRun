@@ -39,6 +39,7 @@ fn a_launch_is_released_once_at_its_exit() {
             lease: None,
             reservation: None,
             exited: false,
+            sealing: false,
         },
     );
     assert_eq!(live.launch_count(), 1);
@@ -47,4 +48,45 @@ fn a_launch_is_released_once_at_its_exit() {
     assert!(launch.exited);
     assert!(live.exited(&backend).is_none(), "released once");
     assert_eq!(live.launch_count(), 0);
+}
+
+#[test]
+fn a_seal_holds_the_release_of_a_launch_whose_vmm_exits() {
+    let live: Live<u32> = Live::default();
+    let id = sandbox();
+    let backend = BackendId::new(BackendKind::Firecracker, 1, 10).unwrap();
+    live.launched(
+        backend,
+        Launch {
+            sandbox: id,
+            lease: None,
+            reservation: None,
+            exited: false,
+            sealing: false,
+        },
+    );
+    assert!(live.hold_release(&backend));
+    assert!(
+        live.exited(&backend).is_none(),
+        "the seal holds the release"
+    );
+    assert_eq!(live.launch_count(), 1);
+    let launch = live.let_release(&backend).unwrap();
+    assert!(launch.exited);
+    assert_eq!(live.launch_count(), 0);
+
+    // A seal whose VMM has not exited yet leaves the release to the exit.
+    live.launched(
+        backend,
+        Launch {
+            sandbox: id,
+            lease: None,
+            reservation: None,
+            exited: false,
+            sealing: false,
+        },
+    );
+    assert!(live.hold_release(&backend));
+    assert!(live.let_release(&backend).is_none());
+    assert!(live.exited(&backend).is_some());
 }

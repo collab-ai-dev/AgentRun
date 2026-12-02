@@ -1,6 +1,6 @@
 use super::{
-    BlockCompressor, CODEC_LZ4, FLAG_HEADER_AUTHORITATIVE, ReadScratch, ZFILE_RECORD_BYTES, ZFile,
-    ZFileEncoder, ZFileRecord, lz4_literals,
+    BlockCompressor, CODEC_LZ4, CODEC_ZSTD, FLAG_HEADER_AUTHORITATIVE, ReadScratch,
+    ZFILE_RECORD_BYTES, ZFile, ZFileEncoder, ZFileRecord, ZstdCompressor, lz4_literals,
 };
 use crate::error::{Refusal, Result};
 
@@ -146,4 +146,75 @@ fn a_literal_compressor_writes_valid_lz4() {
     encoder.push(&data).unwrap();
     let (file, _) = encoder.finish().unwrap();
     assert_eq!(ZFile::decode_all(&file).unwrap(), data);
+}
+
+fn noise(n: usize) -> Vec<u8> {
+    let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+#[test]
+fn zstd_blocks_round_trip_at_every_size() {
+    let mut data = content(150_000);
+    data.extend_from_slice(&noise(140_000));
+    for block in [512, 4096, 16_384, 65_536] {
+        let compressor = ZstdCompressor::new(3).unwrap();
+        let mut encoder =
+            ZFileEncoder::with_compressor(Vec::new(), block, compressor, u64::MAX).unwrap();
+        encoder.push(&data).unwrap();
+        let (file, _) = encoder.finish().unwrap();
+        let zfile = ZFile::open(file.as_slice()).unwrap();
+        assert_eq!(zfile.record().codec, CODEC_ZSTD);
+        assert_eq!(zfile.record().level, 3);
+        assert_eq!(ZFile::decode_all(&file).unwrap(), data, "{block}");
+        let mut piece = vec![0u8; 70_000];
+        zfile
+            .read_at(
+                file.as_slice(),
+                123_457,
+                &mut piece,
+                &mut ReadScratch::new(),
+            )
+            .unwrap();
+        assert_eq!(piece, data[123_457..193_457]);
+    }
+}
+
+#[test]
+fn a_zstd_level_outside_one_to_twenty_two_is_refused() {
+    assert!(ZstdCompressor::new(0).is_err());
+    assert!(ZstdCompressor::new(23).is_err());
+}
+
+#[test]
+fn a_damaged_zstd_block_is_refused() {
+    let data = content(10_000);
+    let compressor = ZstdCompressor::new(1).unwrap();
+    let mut encoder =
+        ZFileEncoder::with_compressor(Vec::new(), 4096, compressor, u64::MAX).unwrap();
+    encoder.push(&data).unwrap();
+    let (file, _) = encoder.finish().unwrap();
+    let zfile = ZFile::open(file.as_slice()).unwrap();
+    let (offset, length) = zfile.frame_extent(0).unwrap();
+    let mut frame = file[offset as usize..(offset + u64::from(length)) as usize].to_vec();
+    // A payload that is not a zstd frame, with its checksum made to match.
+    let payload_len = frame.len() - 4;
+    frame[..payload_len].fill(0xa5);
+    let crc = crate::crc::crc32c_raw(crate::crc::BLOCK_SALT, &frame[..payload_len]);
+    frame[payload_len..].copy_from_slice(&crc.to_le_bytes());
+    let mut out = vec![0u8; 4096];
+    assert_eq!(
+        zfile
+            .decode_frame(0, &frame, &mut out)
+            .unwrap_err()
+            .refusal(),
+        Some(Refusal::Zstd)
+    );
 }

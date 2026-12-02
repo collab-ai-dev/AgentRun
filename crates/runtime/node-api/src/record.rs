@@ -155,7 +155,7 @@ fn lifecycle(record: &LifecycleRecord) -> internal::LifecyclePolicy {
 }
 
 /// The binding of a run that holds no native network.
-fn no_network() -> Result<internal::NodeEffectiveNetwork> {
+pub(crate) fn no_network() -> Result<internal::NodeEffectiveNetwork> {
     let policy = internal::NetworkPolicyBinding {
         mandatory_epoch: 0,
         ceiling: None,

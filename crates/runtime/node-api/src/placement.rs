@@ -517,7 +517,7 @@ impl<D: Driver + 'static> PlacementServer<D> {
     }
 
     /// Checks a direct create before it is queued: answers its refusal, or the engine's create.
-    fn check_create(
+    async fn check_create(
         &self,
         request: &wire::TryCreateRequest,
         operation: OperationId,
@@ -569,6 +569,15 @@ impl<D: Driver + 'static> PlacementServer<D> {
         }
         let not_after_ms = (request.not_after_unix_ms != 0)
             .then(|| i64::try_from(request.not_after_unix_ms).unwrap_or(i64::MAX));
+        crate::start::ensure_policies(
+            &shared.settings.native(),
+            shared.settings.policy_sync.as_ref(),
+            &tenant,
+            &workload.network,
+            std::time::Duration::from_millis(workload.budget_ms),
+        )
+        .await
+        .map_err(|error| reply_of_error(op, &error, phase))?;
         workload_start(
             &workload,
             Some(&resources),
@@ -859,7 +868,7 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
         }
         // A refusal before the queue keeps no record: the next delivery is judged again. The
         // ends of queued creates are kept.
-        let start = match self.check_create(&request, operation) {
+        let start = match self.check_create(&request, operation).await {
             Ok(start) => start,
             Err(reply) => return Ok(Response::new(reply)),
         };
@@ -975,7 +984,7 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
             scheduler_instance_id: request.scheduler_instance_id.clone(),
             budget_ms: request.budget_ms,
         };
-        let start = match self.check_create(&direct, operation) {
+        let start = match self.check_create(&direct, operation).await {
             Ok(start) => start,
             Err(reply) => {
                 self.shared.actor.create_ended(&operation);

@@ -827,8 +827,21 @@ async fn verbs_of_subsystems_the_engine_does_not_run_decode_then_refuse() {
         None,
     )
     .await;
-    assert_eq!(usage.status, StatusCode::BAD_REQUEST);
-    assert_eq!(usage.code(), "unsupported_combination");
+    // A running sandbox's reads answer from the engine.
+    assert_eq!(usage.status, StatusCode::OK, "{:#}", usage.body);
+    assert_eq!(usage.body["sandbox_id"], json!(id));
+    for read in ["network-policy", "exports"] {
+        let answer = call(
+            &router,
+            "GET",
+            &format!("/internal/v1/sandboxes/{id}/{read}?tenant_id={}", tenant()),
+            Some(CONTROL),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::OK, "{read}: {:#}", answer.body);
+    }
     let prepare = call(
         &router,
         "POST",

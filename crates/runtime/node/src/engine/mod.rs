@@ -899,6 +899,7 @@ impl<D: Driver + 'static> Core<D> {
                 lease,
                 reservation,
                 exited: false,
+                sealing: false,
             },
         );
         METRICS
@@ -921,26 +922,41 @@ impl<D: Driver + 'static> Core<D> {
     /// Releases what an exited VMM held: its launch ledger lease, its host memory reservation,
     /// what its start laid out, and the charge it kept while it exited.
     pub(crate) fn release_exit(&self, exit: &Exit) {
-        if let Some(mut launch) = self.live.exited(&exit.backend_id) {
-            if let Some(lease) = launch.lease.take() {
-                self.release_lease(lease);
-            }
-            if let Some(reservation) = launch.reservation.take() {
-                self.host_memory.give_back(&reservation);
-            }
-            if let Err(error) = self.assembly.release(launch.sandbox, exit.backend_id) {
-                tracing::warn!(
-                    sandbox = %launch.sandbox,
-                    backend_id = %exit.backend_id,
-                    %error,
-                    "a launch's layout was not released"
-                );
-            }
+        if let Some(launch) = self.live.exited(&exit.backend_id) {
+            self.release_launch(exit.backend_id, launch);
         }
         self.with_book(|book| book.release_exited(exit.backend_id));
         METRICS
             .launch_release_waiting
             .set(i64::try_from(self.live.launch_count()).unwrap_or(i64::MAX));
+    }
+
+    /// Gives back what an exited VMM's launch held: its lease, its reservation, its layout.
+    fn release_launch(&self, backend_id: BackendId, mut launch: Launch) {
+        if let Some(lease) = launch.lease.take() {
+            self.release_lease(lease);
+        }
+        if let Some(reservation) = launch.reservation.take() {
+            self.host_memory.give_back(&reservation);
+        }
+        if let Err(error) = self.assembly.release(launch.sandbox, backend_id) {
+            tracing::warn!(
+                sandbox = %launch.sandbox,
+                %backend_id,
+                %error,
+                "a launch's layout was not released"
+            );
+        }
+    }
+
+    /// Holds the launch release of a VMM a capture ends until the guard drops, after the seal
+    /// retained what the VMM wrote: the layout the seal reads stays while the VMM exits.
+    pub(crate) fn hold_release(&self, backend_id: BackendId) -> ReleaseHold<'_, D> {
+        let held = self.live.hold_release(&backend_id);
+        ReleaseHold {
+            core: self,
+            backend_id: held.then_some(backend_id),
+        }
     }
 
     /// Ends a VM and gives its handle up once the VMM exited. `Ok` proves no VM runs; a failure
@@ -975,6 +991,52 @@ impl<D: Driver + 'static> Core<D> {
         }
     }
 
+    /// Ends a run's VM for a kill: `SIGKILL`, then a wait of at most the kill exit bound for the
+    /// exit. A VMM that has its signal and outlives the wait ends logically: its handle is kept
+    /// until its exit, which releases it, and the answer names the VMM, whose exit the caller's
+    /// commit keeps the run's charge for. A signal that cannot be sent gives the handle back.
+    // A failure carries the handle back with its error: the rare path pays the size.
+    #[allow(clippy::type_complexity, clippy::result_large_err)]
+    pub(crate) fn kill_vm(
+        &self,
+        operation: OperationId,
+        live: LiveVm<D::Vm>,
+    ) -> std::result::Result<Option<BackendId>, (Option<LiveVm<D::Vm>>, EngineError)> {
+        if let Err(error) = self.driver.end(operation, &live.vm) {
+            let error = crate::error::DriverSnafu { operation: "end" }.into_error(error);
+            return Err((Some(live), error));
+        }
+        if self
+            .driver
+            .wait_ended(&live.vm, self.settings.kill_exit_bound)
+            .is_none()
+        {
+            let backend_id = live.backend_id;
+            tracing::warn!(%backend_id, "a VMM outlives its SIGKILL; its run ends, its release waits for its exit");
+            self.live.outlive(live);
+            // An exit between the wait and the keep finds no handle: take it back here.
+            if let Some(live) = self.live.outlived(&backend_id, |live| {
+                self.driver
+                    .wait_ended(&live.vm, std::time::Duration::ZERO)
+                    .is_some()
+            }) {
+                return self.end_vm(operation, live).map(|()| None);
+            }
+            return Ok(Some(backend_id));
+        }
+        self.end_vm(operation, live).map(|()| None)
+    }
+
+    /// Releases the kept handle of a VMM that outlived its `SIGKILL`, once it exited.
+    pub(crate) fn release_outlived(&self, backend_id: &BackendId) {
+        let Some(live) = self.live.outlived(backend_id, |_| true) else {
+            return;
+        };
+        if let Err((_, error)) = self.end_vm(OperationId::new_create(), live) {
+            tracing::warn!(%backend_id, %error, "an exited VMM's handle was not released");
+        }
+    }
+
     /// The error of a subsystem's failure.
     pub(crate) fn subsystem(
         subsystem: &'static str,
@@ -982,6 +1044,27 @@ impl<D: Driver + 'static> Core<D> {
         error: agentrun_error::BoxError,
     ) -> EngineError {
         SubsystemSnafu { subsystem, what }.into_error(error)
+    }
+}
+
+/// A seal's hold on its VMM's launch release: the launch of a VMM that exited while it held is
+/// released when it drops.
+pub(crate) struct ReleaseHold<'a, D: Driver + 'static> {
+    core: &'a Core<D>,
+    backend_id: Option<BackendId>,
+}
+
+impl<D: Driver + 'static> Drop for ReleaseHold<'_, D> {
+    fn drop(&mut self) {
+        let Some(backend_id) = self.backend_id.take() else {
+            return;
+        };
+        if let Some(launch) = self.core.live.let_release(&backend_id) {
+            self.core.release_launch(backend_id, launch);
+            METRICS
+                .launch_release_waiting
+                .set(i64::try_from(self.core.live.launch_count()).unwrap_or(i64::MAX));
+        }
     }
 }
 

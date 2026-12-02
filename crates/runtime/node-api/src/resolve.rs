@@ -172,8 +172,15 @@ impl ArtifactResolver for PublishedResolver {
         _reference: &str,
         _deadline_unix_ms: u64,
     ) -> Result<TemplatePull, BoxError> {
+        // The reference names the template's durable location and the copy of each object its
+        // manifests name, so its objects are readable; what this node lacks is the VM of a
+        // registered guest runtime (a tools image and a kernel by digest, a whole-disk root).
+        let reason = match (&registered.durable_location, &registered.copies) {
+            (None, _) | (_, None) => "its reference names no durable location or no copies",
+            _ => "this node builds no VM of a registered guest runtime",
+        };
         Err(boxed(NodeApiError::unsupported(format!(
-            "the pull of registered template {}: its reference names no root this node can read, and this node builds no VM of a registered runtime",
+            "the pull of registered template {}: {reason}",
             registered.artifact_id
         ))))
     }

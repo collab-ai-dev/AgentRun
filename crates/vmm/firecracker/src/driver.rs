@@ -1445,6 +1445,10 @@ impl Driver for FirecrackerDriver {
         self.index_writable(&vm.inner)
     }
 
+    fn checkpoint_manifest_file(&self) -> Option<&'static str> {
+        Some(crate::manifest::MANIFEST_FILE)
+    }
+
     fn describe_snapshot(&self, dir: &Path) -> Result<Option<SnapshotDescription>> {
         let Some(manifest) = CheckpointManifest::read(dir)
             .map_err(|error| backend("describe_snapshot", Disposition::NotApplied, error))?

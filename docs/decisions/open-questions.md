@@ -291,7 +291,12 @@ condemnations record them today) and that is not `present`, since that row does 
 row for each new one and refuse a reused one that is not `present`. The internal API's ready request, archive commit artifact and node
 publication status carry object names only (`object_digests`), so no transition binds a copy. **Meanwhile**: no `present` row is written
 outside tests, and `copies:present` answers none for every name until a transition binds copies (the store's copy logic has the binding
-for it); nothing else changes, since a new copy is always correct.
+for it); nothing else changes, since a new copy is always correct. **Resolved in `specs/`**: the ready request, the archive commit's
+artifact, the node's publication status, the store's template registration and record, and `RegisteredTemplateRef` carry an optional
+`copies` list (`ObjectCopyRef`: the object, its copy, and whether the transition stored it new). The node fills it from the copies its
+publication's root binds; a list over the 4,096 one call carries is left out (the transition binds none, which a new copy keeps correct).
+The store binds each copy in the transition's own transaction on the origin its first durable location names: a new copy gets a `present`
+row (one already present stays), a reused copy must be `present`, and a condemned or deleted one refuses the transition.
 
 ### Where a node keeps the roots and documents it serves its peers
 
@@ -313,7 +318,11 @@ the template's chain document nor its layers' copies. The node also builds no VM
 and overlay images by digest). **Meanwhile**: a start of a published snapshot reads the root its ready descriptor's `object_url` names, through
 the remote process, and fetches each blob at the copy the root binds (the bytes the root carries are written in place); a start that pulls a
 registered template is refused `unsupported` naming this gap. A reading that closes it: the reference carries the template's durable location
-(the chain document's copy) and the copy of each object its manifests name, as the registration bound them.
+(the chain document's copy) and the copy of each object its manifests name, as the registration bound them. **Resolved in `specs/`**:
+`RegisteredTemplateRef` and `StoreTemplateRecord` carry `durable_location` (`origin://<origin>/objects/<name>.<copy>`, the registration's
+`root`) and `copies`; the store records both at registration and hands them to every create and every pushed target. What remains is the VM:
+the node still builds no VM of a registered guest runtime (a tools image and a kernel by digest, a whole-disk root), so a pull is refused
+`unsupported` naming that alone.
 
 ### Resolving a published snapshot's record fields
 
@@ -398,12 +407,14 @@ fact streams dial `https://{fact_address}`, and the data plane's node table need
 and data-plane addresses as URLs (`http` for a cleartext or trusted-proxy listener, `https` otherwise; the advertised address, else the bound
 one) and its fact address as `host:port`.
 
-### The answer of a node's policy catalog sync
+### The answer of a node's policy catalog sync (resolved)
 
 [contracts/node-control.md](../contracts/node-control.md#node-to-cell-calls) answers `nodes/network-policy-catalog:sync` with
 `NodeNetworkPolicySyncResponse` (the catalog, the mandatory epoch, revocation and the ceiling), while the API server relays the store's bare
-`NetworkPolicySyncResponse`. **Meanwhile**: the node takes either; a bare catalog states mandatory epoch 0 (which never lowers the epoch held),
-no revocation and no ceiling.
+`NetworkPolicySyncResponse`. **Resolved**: the API server answers `NodeNetworkPolicySyncResponse`: the store's catalog, the tenant's credential
+epoch (`auth_epoch`) as the mandatory epoch, whether the tenant's policy is revoked, and its ceiling pinned to the active version's content
+digest, from the replica's policy snapshot. The node still takes a bare catalog (an older API server) as mandatory epoch 0. A create's binding
+and a resume's network authority carry the same epoch and ceiling.
 
 ### Which tenants a node's policy maintenance visits
 
@@ -1001,5 +1012,210 @@ The OverlayBD differential of [artifacts/formats.md](../artifacts/formats.md#int
 through the pinned upstream release (1.0.18). A 64 KiB block that LZ4 cannot shrink is written as LZ4's bound
 (65,794 bytes for the corpus's incompressible block), and upstream's reader refuses it ("inner buffer offset (0) +
 compressed size (65794) overflow"); at 4 KiB the same data reads. The format names no stored (uncompressed) block.
-**Meanwhile**: the writer keeps LZ4's output; the differential's `zfile-extract-lz4-64k` case fails until the format
-says how a block that does not compress is written. Owner: none; the formats page decides at the next format change.
+Upstream's reader holds a frame in a 65,536-byte buffer, and no LZ4 frame of 64 KiB that does not compress fits it:
+upstream's own writer writes the same frame, and its own reader refuses it. **Reading taken**: the writer keeps
+LZ4's output (as upstream's does) and the format adds no stored block; a disk layer is written at 16 KiB, where every
+frame fits upstream's buffer, and a memory generation's 64 KiB frames are read only by AgentRun. The differential's
+64 KiB extraction passes where upstream reads AgentRun's ZFile, or refuses its own ZFile of the same layer alike.
+Owner: none; a stored block would need upstream to read one first.
+
+## Found while running the acceptance scenarios on the simulated backend
+
+### A second kill of an ended sandbox
+
+[lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#kill) has a node answer a kill of an `ended` row `not_held`
+and says a second kill under another key "answers `404` or `410` from the row or the anchor";
+[contracts/api/sandboxes.md](../contracts/api/sandboxes.md) and `specs/openapi/public.yaml` say a repeat of
+`DELETE /v1/sandboxes/{id}` answers the final record. **Reading taken**: the node's engine and its control verb keep
+`not_held` (resolution reads the row or the anchor); a standalone node's public API, which is the resolver there, answers
+the ended row's final record with `200`, and a read of the ended sandbox answers `410 gone` while the row exists.
+
+### A kill whose VMM outlives its `SIGKILL`
+
+The driver's `kill` answers `still_running` when the process outlives `SIGKILL` for the kill exit bound
+([vmm/README.md](../vmm/README.md)), while a node's kill commits `ended` once the VMM has its signal
+([lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#kill), V21). **Reading taken**: the node's kill sends the
+signal with `end` (a signal that cannot be sent is the "kill that cannot stop the VM"), waits at most 2 s for the exit,
+and a VMM still alive then ends the run logically: the commit keeps its CPU and memory charged to the VMM, and its exit
+releases the launch and the handle.
+
+### The step budget of the shed before a pause
+
+The pre-pause reclaim runs each step within `reclaim.step_budget_ms` (500) ([node/memory/README.md](../node/memory/README.md));
+the agent wire bounds `step_budget_ms` to 60,000. The node had sent a capture hook's bound (600 s), which the agent's
+schema check refuses. **Reading taken**: the node sends `reclaim.step_budget_ms`, clamped to the wire's 1 to 60,000, and
+bounds the exchange by the steps' budgets. `reclaim.steps` is not yet read: the node sends `sync`, and `drop_caches`
+where the pause asks.
+
+## Found while building the cell's lifecycle and stock
+
+### A template registration's manifest digest and runtime
+
+[control-plane/templates.md](../control-plane/templates.md#registration) checks "the inline manifest against `manifest_digest`" and refuses a
+backend "the guest runtime's profile does not run", but names neither the digest's bytes nor where the runtime is read. **Reading taken**:
+the digest is SHA-256 over the manifest's canonical JSON; the runtime is the manifest's `runtime` object (system, architecture, flavor), absent
+reads the store's defaults; the virtual size is the manifest's `virtual_size`, else 0. A copy is a UUIDv7 (32 hexadecimal digits) and an
+object name an origin object name; the root is bound with the copies.
+
+### Warm stock of a bare name in a cell
+
+[control-plane/templates.md](../control-plane/templates.md#names) gives a bare name no warm stock, while a cell's native create of a bare name
+boots the template its nodes configure. **Reading taken**: a cell serves stock of a bare name its nodes configure as a standalone node
+serves its own, keyed `local:{name}:{vcpus}x{mem_mib}:{class}:{scope}` and `…:frozen` (no cell of another deployment reads them); a registered
+template's stock takes the domain's warm key. A profile's `ready` and `creating` count its whole stock, frozen included (as its `count`
+includes `frozen_count`); `frozen_ready` and `frozen_creating` count the frozen subset. A take asks at most three nodes reporting ready stock
+of the create's key (running before frozen, most stock first) within a quarter of the caller's wait and 3 s.
+
+### The warm controller's round and its tenure
+
+The warm controller calls only while the tenure has more than a call timeout left, and its 10 s round meets the tenure's renewal (every
+lease / 3 = 5 s) at the same instant: with the defaults a round always found exactly 10 s left and did nothing. **Reading taken**: a round
+whose tenure holds no more than two call timeouts renews it first; a warm create waits the start timeout (a stock create returns once its
+guest is ready), not the call timeout.
+
+### A cell fork's candidates and a snapshot's end
+
+[lifecycle/snapshot-fork.md](../lifecycle/snapshot-fork.md#fork) has the API server rank candidates for each child without naming the rank.
+**Reading taken**: each child names the parent's node first; with `publish` every other admitted node follows, rotated by the slot so the
+children spread; a `spread` moves the children past `max_per_node` to start off the parent's node; a child names at most 8 nodes. A
+snapshot is a fork of no children that always publishes: it completes once its artifact is ready and fails with the fork source's own
+error or `publication_failed`. Its operation's result names `artifact_id`, and a fork's also names `sandbox_ids` (the children that
+started), where the store recorded no result. A fork source's `disposition_url` names the node by its ID (`node://<node_id>/…`).
+
+### An archived resume's targets
+
+[lifecycle/archive.md](../lifecycle/archive.md#archived-resume) ranks targets by host pressure, then a node that holds a decoded memory image,
+then the node the sandbox left, among nodes of the checkpoint's class. **Reading taken**: the API server ranks the node that archived the
+sandbox first (it keeps the checkpoint as a kept copy), then every other admitted node by its ID, passing over a reverted owner, and tries at
+most 3; it runs the attempt within the caller's request (180 s) rather than a detached task; a target that refuses before any effect is
+reverted and the next tried at a higher tenancy; one whose outcome is unknown leaves the anchor pending for the settler and answers
+`503 restoring`. The restored run's execution is the derived execution of the attempt, which the node takes from the request, so a replay of
+the resume on the target answers the run (the same digest) or `idempotency_conflict`.
+
+### A checkpoint published as it lies
+
+The node's publication jobs ordered an `encode` with no artifact row, so every encode answered "the node no longer holds the sealed
+artifact", and the remote channel answered a step's whole record where the node reads its outcome. **Reading taken**: an order with no row
+publishes the closure as it lies: every regular file of the checkpoint's directory a blob, the backend's checkpoint manifest (the driver
+names it; else the directory's one JSON file) stored as its canonical bytes, memory and disk as the closure holds them; the channel carries
+the step's outcome alone.
+
+### Template targets a node accepts
+
+[contracts/node-control.md](../contracts/node-control.md#template-targets) checks `disks_not_served` per entry. **Reading taken**: a node pulls a
+registered template into its decoded store, so it refuses no entry for disks it does not serve; the accepted set is kept for the process's
+life (a restart accepts the next push).
+
+### A create miss's synchronization
+
+[node/network/enforcement.md](../node/network/enforcement.md#the-synchronization-worker) synchronizes a create miss within the request's
+deadline. **Reading taken**: a native start (a create, a placed create, a fork child, a take) whose binding names a version its tenant's
+scope does not hold waits for its tenant's place in the sync gate (at most 128 waiters), checks again (the sync it waited behind may have
+filled it), then synchronizes asking for the missing references, within the start's own budget; a failed sync refuses the start
+`network_unavailable`.
+
+## Found while reviewing the local copy-on-write path
+
+### The depth of a chain headed by a sealed writer
+
+[node/disks/format.md](../node/disks/format.md#validation) refuses "a chain deeper than `MAX_LAYERS - 1` sealed files above the base",
+while its chain index holds `count` up to 32 ("a full chain is 32 sealed files once its writer is sealed") and
+[node/disks/chains.md](../node/disks/chains.md#depth-limit) lets a writer stand on 31 sealed deltas. Read literally for every chain, a pause
+of a guest at the depth limit seals its writer into a chain of 32 and then refuses to hold, fold or index it. **Reading taken**: the
+validation bounds a *writer's* chain (at most 31 sealed files below a writer); a chain headed by a sealed file holds at most 32. Nothing
+stands a writer on a chain of 32: a cut is refused before it, and a hold of 32 folds to `hold_most`.
+
+### The rounds of a multi-queue drive update
+
+[node/disks/operations.md](../node/disks/operations.md#multi-queue-drives) has each engine join an update and "leave the update before its next
+request", and says nothing of an engine that serves no request before the next update, nor of a round a VMM abandons when one queue
+refuses. A Firecracker drive hands each update to every worker and never asks the idle ones to leave, so its second update of an idle
+drive was refused, and a round abandoned part-way left the gate refusing every later round. **Reading taken**: the gate counts joins of
+one *round*; the round that applies closes itself (its joined count returns to zero), an engine that left a round before it applied takes
+its join back, and an engine that joins while still holding a join of an earlier round leaves that one first. Nothing applies half joined
+(the joined count must reach the attached count within one round), and no flag outlives a round. A switch whose child is the writer the
+drive serves (what a queue computes from the writer it served before the last update) is that writer's seal.
+
+### Allocation a failed change leaves
+
+[node/disks/operations.md](../node/disks/operations.md#zero-and-discard) marks the engine after a failed zero so every later zero punches,
+because allocation under a block that reads as zero would come back as data in a rebuilt map. A data write that fails after part of it
+reached the payload (`ENOSPC` on its second segment, an error after a partial block's first edge) leaves the same: allocation under a block
+whose owner it did not change, which a later zero did not punch, so the zeroed range read the failed write's bytes after the next reopen
+or the node's seal. An unseal kept the sealed map but not the payload under it, so a sealed `zero` over allocation became `data` once the
+writer was rebuilt. **Reading taken**: a failed data write marks the engine as a failed zero does (a switch clears the mark: the child is
+new); an unseal (by the engine or the node) first punches the allocation of every block its map does not call `data`, so the writer's
+rebuild reads as the sealed file did. The punch is idempotent and changes nothing a reader of the sealed file sees, so an unseal that dies
+part-way leaves either file whole.
+
+### A fold's blocks of zeros
+
+[node/disks/chains.md](../node/disks/chains.md#fold) has a fold copy each block once from its newest owner. **Reading taken**, for density:
+a `data` block whose bytes are all zero (a guest that wrote zeros rather than discarding) stays a hole in the fold under a `data` map byte,
+which a sealed file reads as zero; and a map page every folded delta inherits whole is passed over without reading its blocks.
+
+## Found while building publication, toolkits and the standalone catalogs
+
+### What a standalone node answers for the catalogs it keeps nothing in
+
+[contracts/api/README.md](../contracts/api/README.md#surfaces) gives a standalone node the cell's routes "for what it can do" and
+`unsupported_combination` for the rest, but does not say which of the catalogs a standalone node can read. **Reading taken**, for
+availability (a client that lists before it acts keeps working against either surface): `GET /v1/templates` (the caller's own registered
+names: a standalone node has none, its templates being bare names of its configuration), `GET /v1/network-policies` (it binds the inline
+document alone) and `GET /v1/toolkits` (a build needs the cell's settlement) answer an empty page; a registered template's `GET` and
+`versions` answer `404`; every write of those catalogs, and an export, answers `unsupported_combination`. `GET /v1/snapshots` lists the
+tenant's `snapshot` checkpoints the node sealed, and a delete releases one and answers its final record `purged`; a repeat of a delete
+after the release answers `404`, since the node keeps no tombstone. A sandbox's `network-policy`, `usage`, `exports` and
+`diagnostics/sentry-dumps` are served from the engine on both surfaces.
+
+### A run's binding revision before any live update, and usage a backend cannot read
+
+[contracts/api/sandboxes.md](../contracts/api/sandboxes.md#network-policy) reads a run's desired, prepared, active and last-applied
+revisions, and the record already answers `binding_revision: 1`. **Reading taken**: a run's binding is revision 1, `applied`, until a live
+update moves the row's recorded revision; a run with no native network answers the digest of the empty binding its record states. A
+read of a sandbox that is not running is `409`. For usage, a VM the node holds whose backend has no reading of its leaf answers zero host
+counters rather than refusing the guest's part; a guest that does not answer within 5 s leaves `guest` out.
+
+### The toolkit image's writer, and the children's command lines
+
+[node/toolkits-and-exports.md](../node/toolkits-and-exports.md#build) runs `mkfs.erofs --tar=f` over the filtered stream. **Reading
+taken**, as the template layers already do: the builder's own EROFS writer, which writes the same profile (4,096-byte blocks, no inline
+data, no extra devices), deterministic from the operation's UUIDv5 (OID namespace) and the `ar-noinline` label, on every host the node
+builds on. The filter also refuses a name a layer would read as a whiteout (`.wh.`), and keeps FIFOs. The pages name the children
+`agentrund toolkit-build` and `agentrund layer-encode` but not their flags: `toolkit-build --operation UUID --out FILE --work DIR
+[--owner UID:GID] [--max-image-bytes N]` reads the source's tar on standard input; `layer-encode --plan FILE --out FILE --direct-out FILE`
+reads a JSON plan (the cut's chain directory, its newest sealed delta, the base image, the version's layers top first); both take
+`--netns PATH --user UID:GID --heap-mib N` and print one JSON line.
+
+### A layer from a sandbox: the rows it does not resolve yet
+
+[artifacts/template-images.md](../artifacts/template-images.md#layers-from-a-sandbox) resolves "a copied-up file whose lower inode has
+other names" to each name the guest still sees, linked to the copy. **Meanwhile**: the encoder keeps the links among the upper's own names
+(a second name of one disk inode is a hard link to the first) but does not look for the lower inode's other names, so such a name keeps
+the version's file. A file's redirect is honored only beside a metadata copy.
+
+### The warm-up's two forms
+
+[node/control-process.md](../node/control-process.md#warm-up-run) gives `--warm-up-templates <file>` and `--warm-up-toolkits <file>` and
+starts "no control-plane client", while [operations/runbooks.md](../operations/runbooks.md#warm-up-a-node) runs the flags with no file and
+"reads the cell's pushed set". **Reading taken**: each flag's file is optional; a set named by no file is read once from the cell's internal
+read of it (`/internal/v1/templates/distributed`, `/internal/v1/toolkits/pushed`) with the node's token, which no other client of the run
+uses. The run binds the control listener, fetches each pushed toolkit image through the remote process (which must run: start its unit
+first) and checks its digest. **Meanwhile**: a distributed template is reported refused, since a registered template's pull through the
+node's distribution owner is not composed in the warm-up run; the refusal of a store that holds a sandbox is not checked yet.
+
+### The codec of a memory generation and of a disk layer
+
+[artifacts/formats.md](../artifacts/formats.md) makes `zstd:1` a memory generation's default and allows `zstd:N` (1 to 22) for disk
+layers, while [operations/configuration.md](../operations/configuration.md#the-node-file) lists `snapshot.disk_object_compression` as
+`lz4` or `none` and no memory setting. **Reading taken**: both settings, and a publication order's compression, take `lz4`, `zstd:N` or
+`none`; the memory default is `zstd:1` and the disk default `lz4`; `agentrun-remote-image --object-compression` takes `zstd:N` too.
+
+### Which layers a pause folds at the memory chain's limit
+
+[node/memory/layers.md](../node/memory/layers.md#memory-chain-folds) has a pause fold a hold's memory chain "only at `MAX_LAYERS`", and a fold
+join "only the local layers above the newest remote part", without saying which of them. The node folded nothing, so the pause after a
+layered guest's 31st restore left a chain of 32 layers that no writer could stand on. **Reading taken**: once the held chain is 32 sealed
+layers deep, the pause folds the local layers above the newest remote or filled part by the hold's tiers (`fold_fanin`, `hold_most`), as a
+disk hold's are; the first such fold takes every local layer (one level), later ones only the layers sealed since, so a block is copied
+about once per tier. The background fold at `FOLD_AT` is not built yet, so this is the only memory fold.

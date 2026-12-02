@@ -8,7 +8,7 @@
 //! hook, reclaim steps that ran, and the CPUs and memory asked for; [`Controls`] make a hook
 //! fail or hold, as a test double of the guest.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -23,9 +23,11 @@ use agentrun_agent_core::{
 };
 use agentrun_agent_state::{AgentBounds, SeedPlan};
 use agentrun_guest_wire::operations::{
-    AgentRequest, AgentResponse, BootMarks, FileStatRequest, FileStatResponse, HookOutcome,
-    HookPoint, OutputStream, ReclaimGuestResponse, ReclaimResult, ReclaimStepOutcome, RootfsState,
-    RootfsTransport, RunHookResponse, SetOnlineMemoryResponse, SetOnlineVcpusResponse,
+    AgentRequest, AgentResponse, ApplicationPhase, ApplicationStatus, BootMarks,
+    EnvironmentApplyMode, EnvironmentSnapshot, FileStatRequest, FileStatResponse, HookOutcome,
+    HookPoint, MemoryMetricScope, MetricsResponse, OutputStream, ReclaimGuestResponse,
+    ReclaimResult, ReclaimStepOutcome, RootfsState, RootfsTransport, RunHookResponse,
+    SetOnlineMemoryResponse, SetOnlineVcpusResponse,
 };
 use agentrun_guest_wire::{AgentError, AgentErrorCode};
 use agentrun_identity::BackendId;
@@ -124,6 +126,11 @@ impl HostWorkload {
                 root,
                 booted: Instant::now(),
                 controls: Arc::clone(&self.controls),
+                environment: Mutex::new((
+                    agentrun_identity::Uuid::now_v7().to_string(),
+                    0,
+                    BTreeMap::new(),
+                )),
             }),
             AgentBounds::DEFAULT,
         );
@@ -154,12 +161,14 @@ impl GuestWorkload for HostWorkload {
     }
 }
 
-/// One guest: its `/` on the host, its boot, the shared knobs.
+/// One guest: its `/` on the host, its boot, the shared knobs, and the sandbox environment its
+/// agent holds (the run's epoch, the revision and the map).
 #[derive(Debug)]
 pub struct HostGuest {
     root: PathBuf,
     booted: Instant,
     controls: Arc<Controls>,
+    environment: Mutex<(String, u64, BTreeMap<String, String>)>,
 }
 
 impl HostGuest {
@@ -221,6 +230,69 @@ impl HostGuest {
                     reclaim_ranges: 0,
                 })
             }
+            // The environment as the agent keeps it: another run's epoch, a lower revision and
+            // an equal revision with other values are refused.
+            AgentRequest::SetEnvironment(set) => {
+                let mut held = self.environment.lock();
+                if set.epoch.as_ref().is_some_and(|epoch| *epoch != held.0) {
+                    return Err(agentrun_agent_core::refusal(
+                        AgentErrorCode::InvalidRequest,
+                        "another guest run",
+                    ));
+                }
+                let map = match set.mode {
+                    EnvironmentApplyMode::Inherit => held.2.clone(),
+                    EnvironmentApplyMode::Merge => {
+                        let mut map = held.2.clone();
+                        map.extend(set.env);
+                        map
+                    }
+                    EnvironmentApplyMode::Replace => set.env,
+                };
+                let revision = match set.mode {
+                    EnvironmentApplyMode::Inherit => held.1,
+                    _ => set.revision.unwrap_or(held.1 + 1),
+                };
+                if revision < held.1 || (revision == held.1 && map != held.2) {
+                    return Err(agentrun_agent_core::refusal(
+                        AgentErrorCode::InvalidRequest,
+                        "a revision the guest does not take",
+                    ));
+                }
+                held.1 = revision;
+                held.2 = map;
+                AgentResponse::EnvironmentSet(EnvironmentSnapshot {
+                    epoch: held.0.clone(),
+                    revision: held.1,
+                    env: held.2.clone(),
+                    reader_gid: None,
+                })
+            }
+            // The simulated template runs no application.
+            AgentRequest::GetApplication => {
+                let held = self.environment.lock();
+                AgentResponse::Application(ApplicationStatus {
+                    generation: 0,
+                    phase: ApplicationPhase::Absent,
+                    environment_epoch: held.0.clone(),
+                    environment_revision: held.1,
+                    execution_id: None,
+                    failure: None,
+                    operation_id: None,
+                })
+            }
+            AgentRequest::GetMetrics => AgentResponse::Metrics(MetricsResponse {
+                load1_milli: 0,
+                mem_available_bytes: 0,
+                mem_total_bytes: 0,
+                memory_scope: MemoryMetricScope::GuestVisibleNotHostResident,
+                process_count: 1,
+                uptime_us: u64::try_from(self.booted.elapsed().as_micros()).unwrap_or(u64::MAX),
+                oom_kills: 0,
+                recent_oom_kills: Vec::new(),
+                supervised: Vec::new(),
+                hooks: None,
+            }),
             other => {
                 return Err(agentrun_agent_core::unsupported(format!(
                     "the acceptance guest does not run `{}`",

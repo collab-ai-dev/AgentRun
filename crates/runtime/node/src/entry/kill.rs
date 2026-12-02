@@ -190,13 +190,19 @@ pub(crate) fn end_run<D: Driver + 'static>(
         None if unfiled || entry.record.backend_id.is_some() => adopt_for_kill(core, entry)?,
         None => None,
     };
-    if let Some(live) = handle
-        && let Err((handle, error)) = core.end_vm(*operation_id, live)
-    {
-        if let Some(live) = handle {
-            core.live.file(sandbox, live);
+    // A VMM that has its SIGKILL and outlives it ends the run logically: the commit keeps the
+    // run's CPU and memory charged to it until its exit.
+    let mut exiting = None;
+    if let Some(live) = handle {
+        match core.kill_vm(*operation_id, live) {
+            Ok(outliving) => exiting = outliving,
+            Err((handle, error)) => {
+                if let Some(live) = handle {
+                    core.live.file(sandbox, live);
+                }
+                return Err(error);
+            }
         }
-        return Err(error);
     }
     if let Err(error) = crate::entry::admit::close_admission(core, operation_id, sandbox) {
         tracing::warn!(%sandbox, %error, "the admission of an ended run was not closed");
@@ -220,7 +226,10 @@ pub(crate) fn end_run<D: Driver + 'static>(
             sandbox,
             Some(draft),
             &records,
-            None,
+            exiting.map(|exiting| crate::engine::Intent {
+                admission: None,
+                exiting: Some(exiting),
+            }),
         )?
         .ok_or_else(|| EngineError::invalid("an ended commit wrote no row"))?;
     core.probes.lock().remove(&sandbox);

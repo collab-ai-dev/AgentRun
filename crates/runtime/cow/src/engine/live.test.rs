@@ -147,3 +147,33 @@ fn concurrent_alone_holds_never_overlap() {
     // Every hold is released.
     assert!(map.try_hold(0..64, Hold::Alone));
 }
+
+/// The resident memory of this process, in KiB. Linux only: it reads `/proc/self/status`.
+#[cfg(target_os = "linux")]
+fn resident_kib() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap()
+}
+
+/// A drive costs no memory for blocks no one touched: the live map of a 256 GiB disk (64 MiB,
+/// one byte a block) stays unresident until its blocks change. Linux only: it reads the
+/// process's resident set.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_untouched_live_map_costs_no_resident_memory() {
+    let blocks = (256u64 << 30) / 4096;
+    let before = resident_kib();
+    let map = LiveMap::new(blocks);
+    let empty = OwnershipMap::new(256 << 30).unwrap();
+    let opened = LiveMap::from_map(&empty);
+    let grown = resident_kib().saturating_sub(before);
+    // Other tests of the process run meanwhile: allow them 16 MiB.
+    assert!(grown < 16 << 10, "the maps made {grown} KiB resident");
+    map.set(5..6, Ownership::Data);
+    assert_eq!(map.get(5), Ownership::Data);
+    assert_eq!(opened.get(blocks - 1), Ownership::Inherit);
+}

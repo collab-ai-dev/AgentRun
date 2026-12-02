@@ -81,6 +81,13 @@ pub enum NodeApiError {
         location: Location,
     },
 
+    #[snafu(display("{what} ended"))]
+    Gone {
+        what: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("unknown action {action}"))]
     UnknownAction {
         action: String,
@@ -187,6 +194,11 @@ impl NodeApiError {
         NotFoundSnafu { what: what.into() }.build()
     }
 
+    /// Something whose run ended and whose final record the node still holds.
+    pub(crate) fn gone(what: impl Into<String>) -> Self {
+        GoneSnafu { what: what.into() }.build()
+    }
+
     /// The engine's error, where this is one.
     pub fn engine(&self) -> Option<&EngineError> {
         match self {
@@ -227,6 +239,7 @@ impl ErrorExt for NodeApiError {
             NodeApiError::Unsupported { .. } => StatusCode::Internal(InternalCode::Unsupported),
             NodeApiError::Refused { code, .. } => StatusCode::Internal(*code),
             NodeApiError::NotFound { .. } => StatusCode::Public(PublicCode::NotFound.answer()),
+            NodeApiError::Gone { .. } => StatusCode::Public(PublicCode::Gone.answer()),
             NodeApiError::UnknownAction { .. } => StatusCode::Internal(InternalCode::Unsupported),
             NodeApiError::Unauthenticated { .. } => {
                 StatusCode::Public(PublicCode::Unauthenticated.answer())

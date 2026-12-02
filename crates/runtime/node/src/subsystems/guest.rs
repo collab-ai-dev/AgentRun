@@ -227,12 +227,12 @@ pub trait GuestAgent: Send + Sync {
     ) -> Result<HookOutcome, GuestError>;
 
     /// Asks the guest to shed memory before a capture, dropping its clean page cache where
-    /// `drop_page_cache` says.
+    /// `drop_page_cache` says; each step of the guest's runs within `step_budget`.
     fn prepare_capture(
         &self,
         target: &GuestTarget,
         drop_page_cache: bool,
-        bound: Duration,
+        step_budget: Duration,
     ) -> Result<(), GuestError>;
 
     /// Has the guest online exactly `vcpus` vCPUs and at least `plugged_mib` of plugged memory
@@ -321,6 +321,31 @@ pub trait GuestAgent: Send + Sync {
     ) -> Result<(), GuestError> {
         Err(GuestError::Unanswered {
             reason: "the agent link sets no memory guard".to_owned(),
+        })
+    }
+
+    /// Reads a dump of each sentry of the guest (only those of `containers` where named),
+    /// bounded by `bound`.
+    fn sentry_dumps(
+        &self,
+        _target: &GuestTarget,
+        _containers: Option<Vec<String>>,
+        _bound: Duration,
+    ) -> Result<Vec<agentrun_guest_wire::operations::SentryDiagnostics>, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link reads no sentry dump".to_owned(),
+        })
+    }
+
+    /// Reads the guest's counters: uptime, load, memory, processes, its kernel's OOM kills, the
+    /// supervised commands and the hooks it ran, bounded by `bound`.
+    fn metrics(
+        &self,
+        _target: &GuestTarget,
+        _bound: Duration,
+    ) -> Result<agentrun_guest_wire::operations::MetricsResponse, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link reads no metrics".to_owned(),
         })
     }
 }

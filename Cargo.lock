@@ -506,12 +506,15 @@ dependencies = [
  "agentrun-agent-link",
  "agentrun-allocator",
  "agentrun-capability",
+ "agentrun-chains",
  "agentrun-domain",
  "agentrun-egress",
  "agentrun-error",
  "agentrun-identity",
+ "agentrun-image-builder",
  "agentrun-internal-api",
  "agentrun-launch",
+ "agentrun-layer-codec",
  "agentrun-metrics",
  "agentrun-mounts",
  "agentrun-net",
@@ -544,6 +547,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "snafu",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-util",
@@ -767,6 +771,7 @@ dependencies = [
  "snafu",
  "tar",
  "tempfile",
+ "uuid",
  "zstd",
 ]
 
@@ -843,6 +848,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "snafu",
+ "zstd",
 ]
 
 [[package]]

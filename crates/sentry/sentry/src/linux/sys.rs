@@ -181,16 +181,41 @@ pub fn fstat(fd: i32) -> SysResult<libc::stat> {
     Ok(st)
 }
 
+/// A word of the kernel's `struct statfs`.
+pub type FsWord = i64;
+
+/// The kernel's `struct statfs` of a 64-bit architecture: 120 bytes, the same on x86_64 and
+/// aarch64. The sentry keeps its own: the libc crate's glibc x86_64 structure hides `f_flags`
+/// in private padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Statfs {
+    pub f_type: FsWord,
+    pub f_bsize: FsWord,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_fsid: [i32; 2],
+    pub f_namelen: FsWord,
+    pub f_frsize: FsWord,
+    pub f_flags: FsWord,
+    pub f_spare: [FsWord; 4],
+}
+
+const _: () = assert!(std::mem::size_of::<Statfs>() == 120);
+
 /// `fstatfs`: the 120 bytes of `struct statfs`.
 #[allow(unsafe_code)]
-pub fn fstatfs(fd: i32) -> SysResult<libc::statfs> {
-    // SAFETY: an all-zero `statfs` is a valid value of the plain C structure.
-    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: the call writes one `struct statfs` at `st`, borrowed mutably for the call.
+pub fn fstatfs(fd: i32) -> SysResult<Statfs> {
+    let mut st = Statfs::default();
+    // SAFETY: the call writes one 120-byte `struct statfs` at `st`, a `#[repr(C)]` structure of
+    // that layout borrowed mutably for the call.
     unsafe {
         call(
             libc::SYS_fstatfs,
-            args(&[fd as u64, &mut st as *mut libc::statfs as u64]),
+            args(&[fd as u64, &mut st as *mut Statfs as u64]),
         )
     }?;
     Ok(st)

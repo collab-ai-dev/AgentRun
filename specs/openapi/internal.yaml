@@ -3435,6 +3435,11 @@ components:
           oneOf:
             - {$ref: "#/components/schemas/RootfsChainRef"}
             - {type: "null"}
+        copies:
+          type: array
+          maxItems: 4096
+          description: The copy of each object the publication stored or reused, as its root binds it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+          items: {$ref: "#/components/schemas/ObjectCopyRef"}
         object_digests:
           type: array
           maxItems: 4096
@@ -3614,6 +3619,11 @@ components:
           oneOf:
             - {$ref: "#/components/schemas/RootfsChainRef"}
             - {type: "null"}
+        copies:
+          type: array
+          maxItems: 4096
+          description: The copy of each object the publication stored or reused, as its root binds it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+          items: {$ref: "#/components/schemas/ObjectCopyRef"}
         object_digests:
           type: array
           uniqueItems: true
@@ -5587,6 +5597,11 @@ components:
           oneOf:
             - {$ref: "#/components/schemas/RootfsChainRef"}
             - {type: "null"}
+        copies:
+          type: array
+          maxItems: 4096
+          description: The copy of each object the publication stored or reused, as its root binds it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+          items: {$ref: "#/components/schemas/ObjectCopyRef"}
         object_digests:
           type: array
           uniqueItems: true
@@ -6454,6 +6469,15 @@ components:
       type: string
       pattern: ^(blobs/(sha256:[0-9a-f]{64}|uuid7:[0-9a-z]{8}-[0-9a-f]{12}7[0-9a-f]{19})|roots/sha256:[0-9a-f]{64})$
     OriginObjectName: {type: string, pattern: "^(sha256:[0-9a-f]{64}|uuid7:[0-9a-z]{8}-[0-9a-f]{12}7[0-9a-f]{19})$"}
+    ObjectCopyRef:
+      type: object
+      additionalProperties: false
+      description: An object and the physical copy of it on the origin (`objects/<name>.<copy>`); `new` where the publication stored the copy rather than reusing a present one.
+      required: [name, copy]
+      properties:
+        name: {$ref: "#/components/schemas/OriginObjectName"}
+        copy: {type: string, pattern: "^[0-9a-f]{32}$"}
+        new: {type: boolean}
     ParentContinuation: {type: string, enum: [continued, replaced]}
     PauseKind: {type: string, enum: [memory, filesystem_only]}
     PauseRetention: {type: string, enum: [archived, node_local]}
@@ -6744,6 +6768,12 @@ components:
         artifact_id: {$ref: "#/components/schemas/ArtifactId"}
         manifest_digest: {$ref: "#/components/schemas/ManifestDigest"}
         origin: {type: string, minLength: 1, maxLength: 128}
+        durable_location: {type: string, minLength: 1, description: "The template's durable location as the registration recorded it, `origin://<origin>/<key>`: the copy of its disk chain document (or of its disk image)."}
+        copies:
+          type: array
+          maxItems: 4096
+          description: The copy of each object the template's manifests name, as its registration bound it; a pulling node reads each object at that copy; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+          items: {$ref: "#/components/schemas/ObjectCopyRef"}
         backend: {$ref: "#/components/schemas/NodeBackend"}
         startups:
           type: array
@@ -7297,6 +7327,12 @@ components:
         backend: {$ref: "#/components/schemas/NodeBackend"}
         manifest_digest: {$ref: "#/components/schemas/ManifestDigest"}
         origin: {type: string}
+        durable_location: {type: string, minLength: 1, description: "The version's durable location as its registration recorded it: the copy of its root."}
+        copies:
+          type: array
+          maxItems: 4096
+          description: The copy of every object the version's manifests name, as its registration bound it.
+          items: {$ref: "#/components/schemas/ObjectCopyRef"}
         virtual_size: {type: integer, format: int64, minimum: 0}
         distribution:
           oneOf:
@@ -7342,6 +7378,11 @@ components:
           uniqueItems: true
           maxItems: 4096
           items: {$ref: "#/components/schemas/ManifestDigest"}
+        copies:
+          type: array
+          maxItems: 4096
+          description: The copy of each object the manifests name, as the operator's tool uploaded it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+          items: {$ref: "#/components/schemas/ObjectCopyRef"}
         virtual_size: {type: integer, format: int64, minimum: 0}
         grants:
           type: array

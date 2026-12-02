@@ -38,6 +38,8 @@ pub enum Refusal {
     OriginalSize,
     /// An LZ4 block does not decode.
     Lz4,
+    /// A zstd block does not decode.
+    Zstd,
     /// A codec this crate does not decode.
     Codec,
     /// A layer's bytes are not laid out as their object says.
@@ -64,6 +66,7 @@ impl Refusal {
             Refusal::BlockCrc => "block_crc",
             Refusal::OriginalSize => "original_size",
             Refusal::Lz4 => "lz4",
+            Refusal::Zstd => "zstd",
             Refusal::Codec => "codec",
             Refusal::Layout => "layout",
             Refusal::Range => "range",

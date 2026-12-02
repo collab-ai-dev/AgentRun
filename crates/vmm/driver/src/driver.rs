@@ -523,6 +523,12 @@ pub trait Driver: Send + Sync {
 
     // ---- snapshot artifacts
 
+    /// The file of a checkpoint directory that is the backend's checkpoint manifest, which a
+    /// publication stores as its canonical bytes; none where the backend writes none.
+    fn checkpoint_manifest_file(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Describes a checkpoint the backend wrote.
     fn describe_snapshot(&self, dir: &Path) -> Result<Option<SnapshotDescription>> {
         let _ = dir;

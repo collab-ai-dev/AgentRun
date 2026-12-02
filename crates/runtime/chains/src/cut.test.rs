@@ -150,3 +150,76 @@ fn a_paused_disk_is_sealed_where_it_is() {
     let other = node.drive("other");
     assert!(other.seal_in_place(&mut Refusing).is_err());
 }
+
+/// Reads the whole disk through a fresh engine over the drive's link.
+fn read_drive(drive: &Drive) -> Vec<u8> {
+    let mut engine =
+        agentrun_cow::CowEngine::open(drive.link(), agentrun_cow::EngineOptions::default())
+            .unwrap();
+    let mut buf = vec![0u8; engine.size() as usize];
+    engine.read(0, &mut buf).unwrap();
+    buf
+}
+
+#[test]
+fn a_cut_interrupted_at_each_step_of_its_preparation_is_undone() {
+    let node = node(8);
+    let drive = node.drive("vm");
+    {
+        let mut updater = EngineUpdater::open(&drive);
+        updater.engine.write(BLOCK, &[0x3C; 4096]).unwrap();
+    }
+    let expected = read_drive(&drive);
+    let before = names(&drive);
+    let pending = PendingCut {
+        writer: "drive-0.cow".to_owned(),
+        sealed: "k.d0.cow".to_owned(),
+        child: next_writer_name(drive.vm().path(), 0),
+    };
+    let vm = drive.vm();
+    // The node died after each step: the sealed name linked; the child created empty (an open
+    // that never wrote its header); the child whole; the symlink pointed at it.
+    let steps: [&dyn Fn(); 4] = [
+        &|| link_once(&vm.file("drive-0.cow"), &vm.file(&pending.sealed)).unwrap(),
+        &|| {
+            fs::File::create(vm.file(&pending.child)).unwrap();
+        },
+        &|| {
+            fs::remove_file(vm.file(&pending.child)).unwrap();
+            Writer::create_child(vm.path(), &pending.child, &pending.sealed, false).unwrap();
+        },
+        &|| drive.point_at(&pending.child).unwrap(),
+    ];
+    for done in 0..=steps.len() {
+        for step in &steps[..done] {
+            step();
+        }
+        assert_eq!(
+            Cut::recover(&drive, &pending).unwrap(),
+            CutRecovery::Undone,
+            "after {done} steps"
+        );
+        assert_eq!(names(&drive), before, "after {done} steps");
+        assert_eq!(drive.writer_name().unwrap(), "drive-0.cow");
+        assert_eq!(read_drive(&drive), expected, "after {done} steps");
+    }
+}
+
+#[test]
+fn a_cut_whose_vmm_died_after_the_seal_stands_and_its_child_attaches() {
+    let node = node(8);
+    let drive = node.drive("vm");
+    let mut updater = EngineUpdater::open(&drive);
+    updater.engine.write(2 * BLOCK, &[0x4D; 4096]).unwrap();
+    let expected = updater.read_all();
+    let pending = Cut::prepare(&drive, "s.d0.cow", false).unwrap();
+    // The engine sealed the writer and died before it served the child.
+    updater.engine.seal().unwrap();
+    drop(updater);
+    drive.point_at(&pending.writer).unwrap();
+    assert_eq!(Cut::recover(&drive, &pending).unwrap(), CutRecovery::Stood);
+    assert_eq!(drive.writer_name().unwrap(), pending.child);
+    // The next start builds the parent's index and attaches the child over it.
+    assert!(crate::capture::ensure_parent_index(&drive).unwrap());
+    assert_eq!(read_drive(&drive), expected);
+}

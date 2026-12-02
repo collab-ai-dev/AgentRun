@@ -144,6 +144,29 @@ pub async fn until_state(
     }
 }
 
+/// Waits until `id` is paused and archived (its archive committed), and answers its record.
+pub async fn until_archived(
+    client: &Client,
+    id: &SandboxId,
+    bound: Duration,
+) -> Result<Sandbox, String> {
+    let deadline = Instant::now() + bound;
+    loop {
+        let last = match client.get_sandbox(id).await {
+            Ok(sandbox) if sandbox.archived => return Ok(sandbox),
+            Ok(sandbox) => state(&sandbox),
+            Err(error) => code_of(&error),
+        };
+        if Instant::now() > deadline {
+            return Err(format!(
+                "the archive never commits: {id} is not archived within {} s (last `{last}`)",
+                bound.as_secs()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// Waits until `id` runs, and answers its record.
 pub async fn until_running(
     client: &Client,

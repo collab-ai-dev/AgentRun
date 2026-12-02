@@ -54,6 +54,67 @@ fn check_key<T: serde::Serialize>(
         .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))
 }
 
+/// Checks an inline manifest against its digest: SHA-256 over the manifest's canonical JSON.
+fn check_manifest(manifest: &serde_json::Value, digest: &str) -> Result<()> {
+    if !manifest.is_object() {
+        return Err(ApiError::refused(
+            PublicCode::InvalidRequest,
+            "the manifest is not an object",
+        ));
+    }
+    let bytes = agentrun_identity::canon(manifest)
+        .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, format!("the manifest: {e}")))?;
+    let computed = agentrun_identity::ContentDigest::of_bytes(&bytes).to_string();
+    if computed != digest {
+        return Err(ApiError::refused(
+            PublicCode::InvalidRequest,
+            format!("the manifest's digest is {computed}, not {digest}"),
+        ));
+    }
+    Ok(())
+}
+
+/// A registration's copies as the store binds them: one copy of each object name, each copy a
+/// UUIDv7 the uploader minted, every one new to the binding unless the store holds it present.
+fn registration_copies(
+    request: &public::TemplateRegistration,
+) -> Result<Vec<internal::ObjectCopyRef>> {
+    let invalid = |message: String| ApiError::refused(PublicCode::InvalidRequest, message);
+    if request.copies.is_empty() {
+        return Err(invalid("copies names no object".to_owned()));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut copies = Vec::with_capacity(request.copies.len() + 1);
+    for copy in std::iter::once(&request.root).chain(request.copies.iter()) {
+        if !matches!(
+            agentrun_internal_api::validate::validate(
+                "OriginObjectName",
+                &serde_json::Value::String(copy.name.clone())
+            ),
+            Some(Ok(()))
+        ) {
+            return Err(invalid(format!("{:?} is not an object name", copy.name)));
+        }
+        agentrun_identity::CopyId::parse(&copy.copy)
+            .map_err(|e| invalid(format!("{:?} is not a copy: {e}", copy.copy)))?;
+        if !seen.insert(copy.name.clone()) {
+            if copies
+                .iter()
+                .any(|c: &internal::ObjectCopyRef| c.name == copy.name && c.copy != copy.copy)
+            {
+                return Err(invalid(format!("{} is named with two copies", copy.name)));
+            }
+            continue;
+        }
+        copies.push(internal::ObjectCopyRef {
+            name: copy.name.clone(),
+            copy: copy.copy.clone(),
+            new: Some(true),
+        });
+    }
+    Ok(copies)
+}
+
 /// The public snapshot of an artifact record.
 pub fn snapshot(record: &internal::InternalArtifactRecord) -> Result<public::Snapshot> {
     Ok(public::Snapshot {
@@ -440,16 +501,33 @@ impl Resources {
 
     // ---- warm profiles
 
-    /// `GET /v1/warm-profiles` and `GET .../{profile_id}`, as the replica last heard.
-    pub fn warm_profiles(&self, caller: &TenantCaller, profile: Option<&str>) -> Result<Answer> {
+    /// `GET /v1/warm-profiles` and `GET .../{profile_id}`, with the stock each counts as the
+    /// replica last heard the nodes.
+    pub async fn warm_profiles(
+        &self,
+        caller: &TenantCaller,
+        profile: Option<&str>,
+        creator: &crate::create::CreateBoundary,
+    ) -> Result<Answer> {
         let view = self.policies.view();
-        let profiles: Vec<public::WarmProfile> = view
+        let stored: Vec<internal::StoreWarmProfile> = view
             .iter()
             .flat_map(|v| v.snapshot().warm_profiles.iter())
             .filter(|p| p.tenant_id == caller.tenant.as_str())
             .filter(|p| profile.is_none_or(|id| p.id == id))
-            .map(warm_profile)
-            .collect::<Result<_>>()?;
+            .cloned()
+            .collect();
+        let mut profiles = Vec::with_capacity(stored.len());
+        for stored in &stored {
+            let mut answered = warm_profile(stored)?;
+            let counts = creator.profile_counts(caller, stored).await;
+            // A profile's count includes its frozen subset; so do its ready and creating stock.
+            answered.ready = counts.ready.saturating_add(counts.frozen_ready);
+            answered.creating = counts.creating.saturating_add(counts.frozen_creating);
+            answered.frozen_ready = counts.frozen_ready;
+            answered.frozen_creating = counts.frozen_creating;
+            profiles.push(answered);
+        }
         match profile {
             Some(_) => match profiles.into_iter().next() {
                 Some(found) => Answer::ok(&found),
@@ -494,6 +572,7 @@ impl Resources {
                 Some(encode("warm profile", &body)?),
             )
             .await?;
+        self.read_back().await;
         Answer::ok(&warm_profile(&stored)?)
     }
 
@@ -520,6 +599,7 @@ impl Resources {
                 None,
             )
             .await?;
+        self.read_back().await;
         Answer::ok(&warm_profile(&stored)?)
     }
 
@@ -722,6 +802,115 @@ impl Resources {
         })
     }
 
+    /// Reads the policy snapshot after a write of this replica, so its next read and create see
+    /// the write. A store that does not answer leaves the write answered and the snapshot to its
+    /// own poll.
+    async fn read_back(&self) {
+        let held = self.policies.revision();
+        match self.store.policy_snapshot(held).await {
+            Ok(Some(snapshot)) => {
+                self.policies.install(snapshot);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::debug!(error = %error, "the policy snapshot was not read back after a write");
+            }
+        }
+    }
+
+    /// `PUT /v1/templates/{owner}/{name}`: registers the next version of a template whose bytes
+    /// an operator's tool already uploaded, or answers the version that holds the same content.
+    /// The store binds the copy of every object the manifests name and records the template's
+    /// durable location, the copy of its root.
+    pub async fn register_template(
+        &self,
+        caller: &TenantCaller,
+        owner: &str,
+        name: &str,
+        request: public::TemplateRegistration,
+    ) -> Result<Answer> {
+        let invalid = |message: String| ApiError::refused(PublicCode::InvalidRequest, message);
+        let template = TemplateName::parse(&format!("{owner}/{name}"))
+            .map_err(|e| invalid(format!("the template name: {e}")))?;
+        if template.tenant() != caller.tenant {
+            return Err(ApiError::refused(
+                PublicCode::Forbidden,
+                "a template is registered by its owner only",
+            ));
+        }
+        let published = request.published.unwrap_or(false);
+        if published && request.grants.as_ref().is_some_and(|g| !g.is_empty()) {
+            return Err(invalid("a published template takes no grants".to_owned()));
+        }
+        check_manifest(&request.manifest, &request.manifest_digest)?;
+        for (n, lower) in request.lower_manifests.iter().flatten().enumerate() {
+            if !lower.is_object() {
+                return Err(invalid(format!("lower_manifests[{n}] is not a manifest")));
+            }
+        }
+        let copies = registration_copies(&request)?;
+        let location = format!(
+            "origin://{}/objects/{}.{}",
+            request.origin, request.root.name, request.root.copy
+        );
+        let runtime = request
+            .manifest
+            .get("runtime")
+            .and_then(serde_json::Value::as_object)
+            .map(|map| map.clone().into_iter().collect())
+            .unwrap_or_default();
+        let mut object_digests: Vec<String> = copies.iter().map(|c| c.name.clone()).collect();
+        object_digests.sort();
+        object_digests.dedup();
+        let body = internal::StoreTemplateRegistration {
+            runtime,
+            artifact_id: agentrun_identity::ArtifactId::new_v7(published, caller.tenant)
+                .to_string(),
+            owner: caller.tenant.to_string(),
+            name: template.name().to_owned(),
+            created_by: caller.tenant.to_string(),
+            backend: same_shape("backend", &request.backend)?,
+            manifest_digest: request.manifest_digest.clone(),
+            origin: request.origin.clone(),
+            durable_location: location,
+            object_digests,
+            copies: Some(copies),
+            virtual_size: request
+                .manifest
+                .get("virtual_size")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            grants: request.grants.clone(),
+            start: request
+                .start
+                .as_ref()
+                .map(|s| same_shape("start", s))
+                .transpose()?,
+            startup: None,
+            mount_slots: request
+                .mount_slots
+                .as_ref()
+                .map(|s| same_shape("mount slots", s))
+                .transpose()?,
+            tools_release: request.tools_release.clone(),
+        };
+        let (status, record): (_, internal::StoreTemplateRecord) = self
+            .store
+            .call(
+                Method::POST,
+                "/internal/v1/templates",
+                Some(encode("template registration", &body)?),
+            )
+            .await?;
+        self.read_back().await;
+        let status = if record.created {
+            StatusCode::CREATED
+        } else {
+            status
+        };
+        Answer::json(status, &template_version(&record)?)
+    }
+
     /// `DELETE /v1/templates/{owner}/{name}?version=N`.
     pub async fn delete_template(
         &self,
@@ -754,6 +943,7 @@ impl Resources {
                 None,
             )
             .await?;
+        self.read_back().await;
         Answer::ok(&template_version(&record)?)
     }
 
@@ -806,6 +996,7 @@ impl Resources {
                 Some(encode("distribution", &body)?),
             )
             .await?;
+        self.read_back().await;
         Answer::ok(&distribution(&record)?)
     }
 }

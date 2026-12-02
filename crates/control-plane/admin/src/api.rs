@@ -86,6 +86,8 @@ pub struct HttpApiServers {
     next: Arc<AtomicUsize>,
     token: String,
     timeout: Duration,
+    /// The deadline of a call that waits on a VM start (a warm create).
+    start_timeout: Duration,
 }
 
 impl std::fmt::Debug for HttpApiServers {
@@ -110,7 +112,14 @@ impl HttpApiServers {
             next: Arc::new(AtomicUsize::new(0)),
             token,
             timeout,
+            start_timeout: timeout,
         }
+    }
+
+    /// The same servers, waiting `timeout` on a call that waits on a VM start.
+    pub fn with_start_timeout(mut self, timeout: Duration) -> Self {
+        self.start_timeout = timeout;
+        self
     }
 
     async fn send(
@@ -120,6 +129,19 @@ impl HttpApiServers {
         path: &str,
         body: Option<Vec<u8>>,
         headers: Vec<(HeaderName, String)>,
+    ) -> CallResult<Raw> {
+        self.send_within(what, method, path, body, headers, self.timeout)
+            .await
+    }
+
+    async fn send_within(
+        &self,
+        what: &'static str,
+        method: Method,
+        path: &str,
+        body: Option<Vec<u8>>,
+        headers: Vec<(HeaderName, String)>,
+        timeout: Duration,
     ) -> CallResult<Raw> {
         if self.bases.is_empty() {
             return Err(CallError::transport(what, "no API server is configured"));
@@ -136,7 +158,7 @@ impl HttpApiServers {
                 token: &self.token,
                 body: body.clone(),
                 headers: headers.clone(),
-                timeout: self.timeout,
+                timeout,
             };
             match self.client.call(call).await {
                 Ok(raw) => return Ok(raw),
@@ -178,13 +200,19 @@ impl WarmApi for HttpApiServers {
     }
 
     async fn create(&self, request: &WarmCreateRequest) -> CallResult<WarmCreated> {
-        self.json(
-            "create warm stock",
-            Method::POST,
-            "/internal/v1/warm-stock:create",
-            request,
-        )
-        .await
+        let what = "create warm stock";
+        let body = encode(what, request)?;
+        let raw = self
+            .send_within(
+                what,
+                Method::POST,
+                "/internal/v1/warm-stock:create",
+                Some(body),
+                Vec::new(),
+                self.start_timeout,
+            )
+            .await?;
+        decode(what, &raw)
     }
 
     async fn list(&self, request: &WarmStockListRequest) -> CallResult<WarmStockList> {

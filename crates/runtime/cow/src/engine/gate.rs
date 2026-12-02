@@ -1,11 +1,13 @@
 //! The gate of a drive's updates: one atomic word that holds the count of engines attached
-//! (bits 0 to 19), the count of engines joined to an update (bits 20 to 39), and the flags
-//! applying, mutated and superseded above them.
+//! (bits 0 to 19), the count of engines joined to the open round (bits 20 to 39), and the flags
+//! applying and mutated above them.
 //!
 //! Creating an engine attaches it and dropping it detaches it. An update begins only when every
-//! attached engine has joined; the last engine to join applies it. An engine that leaves an
-//! update before it applied supersedes it: no engine joins it any more until every joined engine
-//! has left.
+//! attached engine has joined the round; the last engine to join applies it, and its end closes
+//! the round: the joined count starts again from zero, so an engine that joined it has left it
+//! whenever it next looks. An engine that leaves a round before it applied takes its join back,
+//! and the round then waits for it again; nothing is ever applied half joined, and a round a
+//! VMM gave up on never stops the next one.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,7 +20,6 @@ const JOINED_SHIFT: u32 = 20;
 const JOINED_ONE: u64 = 1 << JOINED_SHIFT;
 const APPLYING: u64 = 1 << 40;
 const MUTATED: u64 = 1 << 41;
-const SUPERSEDED: u64 = 1 << 42;
 
 /// The most engines one image serves: a block counts at most 31 shared holds.
 pub(crate) const MAX_ENGINES: u64 = 31;
@@ -101,7 +102,7 @@ impl Gate {
         let result = self
             .0
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
-                if word & (SUPERSEDED | APPLYING) != 0 || joined(word) >= attached(word) {
+                if word & APPLYING != 0 || joined(word) >= attached(word) {
                     return None;
                 }
                 let word = word + JOINED_ONE;
@@ -112,9 +113,7 @@ impl Gate {
             Ok(_) if last => Ok(Joined::Last),
             Ok(_) => Ok(Joined::Waiting),
             Err(word) => UpdateSnafu {
-                reason: if word & SUPERSEDED != 0 {
-                    "the update was superseded: an engine left it before it applied"
-                } else if word & APPLYING != 0 {
+                reason: if word & APPLYING != 0 {
                     "an update is being applied"
                 } else {
                     "every attached engine has joined already"
@@ -124,29 +123,24 @@ impl Gate {
         }
     }
 
-    /// Ends the application of an update. One that sealed the writer clears mutated; one that
-    /// failed keeps it, so the next seal writes again.
+    /// Ends the application of an update and closes its round: no engine is joined any more.
+    /// One that sealed the writer clears mutated; one that failed keeps it, so the next seal
+    /// writes again.
     pub(crate) fn applied(&self, sealed: bool) {
-        let clear = APPLYING | if sealed { MUTATED } else { 0 };
+        let clear = APPLYING | (COUNT << JOINED_SHIFT) | if sealed { MUTATED } else { 0 };
         self.0.fetch_and(!clear, Ordering::AcqRel);
     }
 
-    /// Leaves the update. Leaving one that has not applied supersedes it; the last engine to
-    /// leave clears that.
+    /// Leaves a round. A round that applied is closed already; leaving one that has not takes
+    /// the engine's join back, and the round waits for it again.
     pub(crate) fn leave(&self, applied: bool) {
+        if applied {
+            return;
+        }
         let _ = self
             .0
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
-                if joined(word) == 0 {
-                    return None;
-                }
-                let mut word = word - JOINED_ONE;
-                if joined(word) == 0 {
-                    word &= !SUPERSEDED;
-                } else if !applied {
-                    word |= SUPERSEDED;
-                }
-                Some(word)
+                (joined(word) > 0).then(|| word - JOINED_ONE)
             });
     }
 

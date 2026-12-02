@@ -22,7 +22,7 @@ fn encoder<'a>(
 
 #[test]
 fn a_chain_of_deltas_over_an_image_reads_back_as_the_nodes_chain() {
-    for compression in [Compression::Lz4, Compression::None] {
+    for compression in [Compression::Lz4, Compression::Zstd(3), Compression::None] {
         let root = tempfile::tempdir().unwrap();
         let checkpoint = Checkpoint::new(root.path());
         let store = PublicationStore::open(&root.path().join("published")).unwrap();

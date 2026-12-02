@@ -864,6 +864,10 @@ impl Driver for SimBackend {
         self.outcome("resume_held", op, Some(vm.backend_id), result)
     }
 
+    fn checkpoint_manifest_file(&self) -> Option<&'static str> {
+        Some(crate::checkpoint::CHECKPOINT_FILE)
+    }
+
     fn describe_snapshot(&self, dir: &Path) -> Result<Option<SnapshotDescription>> {
         match checkpoint::read(dir) {
             Ok(Some(checkpoint)) => Ok(Some(SnapshotDescription {

@@ -19,6 +19,7 @@ fn options_parse_through_the_builder() {
     assert_eq!(direct[0].owner, Some((1000, 1000, 0o755)));
     assert!(parse_direct(&["relative".to_owned()]).is_err());
     assert!(compression("lz4", 16).is_ok());
-    assert!(compression("zstd:3", 16).is_err());
+    assert!(compression("zstd:3", 16).is_ok());
+    assert!(compression("zstd:23", 16).is_err());
     assert!(missing("--size").to_string().contains("--size"));
 }

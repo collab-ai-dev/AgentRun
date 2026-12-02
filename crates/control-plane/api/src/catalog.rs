@@ -83,6 +83,11 @@ impl Catalog {
         }
     }
 
+    /// The store the catalog reads.
+    pub fn store(&self) -> &Arc<StoreClient> {
+        &self.store
+    }
+
     /// The template version `pin` names that `reader` may read: the version it pins, else the
     /// latest. A version the reader may not read is not found.
     pub async fn template(

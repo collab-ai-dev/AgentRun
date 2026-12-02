@@ -1175,12 +1175,9 @@ fn archive_flow(what: &str) -> Outcome {
             )
             .await
             .ctx("an archived pause")?;
-        until_state(&client, &id, &["paused"], SETTLE).await?;
-        let read = client.get_sandbox(&id).await.ctx("get")?;
-        ensure!(
-            read.archived,
-            "the archive never commits, so {what} cannot be staged"
-        );
+        crate::steps::until_archived(&client, &id, SETTLE)
+            .await
+            .map_err(|why| format!("{why}, so {what} cannot be staged"))?;
         Err(format!(
             "harness: {what} needs a drop of the store's answer on the node's link"
         ))
@@ -1190,14 +1187,18 @@ fn archive_flow(what: &str) -> Outcome {
 fn template_registration() -> Outcome {
     let cell = cell(2, 1)?;
     let client = cell.client(0)?;
-    let digest = format!("sha256:{}", "ab".repeat(32));
+    // The manifest's digest is SHA-256 over its canonical JSON, `{"kind":"acceptance"}`; the
+    // root is the copy of an object the tool uploaded, each copy a UUIDv7.
+    let manifest_digest = "sha256:f18908d9247d01a71c0f42aee6c7fddbfbdac607ccb23c219169a1bd9f11e011";
+    let root = format!("sha256:{}", "ab".repeat(32));
+    let copy = "0190f000aaaa7bbb8ccc000000000001";
     let registration: agentrun_sdk::models::TemplateRegistration = model(json!({
         "backend": "simulated",
-        "manifest_digest": digest,
+        "manifest_digest": manifest_digest,
         "manifest": {"kind": "acceptance"},
         "origin": "origin-a",
-        "root": {"name": digest, "copy": "c1"},
-        "copies": [{"name": digest, "copy": "c1"}]
+        "root": {"name": root, "copy": copy},
+        "copies": [{"name": root, "copy": copy}]
     }))?;
     let tenant = cell.tenant.ok_or("the cell names no tenant `acme`")?;
     let name = agentrun_sdk::TemplateName::new(tenant, "python").ctx("template name")?;

@@ -35,7 +35,12 @@ fn seed(
 
 #[test]
 fn a_seed_reads_back_as_its_image() {
-    for compression in [Compression::Lz4, Compression::None] {
+    for compression in [
+        Compression::MEMORY_DEFAULT,
+        Compression::Zstd(9),
+        Compression::Lz4,
+        Compression::None,
+    ] {
         let root = tempfile::tempdir().unwrap();
         let checkpoint = Checkpoint::new(root.path());
         let store = PublicationStore::open(&root.path().join("published")).unwrap();
@@ -47,8 +52,13 @@ fn a_seed_reads_back_as_its_image() {
         // Four pages hold data; the page written with zeros reads as zero.
         assert_eq!(generation.zero_pages, PAGES - 4);
         match (&generation.data, compression) {
-            (GenerationData::Zfile { index, .. }, Compression::Lz4) => {
+            (GenerationData::Zfile { index, codec, .. }, Compression::Lz4) => {
                 assert_eq!(index.size, 1024 + 4);
+                assert_eq!(*codec, agentrun_artifact_format::FrameCodec::Lz4);
+            }
+            (GenerationData::Zfile { index, codec, .. }, Compression::Zstd(_)) => {
+                assert_eq!(index.size, 1024 + 4);
+                assert_eq!(*codec, agentrun_artifact_format::FrameCodec::Zstd);
             }
             (GenerationData::Raw { object }, Compression::None) => {
                 assert_eq!(object.size, 4 * PAGE);
@@ -68,7 +78,7 @@ fn a_seed_reads_back_as_its_image() {
             memory.document.bytes()
         );
         let bundled = memory.bitmaps_and_indexes();
-        let expected = if compression == Compression::Lz4 {
+        let expected = if compression != Compression::None {
             3
         } else {
             2
@@ -166,4 +176,24 @@ fn a_sealed_chain_is_checked_against_its_identity_subject_and_objects() {
         matches!(error, crate::PublicationError::Gone { .. }),
         "{error}"
     );
+}
+
+#[test]
+fn a_memory_image_names_zstd_level_1_unless_it_names_another() {
+    assert_eq!(Compression::MEMORY_DEFAULT, Compression::Zstd(1));
+    for (text, compression) in [
+        ("\"lz4\"", Compression::Lz4),
+        ("\"none\"", Compression::None),
+        ("\"zstd:1\"", Compression::Zstd(1)),
+        ("\"zstd:22\"", Compression::Zstd(22)),
+    ] {
+        assert_eq!(
+            serde_json::from_str::<Compression>(text).unwrap(),
+            compression
+        );
+        assert_eq!(serde_json::to_string(&compression).unwrap(), text);
+    }
+    for bad in ["\"zstd:0\"", "\"zstd:23\"", "\"gzip\""] {
+        assert!(serde_json::from_str::<Compression>(bad).is_err(), "{bad}");
+    }
 }

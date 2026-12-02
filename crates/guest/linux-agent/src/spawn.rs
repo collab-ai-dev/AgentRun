@@ -208,9 +208,11 @@ pub struct Launcher {
 fn spawn_refusal(error: &std::io::Error, program: &str) -> SpawnError {
     use std::io::ErrorKind;
     let refusal = match error.kind() {
-        ErrorKind::NotFound | ErrorKind::PermissionDenied => {
-            agentrun_agent_core::invalid(format!("`{program}` is missing or not executable"))
-        }
+        // The OS error is kept: the start of a child also enters its directory and runs the
+        // hook, whose failures carry the same kinds as a missing or forbidden program.
+        ErrorKind::NotFound | ErrorKind::PermissionDenied => agentrun_agent_core::invalid(format!(
+            "`{program}` is missing or not executable: {error}"
+        )),
         ErrorKind::OutOfMemory => {
             agentrun_agent_core::exhausted(format!("short of memory to start `{program}`"))
         }

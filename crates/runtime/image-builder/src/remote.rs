@@ -2,7 +2,7 @@
 //!
 //! The encode reads only where the image holds data (`SEEK_DATA`, `SEEK_HOLE`), leaves out
 //! every 4,096-byte block that reads as zero, and carries every other block in an LSMT layer
-//! file, stored as a ZFile of LZ4 blocks (or raw), wrapped in a one-member tar archive: the
+//! file, stored as a ZFile of LZ4 or zstd blocks (or raw), wrapped in a one-member tar archive: the
 //! layer object, named by its SHA-256. Before the object is named, the layer is read back
 //! through a chain reader and must hash to the image. The disk chain document names the layer,
 //! the image's filesystem profile and role, the extents a node holds before a guest's first
@@ -22,8 +22,8 @@ use agentrun_artifact_format::{
 };
 use agentrun_identity::{ArtifactId, ObjectDigest};
 use agentrun_layer_codec::{
-    ChainReader, LayerEncoder, LayerSummary, OpenLayer, ReadScratch, ZFile, ZFileEncoder,
-    tar_headers, tar_trailer,
+    BlockCompressor, ChainReader, LayerEncoder, LayerSummary, OpenLayer, ReadScratch, ZFile,
+    ZFileEncoder, ZstdCompressor, tar_headers, tar_trailer,
 };
 use rustix::fs::SeekFrom;
 use sha2::{Digest, Sha256};
@@ -56,27 +56,40 @@ pub enum ObjectCompression {
     None,
     /// A ZFile of LZ4 blocks of `block_kib` KiB, each with its CRC32C.
     Lz4 { block_kib: u32 },
+    /// A ZFile of zstd blocks at `level` (1 to 22) of `block_kib` KiB, each with its CRC32C.
+    Zstd { level: u8, block_kib: u32 },
 }
 
 impl ObjectCompression {
-    /// Parses `--object-compression`: `lz4` or `none`. A zstd layer is refused: this release's
-    /// reader decodes only LZ4 blocks.
+    /// Parses `--object-compression`: `lz4`, `zstd:N` (N from 1 to 22) or `none`.
     pub fn parse(text: &str, block_kib: u32) -> Result<Self> {
+        let check_block = || {
+            let block = u64::from(block_kib) * 1024;
+            if !block.is_power_of_two() || !(512..=65_536).contains(&block) {
+                return bad_input(format!(
+                    "a ZFile block of {block_kib} KiB: a power of two up to 64"
+                ));
+            }
+            Ok(())
+        };
         match text {
             "lz4" => {
-                let block = u64::from(block_kib) * 1024;
-                if !block.is_power_of_two() || !(512..=65_536).contains(&block) {
-                    return bad_input(format!(
-                        "a ZFile block of {block_kib} KiB: a power of two up to 64"
-                    ));
-                }
+                check_block()?;
                 Ok(ObjectCompression::Lz4 { block_kib })
             }
             "none" => Ok(ObjectCompression::None),
-            other if other.starts_with("zstd") => bad_input(format!(
-                "object compression `{other}`: this release reads only LZ4 layers"
-            )),
-            other => bad_input(format!("object compression `{other}`: `lz4` or `none`")),
+            other => match other.strip_prefix("zstd:").map(str::parse::<u8>) {
+                Some(Ok(level)) if (1..=22).contains(&level) => {
+                    check_block()?;
+                    Ok(ObjectCompression::Zstd { level, block_kib })
+                }
+                Some(_) => bad_input(format!(
+                    "object compression `{other}`: a zstd level from 1 to 22"
+                )),
+                None => bad_input(format!(
+                    "object compression `{other}`: `lz4`, `zstd:N` or `none`"
+                )),
+            },
         }
     }
 }
@@ -339,17 +352,33 @@ fn encode_payload(
         }
         ObjectCompression::Lz4 { block_kib } => {
             let zfile = ZFileEncoder::new(sink, block_kib * 1024).context(LayerSnafu)?;
-            let mut encoder = LayerEncoder::new(zfile, size).context(LayerSnafu)?;
-            let scan = scan_image(file, path, size, &mut encoder)?;
-            let (zfile, summary) = encoder.finish().context(LayerSnafu)?;
-            let (mut sink, _) = zfile.finish().context(LayerSnafu)?;
-            sink.flush().context(IoSnafu {
-                action: "write the layer",
-                path,
-            })?;
-            Ok((scan, summary))
+            encode_zfile(file, path, size, zfile)
+        }
+        ObjectCompression::Zstd { level, block_kib } => {
+            let compressor = ZstdCompressor::new(level).context(LayerSnafu)?;
+            let zfile = ZFileEncoder::with_compressor(sink, block_kib * 1024, compressor, u64::MAX)
+                .context(LayerSnafu)?;
+            encode_zfile(file, path, size, zfile)
         }
     }
+}
+
+/// Encodes the image's data blocks into an LSMT file inside the ZFile `zfile`.
+fn encode_zfile<C: BlockCompressor>(
+    file: &File,
+    path: &Path,
+    size: u64,
+    zfile: ZFileEncoder<BufWriter<File>, C>,
+) -> Result<(Scan, LayerSummary)> {
+    let mut encoder = LayerEncoder::new(zfile, size).context(LayerSnafu)?;
+    let scan = scan_image(file, path, size, &mut encoder)?;
+    let (zfile, summary) = encoder.finish().context(LayerSnafu)?;
+    let (mut sink, _) = zfile.finish().context(LayerSnafu)?;
+    sink.flush().context(IoSnafu {
+        action: "write the layer",
+        path,
+    })?;
+    Ok((scan, summary))
 }
 
 /// The next data region at or after `from`: `(data, hole)`; `(size, size)` past the last.
@@ -568,7 +597,7 @@ fn bootstrap_extents(
                 length: lsmt_tail.length,
             });
         }
-        ObjectCompression::Lz4 { .. } => {
+        ObjectCompression::Lz4 { .. } | ObjectCompression::Zstd { .. } => {
             let source = FileSource::open(payload_path)?;
             let zfile = ZFile::open(&source).context(LayerSnafu)?;
             let block = u64::from(zfile.block_size());

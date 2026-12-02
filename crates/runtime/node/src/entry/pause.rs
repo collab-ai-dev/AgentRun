@@ -400,9 +400,11 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     // A guest that does not shed its memory is captured as it is: the shed only makes the
     // capture smaller.
     if prepared.is_ok()
-        && let Err(error) = core
-            .guest
-            .prepare_capture(&target, run.drop_page_cache, bound)
+        && let Err(error) = core.guest.prepare_capture(
+            &target,
+            run.drop_page_cache,
+            core.settings.reclaim_step_budget,
+        )
     {
         tracing::info!(%sandbox, %error, "the guest did not shed memory before its capture");
     }
@@ -415,6 +417,8 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     kp::kp_p2(&operation);
     let backend = live.backend_id;
     let generation = live.generation;
+    // The VMM exits as the checkpoint ends it; its layout stays until the seal took the disks.
+    let _release = core.hold_release(backend);
     let checkpointed = core.driver.checkpoint(
         operation,
         live.vm,

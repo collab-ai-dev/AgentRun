@@ -17,7 +17,9 @@ mod reader;
 
 pub use header::{DeltaHeader, FlushPolicy, ParentKind, PartKind, PayloadCache, RemotePart};
 pub use map::{Ownership, OwnershipMap};
-pub use reader::{BlockSource, Chain, RawFile, Resolved, SealedDelta, check_chain_depth};
+pub use reader::{
+    BlockSource, Chain, RawFile, Resolved, SealedDelta, check_chain_depth, check_sealed_depth,
+};
 
 use crate::codec::round_up;
 

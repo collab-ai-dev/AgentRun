@@ -322,6 +322,12 @@ impl<P: Ports> WarmController<P> {
 
         // Resolutions.
         let profiles: Vec<&StoreWarmProfile> = snapshot.warm_profiles.iter().collect();
+        tracing::debug!(
+            profiles = profiles.len(),
+            revision = snapshot.revision,
+            time_left = self.time_left(fence),
+            "a warm round plans"
+        );
         let mut to_resolve: BTreeMap<String, VecDeque<&StoreWarmProfile>> = BTreeMap::new();
         for p in &profiles {
             let id = (p.tenant_id.clone(), p.id.clone());

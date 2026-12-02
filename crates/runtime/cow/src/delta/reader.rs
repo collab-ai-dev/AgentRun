@@ -212,11 +212,11 @@ pub struct Chain<'a, B: ?Sized> {
 }
 
 impl<'a, B: BlockSource + ?Sized> Chain<'a, B> {
-    /// Stacks `layers` (newest first) over `base`. Refuses a chain deeper than `MAX_LAYERS - 1`
-    /// sealed files, a parent whose size differs from its child's, and a parent kind that does
-    /// not match what lies below.
+    /// Stacks `layers` (newest first) over `base`. Refuses a chain deeper than `MAX_LAYERS`
+    /// sealed files (a full chain once its writer is sealed), a parent whose size differs from
+    /// its child's, and a parent kind that does not match what lies below.
     pub fn new(layers: Vec<SealedDelta<'a>>, base: &'a B) -> Result<Self> {
-        check_chain_depth(layers.len())?;
+        check_sealed_depth(layers.len())?;
         for (i, layer) in layers.iter().enumerate() {
             let header = layer.header();
             let (parent_size, parent_is_delta) = match layers.get(i + 1) {
@@ -274,6 +274,21 @@ impl<B: BlockSource + ?Sized> BlockSource for Chain<'_, B> {
             None => self.base.read_block(block, out),
         }
     }
+}
+
+/// Refuses a chain headed by a sealed file that holds more than `MAX_LAYERS` sealed files: a
+/// writer that stood on `MAX_LAYERS - 1` sealed deltas is the 32nd once it is sealed.
+pub fn check_sealed_depth(sealed: usize) -> Result<()> {
+    ensure!(
+        sealed <= MAX_LAYERS,
+        ValueSnafu {
+            format: Format::Chain,
+            field: "depth",
+            value: sealed as u64,
+            reason: "the chain holds more than 32 sealed files above its base",
+        }
+    );
+    Ok(())
 }
 
 /// Refuses a chain of more than `MAX_LAYERS - 1` sealed files above its base.

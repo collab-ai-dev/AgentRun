@@ -165,8 +165,9 @@ impl Pin {
     }
 
     /// Retains the file base `base` for the pin: a hard link in `retained-bases/` of `data`
-    /// named by the base's device and inode (or across disks a copy, counted), which the pin
-    /// reaches by the symlink `name`.
+    /// named by the base's device, inode, length and modification time (or across disks a copy,
+    /// counted), which the pin reaches by the symlink `name`. The length and the time keep a
+    /// copy of a base that went from being taken for a later file that reuses its inode.
     pub fn retain_base(
         &self,
         data: &DataDirectory,
@@ -178,9 +179,14 @@ impl Pin {
             op: "stat the base",
             path: base,
         })?;
-        let retained = data
-            .retained_bases()?
-            .join(format!("base-{}-{}", meta.dev(), meta.ino()));
+        let retained = data.retained_bases()?.join(format!(
+            "base-{}-{}-{}-{}.{:09}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec()
+        ));
         let outcome = link_or_copy(base, &retained)?;
         let link = self.dir.join(name);
         std::os::unix::fs::symlink(&retained, &link).context(IoSnafu {

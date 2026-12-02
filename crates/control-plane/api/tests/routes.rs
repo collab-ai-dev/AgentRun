@@ -322,7 +322,12 @@ async fn create_refusals() {
             Some(json!({"source": {"kind": "restore", "from": {"kind": "snapshot", "snapshot": "art1-tenant01-0190f0e87c1a70008000000000000001"}, "template": "base"}})),
         )
         .await;
-    assert_eq!(snapshot.body["code"], "unsupported_combination");
+    assert_eq!(
+        snapshot.status,
+        StatusCode::NOT_FOUND,
+        "a snapshot the caller may not read: {}",
+        snapshot.body
+    );
 }
 
 #[tokio::test]
@@ -597,7 +602,7 @@ async fn lifecycle_verbs_reach_the_owner() {
 }
 
 #[tokio::test]
-async fn actions_this_cell_does_not_offer_are_refused_after_their_checks() {
+async fn a_fork_is_an_operation_after_its_checks() {
     let cell = Cell::new().await;
     let id = cell.create().await;
     let fork = cell
@@ -609,8 +614,29 @@ async fn actions_this_cell_does_not_offer_are_refused_after_their_checks() {
             &key("f-1"),
         )
         .await;
-    assert_eq!(fork.status, StatusCode::BAD_REQUEST);
-    assert_eq!(fork.body["code"], "unsupported_combination");
+    assert_eq!(fork.status, StatusCode::ACCEPTED, "{}", fork.body);
+    assert_eq!(fork.body["kind"], "fork");
+    let again = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:fork"),
+            Some(TENANT_TOKEN),
+            Some(json!({"count": 2})),
+            &key("f-1"),
+        )
+        .await;
+    assert_eq!(again.body["operation_id"], fork.body["operation_id"]);
+    assert_eq!(again.header("idempotency-replayed"), Some("true"));
+    let published = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}:snapshot"),
+            Some(TENANT_TOKEN),
+            Some(json!({"publish": false})),
+            &key("s-1"),
+        )
+        .await;
+    assert_eq!(published.body["code"], "unsupported_combination");
     let too_many = cell
         .call_with(
             Method::POST,

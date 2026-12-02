@@ -14,6 +14,12 @@ pub struct RegisteredTemplateRef {
     pub manifest_digest: String,
     #[serde(rename = "origin")]
     pub origin: String,
+    /// The template's durable location as the registration recorded it, `origin://<origin>/<key>`: the copy of its disk chain document (or of its disk image).
+    #[serde(rename = "durable_location", skip_serializing_if = "Option::is_none")]
+    pub durable_location: Option<String>,
+    /// The copy of each object the template's manifests name, as its registration bound it; a pulling node reads each object at that copy; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
+    #[serde(rename = "copies", skip_serializing_if = "Option::is_none")]
+    pub copies: Option<Vec<models::ObjectCopyRef>>,
     #[serde(rename = "backend")]
     pub backend: models::NodeBackend,
     #[serde(rename = "startups")]
@@ -47,6 +53,8 @@ impl RegisteredTemplateRef {
             artifact_id,
             manifest_digest,
             origin,
+            durable_location: None,
+            copies: None,
             backend,
             startups,
             level,

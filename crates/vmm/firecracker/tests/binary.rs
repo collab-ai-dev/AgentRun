@@ -601,6 +601,44 @@ mod linux {
         );
         let head = fs::read(&layer).unwrap();
         assert!(head[..offset as usize].iter().all(|b| *b == 0));
+
+        // Updates back to back on the two-queue drive while the guest is paused: a seal in
+        // place, a cut to a child, then the guest's writes into the child and the child's seal.
+        // Every update reaches each queue, the idle ones included.
+        let patch = |name: &str| {
+            vmm.call(ApiCall::PatchDrive(DriveUpdate {
+                drive_id: "data".into(),
+                path_on_host: Some(dir.join(name).display().to_string()),
+                rate_limiter: None,
+            }));
+        };
+        patch("data.1.cow");
+        assert!(sealed(&dir.join("data.1.cow")));
+        writer(
+            dir,
+            "data.3.cow",
+            ParentKind::SealedDelta,
+            "data.1.cow",
+            DATA_SIZE,
+        );
+        patch("data.3.cow");
+        assert!(!sealed(&dir.join("data.3.cow")));
+        let mark = vmm.console_text().len();
+        vmm.call(ApiCall::PatchVm(VmRunState::Resumed));
+        let tick = vmm.await_tick(mark);
+        let mark = vmm.console_text().len();
+        assert!(vmm.await_tick(mark) > tick);
+        vmm.call(ApiCall::PatchVm(VmRunState::Paused));
+        patch("data.3.cow");
+        assert!(sealed(&dir.join("data.3.cow")));
+        let child = fs::File::open(dir.join("data.3.cow")).unwrap();
+        let io = agentrun_cow::PositionalIo::new(child.try_clone().unwrap());
+        let header = agentrun_cow::file::read_header(&io).unwrap();
+        let map = agentrun_cow::file::load_sealed_map(&child, &io, &header).unwrap();
+        assert!(
+            map.owned().next().is_some(),
+            "the guest's writes after the cut are in the child"
+        );
         drop(vmm);
 
         // A restore of the first capture over a new writer of the sealed drive.

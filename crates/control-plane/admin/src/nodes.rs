@@ -168,7 +168,12 @@ impl HttpNodes {
         }
     }
 
+    /// The URL of `path` on the node: an address the node registered with its scheme as it is,
+    /// `host:port` under this process's own scheme.
     fn url(&self, node: &NodeTarget, path: &str) -> String {
+        if node.control_address.contains("://") {
+            return format!("{}{path}", node.control_address.trim_end_matches('/'));
+        }
         let scheme = if self.client.speaks_tls() {
             "https"
         } else {

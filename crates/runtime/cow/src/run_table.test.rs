@@ -181,3 +181,9 @@ fn the_encoder_refuses_what_the_decoder_refuses() {
     table.runs[2].length = FILE;
     assert_eq!(table.encode().unwrap_err().refused(), "bounds");
 }
+
+#[test]
+fn a_run_whose_source_range_overflows_is_refused() {
+    let offset = u64::MAX - 4095;
+    assert_eq!(refused(1, &[(0, 8192, 1, offset)]), "offset");
+}

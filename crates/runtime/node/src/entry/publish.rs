@@ -18,8 +18,8 @@ use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_node_store::{BodyCodec, NodeTxn, PublicationIntentRow, WriterUse};
 use agentrun_publication::retry::{Jitter, RetryPolicy};
 use agentrun_publication::{
-    EncodeOrder, EncodedContent, FailureClass, PublicationOutcome, PublicationStep, SendOrder,
-    SentCopy, StepKind,
+    ArtifactRow, EncodeOrder, EncodedContent, FailureClass, LayoutEntry, PublicationOutcome,
+    PublicationStep, SendOrder, SentCopy, StepKind,
 };
 use agentrun_vmm_driver::Driver;
 use ahash::AHashSet;
@@ -381,6 +381,110 @@ fn outcome_of(value: serde_json::Value) -> Next {
     }
 }
 
+/// The media type of the checkpoint manifest a closure carries.
+const MANIFEST_MEDIA_TYPE: &str = "application/json";
+
+/// The media type of every other file of a closure.
+const BLOB_MEDIA_TYPE: &str = "application/octet-stream";
+
+/// The closure of a sealed checkpoint as it lies: every regular file of its directory a blob,
+/// and the backend's checkpoint manifest (else the directory's one JSON file) stored as its
+/// canonical bytes. Memory and disk are published as the closure holds them.
+fn closure_row<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &crate::engine::CheckpointRecord,
+) -> Result<ArtifactRow> {
+    let directory = std::path::PathBuf::from(&checkpoint.directory);
+    let mut layout = Vec::new();
+    let mut pending = vec![directory.clone()];
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|error| EngineError::Io {
+            what: "list a checkpoint's files",
+            path: dir.clone(),
+            error,
+            location: snafu::location!(),
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| EngineError::Io {
+                what: "list a checkpoint's files",
+                path: dir.clone(),
+                error,
+                location: snafu::location!(),
+            })?;
+            let path = entry.path();
+            let meta = std::fs::metadata(&path).map_err(|error| EngineError::Io {
+                what: "read a checkpoint file's size",
+                path: path.clone(),
+                error,
+                location: snafu::location!(),
+            })?;
+            if meta.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(&directory) else {
+                continue;
+            };
+            let name = relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            layout.push((name, meta.len()));
+        }
+    }
+    layout.sort();
+    let manifest_file = core
+        .driver
+        .checkpoint_manifest_file()
+        .filter(|file| layout.iter().any(|(name, _)| name == file))
+        .map(str::to_owned)
+        .or_else(|| {
+            let mut json = layout.iter().filter(|(name, _)| name.ends_with(".json"));
+            match (json.next(), json.next()) {
+                (Some((name, _)), None) => Some(name.clone()),
+                _ => None,
+            }
+        })
+        .ok_or_else(|| EngineError::ArtifactUnavailable {
+            what: format!(
+                "checkpoint {} names no checkpoint manifest",
+                checkpoint.directory
+            ),
+            location: snafu::location!(),
+        })?;
+    let layout = layout
+        .into_iter()
+        .map(|(name, size)| LayoutEntry {
+            media_type: if name == manifest_file {
+                MANIFEST_MEDIA_TYPE
+            } else {
+                BLOB_MEDIA_TYPE
+            }
+            .to_owned(),
+            name,
+            size,
+        })
+        .collect();
+    Ok(ArtifactRow {
+        kind: agentrun_artifact_format::ArtifactKind::Snapshot,
+        parent: None,
+        template: checkpoint.template.clone().unwrap_or_default(),
+        agent_version: agentrun_artifact_format::AgentVersion {
+            major: checkpoint.agent_wire,
+            minor: 0,
+        },
+        checkpoint: directory,
+        manifest_file,
+        layout,
+        memory_chain: None,
+        toolkits: None,
+    })
+}
+
 impl<D: Driver + 'static> Engine<D> {
     /// Ensures the publication of a checkpoint the node holds: the first ensure writes the job's
     /// row, every later one finds it. Never refused for want of a turn: the schedule turns the
@@ -397,6 +501,10 @@ impl<D: Driver + 'static> Engine<D> {
             return Ok(job.status());
         }
         let checkpoint = load_checkpoint(core, &order.artifact_id)?;
+        let mut order = order;
+        if order.encode.artifact.is_none() {
+            order.encode.artifact = Some(closure_row(core, &checkpoint)?);
+        }
         let job = Job {
             artifact_id: order.artifact_id,
             phase: JobPhase::Encoding,

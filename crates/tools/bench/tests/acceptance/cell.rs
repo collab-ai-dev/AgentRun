@@ -649,6 +649,17 @@ impl Cell {
             arguments.push("--api-server-url".to_owned());
             arguments.push(format!("http://{}", replica.address));
         }
+        // The worker's identity: it dials each node's fact stream over mutual TLS, as the warm
+        // controller and the reaper read stock and liveness from the facts.
+        let files = self.pki.identity(&self.root.join("pki"), "admin-0")?;
+        for (flag, path) in [
+            ("--tls-cert", &files.certificate),
+            ("--tls-key", &files.key),
+            ("--tls-ca", &files.ca),
+        ] {
+            arguments.push(flag.to_owned());
+            arguments.push(path.display().to_string());
+        }
         arguments.extend(extra.iter().cloned());
         let flags = <agentrun_cp_admin::config::Flags as clap::Parser>::try_parse_from(&arguments)
             .map_err(|e| format!("the admin worker's flags: {e}"))?;

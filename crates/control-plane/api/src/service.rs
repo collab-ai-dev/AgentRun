@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use agentrun_api::models as public;
 use agentrun_domain::{IdempotencyKey, PageLimit};
-use agentrun_error::{Condition, PublicCode};
+use agentrun_error::PublicCode;
 use agentrun_identity::{DigestRoute, OperationId, SandboxId, TenantId};
 use agentrun_internal_api::models as internal;
 use agentrun_internal_api::validate::Validated;
@@ -64,6 +64,39 @@ pub enum Paused {
     /// An archived pause: the operation the node commits.
     Operation(Box<public::Operation>),
 }
+
+/// A fork as the service drives it: a snapshot is a fork of no children that always publishes.
+#[derive(Clone, Debug)]
+pub struct ForkPlan {
+    /// The route the request digests under.
+    pub route: DigestRoute,
+    /// The request body as received, which the operation digests.
+    pub body: serde_json::Value,
+    /// The children.
+    pub count: u32,
+    /// Whether the checkpoint is published.
+    pub publish: bool,
+    /// The children's labels; none takes the parent's.
+    pub labels: Option<std::collections::HashMap<String, String>>,
+    /// At most this many children on one node first.
+    pub spread: Option<public::ForkSpread>,
+    /// The checkpoint's memory compression.
+    pub memory_compression: Option<public::MemoryCompression>,
+    /// The children's remote memory backends.
+    pub remote_memory: Option<Vec<public::RemoteMemoryBackend>>,
+    /// The children's root realizations.
+    pub root: Option<Vec<public::RootfsRealization>>,
+    /// The bound of the parent's `before_checkpoint` hook.
+    pub hook_timeout_ms: Option<u64>,
+    /// The guest drops its clean page cache first.
+    pub drop_page_cache: Option<bool>,
+}
+
+/// The targets an archived resume tries at most.
+pub const ARCHIVED_RESUME_TARGETS: usize = 3;
+
+/// An archived restore's lease, in milliseconds.
+const RESTORE_LEASE_MS: i64 = 900_000;
 
 /// The settings of a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -697,10 +730,10 @@ impl ApiService {
             tenant_id: mutation.tenant_id,
             remote_memory,
             rootfs,
-            network_authority: internal::NodeNetworkAuthority {
-                mandatory_epoch: 0,
-                ceiling: None,
-            },
+            network_authority: self
+                .create
+                .network_authority(caller.tenant, &caller.policy)
+                .await?,
             vcpus: request.vcpus,
             mem_mib: request.mem_mib,
             limits: None,
@@ -710,12 +743,10 @@ impl ApiService {
         } else {
             nodes::VM_WORK
         };
-        if let Resolved::Archived(_) = self.owner.resolve(caller.tenant, sandbox).await? {
-            return Err(ApiError::refused_when(
-                PublicCode::Internal,
-                Condition::RetryableDependency,
-                "an archived resume is not offered by this cell",
-            ));
+        if let Resolved::Archived(anchor) = self.owner.resolve(caller.tenant, sandbox).await? {
+            return self
+                .resume_archived(caller, sandbox, &anchor, &request, &body)
+                .await;
         }
         let bytes = encode("resume", &body)?;
         let path = format!("/internal/v1/sandboxes/{sandbox}:resume");
@@ -738,6 +769,475 @@ impl ApiService {
             body: convert::record(&record, Some(&answer.body.data_plane.endpoint))?,
             replayed: answer.replayed,
         })
+    }
+
+    /// A cell's fork of a running sandbox, or its snapshot (a fork with no children): a durable
+    /// operation the admin worker's fork coordinator drives. The operation derives from the tenant,
+    /// the sandbox and the key, and stages the fork source's checkpoint, whose ID derives from it;
+    /// a retry with the key replays the operation and places nothing more. Each child ranks the
+    /// parent's node first; with `publish` (a snapshot always) every other admitted node follows,
+    /// so a child the parent's node cannot take restores the published checkpoint elsewhere. A
+    /// `spread` sends each node at most `max_per_node` children first.
+    pub async fn fork(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        request: ForkPlan,
+        key: &IdempotencyKey,
+    ) -> Result<Reply<public::Operation>> {
+        let policy = &caller.policy;
+        let (operation, mutation) =
+            mutation(caller.tenant, &sandbox, request.route, &request.body, key)?;
+        let (parent, record) = self.owner_node(caller, sandbox).await?;
+        if record.execution_id.is_none() {
+            return Err(ApiError::refused(
+                PublicCode::LifecycleConflict,
+                "the sandbox has no running guest",
+            ));
+        }
+        let parent_key = internal::NodeInstanceKey {
+            node_id: parent.node_id.to_string(),
+            instance_uid: parent.instance,
+        };
+        let artifact = agentrun_identity::ArtifactId::of_operation(
+            false,
+            caller.tenant,
+            operation,
+            agentrun_identity::ArtifactPurpose::ForkSource,
+        );
+        let mut others: Vec<internal::NodeInstanceKey> = self
+            .nodes
+            .view()
+            .nodes()
+            .filter(|node| node.node_id != parent.node_id)
+            .map(|node| internal::NodeInstanceKey {
+                node_id: node.node_id.to_string(),
+                instance_uid: node.instance,
+            })
+            .collect();
+        others.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        if let Some(spread) = &request.spread
+            && !request.publish
+            && request.count > spread.max_per_node
+            && spread.when_unsatisfiable == public::fork_spread::WhenUnsatisfiable::Reject
+        {
+            return Err(ApiError::refused(
+                PublicCode::UnsupportedCombination,
+                "a spread that needs a second node needs publish",
+            ));
+        }
+        let children: Vec<internal::InternalOperationChild> = (0..request.count)
+            .map(|slot| {
+                let mut nodes = vec![parent_key.clone()];
+                if request.publish && !others.is_empty() {
+                    let n = others.len();
+                    let start = usize::try_from(slot).unwrap_or(0) % n;
+                    nodes.extend((0..n).map(|i| others[(start + i) % n].clone()));
+                    if let Some(spread) = &request.spread
+                        && spread.max_per_node > 0
+                        && slot >= spread.max_per_node
+                    {
+                        nodes.rotate_left(1);
+                    }
+                }
+                nodes.truncate(8);
+                Ok(internal::InternalOperationChild {
+                    slot,
+                    state: internal::OperationChildState::Pending,
+                    sandbox_id: None,
+                    node_operation_id: None,
+                    nodes,
+                    labels: request.labels.clone(),
+                    remote_memory: match &request.remote_memory {
+                        Some(asked) => same_shape("remote memory", asked)?,
+                        None => policy.remote_memory.clone(),
+                    },
+                    rootfs: match &request.root {
+                        Some(asked) => same_shape("root", asked)?,
+                        None => policy.rootfs.clone(),
+                    },
+                    error: None,
+                    archive_target: policy.archive_target,
+                    replica_period_secs: policy.replica_period_secs,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let plan_digest = format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(
+                serde_json::to_vec(&children).unwrap_or_default()
+            )
+        );
+        let hook_timeout_ms = request
+            .hook_timeout_ms
+            .map(|ms| u32::try_from(ms.clamp(100, 600_000)).unwrap_or(600_000));
+        let fork_source = internal::NodeForkSourceRequest {
+            mutation: mutation.clone(),
+            artifact_id: artifact.to_string(),
+            fan_out: request.count.min(16),
+            child_plan_digest: plan_digest,
+            memory_compression: request
+                .memory_compression
+                .map(|c| same_shape("memory compression", &c))
+                .transpose()?,
+            hook_timeout_ms,
+            drop_page_cache: request.drop_page_cache,
+        };
+        let now = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
+        let authority = self
+            .create
+            .network_authority(caller.tenant, &caller.policy)
+            .await?;
+        let (view, created) = self
+            .store
+            .create_operation(&internal::OperationCreateRequest {
+                operation_id: uuid_of(operation),
+                tenant_id: caller.tenant.to_string(),
+                idempotency_key: key.as_str().to_owned(),
+                request_digest: mutation.operation_digest.clone(),
+                sandbox_id: Some(sandbox.to_string()),
+                kind: internal::OperationKind::Fork,
+                requested_completion: if request.publish {
+                    internal::RequestedCompletion::ChildrenTerminalAndArtifactReady
+                } else {
+                    internal::RequestedCompletion::ChildrenTerminal
+                },
+                coordinator_plan: Some(internal::CoordinatorPlan {
+                    source_node: Some(parent_key),
+                    target_node: None,
+                    fork_source_request: Some(fork_source),
+                    accepted_at: u64::try_from(now).unwrap_or(0),
+                    fork_network_authority: Some(authority),
+                    template_prepare_request: None,
+                    template_publish: None,
+                    migration_on_timeout: None,
+                }),
+                artifact_stage: Some(internal::ArtifactStageRequest {
+                    artifact_id: artifact.to_string(),
+                    tenant_id: caller.tenant.to_string(),
+                    created_by: caller.tenant.to_string(),
+                    kind: internal::ArtifactKind::Snapshot,
+                    parent_id: None,
+                    operation_id: uuid_of(operation),
+                    toolkit: None,
+                }),
+                children,
+                deadline: None,
+            })
+            .await?;
+        Ok(Reply {
+            status: StatusCode::ACCEPTED,
+            body: convert::operation(&view)?,
+            replayed: !created,
+        })
+    }
+
+    /// Replaces a running sandbox's VM with a restore of one of its own ready checkpoints, on
+    /// its owner node.
+    pub async fn rollback(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        request: public::RollbackRequest,
+        key: &IdempotencyKey,
+    ) -> Result<Reply<public::Sandbox>> {
+        let (_, mutation) = mutation(
+            caller.tenant,
+            &sandbox,
+            DigestRoute::SandboxesRollback,
+            &request,
+            key,
+        )?;
+        let record: internal::InternalArtifactRecord = self
+            .store
+            .find(&format!(
+                "/internal/v1/artifacts/{}?reader={}",
+                request.snapshot_id, caller.tenant
+            ))
+            .await?
+            .ok_or_else(|| ApiError::refused(PublicCode::NotFound, "no such snapshot"))?;
+        if record.kind != internal::ArtifactKind::Snapshot || record.recovery.is_some() {
+            return Err(ApiError::refused(PublicCode::NotFound, "no such snapshot"));
+        }
+        let ready = convert::ready_descriptor(&record).ok_or_else(|| {
+            ApiError::refused(PublicCode::SnapshotNotReady, "the snapshot is not ready")
+        })?;
+        let remote_memory = match &request.remote_memory {
+            Some(asked) => same_shape("remote memory", asked)?,
+            None => caller.policy.remote_memory.clone(),
+        };
+        let rootfs = match &request.root {
+            Some(asked) => same_shape("root", asked)?,
+            None => caller.policy.rootfs.clone(),
+        };
+        let path = format!("/internal/v1/sandboxes/{sandbox}:rollback");
+        let (node, before, answer) = self
+            .on_owner_record::<internal::NodeResumeReady>(
+                caller,
+                sandbox,
+                OwnerCall {
+                    method: Method::POST,
+                    path: &path,
+                    deadline: nodes::VM_WORK,
+                },
+                |record| {
+                    let body = internal::NodeRollbackRequest {
+                        mutation: mutation.clone(),
+                        execution_id: run_fence(record)?.execution_id,
+                        remote_memory: remote_memory.clone(),
+                        rootfs: rootfs.clone(),
+                        source: internal::AuthorizedArtifactDescriptor {
+                            kind: internal::AuthorizedArtifactKind::Ready,
+                            sealed: None,
+                            committed: None,
+                            ready: Some(ready.clone()),
+                            held: None,
+                        },
+                    };
+                    encode("rollback", &body).map(Some)
+                },
+            )
+            .await?;
+        let record = convert::ready_record(&before, &answer.body);
+        self.owner.publish(&node, &record);
+        Ok(Reply {
+            status: StatusCode::OK,
+            body: convert::record(&record, Some(&answer.body.data_plane.endpoint))?,
+            replayed: answer.replayed,
+        })
+    }
+
+    /// An archived resume: the anchor's resume is written before any node restores. The targets
+    /// rank the node the sandbox was archived on first (it keeps the checkpoint as a kept copy),
+    /// then every other admitted node; at most [`ARCHIVED_RESUME_TARGETS`] are tried. Each attempt
+    /// writes `Resume` on the anchor at the archived tenancy plus one, under an attempt operation
+    /// derived from the request's and the tenancy, then sends the restore. On ready the anchor is
+    /// confirmed (best effort; the admin worker settles a pending one); a target that refuses
+    /// before any effect is reverted and the next one tried at a higher tenancy; a target whose
+    /// outcome is unknown leaves the anchor pending, which the settler resolves, and the caller
+    /// is answered `503 restoring`.
+    async fn resume_archived(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        anchor: &internal::ArchivedAnchor,
+        request: &public::ResumeRequest,
+        resume: &internal::NodeResumeRequest,
+    ) -> Result<Reply<public::Sandbox>> {
+        if request.restart_application == Some(true) {
+            return Err(unsupported(
+                "an archived resume restores its application as it was captured",
+            ));
+        }
+        let artifact: internal::InternalArtifactRecord = self
+            .store
+            .find(&format!(
+                "/internal/v1/artifacts/{}?reader={}",
+                anchor.artifact_id, caller.tenant
+            ))
+            .await?
+            .ok_or_else(|| {
+                ApiError::refused(
+                    PublicCode::ArtifactUnavailable,
+                    "the sandbox's archive is not held by the cell",
+                )
+            })?;
+        if artifact.manifest_digest.as_deref() != Some(anchor.manifest_digest.as_str()) {
+            return Err(ApiError::refused(
+                PublicCode::LifecycleConflict,
+                "the archive's checkpoint is not the one the anchor names",
+            ));
+        }
+        let ready = convert::ready_descriptor(&artifact).ok_or_else(|| {
+            ApiError::refused(
+                PublicCode::ArtifactUnavailable,
+                "the sandbox's archive is not ready",
+            )
+        })?;
+        let request_operation = OperationId::from_uuid(resume.operation_id);
+        let mut tenancy: u64 = anchor.tenancy.parse().map_err(|_| {
+            ApiError::refused(PublicCode::Internal, "the anchor's tenancy is not a number")
+        })?;
+        let view = self.nodes.view();
+        let mut targets: Vec<Arc<NodeEntry>> = view
+            .nodes()
+            .filter(|node| {
+                anchor
+                    .reverted_owner
+                    .as_ref()
+                    .is_none_or(|reverted| reverted.instance_uid != node.instance)
+            })
+            .cloned()
+            .collect();
+        targets.sort_by_key(|node| {
+            (
+                node.node_id.as_str() != anchor.source.node_id,
+                node.node_id.to_string(),
+            )
+        });
+        targets.truncate(ARCHIVED_RESUME_TARGETS);
+        if targets.is_empty() {
+            return Err(ApiError::refused(
+                PublicCode::CapacityUnavailable,
+                "no admitted node can restore the sandbox",
+            ));
+        }
+        let mut expect_artifact = anchor.artifact_id.clone();
+        let mut last = None;
+        for target in targets {
+            let expect_tenancy = tenancy;
+            tenancy = tenancy.saturating_add(1);
+            let attempt = OperationId::resume_attempt(request_operation, tenancy);
+            let target_key = internal::NodeInstanceKey {
+                node_id: target.node_id.to_string(),
+                instance_uid: target.instance,
+            };
+            let now = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
+            let lease_until = now.saturating_add(RESTORE_LEASE_MS);
+            let command =
+                internal::AnchorCommand::ResumeAnchorCommand(internal::ResumeAnchorCommand {
+                    command: internal::resume_anchor_command::Command::Resume,
+                    expect_artifact_id: expect_artifact.clone(),
+                    expect_tenancy: expect_tenancy.to_string(),
+                    target: target_key.clone(),
+                    operation_id: uuid_of(attempt),
+                    lease_until,
+                    replica_of: None,
+                });
+            self.anchor_write(sandbox, &command).await?;
+            let restore = internal::NodeRestoreRequest {
+                restart_application: None,
+                request_id: request_uuid(),
+                operation_id: uuid_of(attempt),
+                operation_digest: resume.operation_digest.clone(),
+                tenant_id: caller.tenant.to_string(),
+                tenancy: tenancy.to_string(),
+                instance_uid: target.instance,
+                execution_id: agentrun_identity::ExecutionId::resume_execution(attempt).uuid(),
+                resume_mode: anchor.resume_mode,
+                source: internal::AuthorizedArtifactDescriptor {
+                    kind: internal::AuthorizedArtifactKind::Ready,
+                    sealed: None,
+                    committed: None,
+                    ready: Some(ready.clone()),
+                    held: None,
+                },
+                restore_spec: anchor.restore_spec.clone(),
+                remote_memory: resume.remote_memory.clone(),
+                rootfs: resume.rootfs.clone(),
+                lease_expires_at: lease_until,
+                expires_at: anchor.expires_at,
+                archive_after_secs: None,
+                network_authority: resume.network_authority.clone(),
+                archive_target: caller.policy.archive_target,
+                replica_period_secs: None,
+                diagnostics: None,
+                expiry: None,
+                activation: None,
+            };
+            let path = format!("/internal/v1/sandboxes/{sandbox}:restore");
+            let answered = self
+                .client
+                .verb::<internal::NodeResumeReady>(
+                    &target,
+                    Method::POST,
+                    &path,
+                    Some(encode("restore", &restore)?),
+                    nodes::VM_WORK,
+                )
+                .await;
+            match answered {
+                Ok(ready) => {
+                    let confirm = internal::AnchorCommand::ConfirmAnchorCommand(
+                        internal::ConfirmAnchorCommand {
+                            command: internal::confirm_anchor_command::Command::Confirm,
+                            owner: target_key,
+                            tenancy: tenancy.to_string(),
+                            operation_id: uuid_of(attempt),
+                        },
+                    );
+                    if let Err(error) = self.anchor_write(sandbox, &confirm).await {
+                        tracing::warn!(%sandbox, error = %error, "an archived resume's confirm was not written; the settler confirms it");
+                    }
+                    let record = match self.owner.resolve(caller.tenant, sandbox).await? {
+                        Resolved::Node { record, .. } => record,
+                        Resolved::Archived(_) => {
+                            return Err(ApiError::refused(
+                                PublicCode::Restoring,
+                                "the sandbox is restoring",
+                            ));
+                        }
+                    };
+                    return Ok(Reply {
+                        status: StatusCode::OK,
+                        body: convert::record(&record, Some(&ready.body.data_plane.endpoint))?,
+                        replayed: ready.replayed,
+                    });
+                }
+                Err(error)
+                    if error.peer_code().is_some_and(|code| {
+                        !matches!(
+                            code,
+                            internal::InternalErrorCode::OperationOutcomeAmbiguous
+                                | internal::InternalErrorCode::CreateOutcomeAmbiguous
+                                | internal::InternalErrorCode::Internal
+                        )
+                    }) =>
+                {
+                    let revert = internal::AnchorCommand::RevertAnchorCommand(
+                        internal::RevertAnchorCommand {
+                            command: internal::revert_anchor_command::Command::Revert,
+                            owner: target_key,
+                            tenancy: tenancy.to_string(),
+                            operation_id: uuid_of(attempt),
+                        },
+                    );
+                    let reverted = self.anchor_write(sandbox, &revert).await?;
+                    if let internal::SandboxAnchor::ArchivedAnchor(archived) = &reverted.anchor {
+                        expect_artifact.clone_from(&archived.artifact_id);
+                        tenancy = archived.tenancy.parse().unwrap_or(tenancy);
+                    }
+                    last = Some(error);
+                }
+                Err(_) => {
+                    return Err(ApiError::refused(
+                        PublicCode::Restoring,
+                        "the sandbox is restoring; ask again",
+                    ));
+                }
+            }
+        }
+        Err(last.unwrap_or_else(|| {
+            ApiError::refused(
+                PublicCode::CapacityUnavailable,
+                "no node restored the sandbox",
+            )
+        }))
+    }
+
+    /// Writes one anchor command; answers what it did.
+    async fn anchor_write(
+        &self,
+        sandbox: SandboxId,
+        command: &internal::AnchorCommand,
+    ) -> Result<internal::AnchorWrite> {
+        let body = encode("anchor command", command)?;
+        let mut tries = 0;
+        loop {
+            match self
+                .store
+                .call::<internal::AnchorWrite>(
+                    Method::PUT,
+                    &format!("/internal/v1/anchors/{sandbox}"),
+                    Some(body.clone()),
+                )
+                .await
+            {
+                Ok((_, write)) => return Ok(write),
+                Err(error) if error.is_unreachable() && tries < 2 => tries += 1,
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// Changes a running sandbox's vCPUs or memory.

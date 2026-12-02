@@ -260,3 +260,7 @@ lto = "fat"
 opt-level = 3
 debug = "line-tables-only"
 strip = "none"
+
+# Tests hash whole simulated disks; an unoptimized SHA-256 makes the acceptance scenarios crawl in debug builds.
+[profile.dev.package.sha2]
+opt-level = 3

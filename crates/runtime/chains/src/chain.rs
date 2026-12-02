@@ -1,5 +1,5 @@
 //! A disk chain as a chain directory holds it: an immutable base, zero to 31 sealed deltas over
-//! it, and at most one writer at the top, each naming its parent by a file name that resolves in
+//! it (32 once the writer that stood on 31 is sealed), and at most one writer at the top, each naming its parent by a file name that resolves in
 //! the directory. A reader walks the chain by those names alone.
 
 use std::fs::File;
@@ -7,7 +7,9 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use agentrun_cow::PositionalIo;
-use agentrun_cow::delta::{BLOCK, DeltaHeader, MAX_LAYERS, Ownership, OwnershipMap, ParentKind};
+use agentrun_cow::delta::{
+    BLOCK, DeltaHeader, MAX_LAYERS, Ownership, OwnershipMap, ParentKind, PartKind,
+};
 use agentrun_cow::file::{check_length, load_sealed_map, read_header, rebuild_writer_map};
 use snafu::{ResultExt, ensure};
 
@@ -76,7 +78,14 @@ impl DiskChain {
         let head = sealed_delta(dir, name)?;
         let mut chain = Self::below(dir, &head.header)?;
         chain.sealed.insert(0, head);
-        check_depth(chain.sealed.len())?;
+        // A writer that stood on 31 sealed deltas is the 32nd once sealed: a chain headed by a
+        // sealed file holds at most `MAX_LAYERS`.
+        ensure!(
+            chain.sealed.len() <= MAX_LAYERS,
+            ChainFullSnafu {
+                sealed: chain.sealed.len(),
+            }
+        );
         Ok(chain)
     }
 
@@ -289,6 +298,12 @@ impl ChainReader {
                     return Ok(());
                 }
                 Some(Ownership::Data) => {
+                    ensure!(
+                        layer.header.part_kind == PartKind::Payload,
+                        RefusedSnafu {
+                            reason: "a remote part's descriptor holds no payload: its device serves the block",
+                        }
+                    );
                     let at = layer.header.payload_offset() + block * BLOCK;
                     return read_exact(&layer.file, out, at).context(IoSnafu {
                         op: "read a sealed delta",

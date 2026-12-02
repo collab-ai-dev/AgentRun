@@ -304,15 +304,34 @@ pub enum SnapshotMode {
     Full,
 }
 
-/// An object encoding.
+/// An object encoding, spelled `lz4`, `zstd:N` (N from 1 to 22) or `none`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "String")]
 pub enum Compression {
     /// LZ4.
     #[default]
     Lz4,
+    /// zstd at a level from 1 to 22.
+    Zstd(u8),
     /// None.
     None,
+}
+
+impl TryFrom<String> for Compression {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        match text.as_str() {
+            "lz4" => Ok(Compression::Lz4),
+            "none" => Ok(Compression::None),
+            other => match other.strip_prefix("zstd:").map(str::parse::<u8>) {
+                Some(Ok(level)) if (1..=22).contains(&level) => Ok(Compression::Zstd(level)),
+                _ => Err(format!(
+                    "`{other}`: `lz4`, `zstd:N` (N from 1 to 22) or `none`"
+                )),
+            },
+        }
+    }
 }
 
 /// The `[snapshot]` section.
@@ -323,7 +342,7 @@ pub struct SnapshotSettings {
     pub mode: SnapshotMode,
     /// Disk-layer encoding when an operation names none.
     pub disk_object_compression: Compression,
-    /// Memory-layer encoding when an operation names none.
+    /// Memory-generation encoding when an operation names none: `zstd:1` by default.
     pub memory_object_compression: Compression,
     /// Threads of the memory frame pool.
     pub encode_threads: u32,
@@ -334,7 +353,7 @@ impl Default for SnapshotSettings {
         SnapshotSettings {
             mode: SnapshotMode::SoftDirty,
             disk_object_compression: Compression::Lz4,
-            memory_object_compression: Compression::Lz4,
+            memory_object_compression: Compression::Zstd(1),
             encode_threads: 4,
         }
     }

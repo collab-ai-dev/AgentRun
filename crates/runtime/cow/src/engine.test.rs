@@ -23,6 +23,10 @@ struct Faults {
     fail_sync: AtomicBool,
     short_reads: AtomicBool,
     map_writes: AtomicU64,
+    /// Payload writes so far.
+    payload_writes: AtomicU64,
+    /// The payload write (counted from 1) that fails with `ENOSPC`, 0 for none.
+    fail_payload_write_at: AtomicU64,
     punches: AtomicU64,
     allocations: AtomicU64,
     payload_offset: AtomicU64,
@@ -47,7 +51,12 @@ impl FileIo for FaultyIo {
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<usize> {
         let payload = self.faults.payload_offset.load(Ordering::Relaxed);
         let errno = if offset >= payload {
-            self.faults.payload_write_errno.load(Ordering::Relaxed)
+            let n = self.faults.payload_writes.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == self.faults.fail_payload_write_at.load(Ordering::Relaxed) {
+                rustix::io::Errno::NOSPC.raw_os_error()
+            } else {
+                self.faults.payload_write_errno.load(Ordering::Relaxed)
+            }
         } else {
             self.faults.map_writes.fetch_add(1, Ordering::Relaxed);
             self.faults.map_write_errno.load(Ordering::Relaxed)
@@ -862,7 +871,7 @@ fn the_queues_of_a_drive_share_one_image_and_update_together() {
 }
 
 #[test]
-fn the_gate_refuses_a_lone_engine_and_a_superseded_update() {
+fn the_gate_refuses_a_lone_engine_and_a_round_left_before_it_applied() {
     let fixture = Fixture::new(SIZE, |_| {});
     let mut first = fixture.open();
     let mut second = first.attach().unwrap();
@@ -874,8 +883,8 @@ fn the_gate_refuses_a_lone_engine_and_a_superseded_update() {
         UpdateOutcome::Joined
     );
     assert!(first.attach().is_err());
-    // It leaves before the update applied: the update is superseded until every joined
-    // engine left, which it now has.
+    // It leaves before the update applied, taking its join back; the round waits for it
+    // again.
     first.leave();
     assert_eq!(
         first.join(&DriveUpdate::Seal).unwrap(),
@@ -949,4 +958,213 @@ fn a_direct_open_takes_the_alignment_it_inherits() {
     if let Some((_, align)) = super::direct::open(&path, Some(inherited)).unwrap() {
         assert_eq!((align.memory, align.offset), (512, 512));
     }
+}
+
+#[test]
+fn a_multi_queue_drive_updates_twice_without_a_request_between() {
+    let fixture = Fixture::new(SIZE, |_| {});
+    let mut a = fixture.open();
+    let mut b = a.attach().unwrap();
+    a.write(0, &[1; B_LEN]).unwrap();
+    // A seal both queues join; neither serves a request afterwards.
+    assert_eq!(a.join(&DriveUpdate::Seal).unwrap(), UpdateOutcome::Joined);
+    assert_eq!(b.join(&DriveUpdate::Seal).unwrap(), UpdateOutcome::Applied);
+    assert!(a.is_sealed() || b.is_sealed());
+    // The next update (a switch) joins on both all the same.
+    let child = fixture.child("drive-0.cow", "c1.d0.cow", "drive-0.1.cow", false);
+    let update = DriveUpdate::Switch {
+        child: child.clone(),
+    };
+    let outcomes = [a.join(&update).unwrap(), b.join(&update).unwrap()];
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| **o == UpdateOutcome::Applied)
+            .count(),
+        1
+    );
+    // A queue that joined last time computes its update from the writer it served then: a
+    // switch to the writer the drive serves now is that writer's seal.
+    a.leave();
+    a.write(B, &[2; B_LEN]).unwrap();
+    assert_eq!(b.join(&DriveUpdate::Seal).unwrap(), UpdateOutcome::Joined);
+    assert_eq!(
+        a.join(&DriveUpdate::Switch { child }).unwrap(),
+        UpdateOutcome::Applied
+    );
+    a.leave();
+    b.leave();
+    assert!(a.is_sealed() && b.is_sealed());
+    let mut expected = base_image(SIZE);
+    expected[..B_LEN].fill(1);
+    expected[B_LEN..2 * B_LEN].fill(2);
+    assert_eq!(read_all(&mut a), expected);
+}
+
+#[test]
+fn an_aborted_round_does_not_wedge_the_next_update() {
+    let fixture = Fixture::new(SIZE, |_| {});
+    let mut a = fixture.open();
+    let mut b = a.attach().unwrap();
+    let mut c = a.attach().unwrap();
+    // Two of three queues join; the VMM gives up on the third and resumes the queues.
+    assert_eq!(a.join(&DriveUpdate::Seal).unwrap(), UpdateOutcome::Joined);
+    assert_eq!(b.join(&DriveUpdate::Seal).unwrap(), UpdateOutcome::Joined);
+    // One queue serves a request (it leaves the round); the other stays idle.
+    a.write(0, &[3; B_LEN]).unwrap();
+    c.write(B, &[4; B_LEN]).unwrap();
+    // The next round goes through with every queue, the idle one included.
+    let outcomes = [
+        a.join(&DriveUpdate::Seal).unwrap(),
+        b.join(&DriveUpdate::Seal).unwrap(),
+        c.join(&DriveUpdate::Seal).unwrap(),
+    ];
+    assert_eq!(outcomes[2], UpdateOutcome::Applied);
+    assert_eq!(outcomes[..2], [UpdateOutcome::Joined; 2]);
+    for engine in [&mut a, &mut b, &mut c] {
+        engine.leave();
+        assert!(engine.is_sealed());
+    }
+}
+
+#[test]
+fn a_zero_over_a_failed_write_reads_zero_after_a_reopen() {
+    let fixture = Fixture::new(SIZE, |_| {});
+    let mut engine = fixture.open();
+    // A write of two blocks in two segments whose second piece fails: the first block's
+    // payload is allocated, its owner stays the parent's.
+    fixture
+        .faults
+        .fail_payload_write_at
+        .store(2, Ordering::Relaxed);
+    let first = [0xD1; B_LEN];
+    let second = [0xD2; B_LEN];
+    let bufs = [IoSlice::new(&first), IoSlice::new(&second)];
+    engine
+        .execute(EngineRequest::Write {
+            offset: 4 * B,
+            bufs: &bufs,
+        })
+        .unwrap_err();
+    fixture
+        .faults
+        .fail_payload_write_at
+        .store(0, Ordering::Relaxed);
+    assert_eq!(engine.ownership(4), Ownership::Inherit);
+    // The guest zeroes both blocks: the zero must punch what the failed write allocated.
+    let punches = fixture.faults.punches.load(Ordering::Relaxed);
+    engine.discard(4 * B, 2 * B).unwrap();
+    assert!(fixture.faults.punches.load(Ordering::Relaxed) > punches);
+    let mut expected = base_image(SIZE);
+    expected[4 * B_LEN..6 * B_LEN].fill(0);
+    assert_eq!(read_all(&mut engine), expected);
+    // A reopen, and the node's seal of the writer no engine holds, read the zero.
+    drop(engine);
+    let mut engine = fixture.open();
+    assert_eq!(read_all(&mut engine), expected);
+    drop(engine);
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(fixture.path("drive-0.cow"))
+        .unwrap();
+    let io = PositionalIo::new(file.try_clone().unwrap());
+    crate::file::seal_file(&file, &io).unwrap();
+    let map = load_sealed_map(&file, &io, &header_of(&fixture.path("drive-0.cow"))).unwrap();
+    assert_eq!(map.get(4), Some(Ownership::Zero));
+    assert_eq!(map.get(5), Some(Ownership::Zero));
+}
+
+#[test]
+fn an_unseal_reads_as_the_sealed_file_after_a_rebuild() {
+    let fixture = Fixture::new(SIZE, |_| {});
+    let mut engine = fixture.open();
+    engine.write(0, &[0xA1; 4 * B_LEN]).unwrap();
+    // A zero whose punch fails reads as zero, and the seal records it so.
+    fixture.faults.fail_punch.store(true, Ordering::Relaxed);
+    engine.discard(B, B).unwrap_err();
+    fixture.faults.fail_punch.store(false, Ordering::Relaxed);
+    // A write that fails after its first piece leaves allocation under an inherited block.
+    fixture.faults.fail_payload_write_at.store(
+        fixture.faults.payload_writes.load(Ordering::Relaxed) + 2,
+        Ordering::Relaxed,
+    );
+    let pieces = [[0xB1; B_LEN], [0xB2; B_LEN]];
+    let bufs = [IoSlice::new(&pieces[0]), IoSlice::new(&pieces[1])];
+    engine
+        .execute(EngineRequest::Write {
+            offset: 8 * B,
+            bufs: &bufs,
+        })
+        .unwrap_err();
+    fixture
+        .faults
+        .fail_payload_write_at
+        .store(0, Ordering::Relaxed);
+    let expected = read_all(&mut engine);
+    assert!(expected[B_LEN..2 * B_LEN].iter().all(|b| *b == 0));
+    assert_eq!(expected[8 * B_LEN], base_byte(8));
+    engine.seal().unwrap();
+    drop(engine);
+    // The node gives the writer back unsealed: it reads as it did sealed, after a rebuild.
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(fixture.path("drive-0.cow"))
+        .unwrap();
+    crate::file::unseal_file(&file, &PositionalIo::new(file.try_clone().unwrap())).unwrap();
+    drop(file);
+    let mut engine = fixture.open();
+    assert_eq!(read_all(&mut engine), expected);
+    // The engine's own unseal keeps that too.
+    engine.seal().unwrap();
+    engine.unseal().unwrap();
+    drop(engine);
+    let mut engine = fixture.open();
+    assert_eq!(read_all(&mut engine), expected);
+}
+
+/// `SEEK_DATA` reports an unwritten extent as data once a read brought its pages into the page
+/// cache (ext4 does): the rebuild must still find an allocated-ahead block unowned. Linux only:
+/// it needs `fallocate` and `FS_IOC_FIEMAP`.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unwritten_chunk_read_into_the_page_cache_rebuilds_unowned() {
+    let fixture = Fixture::new(SIZE, |h| h.allocate_ahead = 3);
+    let mut engine = fixture.open();
+    engine.write(B, &[0x42; B_LEN]).unwrap();
+    assert_eq!(fixture.faults.allocations.load(Ordering::Relaxed), 1);
+    drop(engine);
+    // A buffered read of the whole chunk's payload pulls the unwritten blocks into the cache.
+    let header = header_of(&fixture.path("drive-0.cow"));
+    let file = File::open(fixture.path("drive-0.cow")).unwrap();
+    let mut chunk = vec![0u8; 8 * B_LEN];
+    file.read_exact_at(&mut chunk, header.payload_offset())
+        .unwrap();
+    assert!(chunk[..B_LEN].iter().all(|b| *b == 0));
+    let mut engine = fixture.open();
+    for block in 0..8 {
+        let expected = if block == 1 {
+            Ownership::Data
+        } else {
+            Ownership::Inherit
+        };
+        assert_eq!(engine.ownership(block), expected, "block {block}");
+    }
+    let mut expected = base_image(SIZE);
+    expected[B_LEN..2 * B_LEN].fill(0x42);
+    assert_eq!(read_all(&mut engine), expected);
+    // The node's seal of the writer finds the same.
+    drop(engine);
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .open(fixture.path("drive-0.cow"))
+        .unwrap();
+    let io = PositionalIo::new(file.try_clone().unwrap());
+    crate::file::seal_file(&file, &io).unwrap();
+    let map = load_sealed_map(&file, &io, &header_of(&fixture.path("drive-0.cow"))).unwrap();
+    assert_eq!(map.get(0), Some(Ownership::Inherit));
+    assert_eq!(map.get(1), Some(Ownership::Data));
+    assert_eq!(map.get(2), Some(Ownership::Inherit));
 }

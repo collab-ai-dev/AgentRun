@@ -18,6 +18,8 @@ fn an_update_applies_when_every_attached_engine_joined() {
         gate.leave(true);
     }
     assert_eq!(gate.join().unwrap(), Joined::Waiting);
+    assert_eq!(gate.join().unwrap(), Joined::Waiting);
+    assert_eq!(gate.join().unwrap(), Joined::Last);
 }
 
 #[test]
@@ -36,18 +38,33 @@ fn mutated_clears_only_with_a_seal() {
 }
 
 #[test]
-fn leaving_before_the_update_applied_supersedes_it() {
+fn leaving_before_the_update_applied_takes_the_join_back() {
     let gate = Gate::new();
     gate.attach().unwrap();
     gate.attach().unwrap();
     assert_eq!(gate.join().unwrap(), Joined::Waiting);
     assert_eq!(gate.join().unwrap(), Joined::Waiting);
     gate.leave(false);
-    // A late joiner of the superseded update is refused, so it never applies half joined.
-    assert!(gate.join().is_err());
-    gate.leave(false);
-    // Every joined engine left: a new update may begin.
+    // A third join does not complete a round one engine left: nothing applies half joined.
     assert_eq!(gate.join().unwrap(), Joined::Waiting);
+    assert_eq!(gate.join().unwrap(), Joined::Last);
+}
+
+#[test]
+fn an_applied_update_closes_its_round() {
+    let gate = Gate::new();
+    gate.attach().unwrap();
+    assert_eq!(gate.join().unwrap(), Joined::Waiting);
+    assert_eq!(gate.join().unwrap(), Joined::Last);
+    gate.applied(true);
+    // Neither engine has left yet: the next round starts empty all the same.
+    assert_eq!(gate.join().unwrap(), Joined::Waiting);
+    gate.leave(true);
+    assert_eq!(gate.join().unwrap(), Joined::Last);
+    gate.applied(true);
+    gate.leave(true);
+    gate.leave(true);
+    assert!(gate.attach().is_ok());
 }
 
 #[test]

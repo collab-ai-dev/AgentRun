@@ -293,8 +293,12 @@ fn write_staged(
             finish_sink(sink, staged)?;
             (summary, summary.layer_size)
         }
-        Compression::Lz4 => {
-            let zfile = ZFileEncoder::new(sink, ZFILE_BLOCK).context(LayerSnafu { what })?;
+        Compression::Lz4 | Compression::Zstd(_) => {
+            let Some(compressor) = compression.compressor()? else {
+                return refused("a compressed layer of no compressor");
+            };
+            let zfile = ZFileEncoder::with_compressor(sink, ZFILE_BLOCK, compressor, u64::MAX)
+                .context(LayerSnafu { what })?;
             let mut encoder =
                 LayerEncoder::new(zfile, virtual_size).context(LayerSnafu { what })?;
             feed(&mut Recorder {
@@ -510,7 +514,7 @@ fn bootstrap_extents(
                 length: summary.layer_size - tail,
             });
         }
-        Compression::Lz4 => {
+        Compression::Lz4 | Compression::Zstd(_) => {
             let source = FileSource::open(path)?;
             let window = Window::new(&source, payload.offset, payload.length);
             let zfile = ZFile::open(&window).context(LayerSnafu {

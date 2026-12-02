@@ -769,6 +769,12 @@ pub fn ready(
         &request.durable_locations,
         None,
     )?;
+    bind_copies(
+        tx,
+        artifact_id,
+        &request.durable_locations,
+        request.copies.as_deref(),
+    )?;
     if let Some(parent) = artifact.record.parent_id.clone() {
         add_ref(
             tx,
@@ -963,5 +969,39 @@ pub fn commit_checkpoint(
         &objects,
         &artifact.durable_locations,
         held_root.as_deref(),
+    )?;
+    bind_copies(
+        tx,
+        &artifact.artifact_id,
+        &artifact.durable_locations,
+        artifact.copies.as_deref(),
     )
+}
+
+/// The origin a durable location `origin://<origin>/<key>` names.
+fn origin_of(location: &str) -> Option<&str> {
+    location
+        .strip_prefix("origin://")?
+        .split_once('/')
+        .map(|(origin, _)| origin)
+}
+
+/// Binds a transition's copies on the origin its first durable location names; a transition
+/// that names copies but no location is refused.
+fn bind_copies(
+    tx: &mut dyn Tx,
+    artifact_id: &str,
+    locations: &[String],
+    copies: Option<&[agentrun_internal_api::models::ObjectCopyRef]>,
+) -> Result<()> {
+    let Some(copies) = copies.filter(|c| !c.is_empty()) else {
+        return Ok(());
+    };
+    let Some(origin) = locations.first().and_then(|l| origin_of(l)) else {
+        return refuse(
+            Refusal::InvalidRequest,
+            "a transition that binds copies names no durable location",
+        );
+    };
+    super::copies::bind(tx, origin, copies, artifact_id)
 }

@@ -190,6 +190,15 @@ impl RunTable {
                     reason: "a run ends past the memory file",
                 }
             );
+            ensure!(
+                run.offset.checked_add(run.length).is_some(),
+                ValueSnafu {
+                    format: FORMAT,
+                    field: "offset",
+                    value: i,
+                    reason: "a run's source range ends past the largest offset",
+                }
+            );
             match run.source {
                 RunSource::Layer(k) => ensure!(
                     k != ZERO_SOURCE && (1..=self.layers).contains(&k),

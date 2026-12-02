@@ -25,6 +25,7 @@
 
 pub mod backend;
 pub mod cell;
+pub mod children;
 pub mod command;
 pub mod control;
 pub mod dev;
@@ -39,6 +40,7 @@ pub mod start;
 pub mod systemd;
 pub mod topology;
 pub mod units;
+pub mod warmup;
 
 pub use error::{DaemonError, Result};
 

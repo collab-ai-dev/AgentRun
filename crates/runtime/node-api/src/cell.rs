@@ -118,6 +118,31 @@ pub(crate) fn sealed_descriptor<D: Driver + 'static>(
     })
 }
 
+/// The copies a publication's root binds, as a transition names them for the store to bind: none
+/// where the root binds none or more than one call carries (the store then binds none, and a
+/// later publication stores new copies, which is always correct).
+pub(crate) fn copy_list<T>(
+    copies: &[T],
+    parts: impl Fn(&T) -> (String, String, bool),
+) -> Option<Vec<internal::ObjectCopyRef>> {
+    (!copies.is_empty() && copies.len() <= COPIES_PER_CALL).then(|| {
+        copies
+            .iter()
+            .map(|copy| {
+                let (name, copy, new) = parts(copy);
+                internal::ObjectCopyRef {
+                    name,
+                    copy,
+                    new: Some(new),
+                }
+            })
+            .collect()
+    })
+}
+
+/// The most copies one transition binds.
+const COPIES_PER_CALL: usize = 4096;
+
 /// The archived checkpoint as the commit names it.
 fn archive_artifact<D: Driver + 'static>(
     engine: &Engine<D>,
@@ -169,6 +194,7 @@ fn archive_artifact<D: Driver + 'static>(
                 document_digest: chain.to_string(),
             }),
         object_digests: copies.iter().map(|copy| copy.name.to_string()).collect(),
+        copies: copy_list(copies, |c| (c.name.to_string(), c.copy.to_string(), c.new)),
         object_count: content.objects,
     })
 }

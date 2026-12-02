@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use agentrun_cp_placement::client::{Keyring, NodeDialer, NodeTarget};
 use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Reason, Unplaceable};
+pub use agentrun_cp_placement::worker::WarmHeld;
 use agentrun_cp_placement::worker::{Membership, PlacementWorker};
 use agentrun_identity::{InstanceId, TenantId};
 use agentrun_scheduling::{NodeKey, TenantTerms};
@@ -28,6 +29,13 @@ pub trait Placer: Send + Sync + std::fmt::Debug + 'static {
 
     /// Installs a tenant's fairness terms.
     fn set_terms(&self, tenant: TenantId, terms: TenantTerms) -> Result<()>;
+
+    /// The warm stock of `tenant` the live nodes last reported; none where the step reads no
+    /// facts.
+    fn warm_stock(&self, tenant: TenantId) -> Vec<WarmHeld> {
+        let _ = tenant;
+        Vec::new()
+    }
 }
 
 /// The placement worker as the placement step.
@@ -58,6 +66,10 @@ impl<D: NodeDialer> Placer for WorkerPlacer<D> {
 
     fn is_ready(&self) -> bool {
         self.worker.is_ready()
+    }
+
+    fn warm_stock(&self, tenant: TenantId) -> Vec<WarmHeld> {
+        self.worker.warm_stock(tenant)
     }
 
     fn set_terms(&self, tenant: TenantId, terms: TenantTerms) -> Result<()> {

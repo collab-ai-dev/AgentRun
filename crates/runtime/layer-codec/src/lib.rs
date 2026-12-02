@@ -30,5 +30,5 @@ pub use zfile::{
     BlockCompressor, CODEC_LZ4, CODEC_ZSTD, FLAG_DIGEST, FLAG_HEADER_AUTHORITATIVE,
     FLAG_INDEX_COMPRESSED, Lz4Compressor, MAX_BLOCK_SIZE, MAX_BLOCKS, MIN_BLOCK_SIZE, ReadScratch,
     ZFILE_RECORD_BYTES, ZFILE_RECORD_SIZE, ZFile, ZFileEncoder, ZFileRecord, ZFileSummary,
-    lz4_literals, max_frame,
+    ZstdCompressor, lz4_literals, max_frame,
 };

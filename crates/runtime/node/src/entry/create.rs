@@ -687,6 +687,9 @@ impl<D: Driver + 'static> Engine<D> {
         record.archive_after_secs = options.archive_after_secs;
         if let Some(lease) = &options.archived {
             record.tenancy = lease.tenancy;
+            if let Some(execution) = lease.execution {
+                record.execution_id = Some(execution);
+            }
         }
         // A build of stock restored from a checkpoint owes its `after_restore` hook to the take.
         record.after_restore_owed = warm.is_some() && checkpoint.after_restore;
@@ -1219,6 +1222,8 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(self.fail_start(admitted, failure)?);
         }
         kp::kp_fz1(&operation);
+        // The VMM exits as the checkpoint ends it; its layout stays until the seal took the disks.
+        let release = core.hold_release(backend);
         let checkpointed = core.driver.checkpoint(
             operation,
             live.vm,
@@ -1263,6 +1268,7 @@ impl<D: Driver + 'static> Engine<D> {
                 Core::<D>::subsystem("start assembly", "retain a capture's disks", error)
             })
         });
+        drop(release);
         let disk_chain = match sealed {
             Ok(chain) => chain,
             Err(error) => {

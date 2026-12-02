@@ -1036,7 +1036,7 @@ impl HostFs for LinuxHost {
         let Ok(fs) = sys::fstatfs(fd) else {
             return true;
         };
-        let magic = fs.f_type as i64;
+        let magic = fs.f_type;
         self.magics.lock().insert(st.st_dev, magic);
         magic == NFS_MAGIC || magic == FUSE_MAGIC
     }
@@ -1383,21 +1383,19 @@ impl HostFs for LinuxHost {
 
     fn fstatfs(&self, fd: i32) -> SysResult<StatFs> {
         let s = sys::fstatfs(fd)?;
-        #[allow(unsafe_code)]
-        // SAFETY: `fsid_t` is two 32-bit words; reading them as such reads initialized memory.
-        let fsid: [i32; 2] = unsafe { std::mem::transmute(s.f_fsid) };
+        let fsid = s.f_fsid;
         Ok(StatFs {
-            fs_type: s.f_type as i64,
-            bsize: s.f_bsize as i64,
+            fs_type: s.f_type,
+            bsize: s.f_bsize,
             blocks: s.f_blocks,
             bfree: s.f_bfree,
             bavail: s.f_bavail,
             files: s.f_files,
             ffree: s.f_ffree,
             fsid,
-            namelen: s.f_namelen as i64,
-            frsize: s.f_frsize as i64,
-            flags: s.f_flags as i64,
+            namelen: s.f_namelen,
+            frsize: s.f_frsize,
+            flags: s.f_flags,
         })
     }
 

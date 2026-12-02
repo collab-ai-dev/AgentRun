@@ -67,8 +67,10 @@ pub enum FakeFault {
     RestoreFails(Disposition),
     /// A capture fails with this disposition.
     CaptureFails(Disposition),
-    /// A kill's VMM survives `SIGKILL`.
+    /// A kill's VMM survives `SIGKILL`: the signal does not reach it.
     KillSurvives,
+    /// A kill's VMM has its `SIGKILL` and outlives it, held in I/O, until the host ends it.
+    KillOutlived,
     /// A resize fails with this disposition.
     ResizeFails(Disposition),
     /// The next started guest never answers.
@@ -387,6 +389,15 @@ impl Driver for FakeDriver {
         None
     }
 
+    fn vm_usage(&self, vm: &FakeVm) -> Option<agentrun_vmm_driver::VmUsage> {
+        let state = self.host.state.lock();
+        let spec = state.procs.get(&vm.backend_id)?.description.spec();
+        Some(agentrun_vmm_driver::VmUsage {
+            cpu_usec: 1_000,
+            memory_bytes: spec.size.mem_mib() << 20,
+        })
+    }
+
     fn vm_oom_kills(&self, vm: &FakeVm) -> Option<u64> {
         self.host
             .state
@@ -476,8 +487,27 @@ impl Driver for FakeDriver {
     }
 
     fn end(&self, _op: OperationId, vm: &FakeVm) -> agentrun_vmm_driver::Result<()> {
-        self.host.exit(vm.backend_id);
-        Ok(())
+        let exited = self
+            .host
+            .state
+            .lock()
+            .procs
+            .get(&vm.backend_id)
+            .is_none_or(|proc| proc.state == ProcState::Exited);
+        if exited {
+            return Ok(());
+        }
+        match self
+            .host
+            .take(|fault| matches!(fault, FakeFault::KillSurvives | FakeFault::KillOutlived))
+        {
+            Some(FakeFault::KillSurvives) => Err(failed("end", Disposition::Indeterminate)),
+            Some(_) => Ok(()),
+            None => {
+                self.host.exit(vm.backend_id);
+                Ok(())
+            }
+        }
     }
 
     fn wait_ended(&self, vm: &FakeVm, timeout: Duration) -> Option<ExitStatus> {
@@ -1067,6 +1097,67 @@ impl GuestAgent for FakeGuest {
             .push((target.sandbox_id, early_kill));
         Ok(())
     }
+
+    fn sentry_dumps(
+        &self,
+        target: &GuestTarget,
+        containers: Option<Vec<String>>,
+        _bound: Duration,
+    ) -> Result<Vec<agentrun_guest_wire::operations::SentryDiagnostics>, GuestError> {
+        use agentrun_guest_wire::operations::{SentryDiagnostics, SentryHealth, SentryLauncher};
+        if !self.host.answers(target.backend_id) {
+            return Err(GuestError::Unanswered {
+                reason: "the guest is silent".into(),
+            });
+        }
+        let sentry = |launcher, container: Option<String>| SentryDiagnostics {
+            launcher,
+            container,
+            log: "{\"line\":1}\n".to_owned(),
+            log_dropped_bytes: 0,
+            metrics: Vec::new(),
+            health: SentryHealth {
+                timeout_ms: 1_000,
+                table_busy: false,
+                stuck: Vec::new(),
+                async_stuck_ms: None,
+            },
+            dump: Some("goroutine 1".to_owned()),
+            error: None,
+        };
+        Ok(match containers {
+            Some(names) => names
+                .into_iter()
+                .map(|name| sentry(SentryLauncher::Oci, Some(name)))
+                .collect(),
+            None => vec![sentry(SentryLauncher::Agent, None)],
+        })
+    }
+
+    fn metrics(
+        &self,
+        target: &GuestTarget,
+        _bound: Duration,
+    ) -> Result<agentrun_guest_wire::operations::MetricsResponse, GuestError> {
+        if !self.host.answers(target.backend_id) {
+            return Err(GuestError::Unanswered {
+                reason: "the guest is silent".into(),
+            });
+        }
+        Ok(agentrun_guest_wire::operations::MetricsResponse {
+            load1_milli: 0,
+            mem_available_bytes: 1 << 20,
+            mem_total_bytes: 2 << 20,
+            memory_scope:
+                agentrun_guest_wire::operations::MemoryMetricScope::GuestVisibleNotHostResident,
+            process_count: 1,
+            uptime_us: 1,
+            oom_kills: 0,
+            recent_oom_kills: Vec::new(),
+            supervised: Vec::new(),
+            hooks: None,
+        })
+    }
 }
 
 /// The fake native network: what it was told to admit and retire, and what it serves now.
@@ -1078,6 +1169,8 @@ pub struct FakeNetwork {
     pub retired: Mutex<Vec<(u64, u32)>>,
     /// The admissions served now, by epoch and mark.
     pub open: Mutex<BTreeMap<(u64, u32), crate::subsystems::EgressAdmission>>,
+    /// The sandboxes whose data plane is held.
+    pub held: Mutex<std::collections::BTreeSet<SandboxId>>,
 }
 
 impl FakeNetwork {
@@ -1093,19 +1186,23 @@ impl FakeNetwork {
 }
 
 impl crate::subsystems::NetworkPlane for FakeNetwork {
-    fn hand_over(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+    fn hand_over(&self, sandbox: SandboxId) -> Result<(), BoxError> {
+        self.held.lock().remove(&sandbox);
         Ok(())
     }
 
-    fn close_egress(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+    fn close_egress(&self, sandbox: SandboxId) -> Result<(), BoxError> {
+        self.held.lock().insert(sandbox);
         Ok(())
     }
 
-    fn open_egress(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+    fn open_egress(&self, sandbox: SandboxId) -> Result<(), BoxError> {
+        self.held.lock().remove(&sandbox);
         Ok(())
     }
 
-    fn release(&self, _sandbox: SandboxId) -> Result<(), BoxError> {
+    fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {
+        self.held.lock().remove(&sandbox);
         Ok(())
     }
 

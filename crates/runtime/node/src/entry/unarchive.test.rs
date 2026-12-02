@@ -40,6 +40,7 @@ fn lease(node: &FakeNode, tenancy: u64) -> ArchivedLease {
     ArchivedLease {
         tenancy: Tenancy(tenancy),
         lease_until_ms: node.clock.now_ms() + 900_000,
+        execution: None,
     }
 }
 

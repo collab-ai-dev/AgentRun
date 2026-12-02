@@ -231,12 +231,15 @@ pub fn build(
         settings.start_timeout,
     );
     let warm = match (&tokens.warm_controller, flags.api_server_url.is_empty()) {
-        (Some(token), false) => Some(HttpApiServers::new(
-            client.clone(),
-            &flags.api_server_url,
-            token.clone(),
-            settings.call_timeout,
-        )),
+        (Some(token), false) => Some(
+            HttpApiServers::new(
+                client.clone(),
+                &flags.api_server_url,
+                token.clone(),
+                settings.call_timeout,
+            )
+            .with_start_timeout(settings.start_timeout),
+        ),
         _ => {
             tracing::warn!("no API server URL or warm controller token: no warm stock is built");
             None
