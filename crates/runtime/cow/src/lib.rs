@@ -28,6 +28,9 @@ pub mod dirty_set;
 pub mod engine;
 pub mod file;
 pub mod run_table;
+#[cfg(test)]
+#[path = "testkit.test.rs"]
+mod testkit;
 
 pub use chain_index::{ChainIndex, IndexHeader, IndexLayout, Owner};
 pub use delta::{

@@ -24,7 +24,7 @@ fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
     use agentrun_identity::{BackendId, BackendKind};
     use agentrun_vmm_cloud_hypervisor::host::{ChHost, SpawnRequest};
     use agentrun_vmm_cloud_hypervisor::linux::{LinuxHost, landlock_abi};
-    use agentrun_vmm_cloud_hypervisor::spawn::VmmCommand;
+    use agentrun_vmm_cloud_hypervisor::spawn::{VMM_DEVICES, VmmCommand, staged_api_socket};
     use agentrun_vmm_driver::jail::account::{AccountConfig, DEFAULT_ACCOUNT_BASE};
     use agentrun_vmm_driver::jail::cgroup::{CGROUP_MOUNT, CgroupTree, CpuShare};
     use agentrun_vmm_driver::jail::ruleset::{RulesetInputs, RulesetPlan, negotiate};
@@ -229,5 +229,132 @@ fn a_spawned_vmm_runs_jailed_in_its_leaf_and_its_exit_is_seen() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!leaf.path().exists());
+
+    // The Cloud Hypervisor binary itself, where one is named: spawned as the node spawns it,
+    // under its jail, it answers a ping on its API socket in `vmm/`.
+    let Some(vmm) = std::env::var_os("AGENTRUN_CLOUD_HYPERVISOR_BINARY").map(PathBuf::from) else {
+        eprintln!(
+            "skipped: the Cloud Hypervisor binary is not spawned: AGENTRUN_CLOUD_HYPERVISOR_BINARY names none"
+        );
+        drop(made);
+        return;
+    };
+    // A copy the VMM's account can reach: the named binary may sit under a home the account
+    // cannot search, where a node installs it in a system directory.
+    let copy = system.path().join("cloud-hypervisor");
+    fs::copy(&vmm, &copy).unwrap();
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+    let vmm = copy;
+    let backend_id = BackendId::new(BackendKind::CloudHypervisor, 0x5eed, 2).unwrap();
+    let run_dir = RunDir::new(system.path(), backend_id);
+    run_dir.create(None).unwrap();
+    let leaf = tree.leaf(backend_id);
+    let ruleset = RulesetPlan::new(
+        abi,
+        &RulesetInputs {
+            vmm_binary: vmm.clone(),
+            devices: VMM_DEVICES.iter().map(PathBuf::from).collect(),
+            run_dir: run_dir.path().to_path_buf(),
+            ..RulesetInputs::default()
+        },
+    );
+    let command = VmmCommand::new(&vmm, &run_dir);
+    let spawned = host
+        .spawn(&SpawnRequest {
+            backend_id,
+            run_dir: &run_dir,
+            leaf: &leaf,
+            resizable: false,
+            command: &command,
+            ruleset: &ruleset,
+            make_dirs: &[],
+            account,
+            nofile: 2048,
+        })
+        .unwrap();
+    let pid = spawned.process.pid();
+    let socket = staged_api_socket(&run_dir);
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    let mut stream = loop {
+        match std::os::unix::net::UnixStream::connect(&socket) {
+            Ok(stream) => break stream,
+            Err(error) => {
+                let log = fs::read_to_string(run_dir.vmm_dir().join("vmm.log")).unwrap_or_default();
+                assert!(
+                    std::time::Instant::now() < until && spawned.process.exit().status().is_none(),
+                    "Cloud Hypervisor never answered at {}: {error}; its log: {log}",
+                    socket.display()
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    };
+    let answer = http_answer(
+        &mut stream,
+        b"GET /api/v1/vmm.ping HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\r\n",
+    );
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(answer.contains("\"version\""), "{answer}");
+    let id = DEFAULT_ACCOUNT_BASE + pid;
+    assert_eq!(field_of(pid, "Uid"), format!("{id} {id} {id} {id}"));
+    assert_eq!(field_of(pid, "CapEff"), "0000000000000000");
+    let exit = spawned.process.exit();
+    spawned.process.kill().unwrap();
+    assert!(exit.wait(Duration::from_secs(10)).is_some());
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while spawned.leaf.remove().is_err() {
+        assert!(std::time::Instant::now() < until, "the leaf never emptied");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     drop(made);
+}
+
+/// A field of a process's status, its words joined by one space.
+#[cfg(target_os = "linux")]
+fn field_of(pid: u32, name: &str) -> String {
+    std::fs::read_to_string(format!("/proc/{pid}/status"))
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{name}:")))
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Sends one HTTP request over `stream` and reads its answer: the head, then as many body bytes as
+/// `Content-Length` names. A VMM's API server keeps the connection open after it answers.
+#[cfg(target_os = "linux")]
+fn http_answer(stream: &mut std::os::unix::net::UnixStream, request: &[u8]) -> String {
+    use std::io::{Read, Write};
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(request).unwrap();
+    let mut answer = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&answer).into_owned();
+        if let Some(head) = text.find("\r\n\r\n") {
+            let length = text[..head]
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|n| n.trim().parse::<usize>().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            if answer.len() >= head + 4 + length {
+                return text;
+            }
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => return String::from_utf8_lossy(&answer).into_owned(),
+            Ok(n) => answer.extend_from_slice(&buf[..n]),
+            Err(error) => panic!(
+                "the answer stopped after {:?}: {error}",
+                String::from_utf8_lossy(&answer)
+            ),
+        }
+    }
 }

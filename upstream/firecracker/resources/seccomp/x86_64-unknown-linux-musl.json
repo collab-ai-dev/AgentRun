@@ -2137,6 +2137,23 @@
                         "comment": "BLKGETSIZE64"
                     }
                 ]
+            },
+            {
+                "syscall": "fcntl",
+                "comment": "Used by the local COW engine to copy a writer's descriptor when a cut opens the child on its queue's worker",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1030,
+                        "comment": "F_DUPFD_CLOEXEC"
+                    }
+                ]
+            },
+            {
+                "syscall": "statx",
+                "comment": "Used by the local COW engine to read the direct I/O alignment of the child a cut opens on its queue's worker"
             }
         ]
     }

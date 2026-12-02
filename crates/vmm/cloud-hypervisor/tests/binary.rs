@@ -101,7 +101,10 @@ mod linux {
         let version = BinaryVersion::read(&binary).unwrap();
         assert_eq!(version.missing(REQUIRED_FEATURES), Vec::<&str>::new());
         version.check(false).unwrap();
-        eprintln!("cloud-hypervisor v{}: {:?}", version.build, version.features);
+        eprintln!(
+            "cloud-hypervisor v{}: {:?}",
+            version.build, version.features
+        );
     }
 
     #[test]
@@ -123,8 +126,17 @@ mod linux {
             .put(endpoint::THREADS_AHEAD, &threads, &[], soon())
             .unwrap();
         let names = thread_names(vmm.child.id());
-        for name in ["vcpu-ahead", "blk-ahead", "net-ahead", "vsock-ahead", "rng-ahead"] {
-            assert!(names.iter().any(|n| n == name), "{name} missing from {names:?}");
+        for name in [
+            "vcpu-ahead",
+            "blk-ahead",
+            "net-ahead",
+            "vsock-ahead",
+            "rng-ahead",
+        ] {
+            assert!(
+                names.iter().any(|n| n == name),
+                "{name} missing from {names:?}"
+            );
         }
         assert_eq!(
             names.iter().filter(|n| n.as_str() == "blk-ahead").count(),
@@ -157,7 +169,10 @@ mod linux {
             Err(ChError::Status { status, .. }) => status,
             Err(error) => panic!("{endpoint}: {error:?}"),
         };
-        assert_eq!(status(endpoint::CREATE_VM_AHEAD, br#"{"nested": false}"#), 400);
+        assert_eq!(
+            status(endpoint::CREATE_VM_AHEAD, br#"{"nested": false}"#),
+            400
+        );
         assert_eq!(
             status(endpoint::THREADS_AHEAD, br#"{"vcpus": 1, "threads": 2}"#),
             400

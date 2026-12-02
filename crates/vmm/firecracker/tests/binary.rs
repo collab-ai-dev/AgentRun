@@ -81,8 +81,11 @@ mod linux {
         };
     }
 
+    /// The runtime the API client's calls run on. The client blocks on its handle from the test's
+    /// thread, which drives no I/O: a worker thread of the runtime does.
     fn runtime() -> tokio::runtime::Runtime {
-        tokio::runtime::Builder::new_current_thread()
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
             .enable_all()
             .build()
             .unwrap()
@@ -541,6 +544,11 @@ mod linux {
         // I/O, a cut of the data drive to a child, resume.
         vmm.call(ApiCall::PatchVm(VmRunState::Paused));
         let memory = dir.join("memory.1");
+        // The VMM writes into a memory file the node made at its size, and never creates one.
+        fs::File::create(&memory)
+            .unwrap()
+            .set_len(MEM_MIB << 20)
+            .unwrap();
         vmm.call(ApiCall::SnapshotCreate(SnapshotCreate {
             snapshot_type: SnapshotType::Diff,
             snapshot_path: dir.join("vm.1").display().to_string(),
@@ -575,6 +583,10 @@ mod linux {
         vmm.call(ApiCall::PatchVm(VmRunState::Paused));
         let layer = dir.join("memory.2");
         let offset: u64 = 2 << 20;
+        fs::File::create(&layer)
+            .unwrap()
+            .set_len(offset + (MEM_MIB << 20))
+            .unwrap();
         vmm.call(ApiCall::SnapshotCreate(SnapshotCreate {
             snapshot_type: SnapshotType::Diff,
             snapshot_path: dir.join("vm.2").display().to_string(),
@@ -601,6 +613,13 @@ mod linux {
         );
         fs::remove_file(dir.join("data.drive")).unwrap();
         std::os::unix::fs::symlink("data.2.cow", dir.join("data.drive")).unwrap();
+        // The node indexes the sealed parent of a writer before a VMM opens it.
+        let drive = agentrun_chains::Drive::new(
+            agentrun_chains::root::VmDir::at(dir),
+            0,
+            &dir.join("data.drive"),
+        );
+        agentrun_chains::ensure_parent_index(&drive).unwrap();
         let vmm = Vmm::start(&binary, dir, "restore", None, &runtime);
         let pagemap = fs::File::open(format!("/proc/{}/pagemap", vmm.pid())).unwrap();
         vmm.call_lending(

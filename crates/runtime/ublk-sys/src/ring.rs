@@ -16,20 +16,9 @@ use std::sync::Arc;
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 
 use crate::abi::{
-    UBLK_CONTROL_PATH, UBLK_U_IO_COMMIT_AND_FETCH_REQ, UBLK_U_IO_FETCH_REQ, UblkControlCommand,
-    UblkIoCommand,
+    ControlCompletion, IoCompletion, UBLK_CONTROL_PATH, UBLK_U_IO_COMMIT_AND_FETCH_REQ,
+    UBLK_U_IO_FETCH_REQ, UblkControlCommand, UblkIoCommand,
 };
-
-/// The completion of one control command.
-#[derive(Debug)]
-pub struct ControlCompletion {
-    /// The caller's token of the command.
-    pub token: u64,
-    /// The kernel's answer: 0 or more on success, a negative errno on failure.
-    pub result: i32,
-    /// The command's buffer, as the kernel left it.
-    pub buffer: Option<Vec<u8>>,
-}
 
 struct Pending {
     token: u64,
@@ -202,13 +191,6 @@ impl Drop for ControlRing {
             std::mem::forget(pending.buffer);
         }
     }
-}
-
-/// One completion of an I/O ring: the user data of its submission and its result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IoCompletion {
-    pub user_data: u64,
-    pub result: i32,
 }
 
 /// An I/O ring of a ring thread: it fetches and commits the tags of any number of queues, each

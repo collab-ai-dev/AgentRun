@@ -74,7 +74,7 @@ fn a_switch_past_the_depth_limit_is_refused() {
 }
 
 fn index_file(owners: &[u8], inodes: &[u64]) -> (tempfile::TempDir, std::path::PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::testkit::extent_dir();
     let bytes = ChainIndex::encode(BLOCKS * 4096, inodes, owners).unwrap();
     let path = dir.path().join("x.index");
     fs::write(&path, bytes).unwrap();

@@ -9,10 +9,10 @@ publish.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { workspace = true, features = ["net", "process"] }
-tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

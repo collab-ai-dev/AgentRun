@@ -233,9 +233,9 @@ impl SimHost {
         self.inner.workload.lock().clone()
     }
 
-    /// Stops the next driver call named `call` (`create`, `restore`, `suspend`, `snapshot`,
-    /// `checkpoint`, `checkpoint_held`, `resume_held`, `resize`, `kill`, `end`) at `edge`, of
-    /// any VM where `vm` is none.
+    /// Stops the next driver call named `call` (`create`, `restore`, `adopt`, `suspend`,
+    /// `snapshot`, `checkpoint`, `checkpoint_held`, `resume_held`, `resize`, `kill`, `end`) at
+    /// `edge`, of any VM where `vm` is none.
     pub fn break_at(&self, call: &'static str, edge: Edge, vm: Option<BackendId>) -> Breakpoint {
         let breakpoint = Breakpoint {
             state: Arc::new(BreakState {
@@ -337,6 +337,31 @@ impl SimHost {
             .collect();
         live.sort();
         live
+    }
+
+    /// The VMM process is stopped (`SIGSTOP`): its guest's vCPUs run no more and its agent
+    /// answers nothing, until [`SimHost::continue_vmm`]; its state is unchanged.
+    pub fn stop_vmm(&self, backend_id: BackendId) -> bool {
+        match self.find(backend_id) {
+            Some(process) if !process.exited() => {
+                process.guest.set_running(false);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The stopped VMM process runs again (`SIGCONT`): its guest runs where its VM does.
+    pub fn continue_vmm(&self, backend_id: BackendId) -> bool {
+        match self.find(backend_id) {
+            Some(process) if !process.exited() => {
+                process
+                    .guest
+                    .set_running(process.vm_state() == VmState::Running);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// The VMM dies on its own (a crash): its exit fires and its run directory stays.

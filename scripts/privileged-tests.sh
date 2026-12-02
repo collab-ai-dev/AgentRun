@@ -6,11 +6,13 @@
 #
 # Usage: scripts/privileged-tests.sh [--allow-skips]
 #
-# Each of these tests skips itself, printing a line that starts with "skipped:", where its
+# Each of these tests skips itself, printing "skipped:" and why, where its
 # kernel feature, device or tool is missing. On a host qualified to run them none may skip: a
 # skip fails the run unless --allow-skips is given. The last lines list every suite's result.
 #
-# Environment: CARGO_TARGET_DIR and the usual cargo variables are passed through.
+# Environment: CARGO_TARGET_DIR and the usual cargo variables are passed through, and so are the
+# tests' own: AGENTRUN_FIRECRACKER_BINARY, AGENTRUN_FIRECRACKER_KERNEL, AGENTRUN_FIRECRACKER_ROOTFS,
+# AGENTRUN_FIRECRACKER_MMIO, AGENTRUN_CLOUD_HYPERVISOR_BINARY and AGENTRUN_TEST_STATIC_BINARY.
 set -euo pipefail
 export LC_ALL=C
 
@@ -35,7 +37,16 @@ cd "$here/.."
 
 host="$(rustc -vV | sed -n 's/^host: //p')"
 [ -n "$host" ] || fail "cannot read the host triple from rustc"
-runner="target.${host}.runner=[\"sudo\", \"-n\", \"--preserve-env\"]"
+# The runner: sudo, then env with the tests' own variables (sudo may refuse to keep the caller's
+# environment whole).
+words=("\"sudo\"" "\"-n\"" "\"/usr/bin/env\"")
+while IFS= read -r name; do
+    value="${!name}"
+    value="${value//\\/\\\\}"
+    value="${value//\"/\\\"}"
+    words+=("\"$name=$value\"")
+done < <(compgen -e | grep -E '^(AGENTRUN_|RUST_BACKTRACE$|RUST_LOG$|TMPDIR$)' || true)
+runner="target.${host}.runner=[$(IFS=,; echo "${words[*]}")]"
 
 # Each suite: a package, the cargo test target that holds its privileged tests, and a test name
 # filter (empty for every test of the target).
@@ -46,11 +57,14 @@ suites=(
     "agentrun-pager|--test paging|"
     "agentrun-vmm-driver|--test cgroup|"
     "agentrun-vmm-firecracker|--test spawn|"
+    "agentrun-vmm-firecracker|--test binary|"
     "agentrun-vmm-cloud-hypervisor|--test spawn|"
+    "agentrun-vmm-cloud-hypervisor|--test binary|"
     "agentrun-egress|--test interception|"
     "agentrun-image-builder|--lib|kernel"
     "agentrun-image-builder|--lib|an_image_of_a_recipe_passes_fsck_and_mounts"
     "agentrun-image-tools|--lib|the_kernel_and_fsck_read_a_templates_images"
+    "agentrun-image-tools|--lib|the_build_makes_the_writable_disk"
     "agentrun-linux-agent|--lib|vsock"
     "agentrun-capability|--lib|probe"
 )
@@ -67,7 +81,7 @@ for suite in "${suites[@]}"; do
     cargo test --locked --config "$runner" -p "$package" "${selection[@]}" -- \
         $filter --nocapture --test-threads=1 2>&1 | tee "$log" || status=$?
     passed="$(sed -n 's/^test result: ok\. \([0-9]*\) passed.*/\1/p' "$log" | awk '{s += $1} END {print s + 0}')"
-    skips="$(grep -c '^skipped:' "$log" || true)"
+    skips="$(grep -c 'skipped:' "$log" || true)"
     rm -f "$log"
     if [ "$status" -ne 0 ]; then
         results+=("FAIL $suite")

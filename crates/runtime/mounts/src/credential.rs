@@ -124,7 +124,9 @@ impl Credentials {
         if stat.st_uid != rustix::process::geteuid().as_raw() {
             return fail(CredentialFault::NotTheNodes);
         }
-        if u32::from(stat.st_mode) & 0o077 != 0 {
+        if rustix::fs::Mode::from_raw_mode(stat.st_mode)
+            .intersects(rustix::fs::Mode::RWXG | rustix::fs::Mode::RWXO)
+        {
             return fail(CredentialFault::OpenToOthers);
         }
         let mut value = Vec::new();

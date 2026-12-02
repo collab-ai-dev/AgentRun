@@ -7,6 +7,26 @@
 
 use std::mem::{offset_of, size_of};
 
+// ---------------------------------------------------------------- ring completions
+
+/// The completion of one control command.
+#[derive(Debug)]
+pub struct ControlCompletion {
+    /// The caller's token of the command.
+    pub token: u64,
+    /// The kernel's answer: 0 or more on success, a negative errno on failure.
+    pub result: i32,
+    /// The command's buffer, as the kernel left it.
+    pub buffer: Option<Vec<u8>>,
+}
+
+/// One completion of an I/O ring: the user data of its submission and its result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IoCompletion {
+    pub user_data: u64,
+    pub result: i32,
+}
+
 // ---------------------------------------------------------------- ioctl encoding
 
 const IOC_NRBITS: u32 = 8;

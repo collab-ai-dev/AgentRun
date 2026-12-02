@@ -1,17 +1,17 @@
-//! A thread's wake descriptor: an eventfd its ring polls.
+//! A thread's wake descriptor: what its ring polls. On Linux an eventfd, which a notify and a
+//! drain use alike; a test may pair two ends of a socket instead.
 
 use std::os::fd::OwnedFd;
 
-use rustix::event::EventfdFlags;
-use snafu::ResultExt;
-
-use crate::error::{IoSnafu, Result};
-
 /// A non-blocking, close-on-exec eventfd.
-pub(crate) fn eventfd() -> Result<OwnedFd> {
+#[cfg(target_os = "linux")]
+pub(crate) fn eventfd() -> crate::error::Result<OwnedFd> {
+    use rustix::event::EventfdFlags;
+    use snafu::ResultExt;
+
     rustix::event::eventfd(0, EventfdFlags::CLOEXEC | EventfdFlags::NONBLOCK)
         .map_err(std::io::Error::from)
-        .context(IoSnafu { op: "eventfd" })
+        .context(crate::error::IoSnafu { op: "eventfd" })
 }
 
 /// Wakes the thread that polls `fd`.

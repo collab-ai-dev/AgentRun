@@ -18,6 +18,18 @@ fn a_key_reused_on_another_resource_is_another_operation() {
 }
 
 #[test]
+fn a_resume_resize_is_one_v8_operation_per_resume() {
+    let tenant = TenantId::parse("t0a1b2c3").unwrap();
+    let resume = OperationId::mutation(tenant, &sandbox().to_string(), "resume");
+    let other = OperationId::mutation(tenant, &sandbox().to_string(), "other");
+    let resize = OperationId::resume_resize(resume);
+    assert_eq!(resize, OperationId::resume_resize(resume));
+    assert_ne!(resize, OperationId::resume_resize(other));
+    assert_ne!(resize, resume);
+    assert_eq!(resize.uuid().version(), 8);
+}
+
+#[test]
 fn an_instance_takes_the_boot_time_and_the_boot_id() {
     let boot_id = Uuid::parse("6f1d2c3b4a5948e7a6b5c4d3e2f10a9b").unwrap();
     let instance = InstanceId::from_boot(1_767_225_600, boot_id);

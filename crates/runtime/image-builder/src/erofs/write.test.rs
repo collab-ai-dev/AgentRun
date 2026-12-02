@@ -76,14 +76,23 @@ fn rich_tree(kit: &mut Kit) -> StagingTree {
     owned.meta.mtime_nsec = 456;
     owned.meta.xattrs = BTreeMap::from([
         (b"user.mime".to_vec(), b"text/plain".to_vec()),
+        // A well-formed capability set (revision 2, effective, `CAP_NET_BIND_SERVICE`): the
+        // kernel refuses to read a malformed one.
         (
             b"security.capability".to_vec(),
-            vec![1, 0, 0, 2, 0, 0x20, 0, 0],
+            vec![1, 0, 0, 2, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         ),
         (b"trusted.x".to_vec(), Vec::new()),
+        // A valid access ACL of the file's mode (its owner, group and others): the kernel answers
+        // every permission check of a file whose ACL is malformed with an I/O error.
         (
             b"system.posix_acl_access".to_vec(),
-            vec![2, 0, 0, 0, 1, 0, 6, 0, 0xff, 0xff, 0xff, 0xff],
+            vec![
+                2, 0, 0, 0, // version
+                1, 0, 7, 0, 0xff, 0xff, 0xff, 0xff, // the owner: rwx
+                4, 0, 1, 0, 0xff, 0xff, 0xff, 0xff, // the group: --x
+                0x20, 0, 1, 0, 0xff, 0xff, 0xff, 0xff, // others: --x
+            ],
         ),
     ]);
     put(&mut t, "owned", owned);

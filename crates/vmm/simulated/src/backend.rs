@@ -944,6 +944,8 @@ impl Driver for SimBackend {
     }
 
     fn adopt(&self, found: &DiscoveredVm, expect: &AdoptionExpectation) -> Result<SimVm> {
+        self.host
+            .reach("adopt", Edge::Entry, Some(found.backend_id));
         let result = check_adoption(found, &self.config.owner_key, expect, &self.host.view())
             .and_then(|()| {
                 let process = self

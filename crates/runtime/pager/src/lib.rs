@@ -16,17 +16,19 @@
 //!   [`prefault_read`] under [`FairPermits`].
 //! - Succession records: [`RemovalJournal`], [`ReadingMark`], [`VmRecord`],
 //!   [`capture_journal_length`].
-//! - Linux only: [`Pager`], the fault loop ([`Pager::serve`]), its arming over a
-//!   [`HandshakeSocket`], and a replacement's [`take_over`].
+//! - [`Pager`], the fault loop ([`Pager::serve`]) over a [`FaultSource`]; Linux only: its
+//!   arming over a [`HandshakeSocket`], a replacement's [`take_over`], and the `userfaultfd` as
+//!   the fault source.
 
 #![forbid(unsafe_code)]
 
 mod chain;
 mod error;
-#[cfg(target_os = "linux")]
 mod fault;
 mod fetch;
 mod geometry;
+#[cfg(target_os = "linux")]
+mod handshake;
 mod inflight;
 mod mapping;
 mod metrics;
@@ -40,13 +42,14 @@ mod succession;
 
 pub use chain::{GenerationChain, GenerationPages, PageSource};
 pub use error::{PagerError, Result};
-#[cfg(target_os = "linux")]
 pub use fault::{
-    Armed, DEFER_WAIT, EVENTS_PER_READ, FaultEnd, HANDSHAKE_WAIT, HandshakeSocket,
-    INLINE_ZERO_FAULTS, Pager, PagerParts, PagerSettings, take_over,
+    DEFER_WAIT, EVENTS_PER_READ, FaultEnd, FaultSource, HANDSHAKE_WAIT, INLINE_ZERO_FAULTS, Pager,
+    PagerParts, PagerSettings,
 };
 pub use fetch::{DataReader, PageFetch};
 pub use geometry::{GuestRegion, MAX_HANDSHAKE_BYTES, MAX_REGIONS, Regions};
+#[cfg(target_os = "linux")]
+pub use handshake::{Armed, HandshakeSocket, take_over};
 pub use inflight::{Claim, InFlight, Released, SpanGuard};
 pub use mapping::{
     ANONYMOUS_HOLE_MIN, BURST_RESTORES_AT, DATA_RUN_JOIN_GAP, DEVICE_BURST_AT, DeviceAdvice,

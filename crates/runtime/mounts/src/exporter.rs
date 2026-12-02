@@ -11,6 +11,7 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -121,7 +122,6 @@ fn remove(path: &Path) -> io::Result<()> {
 }
 
 fn is_socket(path: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
 }
 
@@ -291,6 +291,17 @@ impl Exporter {
             .fail();
         }
         tracing::info!(%session, pid, shared = %shared_dir, "an exporter's daemon started");
+        // The daemon made its socket under the mask this process inherited, which may leave it
+        // writable by the group (a login's 0002): the node's own daemon's socket is the node's
+        // to narrow, before the proof every socket endpoint takes.
+        if let Ok(metadata) = fs::symlink_metadata(socket.as_path())
+            && metadata.file_type().is_socket()
+            && metadata.permissions().mode() & 0o022 != 0
+        {
+            let narrowed = metadata.permissions().mode() & 0o7755;
+            fs::set_permissions(socket.as_path(), fs::Permissions::from_mode(narrowed))
+                .context(io("narrow the socket of"))?;
+        }
         prove_socket(&socket)
     }
 }

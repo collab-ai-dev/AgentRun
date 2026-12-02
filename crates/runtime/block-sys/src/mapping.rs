@@ -2,8 +2,11 @@
 
 use std::ops::Range;
 use std::os::fd::AsFd;
+use std::path::Path;
 
-use crate::error::Result;
+use snafu::ResultExt;
+
+use crate::error::{IoSnafu, Result};
 use crate::extents::DataExtents;
 
 /// One extent of a file, as `FS_IOC_FIEMAP` reports it.
@@ -38,6 +41,31 @@ impl FileMapping {
     /// Linux only; elsewhere [`crate::BlockError::Unsupported`].
     pub fn extents(file: &impl AsFd, range: Range<u64>) -> Result<Vec<Extent>> {
         platform::extents(file, range)
+    }
+
+    /// Whether files made in `dir` map their extents: `Ok` where `FS_IOC_FIEMAP` answers there,
+    /// and everywhere off Linux, where nothing asks; else the refusal (tmpfs answers
+    /// `EOPNOTSUPP`). A payload whose written allocation is read by its extents needs a directory
+    /// that answers. It makes, writes and removes one small file.
+    pub fn check_dir(dir: &Path) -> Result<()> {
+        if !platform::FIEMAP {
+            return Ok(());
+        }
+        let probe = dir.join(format!(".extent-probe-{}", std::process::id()));
+        let made = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .and_then(|file| {
+                std::os::unix::fs::FileExt::write_all_at(&file, &[1u8; 4096], 0).map(|()| file)
+            })
+            .context(IoSnafu {
+                op: "make an extent probe",
+            });
+        let answer = made.and_then(|file| platform::extents(&file, 0..4096).map(drop));
+        let _ = std::fs::remove_file(&probe);
+        answer
     }
 
     /// The written allocation of `file` within `range`: each data run found with `SEEK_DATA`

@@ -4,6 +4,31 @@ use std::os::unix::fs::FileExt;
 
 use super::*;
 
+/// A scratch directory on a filesystem that maps a file's extents: the first of the temporary
+/// directory, `/var/tmp` and the test binary's own directory where [`FileMapping::check_dir`]
+/// answers (tmpfs, a common `TMPDIR`, refuses `FS_IOC_FIEMAP`). Where none does, the test fails,
+/// naming each refusal: what it checks cannot run there either.
+fn extent_dir() -> tempfile::TempDir {
+    let mut candidates = vec![std::env::temp_dir(), std::path::PathBuf::from("/var/tmp")];
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+    {
+        candidates.push(dir);
+    }
+    let mut refusals = Vec::new();
+    for candidate in candidates {
+        match FileMapping::check_dir(&candidate) {
+            Ok(()) => return tempfile::tempdir_in(&candidate).unwrap(),
+            Err(error) => refusals.push(format!("{}: {error}", candidate.display())),
+        }
+    }
+    panic!(
+        "no scratch directory here maps extents: {}",
+        refusals.join("; ")
+    );
+}
+
 fn extent(logical: u64, length: u64, unwritten: bool) -> Extent {
     Extent {
         logical,
@@ -48,7 +73,7 @@ fn touching_written_parts_join() {
 
 #[test]
 fn the_written_allocation_covers_every_written_block() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = extent_dir();
     let file = File::options()
         .read(true)
         .write(true)
@@ -81,7 +106,7 @@ fn elsewhere_the_extent_map_is_unsupported() {
 #[test]
 fn on_linux_an_allocated_and_unread_chunk_owns_nothing() {
     use rustix::fs::{FallocateFlags, fallocate};
-    let dir = tempfile::tempdir().unwrap();
+    let dir = extent_dir();
     let file = File::options()
         .read(true)
         .write(true)

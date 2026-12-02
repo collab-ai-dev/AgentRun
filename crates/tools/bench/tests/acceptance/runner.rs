@@ -177,7 +177,10 @@ fn run_one(scenario: &Scenario, body: fn() -> Outcome) -> Verdict {
             let _ = sender.send(result);
         });
     let (status, reason) = match spawned {
-        Err(error) => ("fail", format!("the scenario's thread did not start: {error}")),
+        Err(error) => (
+            "fail",
+            format!("the scenario's thread did not start: {error}"),
+        ),
         Ok(_) => match receiver.recv_timeout(scenario.bound) {
             Ok(Ok(Ok(()))) => ("pass", String::new()),
             Ok(Ok(Err(reason))) => ("fail", reason),
@@ -209,11 +212,7 @@ fn write_scoreboard(path: &PathBuf, verdicts: &[Verdict]) -> std::io::Result<()>
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let host = format!(
-        "{} {}",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
+    let host = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     let count = |status: &str| verdicts.iter().filter(|v| v.status == status).count();
     let mut text = String::from("{\n");
     text.push_str(&format!("  \"host\": {},\n", json_text(&host)));
@@ -255,7 +254,9 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
         .collect();
     if args.ignored_only {
         // No scenario is ignored: a check that cannot run is reported, never ignored.
-        println!("\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n");
+        println!(
+            "\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        );
         std::process::exit(0);
     }
     let threads = args
@@ -328,7 +329,10 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
     let path = scoreboard_path();
     match write_scoreboard(&path, &verdicts) {
         Ok(()) => println!("\nscoreboard: {}", path.display()),
-        Err(error) => println!("\nthe scoreboard was not written to {}: {error}", path.display()),
+        Err(error) => println!(
+            "\nthe scoreboard was not written to {}: {error}",
+            path.display()
+        ),
     }
     println!(
         "\ntest result: {}. {passed} passed; {} failed; {linux} ignored; 0 measured; 0 filtered out\n",
@@ -336,6 +340,7 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
         failed.len()
     );
     let _ = std::io::stdout().flush();
+    crate::node::remove_leftovers();
     // Scenario threads that never answered hold nodes that would never stop: the process ends
     // without waiting for them.
     std::process::exit(if failed.is_empty() { 0 } else { 101 })

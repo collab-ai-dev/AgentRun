@@ -125,7 +125,7 @@ fn writer_header(parent_kind: ParentKind, parent: &str, size: u64) -> DeltaHeade
 impl Fixture {
     /// A raw base of `size` bytes and a writer `drive-0.cow` over it, with `header` edits.
     fn new(size: u64, edit: impl FnOnce(&mut DeltaHeader)) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testkit::extent_dir();
         let base = File::create(dir.path().join("drive-0.base")).unwrap();
         base.set_len(size).unwrap();
         for block in 0..(size / B).min(BLOCKS) {
@@ -920,7 +920,10 @@ fn the_writer_file_follows_a_switch() {
     let fixture = Fixture::new(SIZE, |_| {});
     let mut engine = fixture.open();
     let first = engine.writer_file().metadata().unwrap();
-    assert_eq!(first.ino(), fs::metadata(fixture.path("drive-0.cow")).unwrap().ino());
+    assert_eq!(
+        first.ino(),
+        fs::metadata(fixture.path("drive-0.cow")).unwrap().ino()
+    );
     let child = fixture.child("drive-0.cow", "drive-0.0.cow", "drive-0.1.cow", false);
     engine.switch_to(&child).unwrap();
     let second = engine.writer_file().metadata().unwrap();
@@ -932,9 +935,12 @@ fn the_writer_file_follows_a_switch() {
 #[test]
 fn a_direct_open_takes_the_alignment_it_inherits() {
     // A switch opens its child with the writer's alignment and asks the filesystem nothing.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::testkit::extent_dir();
     let path = dir.path().join("writer.cow");
-    std::fs::File::create(&path).unwrap().set_len(1 << 20).unwrap();
+    std::fs::File::create(&path)
+        .unwrap()
+        .set_len(1 << 20)
+        .unwrap();
     let inherited = Align {
         memory: 512,
         offset: 512,

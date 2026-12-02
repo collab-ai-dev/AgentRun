@@ -995,3 +995,30 @@ fn the_shared_host_of_a_system_directory_is_one_host() {
     let other = tempfile::Builder::new().prefix("s").tempdir().unwrap();
     assert!(SimHost::shared(other.path()).live().is_empty());
 }
+
+#[test]
+fn a_stopped_vmm_answers_nothing_until_it_continues() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    assert!(node.host.stop_vmm(vm.backend_id()));
+    assert_eq!(
+        vm.state(),
+        VmState::Running,
+        "a stopped process keeps its VM's state"
+    );
+    let mut agent = Agent::connect(&vm, Duration::from_millis(100));
+    assert!(agent.hello(None).is_none());
+    assert!(node.host.continue_vmm(vm.backend_id()));
+    agent
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    assert!(matches!(agent.recv(), Some(GuestFrame::HelloAck(_))));
+    node.backend.kill(op(), vm).unwrap();
+}

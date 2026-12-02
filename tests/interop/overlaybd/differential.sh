@@ -123,8 +123,8 @@ cp "$cache/$deb_name" "$root/tmp/overlaybd.deb"
 chroot "$root" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get -qq update \
     || fail "apt-get update in the chroot failed (it needs the network)"
 chroot "$root" /usr/bin/env DEBIAN_FRONTEND=noninteractive \
-    apt-get -qq install -y --no-install-recommends /tmp/overlaybd.deb e2fsprogs >/dev/null \
-    || fail "cannot install the pinned OverlayBD package and e2fsprogs in the chroot"
+    apt-get -qq install -y --no-install-recommends /tmp/overlaybd.deb e2fsprogs ca-certificates >/dev/null \
+    || fail "cannot install the pinned OverlayBD package, e2fsprogs and CA certificates (the image service refuses to start without them) in the chroot"
 chroot "$root" dpkg-query -W -f='${Version}\n' overlaybd | grep -q "^${OVERLAYBD_VERSION}-" \
     || fail "the chroot's OverlayBD is not ${OVERLAYBD_VERSION}"
 

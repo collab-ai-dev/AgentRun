@@ -260,9 +260,11 @@ pub(crate) mod kernel {
         true
     }
 
-    /// A read-only EROFS mount, unmounted when dropped.
+    /// A read-only EROFS mount over loop devices, unmounted and detached when dropped.
     pub(crate) struct Mounted {
         dir: tempfile::TempDir,
+        loops: Vec<String>,
+        mounted: bool,
     }
 
     impl Mounted {
@@ -273,12 +275,17 @@ pub(crate) mod kernel {
 
     impl Drop for Mounted {
         fn drop(&mut self) {
-            let _ = Command::new("umount").arg(self.dir.path()).status();
+            if self.mounted {
+                let _ = Command::new("umount").arg(self.dir.path()).status();
+            }
+            for device in &self.loops {
+                let _ = Command::new("losetup").args(["-d", device]).status();
+            }
         }
     }
 
-    /// Mounts `image` (a regular file, which the kernel reads directly) with `devices`; `None`
-    /// where this process is not root.
+    /// Mounts `image` with `devices`, each attached read-only to a loop device of its own (a
+    /// device the table names must be a block device); `None` where this process is not root.
     pub(crate) fn mount(image: &Path, devices: &[&Path]) -> Option<Mounted> {
         let root = std::fs::read_to_string("/proc/self/status")
             .unwrap()
@@ -290,13 +297,33 @@ pub(crate) mod kernel {
             eprintln!("skipped: the kernel mount of an EROFS image needs root");
             return None;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let mut mounted = Mounted {
+            dir: tempfile::tempdir().unwrap(),
+            loops: Vec::new(),
+            mounted: false,
+        };
+        for file in std::iter::once(image).chain(devices.iter().copied()) {
+            let out = Command::new("losetup")
+                .args(["--find", "--show", "--read-only"])
+                .arg(file)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "losetup {}: {}",
+                file.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            mounted
+                .loops
+                .push(String::from_utf8(out.stdout).unwrap().trim().to_owned());
+        }
         let mut options = vec!["ro".to_owned()];
-        options.extend(devices.iter().map(|d| format!("device={}", d.display())));
+        options.extend(mounted.loops[1..].iter().map(|d| format!("device={d}")));
         let out = Command::new("mount")
             .args(["-t", "erofs", "-o", &options.join(",")])
-            .arg(image)
-            .arg(dir.path())
+            .arg(&mounted.loops[0])
+            .arg(mounted.dir.path())
             .output()
             .unwrap();
         assert!(
@@ -305,7 +332,8 @@ pub(crate) mod kernel {
             image.display(),
             String::from_utf8_lossy(&out.stderr)
         );
-        Some(Mounted { dir })
+        mounted.mounted = true;
+        Some(mounted)
     }
 
     fn xattrs(path: &Path) -> BTreeMap<Vec<u8>, Vec<u8>> {
@@ -331,7 +359,7 @@ pub(crate) mod kernel {
             let meta = std::fs::symlink_metadata(&full).unwrap();
             let kind = meta.file_type();
             let data = if kind.is_file() {
-                std::fs::read(&full).unwrap()
+                std::fs::read(&full).unwrap_or_else(|e| panic!("{path}: {e}"))
             } else if kind.is_symlink() {
                 std::os::unix::ffi::OsStrExt::as_bytes(
                     std::fs::read_link(&full).unwrap().as_os_str(),
@@ -382,8 +410,11 @@ pub(crate) mod kernel {
         out
     }
 
+    /// The longest symbolic link target Linux reads back: a path's limit less its NUL.
+    const LINK_TARGET_MAX: usize = 4095;
+
     /// Checks `image` with `fsck.erofs` and, as root, that the kernel's mount of it shows
-    /// `want`, entry by entry.
+    /// `want`, entry by entry. A link target longer than Linux reads back is seen cut to it.
     pub(crate) fn check(image: &Path, devices: &[&Path], want: &BTreeMap<String, Desc>) {
         fsck(image, devices);
         let Some(mounted) = mount(image, devices) else {
@@ -395,7 +426,11 @@ pub(crate) mod kernel {
             want.keys().collect::<Vec<_>>()
         );
         for (path, desc) in want {
-            assert_eq!(&got[path], desc, "{path}");
+            let mut desc = desc.clone();
+            if u32::from(desc.mode) & 0o170000 == 0o120000 {
+                desc.data.truncate(LINK_TARGET_MAX);
+            }
+            assert_eq!(got[path], desc, "{path}");
         }
     }
 }

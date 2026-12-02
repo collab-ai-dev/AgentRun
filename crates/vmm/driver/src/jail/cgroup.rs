@@ -8,7 +8,7 @@
 //!
 //! A leaf is never reused, because page cache stays charged to it. The node sets no
 //! `memory.high` on a VMM leaf. The arithmetic and the schedules here are pure; the writes are
-//! Linux's.
+//! file writes under the tree's mount.
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
@@ -351,9 +351,9 @@ impl<L: Clone + PartialEq> LeafPool<L> {
     }
 }
 
-/// The leaf's writes, Linux's cgroup v2 files.
-#[cfg(target_os = "linux")]
-mod linux {
+/// The leaf's writes: cgroup v2's interface files, which are plain files to the process, so the
+/// writes build and run over any directory tree.
+mod files {
     use std::fs::{self, File, OpenOptions};
     use std::io;
     use std::os::unix::fs::FileExt;
@@ -455,8 +455,7 @@ mod linux {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub use linux::write_memory_max;
+pub use files::write_memory_max;
 
 #[cfg(test)]
 #[path = "cgroup.test.rs"]

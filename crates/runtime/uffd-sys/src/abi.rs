@@ -323,6 +323,24 @@ impl UffdMsg {
     }
 }
 
+/// The outcome of an install (`UFFDIO_COPY`, `UFFDIO_ZEROPAGE`): the bytes installed before it
+/// stopped, and the error that stopped it, if one did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Install {
+    /// Bytes installed, from the range's first byte.
+    pub done: u64,
+    /// The errno that stopped the install early (`EAGAIN` while a removal is unread, `EEXIST`
+    /// at a present page, `ESRCH` or `ENOENT` once the address space is gone).
+    pub errno: Option<i32>,
+}
+
+impl Install {
+    /// Whether the whole range was installed.
+    pub fn is_whole(&self, len: u64) -> bool {
+        self.errno.is_none() && self.done == len
+    }
+}
+
 /// The ioctls bit `bit` of an `ioctls` word names.
 pub const fn offers(ioctls: u64, bit: u8) -> bool {
     ioctls & (1 << bit) != 0

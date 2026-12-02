@@ -53,10 +53,15 @@ async fn a_peer_of_another_uid_loses_only_its_connection() {
     let _ = write_frame(&client, &request, None).await;
     assert!(serving.await.unwrap().is_err());
     let mut reader = FrameReader::new();
-    assert!(
-        reader.read_frame(&client).await.unwrap().is_none(),
-        "nothing is answered"
-    );
+    // Nothing is answered: the connection ends, as an end of stream, or on Linux as a reset,
+    // since the refused request was never read.
+    match reader.read_frame(&client).await {
+        Ok(frame) => assert!(frame.is_none(), "nothing is answered"),
+        Err(error) => assert!(
+            error.to_string().contains("receive"),
+            "the connection ends, not {error}"
+        ),
+    }
 
     let allowed = server_for_uid(dir.path(), uid);
     let (client, end) = UnixStream::pair().unwrap();

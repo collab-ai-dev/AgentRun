@@ -1,0 +1,710 @@
+//! R2: the managed cell. Each scenario composes a cell of its own (the store, API server
+//! replicas, the admin worker and managed nodes) and drives it through the SDK.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use agentrun_sdk::data_plane::{SessionEvent, SessionRequest};
+use agentrun_sdk::models::{
+    CreateSandboxRequest, ForkRequest, PauseRequest, ResizeRequest, ResumeRequest, RollbackRequest,
+    SnapshotRequest,
+};
+use agentrun_sdk::{Client, ForkOutcome, PauseOutcome, SandboxId, SnapshotOutcome};
+use serde_json::json;
+
+use crate::cell::{Cell, CellSetup};
+use crate::ensure;
+use crate::runner::{Outcome, Scenario};
+use crate::steps::{
+    Ctx, code_of, create_running, exec, id_of, model, resizable_request, round_trip, state,
+    until_running, until_state,
+};
+
+const SETTLE: Duration = Duration::from_secs(40);
+
+/// The R2 scenarios.
+pub fn catalog() -> Vec<Scenario> {
+    vec![
+        Scenario::run("r2.e2b.sdk", "R2", "The pinned E2B SDK creates, lists, runs and kills through the facade of a cell", e2b_sdk),
+        Scenario::run("r2.warm-stock.frozen-takes", "R2", "Takes of frozen stock under a burst", warm_frozen),
+        Scenario::linux("r2.warm-stock.live-mounts", "R2", "A take with live mounts", "live mounts are an NFSv3 gateway and rclone mounted inside a real guest; the simulated guest mounts nothing"),
+        Scenario::run("r2.cell-lifecycle.boot", "R2", "A create placed on one of three nodes through either of two replicas", cell_boot),
+        Scenario::run("r2.cell-lifecycle.exec", "R2", "Exec through the cell's data plane", cell_exec),
+        Scenario::run("r2.cell-lifecycle.file-transfer", "R2", "Upload and download through the cell's data plane", cell_files),
+        Scenario::run("r2.cell-lifecycle.pty", "R2", "A PTY session through the cell's data plane", cell_pty),
+        Scenario::run("r2.cell-lifecycle.pause-resume-memory", "R2", "A memory pause and a resume through the cell", cell_pause_memory),
+        Scenario::run("r2.cell-lifecycle.pause-resume-filesystem", "R2", "A filesystem-only pause and resume through the cell", cell_pause_filesystem),
+        Scenario::run("r2.cell-lifecycle.snapshot", "R2", "A snapshot through the cell", cell_snapshot),
+        Scenario::run("r2.cell-lifecycle.fork-8", "R2", "A fork of 8 through the cell", cell_fork),
+        Scenario::run("r2.cell-lifecycle.rollback", "R2", "A rollback through the cell", cell_rollback),
+        Scenario::run("r2.cell-lifecycle.resize", "R2", "A resize through the cell", cell_resize),
+        Scenario::run("r2.cell-lifecycle.kill", "R2", "A kill through the cell, read from the other replica", cell_kill),
+        Scenario::run("r2.store-outage", "R2", "With the store down creates go on and store writes fail retryably; the cell converges after", store_outage),
+        Scenario::run("r2.redis-loss", "R2", "With Redis lost, ownership, termination and authorization are unchanged", redis_loss),
+        Scenario::run("r2.replica-loss", "R2", "A replica killed mid-burst: every answered create usable, every dead replica's attempt listed and deletable", replica_loss).within(Duration::from_secs(300)),
+        Scenario::linux("r2.cold-restores", "R2", "Restores of published checkpoints on nodes that hold nothing, from the origin and a peer, under five bursts of 1,000", "lazy restores read through the remote process's ublk devices and userfaultfd pagers (Linux only; the simulated backend maps no memory), and the pass condition is a burst on the release's host class behind a 30 ms link"),
+        Scenario::run("r2.encode-crash", "R2", "A crash at each step of the selected-result protocol installs exactly one chain", encode_crash),
+        Scenario::run("r2.archived-resume-replay", "R2", "An exact replay of a completed archived resume answers its result", archived_resume_replay),
+    ]
+}
+
+fn cell(nodes: usize, replicas: usize) -> Result<Cell, String> {
+    Cell::new(&CellSetup {
+        nodes,
+        replicas,
+        ..CellSetup::default()
+    })
+}
+
+/// The cell of every lifecycle scenario: three nodes, two replicas.
+fn lifecycle_cell() -> Result<Cell, String> {
+    cell(3, 2)
+}
+
+fn e2b_sdk() -> Outcome {
+    let python = std::env::var("AGENTRUN_E2B_SDK_PYTHON").ok().or_else(|| {
+        let home = std::env::var("HOME").ok()?;
+        let cached = format!("{home}/.cache/agentrun/e2b-sdk/2.26.0/venv/bin/python");
+        std::path::Path::new(&cached).exists().then_some(cached)
+    });
+    let Some(python) = python else {
+        return Err("the pinned E2B SDK is not installed: set AGENTRUN_E2B_SDK_PYTHON (the verification script's e2b-conformance gate builds it)".to_owned());
+    };
+    let cell = cell(1, 1)?;
+    let script = cell.root.join("e2b_flow.py");
+    std::fs::write(&script, E2B_FLOW).ctx("write the E2B flow")?;
+    let output = std::process::Command::new(python)
+        .arg("-I")
+        .arg(&script)
+        .env("E2B_API_KEY", crate::cell::E2B_KEY)
+        .env(
+            "E2B_API_URL",
+            format!("http://{}/e2b", cell.replicas[0].address),
+        )
+        .env("E2B_DOMAIN", "sdk.acceptance.test")
+        .output()
+        .ctx("run the E2B SDK")?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    ensure!(
+        output.status.success(),
+        "the E2B flow failed: {}",
+        text.lines()
+            .rev()
+            .take(3)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+    Ok(())
+}
+
+/// The E2B SDK's own client against the facade: create with metadata, list by it, pause, kill
+/// twice (the second answers false).
+const E2B_FLOW: &str = r#"
+from e2b import Sandbox, SandboxQuery
+
+sandbox = Sandbox.create("base", timeout=120, metadata={"suite": "acceptance"})
+listed = Sandbox.list(query=SandboxQuery(metadata={"suite": "acceptance"})).next_items()
+ids = [s.sandbox_id for s in listed]
+assert sandbox.sandbox_id in ids, f"the list does not name {sandbox.sandbox_id}: {ids}"
+assert Sandbox.kill(sandbox.sandbox_id) is True, "the first kill"
+assert Sandbox.kill(sandbox.sandbox_id) is False, "the second kill"
+print("e2b flow: ok")
+"#;
+
+fn warm_frozen() -> Outcome {
+    let cell = cell(2, 1)?;
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let request = model(json!({"source": {"kind": "boot", "template": crate::node::TEMPLATE}, "count": 2, "frozen_count": 2}))?;
+        client
+            .set_warm_profile("frozen-pool", &request)
+            .await
+            .ctx("set a frozen warm profile")?;
+        let deadline = tokio::time::Instant::now() + SETTLE;
+        loop {
+            let profile = client.get_warm_profile("frozen-pool").await.ctx("read the profile")?;
+            let ready = serde_json::to_value(&profile).ctx("profile")?["ready"].as_u64().unwrap_or(0);
+            if ready >= 2 {
+                break;
+            }
+            ensure!(tokio::time::Instant::now() < deadline, "the frozen profile holds {ready} ready stock, not 2");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let request: CreateSandboxRequest = model(json!({
+            "source": {"kind": "boot", "template": crate::node::TEMPLATE},
+            "delivery": {"warm": "prefer"}
+        }))?;
+        for _ in 0..2 {
+            let taken = client.create_sandbox(&request).await.ctx("a take")?;
+            let served = serde_json::to_value(taken.served_from).ctx("served_from")?;
+            ensure!(served == json!("warm"), "a take was served from {served}");
+        }
+        Ok(())
+    })
+}
+
+fn cell_boot() -> Outcome {
+    let cell = lifecycle_cell()?;
+    let first = cell.client(0)?;
+    let second = cell.client(1)?;
+    cell.block_on(async {
+        let mut placed = BTreeSet::new();
+        for client in [&first, &second, &first] {
+            let created = create_running(client).await?;
+            let id = id_of(&created)?;
+            let other = if std::ptr::eq(client, &first) {
+                &second
+            } else {
+                &first
+            };
+            let read = other
+                .get_sandbox(&id)
+                .await
+                .ctx("get from the other replica")?;
+            ensure!(
+                state(&read) == "running",
+                "the other replica reads `{}`",
+                state(&read)
+            );
+            placed.insert(id.to_string());
+        }
+        let listed = first
+            .list_sandboxes(&agentrun_sdk::SandboxQuery::default())
+            .await
+            .ctx("list")?;
+        for id in &placed {
+            ensure!(
+                listed.sandboxes.iter().any(|s| &s.sandbox_id == id),
+                "the list misses {id}"
+            );
+        }
+        ensure!(
+            cell.live_vmms() == 3,
+            "{} VMMs run for 3 sandboxes",
+            cell.live_vmms()
+        );
+        let other = cell.client_with(0, crate::cell::GLOBEX_TOKEN)?;
+        let id = SandboxId::parse(placed.iter().next().ok_or("no sandbox")?).ctx("id")?;
+        match other.get_sandbox(&id).await {
+            Err(error) if code_of(&error) == "not_found" => Ok(()),
+            other => Err(format!("another tenant reads the sandbox: {other:?}")),
+        }
+    })
+}
+
+fn cell_exec() -> Outcome {
+    let cell = lifecycle_cell()?;
+    let client = cell.client(1)?;
+    cell.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let (code, out) = exec(&client, &id, &["/bin/echo", "cell"]).await?;
+        ensure!(code == 0 && out == "cell\n", "echo answered {code} {out:?}");
+        Ok(())
+    })
+}
+
+fn cell_files() -> Outcome {
+    let cell = lifecycle_cell()?;
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        round_trip(&client, &id, "/home/user/cell.bin", &[7u8; 70_000]).await
+    })
+}
+
+fn cell_pty() -> Outcome {
+    let cell = lifecycle_cell()?;
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let agent = client.agent(&id).await.ctx("connect")?;
+        let mut session = agent
+            .open_session(&SessionRequest::pty(["/bin/sh", "-c", "stty size"], 30, 90))
+            .await
+            .ctx("open a PTY session")?;
+        let mut seen = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while let Ok(Ok(Some(event))) = tokio::time::timeout_at(deadline, session.next()).await {
+            match event {
+                SessionEvent::Output { data, .. } => seen.push_str(&String::from_utf8_lossy(&data)),
+                SessionEvent::Exit(_) => break,
+                SessionEvent::InputRefused(error) => {
+                    return Err(format!("input refused: {error:?}"));
+                }
+            }
+        }
+        ensure!(
+            seen.contains("30 90"),
+            "the terminal is not 30 by 90: {seen:?}"
+        );
+        Ok(())
+    })
+}
+
+async fn pause(client: &Client, id: &SandboxId, body: serde_json::Value) -> Result<String, String> {
+    let request: PauseRequest = model(body)?;
+    match client.pause_sandbox(id, &request).await.ctx("pause")? {
+        PauseOutcome::Paused(sandbox) => Ok(state(&sandbox)),
+        PauseOutcome::Archiving(_) => Ok("archiving".to_owned()),
+    }
+}
+
+fn cell_pause_memory() -> Outcome {
+    let cell = lifecycle_cell()?;
+    let client = cell.client(0)?;
+    let other = cell.client(1)?;
+    cell.block_on(async {
+        let created = create_running(&client).await?;
+        let id = id_of(&created)?;
+        let paused = pause(&client, &id, json!({})).await?;
+        ensure!(paused == "paused", "the pause answers `{paused}`");
+        let resumed = other
+            .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
+            .await
+            .ctx("resume through the other replica")?;
+        ensure!(
+            state(&resumed) == "running",
+            "the resume answers `{}`",
+            state(&resumed)
+        );
+        ensure!(
+            resumed.execution_id != created.execution_id,
+            "a resume runs a new execution"
+        );
+        let (code, _) = exec(&client, &id, &["/usr/bin/true"]).await?;
+        ensure!(code == 0, "the resumed guest's exec answered {code}");
+        Ok(())
+    })
+}
+
+fn cell_pause_filesystem() -> Outcome {
+    let cell = lifecycle_cell()?;
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let paused = pause(&client, &id, json!({"kind": "filesystem_only"})).await?;
+        ensure!(
+            paused == "paused",
+            "the filesystem pause answers `{paused}`"
+        );
+        let resumed = client
+            .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
+            .await
+            .ctx("resume")?;
+        ensure!(
+            state(&resumed) == "running",
+            "the resume answers `{}`",
+            state(&resumed)
+        );
+        Ok(())
+    })
+}
+
+async fn snapshot(client: &Client, id: &SandboxId) -> Result<String, String> {
+    match client
+        .snapshot_sandbox(id, &model::<SnapshotRequest>(json!({}))?)
+        .await
+        .ctx("snapshot")?
+    {
+        SnapshotOutcome::Sealed(snapshot) => Ok(snapshot.artifact_id),
+        SnapshotOutcome::Accepted(operation) => {
+            let operation_id = operation.operation_id.clone();
+            let done = client
+                .wait_operation(
+                    &operation_id,
+                    Duration::from_millis(200),
+                    Duration::from_secs(30),
+                )
+                .await
+                .ctx("wait for the snapshot's operation")?;
+            let value = serde_json::to_value(&done).ctx("operation")?;
+            ensure!(
+                value["state"] == json!("succeeded"),
+                "the snapshot's operation ends {}",
+                value["state"]
+            );
+            value["result"]["artifact_id"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("the snapshot's operation names no artifact: {value}"))
+        }
+    }
+}
+
+fn cell_snapshot() -> Outcome {
+    let cell = lifecycle_cell()?;
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        snapshot(&client, &id).await?;
+        let read = client.get_sandbox(&id).await.ctx("get")?;
+        ensure!(
+            state(&read) == "running",
+            "the source answers `{}`",
+            state(&read)
+        );
+        Ok(())
+    })
+}
+
+fn cell_fork() -> Outcome {
+    let cell = lifecycle_cell()?;
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let outcome = client
+            .fork_sandbox(&id, &model::<ForkRequest>(json!({"count": 8}))?)
+            .await
+            .ctx("fork of 8")?;
+        let children: Vec<String> = match outcome {
+            ForkOutcome::Forked(result) => result
+                .sandboxes
+                .iter()
+                .map(|s| s.sandbox_id.clone())
+                .collect(),
+            ForkOutcome::Accepted(operation) => {
+                let done = client
+                    .wait_operation(
+                        &operation.operation_id,
+                        Duration::from_millis(200),
+                        Duration::from_secs(60),
+                    )
+                    .await
+                    .ctx("wait for the fork")?;
+                let value = serde_json::to_value(&done).ctx("operation")?;
+                ensure!(
+                    value["state"] == json!("succeeded"),
+                    "the fork's operation ends {value}"
+                );
+                value["result"]["sandbox_ids"]
+                    .as_array()
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(|v| v.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+        };
+        ensure!(children.len() == 8, "{} children", children.len());
+        for child in &children {
+            let child = SandboxId::parse(child).ctx("child id")?;
+            until_state(&client, &child, &["running"], SETTLE).await?;
+        }
+        Ok(())
+    })
+}
+
+fn cell_rollback() -> Outcome {
+    let cell = lifecycle_cell()?;
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let created = create_running(&client).await?;
+        let id = id_of(&created)?;
+        let artifact = snapshot(&client, &id).await?;
+        let rolled = client
+            .rollback_sandbox(
+                &id,
+                &model::<RollbackRequest>(json!({"snapshot_id": artifact}))?,
+            )
+            .await
+            .ctx("rollback")?;
+        ensure!(
+            state(&rolled) == "running",
+            "the rollback answers `{}`",
+            state(&rolled)
+        );
+        ensure!(
+            rolled.execution_id != created.execution_id,
+            "a rollback runs a new execution"
+        );
+        Ok(())
+    })
+}
+
+fn cell_resize() -> Outcome {
+    let cell = lifecycle_cell()?;
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let created = client
+            .create_sandbox(&resizable_request()?)
+            .await
+            .ctx("create resizable")?;
+        let id = id_of(&created)?;
+        let resized = client
+            .resize_sandbox(&id, &model::<ResizeRequest>(json!({"vcpus": 2}))?)
+            .await
+            .ctx("resize to 2 vCPUs")?;
+        ensure!(
+            resized.vcpus == 2,
+            "the resize answers {} vCPUs",
+            resized.vcpus
+        );
+        Ok(())
+    })
+}
+
+fn cell_kill() -> Outcome {
+    let cell = lifecycle_cell()?;
+    let client = cell.client(0)?;
+    let other = cell.client(1)?;
+    cell.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let ended = client.delete_sandbox(&id).await.ctx("kill")?;
+        ensure!(
+            state(&ended) == "killing",
+            "the kill answers `{}`",
+            state(&ended)
+        );
+        match other.get_sandbox(&id).await {
+            Err(error) if code_of(&error) == "gone" => {}
+            other => {
+                return Err(format!(
+                    "the other replica's read answers {other:?}, not 410 gone"
+                ));
+            }
+        }
+        crate::node::until("the VMM ends", SETTLE, || cell.live_vmms() == 0)
+    })
+}
+
+fn store_outage() -> Outcome {
+    let mut cell = cell(2, 1)?;
+    let client = cell.client(0)?;
+    let before = cell.block_on(async { id_of(&create_running(&client).await?) })?;
+    cell.store.stop();
+    let during = cell.block_on(async {
+        let created = create_running(&client)
+            .await
+            .map_err(|e| format!("a create with the store down: {e}"))?;
+        // A store write fails retryably.
+        let request = model(
+            json!({"source": {"kind": "boot", "template": crate::node::TEMPLATE}, "count": 1}),
+        )?;
+        match client.set_warm_profile("outage", &request).await {
+            Ok(_) => return Err("a store write succeeded with the store down".to_owned()),
+            Err(error) => ensure!(
+                error.body().is_none_or(|body| body.retryable),
+                "a store write with the store down is not retryable: {error}"
+            ),
+        }
+        id_of(&created)
+    })?;
+    let runtime_store = &mut cell.store;
+    runtime_store.start(&cell.runtime)?;
+    cell.block_on(async {
+        for id in [&before, &during] {
+            until_state(&client, id, &["running"], SETTLE).await?;
+        }
+        let listed = client
+            .list_sandboxes(&agentrun_sdk::SandboxQuery::default())
+            .await
+            .ctx("list after the store returned")?;
+        for id in [&before, &during] {
+            ensure!(
+                listed
+                    .sandboxes
+                    .iter()
+                    .any(|s| s.sandbox_id == id.to_string()),
+                "the list misses {id} after the store returned"
+            );
+        }
+        Ok(())
+    })
+}
+
+fn redis_loss() -> Outcome {
+    let dead = crate::node::free_port()?;
+    let cell = Cell::new(&CellSetup {
+        nodes: 2,
+        replicas: 1,
+        redis: Some(format!("redis://127.0.0.1:{dead}")),
+        ..CellSetup::default()
+    })?;
+    let client = cell.client(0)?;
+    let other = cell.client_with(0, crate::cell::GLOBEX_TOKEN)?;
+    cell.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let read = client.get_sandbox(&id).await.ctx("get with Redis lost")?;
+        ensure!(
+            state(&read) == "running",
+            "the owner reads `{}`",
+            state(&read)
+        );
+        match other.get_sandbox(&id).await {
+            Err(error) if code_of(&error) == "not_found" => {}
+            other => {
+                return Err(format!(
+                    "another tenant reads the sandbox with Redis lost: {other:?}"
+                ));
+            }
+        }
+        let (code, _) = exec(&client, &id, &["/usr/bin/true"]).await?;
+        ensure!(code == 0, "exec answered {code}");
+        let ended = client
+            .delete_sandbox(&id)
+            .await
+            .ctx("kill with Redis lost")?;
+        ensure!(
+            state(&ended) == "killing",
+            "the kill answers `{}`",
+            state(&ended)
+        );
+        Ok(())
+    })
+}
+
+fn replica_loss() -> Outcome {
+    let mut cell = cell(3, 2)?;
+    let surviving = cell.client(0)?;
+    // The dead replica's callers keep what an ambiguous answer lists, so the check can find it.
+    let doomed = agentrun_sdk::Client::builder(format!("http://{}", cell.replicas[1].address))
+        .token(crate::cell::ACME_TOKEN)
+        .ambiguous_create(agentrun_sdk::AmbiguousCreate::Keep)
+        .request_timeout(Duration::from_secs(40))
+        .build()
+        .ctx("the dead replica's client")?;
+    let request = crate::steps::boot_request()?;
+    let burst = |client: Client, request: CreateSandboxRequest| {
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .ok()?;
+            Some(runtime.block_on(async move {
+                let mut handles = Vec::new();
+                for _ in 0..8 {
+                    let client = client.clone();
+                    let request = request.clone();
+                    handles.push(tokio::spawn(async move {
+                        client.create_sandbox(&request).await
+                    }));
+                }
+                let mut answers = Vec::new();
+                for handle in handles {
+                    if let Ok(answer) = handle.await {
+                        answers.push(answer);
+                    }
+                }
+                answers
+            }))
+        })
+    };
+    let on_survivor = burst(surviving.clone(), request.clone());
+    let on_doomed = burst(doomed, request);
+    std::thread::sleep(Duration::from_millis(300));
+    cell.kill_replica(1);
+    let survivor_answers = on_survivor
+        .join()
+        .map_err(|_| "a burst panicked".to_owned())?
+        .ok_or("a burst's runtime")?;
+    let doomed_answers = on_doomed
+        .join()
+        .map_err(|_| "a burst panicked".to_owned())?
+        .ok_or("a burst's runtime")?;
+    cell.block_on(async {
+        let mut usable = Vec::new();
+        for answer in survivor_answers {
+            usable.push(id_of(
+                &answer.ctx("a create the surviving replica answered")?,
+            )?);
+        }
+        for answer in doomed_answers {
+            match answer {
+                Ok(sandbox) => usable.push(id_of(&sandbox)?),
+                Err(error @ agentrun_sdk::Error::CreateAmbiguous { .. }) => {
+                    let listed = error
+                        .body()
+                        .and_then(|body| body.sandbox_ids.clone())
+                        .unwrap_or_default();
+                    ensure!(!listed.is_empty(), "an ambiguous create lists no attempt");
+                }
+                Err(error) if error.body().is_none() => {}
+                Err(error) => return Err(format!("a dead replica's caller got {error}")),
+            }
+        }
+        for id in &usable {
+            until_running(&surviving, id, SETTLE).await?;
+            let (code, _) = exec(&surviving, id, &["/usr/bin/true"]).await?;
+            ensure!(code == 0, "{id} is not usable");
+        }
+        // Every sandbox an attempt left is listed by the surviving replica, and its delete is safe.
+        let listed = surviving
+            .list_sandboxes(&agentrun_sdk::SandboxQuery::default())
+            .await
+            .ctx("list on the surviving replica")?;
+        let running_on_nodes = cell.live_vmms();
+        ensure!(
+            listed.sandboxes.len() >= running_on_nodes,
+            "{} sandboxes listed, {running_on_nodes} VMMs run",
+            listed.sandboxes.len()
+        );
+        for sandbox in &listed.sandboxes {
+            let id = id_of(sandbox)?;
+            surviving
+                .delete_sandbox(&id)
+                .await
+                .ctx("delete an attempt of the dead replica")?;
+        }
+        crate::node::until("nothing is left after the deletes", SETTLE, || {
+            cell.live_vmms() == 0
+        })?;
+        Ok(())
+    })
+}
+
+fn encode_crash() -> Outcome {
+    Err("harness: the selected-result protocol's kill points (E1 to E4) stand inside the remote process's encode, where no driver call or guest request stands; driving them needs the debugger harness against a node binary".to_owned())
+}
+
+fn archived_resume_replay() -> Outcome {
+    let cell = cell(2, 1)?;
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        let key = agentrun_sdk::IdempotencyKey::parse("p-1").ctx("key")?;
+        let archived = pause(
+            &client.with_idempotency_key(key),
+            &id,
+            json!({"retention": "archived"}),
+        )
+        .await?;
+        ensure!(
+            matches!(archived.as_str(), "archiving" | "paused"),
+            "the archived pause answers `{archived}`"
+        );
+        let read = until_state(&client, &id, &["paused"], SETTLE)
+            .await?
+            .ok_or("the archived sandbox is gone")?;
+        ensure!(read.archived, "the record is not archived");
+        let resume_key = agentrun_sdk::IdempotencyKey::parse("r-1").ctx("key")?;
+        let keyed = client.with_idempotency_key(resume_key);
+        let first = keyed
+            .resume_sandbox(&id, &ResumeRequest::default())
+            .await
+            .ctx("archived resume")?;
+        let replay = keyed
+            .resume_sandbox(&id, &ResumeRequest::default())
+            .await
+            .ctx("replay")?;
+        ensure!(
+            first.execution_id == replay.execution_id,
+            "the replay names another execution"
+        );
+        match keyed
+            .resume_sandbox(&id, &model::<ResumeRequest>(json!({"placement": "local"}))?)
+            .await
+        {
+            Err(error) if code_of(&error) == "idempotency_conflict" => Ok(()),
+            other => Err(format!("another body under the key answered {other:?}")),
+        }
+    })
+}

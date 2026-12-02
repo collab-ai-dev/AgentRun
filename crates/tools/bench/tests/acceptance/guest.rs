@@ -24,9 +24,8 @@ use agentrun_agent_core::{
 use agentrun_agent_state::{AgentBounds, SeedPlan};
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, BootMarks, FileStatRequest, FileStatResponse, HookOutcome,
-    HookPoint, OutputStream, ReclaimGuestResponse, ReclaimResult, ReclaimStepOutcome,
-    RootfsState, RootfsTransport, RunHookResponse, SetOnlineMemoryResponse,
-    SetOnlineVcpusResponse,
+    HookPoint, OutputStream, ReclaimGuestResponse, ReclaimResult, ReclaimStepOutcome, RootfsState,
+    RootfsTransport, RunHookResponse, SetOnlineMemoryResponse, SetOnlineVcpusResponse,
 };
 use agentrun_guest_wire::{AgentError, AgentErrorCode};
 use agentrun_identity::BackendId;
@@ -56,7 +55,11 @@ impl Controls {
         let mut held = self.held_hook.lock();
         let deadline = Instant::now() + timeout;
         while !matches!(*held, Some((_, true))) {
-            if self.held_changed.wait_until(&mut held, deadline).timed_out() {
+            if self
+                .held_changed
+                .wait_until(&mut held, deadline)
+                .timed_out()
+            {
                 return false;
             }
         }

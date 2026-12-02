@@ -103,13 +103,16 @@ impl SpawnDiagnostics {
 
     /// Reads the process's `stat`, `wchan`, `schedstat` and `status`, the states and stacks of up
     /// to 8 threads, the leaf's `cpu.stat` and `memory.events`, the host's pressure and the end
-    /// of the VMM's log, each read bounded.
-    #[cfg(target_os = "linux")]
+    /// of the VMM's log, each read bounded. Off Linux there is no `/proc` or cgroup to read, and
+    /// only the log's end is found.
     pub fn collect(pid: u32, leaf: Option<&Path>, log: Option<&Path>) -> Self {
-        use std::path::PathBuf;
+        SpawnDiagnostics::collect_under(Path::new("/proc"), pid, leaf, log)
+    }
 
+    /// [`SpawnDiagnostics::collect`] with `/proc` mounted at `proc`.
+    pub fn collect_under(proc: &Path, pid: u32, leaf: Option<&Path>, log: Option<&Path>) -> Self {
         let mut out = SpawnDiagnostics::default();
-        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let proc_dir = proc.join(pid.to_string());
         for name in ["stat", "wchan", "schedstat", "status"] {
             out.read(
                 &format!("proc.{name}"),
@@ -147,21 +150,10 @@ impl SpawnDiagnostics {
         for resource in ["cpu", "memory", "io"] {
             out.read(
                 &format!("pressure.{resource}"),
-                Path::new(&format!("/proc/pressure/{resource}")),
+                &proc.join("pressure").join(resource),
                 DIAGNOSTIC_READ_BYTES,
             );
         }
-        if let Some(log) = log {
-            out.read("vmm.log", log, DIAGNOSTIC_LOG_BYTES);
-        }
-        out
-    }
-
-    /// Off Linux there is no `/proc` or cgroup to read: only the log's end.
-    #[cfg(not(target_os = "linux"))]
-    pub fn collect(pid: u32, leaf: Option<&Path>, log: Option<&Path>) -> Self {
-        let _ = (pid, leaf);
-        let mut out = SpawnDiagnostics::default();
         if let Some(log) = log {
             out.read("vmm.log", log, DIAGNOSTIC_LOG_BYTES);
         }

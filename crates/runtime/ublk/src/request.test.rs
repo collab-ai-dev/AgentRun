@@ -35,6 +35,9 @@ fn a_descriptor_maps_to_a_request() {
     assert!(map_request(0, &write, SIZE, MAX_IO).unwrap().fua);
     let flush = map_request(0, &desc(UBLK_IO_OP_FLUSH, 0, 0), SIZE, MAX_IO).unwrap();
     assert_eq!(flush.op, IoOp::Flush);
+    // The block layer leaves a flush's sector unset, all ones: it names no range.
+    let unset = map_request(0, &desc(UBLK_IO_OP_FLUSH, u64::MAX, 0), SIZE, MAX_IO).unwrap();
+    assert_eq!((unset.op, unset.offset, unset.length), (IoOp::Flush, 0, 0));
 }
 
 #[test]

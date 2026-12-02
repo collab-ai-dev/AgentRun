@@ -1,29 +1,36 @@
 //! The routing netlink socket: one request at a time, each waited for until the kernel
-//! acknowledges it.
+//! acknowledges it. The exchange runs over [`Datagrams`], the kernel's socket on Linux, so what
+//! it sends and how it reads the answers is tested on any system.
 
-use crate::error::Error;
+use snafu::ResultExt;
+
+use crate::error::{Error, SocketSnafu};
 use crate::message::Request;
 
 /// The bytes of one reply datagram the socket reads.
-#[cfg(target_os = "linux")]
 const REPLY_BYTES: usize = 32 * 1024;
 
-/// A `NETLINK_ROUTE` socket. Each request carries a fresh sequence number and waits for the
-/// kernel's acknowledgement of that number; a refusal answers the kernel's errno.
+/// The datagrams of a netlink socket: a message sent whole, a reply read one datagram at a time.
+pub trait Datagrams {
+    /// Sends `message`; answers the bytes taken.
+    fn send(&mut self, message: &[u8]) -> std::io::Result<usize>;
+    /// Reads one datagram into `buffer`; answers its length.
+    fn receive(&mut self, buffer: &mut [u8]) -> std::io::Result<usize>;
+}
+
+/// The kernel's `NETLINK_ROUTE` socket, bound. Linux only: elsewhere none can be opened.
 #[derive(Debug)]
-pub struct NetlinkSocket {
+pub struct KernelSocket {
     #[cfg(target_os = "linux")]
     fd: rustix::fd::OwnedFd,
-    #[cfg(target_os = "linux")]
-    sequence: u32,
-    #[cfg(target_os = "linux")]
-    buffer: Vec<u8>,
+    #[cfg(not(target_os = "linux"))]
+    _none: (),
 }
 
 #[cfg(target_os = "linux")]
-impl NetlinkSocket {
+impl KernelSocket {
     /// Opens and binds a routing socket.
-    pub fn open() -> Result<NetlinkSocket, Error> {
+    pub fn open() -> Result<KernelSocket, Error> {
         use rustix::net::netlink::SocketAddrNetlink;
         use rustix::net::{AddressFamily, SocketFlags, SocketType, bind, socket_with};
 
@@ -34,13 +41,82 @@ impl NetlinkSocket {
             SocketFlags::CLOEXEC,
             None,
         )
-        .map_err(socket_error)?;
-        bind(&fd, &SocketAddrNetlink::new(0, 0)).map_err(socket_error)?;
-        Ok(NetlinkSocket {
-            fd,
+        .map_err(std::io::Error::from)
+        .context(SocketSnafu)?;
+        bind(&fd, &SocketAddrNetlink::new(0, 0))
+            .map_err(std::io::Error::from)
+            .context(SocketSnafu)?;
+        Ok(KernelSocket { fd })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Datagrams for KernelSocket {
+    fn send(&mut self, message: &[u8]) -> std::io::Result<usize> {
+        rustix::net::send(&self.fd, message, rustix::net::SendFlags::empty())
+            .map_err(std::io::Error::from)
+    }
+
+    fn receive(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        rustix::net::recv(&self.fd, buffer, rustix::net::RecvFlags::empty())
+            .map(|(read, _)| read)
+            .map_err(std::io::Error::from)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl KernelSocket {
+    /// Opens a routing socket: this system has no rtnetlink.
+    pub fn open() -> Result<KernelSocket, Error> {
+        crate::error::UnsupportedSnafu.fail()
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Datagrams for KernelSocket {
+    fn send(&mut self, _message: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+
+    fn receive(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// A `NETLINK_ROUTE` socket. Each request carries a fresh sequence number and waits for the
+/// kernel's acknowledgement of that number; a refusal answers the kernel's errno.
+#[derive(Debug)]
+pub struct NetlinkSocket<T = KernelSocket> {
+    transport: T,
+    sequence: u32,
+    buffer: Vec<u8>,
+}
+
+impl NetlinkSocket<KernelSocket> {
+    /// Opens and binds the kernel's routing socket; refused off Linux.
+    pub fn open() -> Result<NetlinkSocket, Error> {
+        Ok(NetlinkSocket::over(KernelSocket::open()?))
+    }
+}
+
+impl<T: Datagrams> NetlinkSocket<T> {
+    /// The socket over `transport`.
+    pub fn over(transport: T) -> NetlinkSocket<T> {
+        NetlinkSocket {
+            transport,
             sequence: 0,
             buffer: vec![0; REPLY_BYTES],
-        })
+        }
+    }
+
+    /// The transport the socket runs over.
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    /// The transport the socket runs over, to change.
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
     }
 
     /// Sends `request` and waits for its acknowledgement.
@@ -92,9 +168,7 @@ impl NetlinkSocket {
     }
 
     fn send(&mut self, message: &[u8]) -> Result<(), Error> {
-        use rustix::net::{SendFlags, send};
-
-        let sent = send(&self.fd, message, SendFlags::empty()).map_err(socket_error)?;
+        let sent = self.transport.send(message).context(SocketSnafu)?;
         snafu::ensure!(
             sent == message.len(),
             crate::error::ReplySnafu {
@@ -105,34 +179,11 @@ impl NetlinkSocket {
     }
 
     fn receive(&mut self, request: &'static str) -> Result<Vec<crate::Reply>, Error> {
-        use rustix::net::{RecvFlags, recv};
-
-        let (read, _) =
-            recv(&self.fd, &mut self.buffer[..], RecvFlags::empty()).map_err(socket_error)?;
+        let read = self
+            .transport
+            .receive(&mut self.buffer[..])
+            .context(SocketSnafu)?;
         crate::message::parse_reply(&self.buffer[..read], request)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn socket_error(errno: rustix::io::Errno) -> Error {
-    snafu::IntoError::into_error(crate::error::SocketSnafu, std::io::Error::from(errno))
-}
-
-#[cfg(not(target_os = "linux"))]
-impl NetlinkSocket {
-    /// Opens a routing socket: this system has no rtnetlink.
-    pub fn open() -> Result<NetlinkSocket, Error> {
-        crate::error::UnsupportedSnafu.fail()
-    }
-
-    /// Sends a request: this system has no rtnetlink.
-    pub fn execute<R: Request>(&mut self, _request: &R) -> Result<(), Error> {
-        crate::error::UnsupportedSnafu.fail()
-    }
-
-    /// Looks a link up: this system has no rtnetlink.
-    pub fn link_index(&mut self, _name: &str) -> Result<u32, Error> {
-        crate::error::UnsupportedSnafu.fail()
     }
 }
 

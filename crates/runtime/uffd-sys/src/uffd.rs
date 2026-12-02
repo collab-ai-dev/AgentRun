@@ -10,28 +10,10 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 
 use crate::abi::{
-    UFFD_API, UFFD_MSG_LEN, UFFDIO_API, UFFDIO_COPY, UFFDIO_REGISTER, UFFDIO_UNREGISTER,
+    Install, UFFD_API, UFFD_MSG_LEN, UFFDIO_API, UFFDIO_COPY, UFFDIO_REGISTER, UFFDIO_UNREGISTER,
     UFFDIO_WAKE, UFFDIO_ZEROPAGE, USERFAULTFD_IOC_NEW, UffdMsg, UffdioApi, UffdioCopy, UffdioRange,
     UffdioRegister, UffdioZeropage,
 };
-
-/// The outcome of an install (`UFFDIO_COPY`, `UFFDIO_ZEROPAGE`): the bytes installed before it
-/// stopped, and the error that stopped it, if one did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Install {
-    /// Bytes installed, from the range's first byte.
-    pub done: u64,
-    /// The errno that stopped the install early (`EAGAIN` while a removal is unread, `EEXIST`
-    /// at a present page, `ESRCH` or `ENOENT` once the address space is gone).
-    pub errno: Option<i32>,
-}
-
-impl Install {
-    /// Whether the whole range was installed.
-    pub fn is_whole(&self, len: u64) -> bool {
-        self.errno.is_none() && self.done == len
-    }
-}
 
 /// A `userfaultfd` descriptor: made here, or received from the process whose address space it
 /// serves.

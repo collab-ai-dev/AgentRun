@@ -120,3 +120,189 @@ fn a_removal_retries_every_200_ms_up_to_50_times() {
     assert_eq!(pool.retired(), 0);
     assert_eq!(pool.abandoned(), [7]);
 }
+
+/// A cgroup v2 mount stood in for by a directory: interface files are plain files the test
+/// makes where the kernel would, and a removal first takes away the files the kernel drops with
+/// a group's directory.
+struct FakeCgroupFs {
+    mount: tempfile::TempDir,
+}
+
+impl FakeCgroupFs {
+    fn new() -> Self {
+        FakeCgroupFs {
+            mount: tempfile::tempdir().unwrap(),
+        }
+    }
+
+    fn tree(&self) -> CgroupTree {
+        CgroupTree::new(self.mount.path(), "n1", Path::new("/var/lib/agentrun"))
+    }
+
+    fn read(&self, path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    /// The interface files the kernel puts in a new group.
+    fn populate(&self, group: &Path) {
+        for name in ["memory.max", "memory.current", "cgroup.threads", "cpu.max"] {
+            let path = group.join(name);
+            if !path.exists() {
+                std::fs::write(path, "").unwrap();
+            }
+        }
+    }
+
+    /// Drops a group's interface files, as the kernel's `rmdir` does.
+    fn forget_files(&self, group: &Path) {
+        for entry in std::fs::read_dir(group).unwrap().flatten() {
+            if entry.file_type().unwrap().is_file() {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn the_tree_is_made_with_cpu_and_memory_delegated_down_to_the_leaves() {
+    let fs = FakeCgroupFs::new();
+    let tree = fs.tree();
+    tree.make().unwrap();
+    let delegated = "+cpu +memory";
+    assert_eq!(
+        fs.read(&fs.mount.path().join("cgroup.subtree_control")),
+        delegated
+    );
+    assert_eq!(
+        fs.read(&tree.root().join("cgroup.subtree_control")),
+        delegated
+    );
+    assert_eq!(
+        fs.read(&tree.vms().join("cgroup.subtree_control")),
+        delegated
+    );
+    // A later start keeps what is there.
+    tree.make().unwrap();
+    tree.write_vms_memory_max(4 << 30).unwrap();
+    assert_eq!(fs.read(&tree.vms().join("memory.max")), "4294967296");
+}
+
+#[test]
+fn a_tree_whose_parent_is_missing_is_refused() {
+    let fs = FakeCgroupFs::new();
+    let tree = CgroupTree::new(
+        &fs.mount.path().join("absent"),
+        "n1",
+        Path::new("/var/lib/agentrun"),
+    );
+    assert_eq!(
+        tree.make().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+#[test]
+fn a_leaf_starts_at_the_start_weight_and_a_resizable_one_has_a_threaded_child() {
+    let fs = FakeCgroupFs::new();
+    let tree = fs.tree();
+    tree.make().unwrap();
+    let plain = tree.leaf(BackendId::new(BackendKind::Firecracker, 1, 1).unwrap());
+    plain.make(false).unwrap();
+    assert_eq!(
+        fs.read(&plain.path().join("cpu.weight")),
+        START_CPU_WEIGHT.to_string()
+    );
+    assert!(!plain.vcpus().exists());
+    assert!(!plain.path().join("cgroup.subtree_control").exists());
+    // A leaf is never reused.
+    assert_eq!(
+        plain.make(false).unwrap_err().kind(),
+        std::io::ErrorKind::AlreadyExists
+    );
+
+    let resizable = tree.leaf(BackendId::new(BackendKind::CloudHypervisor, 1, 2).unwrap());
+    resizable.make(true).unwrap();
+    assert_eq!(
+        fs.read(&resizable.path().join("cgroup.subtree_control")),
+        "+cpu"
+    );
+    assert_eq!(fs.read(&resizable.vcpus().join("cgroup.type")), "threaded");
+    resizable.write_cpu_max(3).unwrap();
+    assert_eq!(fs.read(&resizable.vcpus().join("cpu.max")), "300000 100000");
+}
+
+#[test]
+fn shares_and_limits_are_written_to_their_files() {
+    let fs = FakeCgroupFs::new();
+    let tree = fs.tree();
+    tree.make().unwrap();
+    let leaf = tree.leaf(BackendId::new(BackendKind::CloudHypervisor, 1, 3).unwrap());
+    leaf.make(true).unwrap();
+    fs.populate(leaf.path());
+    fs.populate(&leaf.vcpus());
+
+    leaf.write_share(CpuShare::Weight(400)).unwrap();
+    assert_eq!(fs.read(&leaf.path().join("cpu.weight")), "400");
+    leaf.write_share(CpuShare::Idle).unwrap();
+    assert_eq!(fs.read(&leaf.path().join("cpu.idle")), "1");
+
+    // A claim writes through the descriptor opened when the process was made, at offset 0.
+    let memory_max = leaf.open_memory_max().unwrap();
+    write_memory_max(&memory_max, 512 << 20).unwrap();
+    assert_eq!(fs.read(&leaf.memory_max()), "536870912");
+    write_memory_max(&memory_max, 256 << 20).unwrap();
+    assert_eq!(fs.read(&leaf.memory_max()), "268435456");
+
+    let mut threads = leaf.open_vcpu_threads().unwrap();
+    std::io::Write::write_all(&mut threads, b"4242").unwrap();
+    assert_eq!(fs.read(&leaf.vcpu_threads()), "4242");
+}
+
+#[test]
+fn a_leaf_with_no_interface_files_cannot_be_opened_for_a_claim() {
+    let fs = FakeCgroupFs::new();
+    let tree = fs.tree();
+    tree.make().unwrap();
+    let leaf = tree.leaf(BackendId::new(BackendKind::Firecracker, 1, 4).unwrap());
+    leaf.make(false).unwrap();
+    // `memory.max` is the kernel's to make; opening for a write never creates it.
+    assert_eq!(
+        leaf.open_memory_max().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(leaf.open_vcpu_threads().is_err());
+}
+
+#[test]
+fn a_removal_takes_the_vcpu_child_first_and_keeps_a_busy_leaf() {
+    let fs = FakeCgroupFs::new();
+    let tree = fs.tree();
+    tree.make().unwrap();
+    let leaf = tree.leaf(BackendId::new(BackendKind::CloudHypervisor, 1, 5).unwrap());
+    leaf.make(true).unwrap();
+    fs.populate(leaf.path());
+    fs.populate(&leaf.vcpus());
+
+    // A child that still holds something: the error comes back and the leaf stays.
+    std::fs::create_dir(leaf.vcpus().join("busy")).unwrap();
+    fs.forget_files(&leaf.vcpus());
+    assert!(leaf.remove().is_err());
+    assert!(leaf.path().exists());
+    std::fs::remove_dir(leaf.vcpus().join("busy")).unwrap();
+
+    fs.forget_files(leaf.path());
+    leaf.remove().unwrap();
+    assert!(!leaf.path().exists());
+    assert!(tree.vms().exists());
+
+    // A leaf with no vCPU child is removed alone.
+    let plain = tree.leaf(BackendId::new(BackendKind::Firecracker, 1, 6).unwrap());
+    plain.make(false).unwrap();
+    fs.forget_files(plain.path());
+    plain.remove().unwrap();
+    assert!(!plain.path().exists());
+    assert_eq!(
+        plain.remove().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}

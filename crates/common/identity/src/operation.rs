@@ -191,6 +191,15 @@ impl OperationId {
         OperationId::from_uuid(v8(&d))
     }
 
+    /// The resize that follows a resume naming a size: `v8(H("agentrun-resume-resize", resume))`,
+    /// so a retried resume resizes once.
+    pub fn resume_resize(resume: OperationId) -> Self {
+        let d = SharedHash::new("agentrun-resume-resize")
+            .uuid(resume.uuid())
+            .finish();
+        OperationId::from_uuid(v8(&d))
+    }
+
     /// The idempotency key of the migration an evacuation starts:
     /// `evac-{instance}-{sandbox}-{window}`, `window` the admin worker's Unix time in seconds
     /// divided by 60.

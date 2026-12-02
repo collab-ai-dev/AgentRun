@@ -1,7 +1,7 @@
 use super::*;
 
 fn file(len: u64) -> (tempfile::TempDir, Arc<dyn FileIo>) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::testkit::extent_dir();
     let file = File::options()
         .read(true)
         .write(true)

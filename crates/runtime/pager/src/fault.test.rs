@@ -1,78 +1,674 @@
-use std::io::IoSlice;
-use std::mem::MaybeUninit;
-use std::os::fd::AsFd;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 
-use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags};
+use agentrun_artifact_format::{GenerationBitmap, ObjectName};
+use agentrun_error::BoxError;
+use agentrun_remote_reads::{BoxFuture, ObjectRef};
+use agentrun_uffd_sys::abi::{
+    UFFD_EVENT_FORK, UFFD_EVENT_PAGEFAULT, UFFD_EVENT_REMOVE, UFFD_EVENT_UNMAP,
+};
 
 use super::*;
+use crate::chain::{GenerationPages, PageSource};
+use crate::metrics::METRICS;
+use crate::succession::journal_records;
 
-fn me() -> PeerIdentity {
-    let pid = std::process::id() as i32;
-    PeerIdentity {
-        pid,
-        start_time: read_start_time(pid).unwrap(),
-        uid: rustix::process::getuid().as_raw(),
+const PAGES: u64 = 64;
+/// Where the guest's memory starts in the fake VMM's address space.
+const BASE: u64 = 0x4000_0000;
+const ENODEV: i32 = 19;
+const EAGAIN: i32 = 11;
+const EEXIST: i32 = 17;
+const ENOENT: i32 = 2;
+
+/// An install as the fake kernel saw it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Call {
+    Copy { at: u64, len: u64, mode: u64 },
+    Zero { at: u64, len: u64 },
+    Wake { at: u64, len: u64 },
+}
+
+#[derive(Default)]
+struct Kernel {
+    queue: VecDeque<UffdMsg>,
+    /// How a read answers once the queue is empty and the address space is gone: `Some(0)` a
+    /// read of nothing, another value that errno.
+    gone: Option<i32>,
+    /// The guest's present pages, by host address.
+    pages: BTreeMap<u64, Vec<u8>>,
+    calls: Vec<Call>,
+    /// Answers for the next installs: pages installed, then the errno that stops it.
+    answers: VecDeque<(u64, i32)>,
+}
+
+/// A VMM's `userfaultfd` and guest memory stood in for: events wait in a queue behind a
+/// doorbell socket the runtime's reactor watches, and installs fill a map of present pages,
+/// refusing a present one as the kernel does.
+struct FakeUffd {
+    doorbell: UnixStream,
+    ring: parking_lot::Mutex<UnixStream>,
+    kernel: parking_lot::Mutex<Kernel>,
+}
+
+impl FakeUffd {
+    fn new() -> Arc<Self> {
+        let (doorbell, ring) = UnixStream::pair().unwrap();
+        doorbell.set_nonblocking(true).unwrap();
+        Arc::new(FakeUffd {
+            doorbell,
+            ring: parking_lot::Mutex::new(ring),
+            kernel: parking_lot::Mutex::new(Kernel::default()),
+        })
+    }
+
+    fn ring(&self) {
+        let _ = self.ring.lock().write_all(&[1]);
+    }
+
+    fn push(&self, events: &[UffdMsg]) {
+        self.kernel.lock().queue.extend(events);
+        self.ring();
+    }
+
+    /// The address space ends: reads answer `how` once the queue drains.
+    fn end(&self, how: i32) {
+        self.kernel.lock().gone = Some(how);
+        self.ring();
+    }
+
+    fn present(&self, page: u64) -> Option<Vec<u8>> {
+        self.kernel.lock().pages.get(&host(page)).cloned()
+    }
+
+    /// The guest discards `page`: the kernel drops it, then tells the pager.
+    fn discard(&self, page: u64) {
+        self.kernel.lock().pages.remove(&host(page));
+        self.push(&[removal(page, page + 1)]);
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.kernel.lock().calls.clone()
+    }
+
+    /// Installs `pages` pages from `at` with `bytes` (zeros where none), as the kernel does.
+    fn install(&self, at: u64, len: u64, bytes: Option<&[u8]>) -> Install {
+        let mut kernel = self.kernel.lock();
+        let (limit, errno) = match kernel.answers.pop_front() {
+            Some((pages, errno)) => (pages * PAGE_SIZE, Some(errno)),
+            None => (len, None),
+        };
+        let mut done = 0;
+        while done < len.min(limit) {
+            let address = at + done;
+            if kernel.pages.contains_key(&address) {
+                return Install {
+                    done,
+                    errno: Some(EEXIST),
+                };
+            }
+            let page = match bytes {
+                Some(bytes) => bytes[done as usize..(done + PAGE_SIZE) as usize].to_vec(),
+                None => vec![0; PAGE_SIZE as usize],
+            };
+            kernel.pages.insert(address, page);
+            done += PAGE_SIZE;
+        }
+        Install { done, errno }
     }
 }
 
-/// Sends `body` with `fds` over `stream`, as a VMM's handshake does.
-fn send(stream: &std::os::unix::net::UnixStream, body: &[u8], fds: &[std::os::fd::BorrowedFd<'_>]) {
-    let mut space = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(2))];
-    let mut control = SendAncillaryBuffer::new(&mut space);
-    if !fds.is_empty() {
-        assert!(control.push(SendAncillaryMessage::ScmRights(fds)));
+impl FaultSource for FakeUffd {
+    type Readiness = OwnedFd;
+
+    fn readable(this: &Arc<Self>) -> std::io::Result<AsyncFd<OwnedFd>> {
+        agentrun_uffd_sys::register_readable_fd(OwnedFd::from(this.doorbell.try_clone()?))
     }
-    rustix::net::sendmsg(
-        stream,
-        &[IoSlice::new(body)],
-        &mut control,
-        SendFlags::empty(),
+
+    fn read_events(&self, out: &mut Vec<UffdMsg>, max: usize) -> std::io::Result<usize> {
+        let mut bell = [0u8; 64];
+        while matches!((&self.doorbell).read(&mut bell), Ok(n) if n > 0) {}
+        let mut kernel = self.kernel.lock();
+        let take = kernel.queue.len().min(max);
+        if take == 0 {
+            return match kernel.gone {
+                Some(0) => Ok(0),
+                Some(errno) => Err(std::io::Error::from_raw_os_error(errno)),
+                None => Err(std::io::ErrorKind::WouldBlock.into()),
+            };
+        }
+        out.extend(kernel.queue.drain(..take));
+        // Readable stays readable: events left, or an address space that is gone.
+        if !kernel.queue.is_empty() || kernel.gone.is_some() {
+            drop(kernel);
+            self.ring();
+        }
+        Ok(take)
+    }
+
+    fn copy(&self, dst: u64, src: &[u8], mode: u64) -> Install {
+        let len = src.len() as u64;
+        self.kernel
+            .lock()
+            .calls
+            .push(Call::Copy { at: dst, len, mode });
+        self.install(dst, len, Some(src))
+    }
+
+    fn zeropage(&self, start: u64, len: u64, _mode: u64) -> Install {
+        self.kernel.lock().calls.push(Call::Zero { at: start, len });
+        self.install(start, len, None)
+    }
+
+    fn wake(&self, start: u64, len: u64) -> std::io::Result<()> {
+        self.kernel.lock().calls.push(Call::Wake { at: start, len });
+        Ok(())
+    }
+}
+
+/// A shared handle the pager owns: the test keeps the same fake.
+#[derive(Clone)]
+struct Shared(Arc<FakeUffd>);
+
+impl FaultSource for Shared {
+    type Readiness = OwnedFd;
+
+    fn readable(this: &Arc<Self>) -> std::io::Result<AsyncFd<OwnedFd>> {
+        FakeUffd::readable(&this.0)
+    }
+
+    fn read_events(&self, out: &mut Vec<UffdMsg>, max: usize) -> std::io::Result<usize> {
+        self.0.read_events(out, max)
+    }
+
+    fn copy(&self, dst: u64, src: &[u8], mode: u64) -> Install {
+        self.0.copy(dst, src, mode)
+    }
+
+    fn zeropage(&self, start: u64, len: u64, mode: u64) -> Install {
+        self.0.zeropage(start, len, mode)
+    }
+
+    fn wake(&self, start: u64, len: u64) -> std::io::Result<()> {
+        self.0.wake(start, len)
+    }
+}
+
+fn host(page: u64) -> u64 {
+    BASE + page * PAGE_SIZE
+}
+
+fn fault(page: u64) -> UffdMsg {
+    // A fault names the byte touched, anywhere in the page.
+    UffdMsg::with_words(UFFD_EVENT_PAGEFAULT, [0, host(page) + 123, 0])
+}
+
+fn removal(first: u64, end: u64) -> UffdMsg {
+    UffdMsg::with_words(UFFD_EVENT_REMOVE, [host(first), host(end), 0])
+}
+
+/// Objects in memory, read as the range broker would; a read of an object not there never
+/// ends.
+struct Objects(HashMap<ObjectName, Vec<u8>>);
+
+impl DataReader for Objects {
+    fn read<'a>(
+        &'a self,
+        object: &'a ObjectRef,
+        offset: u64,
+        buf: &'a mut [u8],
+        _kind: ReadKind,
+    ) -> BoxFuture<'a, std::result::Result<(), BoxError>> {
+        Box::pin(async move {
+            let Some(data) = self.0.get(&object.name) else {
+                return std::future::pending().await;
+            };
+            let at = offset as usize;
+            buf.copy_from_slice(&data[at..at + buf.len()]);
+            Ok(())
+        })
+    }
+}
+
+fn name(seed: u8) -> ObjectName {
+    ObjectName::parse(&format!("sha256:{}", format!("{seed:02x}").repeat(32))).unwrap()
+}
+
+/// A generation owning `owned` pages, `zero` of them as zero, and its packed data.
+fn generation(
+    seed: u8,
+    owned: impl Fn(u64) -> bool,
+    zero: impl Fn(u64) -> bool,
+) -> (GenerationPages, Vec<u8>) {
+    let mut owned_map = GenerationBitmap::new(PAGES);
+    let mut zero_map = GenerationBitmap::new(PAGES);
+    let mut data = Vec::new();
+    for page in 0..PAGES {
+        if !owned(page) {
+            continue;
+        }
+        owned_map.set(page);
+        if zero(page) {
+            zero_map.set(page);
+        } else {
+            data.extend((0..PAGE_SIZE).map(|i| seed ^ (page as u8).wrapping_mul(31) ^ (i as u8)));
+        }
+    }
+    (
+        GenerationPages {
+            owned: owned_map,
+            zero: zero_map,
+        },
+        data,
     )
-    .unwrap();
+}
+
+/// A chain of two generations: the base owns every page, one in three as zero; the top owns
+/// pages 20 to 40, one in five of them as zero.
+struct Image {
+    chain: GenerationChain,
+    data: Vec<Vec<u8>>,
+}
+
+impl Image {
+    fn new() -> Self {
+        let (base, base_data) = generation(0x11, |_| true, |p| p % 3 == 1);
+        let (top, top_data) = generation(0x77, |p| (20..40).contains(&p), |p| p % 5 == 0);
+        Image {
+            chain: GenerationChain::from_bitmaps(PAGES, vec![base, top]).unwrap(),
+            data: vec![base_data, top_data],
+        }
+    }
+
+    fn expected(&self, page: u64) -> Vec<u8> {
+        match self.chain.resolve(page) {
+            PageSource::Data {
+                generation,
+                data_page,
+            } => {
+                let at = (data_page * PAGE_SIZE) as usize;
+                self.data[generation][at..at + PAGE_SIZE as usize].to_vec()
+            }
+            PageSource::Zero { .. } | PageSource::Unowned => vec![0; PAGE_SIZE as usize],
+        }
+    }
+
+    fn is_data(&self, page: u64) -> bool {
+        matches!(self.chain.resolve(page), PageSource::Data { .. })
+    }
+
+    /// A pager over the image and `uffd`; `readable` names the objects the reader finds (a
+    /// read of the others never ends).
+    fn pager(
+        &self,
+        uffd: &Arc<FakeUffd>,
+        readable: &[usize],
+        settings: PagerSettings,
+        journal: Option<RemovalJournal>,
+        mark: Option<ReadingMark>,
+    ) -> Arc<Pager<Shared>> {
+        let objects = readable
+            .iter()
+            .map(|&g| (name(g as u8 + 1), self.data[g].clone()))
+            .collect();
+        let fetches = (0..self.data.len())
+            .map(|g| PageFetch::Raw {
+                object: ObjectRef::new(name(g as u8 + 1), self.data[g].len() as u64),
+            })
+            .collect();
+        let body = format!(
+            r#"[{{"base_host_virt_addr":{BASE},"size":{},"offset":0}}]"#,
+            PAGES * PAGE_SIZE
+        );
+        Pager::new(PagerParts {
+            chain: self.chain.clone(),
+            fetches,
+            data: Arc::new(Objects(objects)),
+            regions: Regions::parse(body.as_bytes(), PAGES * PAGE_SIZE).unwrap(),
+            uffd: Shared(Arc::clone(uffd)),
+            journal,
+            mark,
+            settings,
+            metrics: &METRICS,
+        })
+        .unwrap()
+    }
+}
+
+fn settings(span_pages: u64) -> PagerSettings {
+    PagerSettings {
+        span_pages,
+        ..PagerSettings::default()
+    }
+}
+
+/// Waits until `page` is present in the guest, as a faulting thread waits in the kernel.
+async fn present(uffd: &FakeUffd, page: u64) -> Vec<u8> {
+    for _ in 0..5_000 {
+        if let Some(bytes) = uffd.present(page) {
+            return bytes;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("page {page} was never installed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn faults_install_the_chain_and_wake_every_data_page_installed() {
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let pager = image.pager(&uffd, &[0, 1], settings(8), None, None);
+    let serving = tokio::spawn({
+        let pager = Arc::clone(&pager);
+        async move { pager.serve(None, false).await }
+    });
+    // Faults in bursts larger than one read, each page touched twice.
+    for round in 0..2 {
+        let events: Vec<UffdMsg> = (0..PAGES).rev().map(fault).collect();
+        for chunk in events.chunks(40) {
+            uffd.push(chunk);
+        }
+        for page in 0..PAGES {
+            assert!(
+                present(&uffd, page).await == image.expected(page),
+                "page {page}, round {round}"
+            );
+        }
+    }
+    assert_eq!(pager.served().count(), PAGES);
+    for page in 0..PAGES {
+        assert_eq!(
+            pager.read_record().contains(page),
+            image.is_data(page),
+            "{page}"
+        );
+    }
+    // Data goes in without a wake, and one wake per span covers what it installed; zeros wake
+    // as they install.
+    let calls = uffd.calls();
+    for call in &calls {
+        if let Call::Copy { mode, .. } = call {
+            assert_eq!(*mode, UFFDIO_COPY_MODE_DONTWAKE);
+        }
+    }
+    let copied: u64 = calls
+        .iter()
+        .map(|c| match c {
+            Call::Copy { len, .. } => *len,
+            _ => 0,
+        })
+        .sum();
+    let woken_after_copy: u64 = calls
+        .windows(2)
+        .filter_map(|w| match w {
+            [Call::Copy { .. }, Call::Wake { len, .. }] => Some(*len),
+            _ => None,
+        })
+        .sum();
+    assert!(copied > 0);
+    assert!(woken_after_copy > 0);
+    assert!(!serving.is_finished());
+    serving.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_discarded_page_joins_the_removal_set_and_faults_back_as_zero() {
+    let image = Image::new();
+    let dir = tempfile::tempdir().unwrap();
+    let journal_path = dir.path().join("removals");
+    let journal = RemovalJournal::open(&journal_path).unwrap();
+    let mark = ReadingMark::create(&dir.path().join("reading")).unwrap();
+    let uffd = FakeUffd::new();
+    let pager = image.pager(&uffd, &[0, 1], settings(4), Some(journal), Some(mark));
+    let serving = tokio::spawn({
+        let pager = Arc::clone(&pager);
+        async move { pager.serve(None, false).await }
+    });
+    let page = 22;
+    assert!(image.is_data(page));
+    uffd.push(&[fault(page)]);
+    assert_eq!(present(&uffd, page).await, image.expected(page));
+    assert!(pager.served().contains(page));
+
+    uffd.discard(page);
+    for _ in 0..5_000 {
+        if pager.removed().contains(page) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(pager.removed().contains(page));
+    assert!(!pager.served().contains(page));
+    // An unmap counts the same, for whole pages only.
+    uffd.push(&[UffdMsg::with_words(
+        UFFD_EVENT_UNMAP,
+        [host(50) + 1, host(53), 0],
+    )]);
+    uffd.push(&[fault(page)]);
+    assert!(present(&uffd, page).await.iter().all(|b| *b == 0));
+    for _ in 0..5_000 {
+        if pager.removed().contains(51) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(pager.removed().contains(51) && pager.removed().contains(52));
+    assert!(!pager.removed().contains(50), "a part page is not removed");
+    let records = journal_records(&std::fs::read(&journal_path).unwrap());
+    assert!(records.contains(&(page..page + 1)), "{records:?}");
+    assert!(records.contains(&(51..53)), "{records:?}");
+    serving.abort();
 }
 
 #[tokio::test]
-async fn a_handshake_brings_one_descriptor_and_the_regions() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pager.sock");
-    let socket = HandshakeSocket::bind(&path, me()).unwrap();
-    assert!(path.exists());
-    assert!(!dir.path().join("pager.soc~").exists());
-    let client = std::os::unix::net::UnixStream::connect(&path).unwrap();
-    let (reader, _writer) = std::io::pipe().unwrap();
-    let body = br#"[{"base_host_virt_addr":1048576,"size":8192,"offset":0,"page_size_kib":4096}]"#;
-    send(&client, body, &[reader.as_fd()]);
-    let armed = socket.accept(8192).await.unwrap();
-    assert_eq!(armed.regions.regions().len(), 1);
-    assert!(!path.exists());
+async fn the_loop_ends_when_the_address_space_is_gone() {
+    for how in [ENODEV, 0] {
+        let image = Image::new();
+        let uffd = FakeUffd::new();
+        let pager = image.pager(&uffd, &[0, 1], settings(8), None, None);
+        uffd.end(how);
+        let end = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(end, FaultEnd::VmmExited);
+    }
+    // Any other read error is the pager's failure.
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let pager = image.pager(&uffd, &[0, 1], settings(8), None, None);
+    uffd.end(5);
+    assert!(pager.serve(None, false).await.is_err());
 }
 
 #[tokio::test]
-async fn a_handshake_of_two_descriptors_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pager.sock");
-    let socket = HandshakeSocket::bind(&path, me()).unwrap();
-    let client = std::os::unix::net::UnixStream::connect(&path).unwrap();
-    let (a, b) = std::io::pipe().unwrap();
-    let body = br#"[{"base_host_virt_addr":1048576,"size":8192,"offset":0}]"#;
-    send(&client, body, &[a.as_fd(), b.as_fd()]);
-    assert!(socket.accept(8192).await.is_err());
+async fn an_event_no_feature_asked_for_or_a_fault_outside_the_image_ends_the_loop() {
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let pager = image.pager(&uffd, &[0, 1], settings(8), None, None);
+    uffd.push(&[UffdMsg::with_words(UFFD_EVENT_FORK, [7, 0, 0])]);
+    let error = pager.serve(None, false).await.unwrap_err();
+    assert!(error.to_string().contains("refused"), "{error}");
+
+    let uffd = FakeUffd::new();
+    let pager = image.pager(&uffd, &[0, 1], settings(8), None, None);
+    uffd.push(&[UffdMsg::with_words(
+        UFFD_EVENT_PAGEFAULT,
+        [0, BASE + PAGES * PAGE_SIZE, 0],
+    )]);
+    assert!(pager.serve(None, false).await.is_err());
 }
 
 #[tokio::test]
-async fn another_peer_is_refused() {
+async fn a_takeover_publishes_its_receipt_and_wakes_every_region() {
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let pager = image.pager(&uffd, &[0, 1], settings(8), None, None);
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("pager.sock");
-    let stranger = PeerIdentity {
-        start_time: me().start_time + 1,
-        ..me()
-    };
-    let socket = HandshakeSocket::bind(&path, stranger).unwrap();
-    let _client = std::os::unix::net::UnixStream::connect(&path).unwrap();
-    assert!(socket.accept(8192).await.is_err());
+    let receipt = dir.path().join("armed.json");
+    uffd.end(ENODEV);
+    let end = pager.serve(Some(&receipt), true).await.unwrap();
+    assert_eq!(end, FaultEnd::VmmExited);
+    assert_eq!(std::fs::read(&receipt).unwrap(), b"{\"armed\":true}");
+    assert_eq!(
+        uffd.calls(),
+        [Call::Wake {
+            at: BASE,
+            len: PAGES * PAGE_SIZE
+        }]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_present_page_ends_a_span_and_is_woken_and_counted_served() {
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let pager = image.pager(&uffd, &[0, 1], settings(8), None, None);
+    // Pages 21 to 24 are data pages of the top generation, one span; page 23 is in the guest
+    // already.
+    assert!((21..25).all(|p| image.is_data(p)));
+    let mut kernel_page = vec![0xee; PAGE_SIZE as usize];
+    kernel_page[0] = 1;
+    uffd.kernel
+        .lock()
+        .pages
+        .insert(host(23), kernel_page.clone());
+    let serving = tokio::spawn({
+        let pager = Arc::clone(&pager);
+        async move { pager.serve(None, false).await }
+    });
+    uffd.push(&[fault(21)]);
+    assert_eq!(present(&uffd, 21).await, image.expected(21));
+    for _ in 0..5_000 {
+        if pager.served().contains(23) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(pager.served().contains(22) && pager.served().contains(23));
+    assert!(
+        !pager.served().contains(24),
+        "the copy stopped at the present page"
+    );
+    assert_eq!(uffd.present(23).unwrap(), kernel_page, "never overwritten");
+    let calls = uffd.calls();
+    assert!(calls.contains(&Call::Wake {
+        at: host(23),
+        len: PAGE_SIZE
+    }));
+    assert!(calls.contains(&Call::Wake {
+        at: host(21),
+        len: 2 * PAGE_SIZE
+    }));
+    // The page past it faults in on its own.
+    uffd.push(&[fault(24)]);
+    assert_eq!(present(&uffd, 24).await, image.expected(24));
+    serving.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deferred_install_waits_and_tries_again() {
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let pager = image.pager(&uffd, &[0, 1], settings(1), None, None);
+    let serving = tokio::spawn({
+        let pager = Arc::clone(&pager);
+        async move { pager.serve(None, false).await }
+    });
+    // A data page and a zero page each meet an unread removal (`EAGAIN`, nothing installed).
+    let (data, zero) = (3, 4);
+    assert!(image.is_data(data) && !image.is_data(zero));
+    uffd.kernel.lock().answers.extend([(0, EAGAIN)]);
+    uffd.push(&[fault(data)]);
+    assert_eq!(present(&uffd, data).await, image.expected(data));
+    uffd.kernel.lock().answers.extend([(0, EAGAIN)]);
+    uffd.push(&[fault(zero)]);
+    assert!(present(&uffd, zero).await.iter().all(|b| *b == 0));
+    let calls = uffd.calls();
+    let copies = calls
+        .iter()
+        .filter(|c| matches!(c, Call::Copy { at, .. } if *at == host(data)))
+        .count();
+    let zeros = calls
+        .iter()
+        .filter(|c| matches!(c, Call::Zero { at, .. } if *at == host(zero)))
+        .count();
+    assert_eq!((copies, zeros), (2, 2));
+    serving.abort();
+}
+
+#[tokio::test]
+async fn an_address_space_gone_mid_install_ends_the_fault_quietly() {
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let pager = image.pager(&uffd, &[0, 1], settings(1), None, None);
+    uffd.kernel.lock().answers.extend([(0, ENOENT)]);
+    uffd.push(&[fault(3)]);
+    uffd.end(ENODEV);
+    let end = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(end, FaultEnd::VmmExited);
+    assert!(!pager.served().contains(3));
+}
+
+#[tokio::test]
+async fn an_install_the_kernel_refuses_otherwise_ends_the_pager() {
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    let pager = image.pager(&uffd, &[0, 1], settings(1), None, None);
+    uffd.kernel.lock().answers.extend([(0, 14)]);
+    uffd.push(&[fault(3)]);
+    let error = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("refused"), "{error}");
+}
+
+#[tokio::test]
+async fn a_fault_past_its_deadline_ends_the_pager() {
+    let image = Image::new();
+    let uffd = FakeUffd::new();
+    // The base's object never answers.
+    let pager = image.pager(
+        &uffd,
+        &[1],
+        PagerSettings {
+            span_pages: 1,
+            deadline: Duration::from_millis(50),
+        },
+        None,
+        None,
+    );
+    uffd.push(&[fault(3)]);
+    let error = tokio::time::timeout(Duration::from_secs(5), pager.serve(None, false))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(error, PagerError::Deadline { .. }), "{error:?}");
 }
 
 #[test]
-fn a_process_without_a_userfaultfd_is_not_taken_over() {
-    assert!(take_over(std::process::id() as i32).is_err());
+fn a_pager_whose_regions_do_not_hold_the_chain_is_refused() {
+    let image = Image::new();
+    let body = format!(
+        r#"[{{"base_host_virt_addr":{BASE},"size":{},"offset":0}}]"#,
+        (PAGES - 1) * PAGE_SIZE
+    );
+    let parts = PagerParts {
+        chain: image.chain.clone(),
+        fetches: Vec::new(),
+        data: Arc::new(Objects(HashMap::new())),
+        regions: Regions::parse(body.as_bytes(), (PAGES - 1) * PAGE_SIZE).unwrap(),
+        uffd: Shared(FakeUffd::new()),
+        journal: None,
+        mark: None,
+        settings: PagerSettings::default(),
+        metrics: &METRICS,
+    };
+    assert!(Pager::new(parts).is_err());
 }

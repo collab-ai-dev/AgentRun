@@ -68,8 +68,8 @@ async fn a_redirected_flow_reaches_the_hub_listener_with_its_original_destinatio
     run(&["ip", "-n", &name, "link", "set", "d0", "up"]);
     let port = 20_000 + (std::process::id() % 20_000) as u16;
     let rules = format!(
-        "table ip aregress {{ chain out {{ type nat hook output priority -100; \
-         ip daddr 192.0.2.10 tcp dport 80 redirect to :{port}; }} }}"
+        "table ip aregress {{\n chain out {{\n  type nat hook output priority -100;\n  \
+         ip daddr 192.0.2.10 tcp dport 80 redirect to :{port}\n }}\n}}\n"
     );
     let mut nft = Command::new("ip")
         .args(["netns", "exec", &name, "nft", "-f", "-"])

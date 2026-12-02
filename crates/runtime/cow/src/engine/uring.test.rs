@@ -7,7 +7,7 @@ use crate::delta::{DeltaHeader, FlushPolicy, ParentKind, PartKind, PayloadCache}
 use crate::engine::{CowEngine, EngineOptions};
 
 fn io(len: u64) -> (tempfile::TempDir, File, Arc<dyn FileIo>) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::testkit::extent_dir();
     let file = File::options()
         .read(true)
         .write(true)
@@ -51,7 +51,7 @@ fn a_punch_and_an_allocation_keep_the_size() {
 
 #[test]
 fn a_failed_operation_answers_its_errno() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::testkit::extent_dir();
     let path = dir.path().join("ro");
     std::fs::write(&path, [0u8; 4096]).unwrap();
     let file = File::open(&path).unwrap();
@@ -65,7 +65,7 @@ fn a_failed_operation_answers_its_errno() {
 
 #[test]
 fn an_engine_runs_on_the_ring() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::testkit::extent_dir();
     let base = File::create(dir.path().join("base")).unwrap();
     base.set_len(1 << 20).unwrap();
     base.write_all_at(&[3; 4096], 0).unwrap();

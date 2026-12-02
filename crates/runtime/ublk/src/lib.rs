@@ -11,17 +11,22 @@
 //!   policy; [`HostRoom`]: the host's count against the driver's limit.
 //! - [`DeviceTurns`]: starts before stops, deletions and refills.
 //! - [`ControlCommands`] and the steps over it: [`add_device`], [`start_device`] (with its
-//!   `ENOMEM` retries), [`recover_device`] (recovery by a new remote process), [`teardown`].
+//!   `ENOMEM` retries), [`recover_device`] (recovery by a new remote process), [`teardown`];
+//!   [`ControlClient`], the commands encoded as the driver takes them over a [`ControlCall`],
+//!   and [`ControlThread`], the process's one control ring on a thread of its own, over any
+//!   [`ControlRingOps`].
 //! - [`QueueState`]: a queue's tags; [`map_request`] and [`serve`]: a request carried to the
 //!   device's [`BlockBacking`] ([`SourceBacking`] over a byte source), bound or fenced in a
 //!   [`BackendSlot`].
 //! - [`MemoryDevice`]: a shared memory device, its members and its read-ahead schedule.
-//! - Linux only: [`ControlThread`], the process's one control ring on a thread of its own;
-//!   [`QueueThread`], a ring thread serving any number of queues; [`ServedDevice`], a device
-//!   brought up, served and taken down; the read-ahead and elevator calls.
+//! - [`QueueThread`], a ring thread serving any number of queues over any [`QueueRing`].
+//! - [`ServedDevice`], a device brought up, served and taken down, its nodes found through
+//!   [`DeviceNodes`] ([`KernelNodes`] on a host).
+//! - Linux only: the kernel's rings under both threads; the read-ahead and elevator calls.
 
 #![forbid(unsafe_code)]
 
+mod control;
 mod error;
 mod features;
 mod lifecycle;
@@ -31,12 +36,16 @@ mod metrics;
 mod queue;
 mod request;
 mod room;
+mod served;
 mod shape;
 mod stock;
 mod turns;
 #[cfg(target_os = "linux")]
 mod uring;
+mod wake;
+mod worker;
 
+pub use control::{ControlCall, ControlClient, ControlRingOps, ControlThread, Reply, ThreadCall};
 pub use error::{Result, UblkError};
 pub use features::DeviceCapabilities;
 pub use lifecycle::{
@@ -60,11 +69,10 @@ pub use room::{
     CLASS_DIR, HostRoom, LIMIT_PATH, LOW_MARGIN, MIN_RESERVE, RECOUNT_EVERY, count_devices,
     read_limit,
 };
+pub use served::{DeviceNodes, KernelNodes, QUEUE_JOIN_WAIT, ServedDevice};
 pub use shape::{DeviceSettings, DeviceShape, DiskShape, SECTOR};
 pub use stock::{DeviceStock, RefillContext, RefillDecision, StockPolicy};
 pub use turns::{DeviceTurns, MAX_STOPS, StartGuard, StopTurn, TURN_WAIT};
 #[cfg(target_os = "linux")]
-pub use uring::{
-    ControlThread, DeviceHealth, ElevatorOutcome, QUEUE_JOIN_WAIT, QueueEnd, QueueHandle,
-    QueueSpec, QueueThread, ServedDevice, set_read_ahead, switch_elevator,
-};
+pub use uring::{ElevatorOutcome, set_read_ahead, switch_elevator};
+pub use worker::{DeviceHealth, QueueEnd, QueueHandle, QueueRing, QueueSpec, QueueThread};

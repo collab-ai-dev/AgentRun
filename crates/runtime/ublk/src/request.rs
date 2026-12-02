@@ -190,13 +190,21 @@ pub fn map_request(
         UBLK_IO_OP_WRITE_ZEROES => IoOp::WriteZeroes,
         _ => return Err(errno::EOPNOTSUPP),
     };
+    if op == IoOp::Flush {
+        // A flush names no range: the block layer leaves its sector unset (all ones).
+        return Ok(IoRequest {
+            tag,
+            op,
+            offset: 0,
+            length: 0,
+            fua: desc.has_flag(UBLK_IO_F_FUA),
+        });
+    }
     let offset = desc.start_sector.checked_mul(SECTOR).ok_or(errno::EINVAL)?;
     let length = u64::from(desc.nr_sectors) * SECTOR;
-    if op != IoOp::Flush {
-        let end = offset.checked_add(length).ok_or(errno::EINVAL)?;
-        if end > size || length > u64::from(max_io_bytes) {
-            return Err(errno::EINVAL);
-        }
+    let end = offset.checked_add(length).ok_or(errno::EINVAL)?;
+    if end > size || length > u64::from(max_io_bytes) {
+        return Err(errno::EINVAL);
     }
     Ok(IoRequest {
         tag,

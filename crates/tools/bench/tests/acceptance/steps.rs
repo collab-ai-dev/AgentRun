@@ -1,0 +1,156 @@
+//! Steps every scenario shares: errors as the first broken expectation, generated models built
+//! from JSON, the sandbox calls through the SDK, and waits.
+
+use std::time::{Duration, Instant};
+
+use agentrun_sdk::data_plane::{ExecRequest, UploadOptions};
+use agentrun_sdk::models::{CreateSandboxRequest, Sandbox};
+use agentrun_sdk::{Client, SandboxId};
+use serde::de::DeserializeOwned;
+
+use crate::node::TEMPLATE;
+use crate::runner::Outcome;
+
+/// Names a failure by the step that met it.
+pub trait Ctx<T> {
+    fn ctx(self, what: &str) -> Result<T, String>;
+}
+
+impl<T, E: std::fmt::Display> Ctx<T> for Result<T, E> {
+    fn ctx(self, what: &str) -> Result<T, String> {
+        self.map_err(|error| format!("{what}: {error}"))
+    }
+}
+
+/// Fails with the message unless `holds`.
+#[macro_export]
+macro_rules! ensure {
+    ($holds:expr, $($message:tt)+) => {
+        if !$holds {
+            return Err(format!($($message)+));
+        }
+    };
+}
+
+/// A generated model from its JSON.
+pub fn model<T: DeserializeOwned>(value: serde_json::Value) -> Result<T, String> {
+    serde_json::from_value(value.clone()).map_err(|error| format!("the model {value}: {error}"))
+}
+
+/// The wire name of a record's state.
+pub fn state(sandbox: &Sandbox) -> String {
+    serde_json::to_value(sandbox.state)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// A sandbox's ID.
+pub fn id_of(sandbox: &Sandbox) -> Result<SandboxId, String> {
+    SandboxId::parse(&sandbox.sandbox_id).ctx("the record's sandbox ID")
+}
+
+/// The code of an SDK error: its public code, else its text.
+pub fn code_of(error: &agentrun_sdk::Error) -> String {
+    match error.body() {
+        Some(body) => serde_json::to_value(body.code)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_else(|| error.to_string()),
+        None => error.to_string(),
+    }
+}
+
+/// A boot of the test template.
+pub fn boot_request() -> Result<CreateSandboxRequest, String> {
+    model(serde_json::json!({"source": {"kind": "boot", "template": TEMPLATE}}))
+}
+
+/// A resizable boot: 1 to 4 vCPUs, starting at 1.
+pub fn resizable_request() -> Result<CreateSandboxRequest, String> {
+    model(serde_json::json!({
+        "source": {
+            "kind": "boot",
+            "template": TEMPLATE,
+            "vcpus": 1,
+            "mem_mib": 2048,
+            "vcpus_resize": {"max_vcpus": 4}
+        }
+    }))
+}
+
+/// Creates a sandbox by boot and checks it runs.
+pub async fn create_running(client: &Client) -> Result<Sandbox, String> {
+    let created = client
+        .create_sandbox(&boot_request()?)
+        .await
+        .ctx("create by boot")?;
+    ensure!(
+        state(&created) == "running",
+        "a created sandbox answers `running`, not `{}`",
+        state(&created)
+    );
+    Ok(created)
+}
+
+/// Runs `argv` in the sandbox through the data plane: its exit code and standard output.
+pub async fn exec(client: &Client, id: &SandboxId, argv: &[&str]) -> Result<(i64, String), String> {
+    let agent = client.agent(id).await.ctx("connect to the guest agent")?;
+    let output = agent
+        .run(&ExecRequest::new(argv.iter().copied()))
+        .await
+        .ctx("exec")?;
+    Ok((
+        output.exit_code,
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    ))
+}
+
+/// Uploads `bytes` to the guest's `path` and reads them back.
+pub async fn round_trip(client: &Client, id: &SandboxId, path: &str, bytes: &[u8]) -> Outcome {
+    let agent = client.agent(id).await.ctx("connect to the guest agent")?;
+    agent
+        .upload_bytes(path, bytes, &UploadOptions::default())
+        .await
+        .ctx("upload")?;
+    let back = agent.download_bytes(path).await.ctx("download")?;
+    ensure!(back == bytes, "the download is not what was uploaded");
+    Ok(())
+}
+
+/// Waits until the record of `id` is in `wanted`; an ended sandbox's read answers `410 gone`,
+/// which `wanted` names as `gone`.
+pub async fn until_state(
+    client: &Client,
+    id: &SandboxId,
+    wanted: &[&str],
+    bound: Duration,
+) -> Result<Option<Sandbox>, String> {
+    let deadline = Instant::now() + bound;
+    loop {
+        let last = match client.get_sandbox(id).await {
+            Ok(sandbox) if wanted.contains(&state(&sandbox).as_str()) => return Ok(Some(sandbox)),
+            Ok(sandbox) => state(&sandbox),
+            Err(error) if code_of(&error) == "gone" && wanted.contains(&"gone") => return Ok(None),
+            Err(error) => code_of(&error),
+        };
+        if Instant::now() > deadline {
+            return Err(format!(
+                "{id} is not {wanted:?} within {} s: last `{last}`",
+                bound.as_secs()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits until `id` runs, and answers its record.
+pub async fn until_running(
+    client: &Client,
+    id: &SandboxId,
+    bound: Duration,
+) -> Result<Sandbox, String> {
+    until_state(client, id, &["running"], bound)
+        .await?
+        .ok_or_else(|| format!("{id} is gone"))
+}

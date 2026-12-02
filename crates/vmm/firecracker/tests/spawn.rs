@@ -170,7 +170,23 @@ mod linux {
         run_dir: RunDir,
     }
 
-    fn plan(made: &mut Made, binary: &Path, ruleset_binary: &Path, slots: Vec<i32>) -> Planned {
+    fn planned(made: &mut Made, binary: &Path, ruleset_binary: &Path, slots: Vec<i32>) -> Planned {
+        let mut planned = planned_vmm(made, binary, ruleset_binary, slots, Vec::new());
+        // The binary in the VMM's place is a multi-call busybox: it runs the applet its
+        // program name (the first word of the argument list) names.
+        planned.plan.argv = vec!["sleep".into(), "60".into()];
+        planned
+    }
+
+    /// The plan of a VMM as the node spawns it: the binary's own arguments, and `devices`
+    /// granted by the ruleset.
+    fn planned_vmm(
+        made: &mut Made,
+        binary: &Path,
+        ruleset_binary: &Path,
+        slots: Vec<i32>,
+        devices: Vec<PathBuf>,
+    ) -> Planned {
         let backend_id = BackendId::new(
             BackendKind::Firecracker,
             0x5eed,
@@ -187,11 +203,12 @@ mod linux {
             &RulesetInputs {
                 vmm_binary: ruleset_binary.to_path_buf(),
                 run_dir: run_dir.path().to_path_buf(),
+                devices,
                 ..RulesetInputs::default()
             },
         );
         let taps = slots.len();
-        let mut plan = SpawnPlan::new(SpawnInputs {
+        let plan = SpawnPlan::new(SpawnInputs {
             binary: binary.to_path_buf(),
             backend_id,
             run_dir: &run_dir,
@@ -206,9 +223,6 @@ mod linux {
             direct_io: false,
         })
         .unwrap();
-        // The binary in the VMM's place is a multi-call busybox: it runs the applet its
-        // program name (the first word of the argument list) names.
-        plan.argv = vec!["sleep".into(), "60".into()];
         Planned { plan, run_dir }
     }
 
@@ -248,7 +262,8 @@ mod linux {
         let given = block
             .give(&[reader.as_fd()], Instant::now() + Duration::from_secs(1))
             .unwrap();
-        let Planned { plan, run_dir } = plan(&mut made, &binary, &binary, given.slots().to_vec());
+        let Planned { plan, run_dir } =
+            planned(&mut made, &binary, &binary, given.slots().to_vec());
         assert_eq!(plan.stdio_from, SHARED_DEVNULL_FD);
         let spawned = execute(&plan).unwrap();
         let pid = spawned.pid;
@@ -327,7 +342,7 @@ mod linux {
 
         // A binary the ruleset does not grant is refused at the exec, the child reaped.
         let Planned { plan: refused, .. } =
-            plan(&mut made, Path::new("/bin/sh"), &binary, Vec::new());
+            planned(&mut made, Path::new("/bin/sh"), &binary, Vec::new());
         let error = execute(&refused).unwrap_err();
         assert!(error.to_string().contains("execute the VMM"), "{error}");
         assert_eq!(
@@ -339,7 +354,7 @@ mod linux {
         // A namespace that is not one is refused at its step.
         let Planned {
             plan: mut no_netns, ..
-        } = plan(&mut made, &binary, &binary, Vec::new());
+        } = planned(&mut made, &binary, &binary, Vec::new());
         no_netns.netns = PathBuf::from("/dev/null");
         let error = execute(&no_netns).unwrap_err();
         assert!(
@@ -350,6 +365,97 @@ mod linux {
         for leaf in &made.leaves[1..] {
             let procs = fs::read_to_string(leaf.path().join("cgroup.procs")).unwrap();
             assert!(procs.trim().is_empty(), "{procs}");
+        }
+
+        // The Firecracker binary itself, where one is named: under its jail it makes its VM
+        // ahead (through `/dev/kvm`, which the ruleset grants) and answers on its API socket in
+        // `vmm/`, the one place it may make one.
+        let Some(vmm) = std::env::var_os("AGENTRUN_FIRECRACKER_BINARY").map(PathBuf::from) else {
+            eprintln!(
+                "skipped: the Firecracker binary is not spawned: AGENTRUN_FIRECRACKER_BINARY names none"
+            );
+            return;
+        };
+        // A copy the VMM's account can reach: the named binary may sit under a home the account
+        // cannot search, where a node installs it in a system directory.
+        let copy = made.system.path().join("firecracker");
+        fs::copy(&vmm, &copy).unwrap();
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+        let vmm = copy;
+        let Planned { plan, run_dir } = planned_vmm(
+            &mut made,
+            &vmm,
+            &vmm,
+            Vec::new(),
+            vec![PathBuf::from("/dev/kvm")],
+        );
+        let spawned = execute(&plan).unwrap();
+        let pid = spawned.pid;
+        made.spawned.push(spawned);
+        let socket = run_dir.vmm_dir().join("api.sock");
+        let until = Instant::now() + Duration::from_secs(20);
+        let mut stream = loop {
+            match std::os::unix::net::UnixStream::connect(&socket) {
+                Ok(stream) => break stream,
+                Err(error) => {
+                    let log =
+                        fs::read_to_string(run_dir.path().join(&plan.log)).unwrap_or_default();
+                    assert!(
+                        Instant::now() < until && fs::metadata(format!("/proc/{pid}")).is_ok(),
+                        "Firecracker never answered at {}: {error}; its log: {log}",
+                        socket.display()
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        let answer = super::http_answer(
+            &mut stream,
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\n\r\n",
+        );
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(answer.contains("Not started"), "{answer}");
+        let id = DEFAULT_ACCOUNT_BASE + pid;
+        assert_eq!(status_field(pid, "Uid"), format!("{id} {id} {id} {id}"));
+        assert_eq!(status_field(pid, "CapEff"), "0000000000000000");
+        let socket_owner = fs::metadata(&socket).unwrap();
+        assert_eq!((socket_owner.uid(), socket_owner.gid()), (id, id));
+    }
+}
+
+/// Sends one HTTP request over `stream` and reads its answer: the head, then as many body bytes as
+/// `Content-Length` names. A VMM's API server keeps the connection open after it answers.
+#[cfg(target_os = "linux")]
+fn http_answer(stream: &mut std::os::unix::net::UnixStream, request: &[u8]) -> String {
+    use std::io::{Read, Write};
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(request).unwrap();
+    let mut answer = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&answer).into_owned();
+        if let Some(head) = text.find("\r\n\r\n") {
+            let length = text[..head]
+                .lines()
+                .find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .map(|n| n.trim().parse::<usize>().unwrap_or(0))
+                })
+                .unwrap_or(0);
+            if answer.len() >= head + 4 + length {
+                return text;
+            }
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => return String::from_utf8_lossy(&answer).into_owned(),
+            Ok(n) => answer.extend_from_slice(&buf[..n]),
+            Err(error) => panic!(
+                "the answer stopped after {:?}: {error}",
+                String::from_utf8_lossy(&answer)
+            ),
         }
     }
 }

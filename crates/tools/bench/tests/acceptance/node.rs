@@ -26,8 +26,8 @@ use crate::runner::Outcome;
 pub const TENANT: &str = "t0a1b2c3";
 /// Another tenant.
 pub const OTHER_TENANT: &str = "t9z8y7x6";
-/// The template every scenario boots.
-pub const TEMPLATE: &str = "t0a1b2c3/base:1";
+/// The template every scenario boots: a node-local template, by its local name.
+pub const TEMPLATE: &str = "base";
 /// The tenant's bearer.
 pub const TENANT_TOKEN: &str = "acme-tenant-token-0123456789";
 /// The other tenant's bearer.
@@ -55,6 +55,28 @@ pub fn guest_runtime() -> tokio::runtime::Handle {
         .clone()
 }
 
+/// Every directory a node or a cell of this run made: removed when the run ends, even where a
+/// scenario that never answered still holds its node.
+static MADE: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+
+/// A short directory under `/tmp` (the sockets under it fit `sun_path`), removed at the run's
+/// end.
+pub fn short_dir(prefix: &str) -> Result<tempfile::TempDir, String> {
+    let dir = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in("/tmp")
+        .map_err(|e| format!("a directory under /tmp: {e}"))?;
+    MADE.lock().push(dir.path().to_path_buf());
+    Ok(dir)
+}
+
+/// Removes every directory of the run that is still there.
+pub fn remove_leftovers() {
+    for dir in MADE.lock().drain(..) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// A free localhost port.
 pub fn free_port() -> Result<u16, String> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
@@ -69,6 +91,39 @@ pub fn secret(path: &Path, text: &str) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("restrict {}: {e}", path.display()))
+}
+
+/// A runtime that, dropped, waits for nothing: a thread held at a breakpoint never returns, as
+/// a killed process's never does.
+pub struct Runtime(Option<tokio::runtime::Runtime>);
+
+impl Runtime {
+    /// A runtime of `threads` workers named `name`.
+    pub fn new(name: &str, threads: usize) -> Result<Runtime, String> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(threads)
+            .thread_name(name)
+            .enable_all()
+            .build()
+            .map(|runtime| Runtime(Some(runtime)))
+            .map_err(|e| format!("the runtime {name}: {e}"))
+    }
+}
+
+impl std::ops::Deref for Runtime {
+    type Target = tokio::runtime::Runtime;
+
+    fn deref(&self) -> &tokio::runtime::Runtime {
+        self.0.as_ref().expect("a runtime is held until its drop")
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 /// Polls `check` every 20 ms until it holds or `bound` passes.
@@ -94,6 +149,26 @@ pub struct NodeSetup {
     pub extra: String,
 }
 
+/// What a managed node holds of its cell.
+#[derive(Clone, Debug)]
+pub struct Managed {
+    /// Its incarnation, as the cell admits it.
+    pub instance: String,
+    /// The fact listener's port.
+    pub fact_port: u16,
+    /// The cell's ticket key.
+    pub ticket_key: PathBuf,
+    /// The node's bearer to the cell.
+    pub identity_token: String,
+    /// The cell's bearer to the node.
+    pub control_token: String,
+    /// The cell's durable origin: a directory every node of the cell shares.
+    pub origin: PathBuf,
+    /// The control and fact addresses the node states to the cell, where links stand in front
+    /// of its listeners.
+    pub advertise: Option<(SocketAddr, SocketAddr)>,
+}
+
 impl NodeSetup {
     /// A standalone node.
     pub fn standalone(name: &str) -> NodeSetup {
@@ -108,18 +183,17 @@ impl NodeSetup {
 /// One node.
 pub struct Node {
     pub setup: NodeSetup,
-    pub dir: tempfile::TempDir,
+    _dir: tempfile::TempDir,
     pub root: PathBuf,
     pub configuration: NodeConfiguration,
     pub host: SimHost,
     pub workload: Arc<HostWorkload>,
-    pub runtime: tokio::runtime::Runtime,
+    pub runtime: Runtime,
     pub api: SocketAddr,
     pub data: SocketAddr,
     control: Option<ControlProcess<SimBackend>>,
     net: Option<(CancellationToken, std::thread::JoinHandle<()>)>,
-    /// Control processes a crash left behind: never run again, never dropped.
-    abandoned: Vec<ControlProcess<SimBackend>>,
+    remote: Option<(CancellationToken, std::thread::JoinHandle<()>)>,
 }
 
 impl std::fmt::Debug for Node {
@@ -131,13 +205,40 @@ impl std::fmt::Debug for Node {
     }
 }
 
-fn node_file(setup: &NodeSetup, root: &Path, api: u16, data: u16) -> String {
+fn node_file(
+    setup: &NodeSetup,
+    managed: Option<&Managed>,
+    root: &Path,
+    api: u16,
+    data: u16,
+) -> String {
+    let ticket_key = managed.map_or_else(
+        || format!("{}/system/ticket.pub", root.display()),
+        |managed| managed.ticket_key.display().to_string(),
+    );
+    let kid = if managed.is_some() { "k1" } else { "dev" };
+    let origin = managed.map_or_else(
+        || format!("{}/origin", root.display()),
+        |managed| managed.origin.display().to_string(),
+    );
     let root = root.display();
-    let managed = match &setup.cell {
-        Some(cell) => format!(
-            "managed = true\ncontrol_plane_url = \"{cell}\"\nnode_token_file = \"{root}/node.token\"\nheartbeat_interval_secs = 1\nfact_listen = \"127.0.0.1:0\"\nfact_transport = \"loopback-cleartext\"\n"
-        ),
-        None => String::new(),
+    let advertise = managed
+        .and_then(|managed| managed.advertise)
+        .map_or_else(String::new, |(control, _)| {
+            format!("advertise = \"{control}\"\n")
+        });
+    let managed = match (&setup.cell, managed) {
+        (Some(cell), Some(managed)) => {
+            let mut text = format!(
+                "managed = true\ninstance_uid = \"{}\"\ncontrol_plane_url = \"{cell}\"\nnode_token_file = \"{root}/node.token\"\nheartbeat_interval_secs = 1\nfact_listen = \"127.0.0.1:{}\"\nfact_transport = \"tls\"\n",
+                managed.instance, managed.fact_port
+            );
+            if let Some((_, fact)) = managed.advertise {
+                text.push_str(&format!("fact_advertise = \"{fact}\"\n"));
+            }
+            text
+        }
+        _ => String::new(),
     };
     let tenants = if setup.cell.is_none() {
         format!(
@@ -160,18 +261,23 @@ stop_drain_secs = 1
 {managed}
 [api]
 listen = "127.0.0.1:{api}"
-
+{advertise}
 [vmm]
 backend = "simulated"
 
 [auth]
-{seed}ticket_keys = [{{ kid = "dev", public_key_file = "{root}/system/ticket.pub" }}]
+{seed}ticket_keys = [{{ kid = "{kid}", public_key_file = "{ticket_key}" }}]
 admin_token_file = "{root}/admin.token"
 control_token_file = "{root}/control.token"
 {tenants}
 [network.ingress]
 listen = "127.0.0.1:{data}"
 forwarded_metadata_key_file = "{root}/forwarding.key"
+
+[artifact_storage.origin]
+kind = "filesystem"
+id = "origin-a"
+root = "{origin}"
 {extra}"#,
         name = setup.name,
         extra = setup.extra,
@@ -213,17 +319,22 @@ fn record_name(reference: &str) -> String {
 }
 
 impl Node {
-    /// A node set up as `setup` says, not yet started.
+    /// A standalone node set up as `setup` says, not yet started.
     pub fn new(setup: NodeSetup) -> Result<Node, String> {
-        // A short root: the sockets under it fit `sun_path`.
-        let dir = tempfile::Builder::new()
-            .prefix("ar")
-            .tempdir_in("/tmp")
-            .map_err(|e| e.to_string())?;
+        Node::build(setup, None)
+    }
+
+    /// A managed node of a cell, not yet started.
+    pub fn managed(setup: NodeSetup, managed: Managed) -> Result<Node, String> {
+        Node::build(setup, Some(managed))
+    }
+
+    fn build(setup: NodeSetup, managed: Option<Managed>) -> Result<Node, String> {
+        let dir = short_dir("ar")?;
         let root = dir.path().to_path_buf();
         let api = free_port()?;
         let data = free_port()?;
-        let text = node_file(&setup, &root, api, data);
+        let text = node_file(&setup, managed.as_ref(), &root, api, data);
         std::fs::write(root.join("node.toml"), &text).map_err(|e| e.to_string())?;
         let configuration = NodeConfiguration::parse(&text).map_err(|e| e.to_string())?;
         configuration
@@ -232,8 +343,19 @@ impl Node {
         secret(&root.join("tenant.token"), TENANT_TOKEN)?;
         secret(&root.join("other.token"), OTHER_TOKEN)?;
         secret(&root.join("admin.token"), ADMIN_TOKEN)?;
-        secret(&root.join("control.token"), CONTROL_TOKEN)?;
-        secret(&root.join("node.token"), &format!("{}-identity-token-0123456789", setup.name))?;
+        match &managed {
+            Some(managed) => {
+                secret(&root.join("control.token"), &managed.control_token)?;
+                secret(&root.join("node.token"), &managed.identity_token)?;
+            }
+            None => {
+                secret(&root.join("control.token"), CONTROL_TOKEN)?;
+                secret(
+                    &root.join("node.token"),
+                    &format!("{}-identity-token-0123456789", setup.name),
+                )?;
+            }
+        }
         secret(&root.join("forwarding.key"), FORWARDING_KEY)?;
         std::fs::create_dir_all(root.join("system")).map_err(|e| e.to_string())?;
         if setup.cell.is_none() {
@@ -242,15 +364,10 @@ impl Node {
         let host = SimHost::shared(&configuration.node.system_dir);
         let workload = Arc::new(HostWorkload::new(&root.join("guests"), guest_runtime()));
         host.run_workload(Arc::clone(&workload) as _);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name(format!("node-{}", setup.name))
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())?;
+        let runtime = Runtime::new(&format!("node-{}", setup.name), 2)?;
         let node = Node {
             setup,
-            dir,
+            _dir: dir,
             root,
             configuration,
             host,
@@ -260,7 +377,7 @@ impl Node {
             data: SocketAddr::from(([127, 0, 0, 1], data)),
             control: None,
             net: None,
-            abandoned: Vec::new(),
+            remote: None,
         };
         node.install_template(TEMPLATE)?;
         Ok(node)
@@ -282,12 +399,51 @@ impl Node {
         std::fs::write(dir.join(record_name(reference)), bytes).map_err(|e| e.to_string())
     }
 
-    /// Starts the network process (on a thread of its own) and the control process.
+    /// Starts the network and remote processes (each on a thread of its own) and the control
+    /// process.
     pub fn start(&mut self) -> Outcome {
         if self.net.is_none() {
             self.start_net()?;
         }
+        if self.remote.is_none() {
+            self.start_remote()?;
+        }
         self.start_control()
+    }
+
+    /// Starts the remote process.
+    pub fn start_remote(&mut self) -> Outcome {
+        let stop = CancellationToken::new();
+        let configuration = self.configuration.clone();
+        let token = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name(format!("remote-{}", self.setup.name))
+            .spawn(move || {
+                if let Err(error) = agentrun_daemon::remote::run(
+                    &configuration,
+                    Arc::new(Manager::none()),
+                    token,
+                    RunMode::EMBEDDED,
+                ) {
+                    eprintln!("the remote process ended: {error}");
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        self.remote = Some((stop, thread));
+        let socket = self.configuration.node.run_dir.join("remote.sock");
+        until(
+            "the remote process listens",
+            Duration::from_secs(20),
+            || std::os::unix::net::UnixStream::connect(&socket).is_ok(),
+        )
+    }
+
+    /// Stops the remote process.
+    pub fn stop_remote(&mut self) {
+        if let Some((stop, thread)) = self.remote.take() {
+            stop.cancel();
+            let _ = thread.join();
+        }
     }
 
     /// Starts the network process.
@@ -311,9 +467,11 @@ impl Node {
             .map_err(|e| e.to_string())?;
         self.net = Some((stop, thread));
         let data = self.data;
-        until("the network process listens", Duration::from_secs(20), || {
-            std::net::TcpStream::connect(data).is_ok()
-        })
+        until(
+            "the network process listens",
+            Duration::from_secs(20),
+            || std::net::TcpStream::connect(data).is_ok(),
+        )
     }
 
     /// Stops the network process.
@@ -331,14 +489,14 @@ impl Node {
         let mut process = self
             .runtime
             .block_on(async move {
-                ControlProcess::<SimBackend>::start(configuration, Arc::new(Manager::none()))
-                    .await
+                ControlProcess::<SimBackend>::start(configuration, Arc::new(Manager::none())).await
             })
             .map_err(|e| format!("the control process did not start: {e}"))?;
-        self.runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(60), process.recovered()).await
-        })
-        .map_err(|_| "the control process's recovery did not end within 60 s".to_owned())?;
+        self.runtime
+            .block_on(async {
+                tokio::time::timeout(Duration::from_secs(60), process.recovered()).await
+            })
+            .map_err(|_| "the control process's recovery did not end within 60 s".to_owned())?;
         self.control = Some(process);
         Ok(())
     }
@@ -357,9 +515,9 @@ impl Node {
             process.engine().halt();
             // The listeners stop accepting; what holds a thread at a breakpoint stays held.
             let stopping = self.runtime.spawn(process.stop());
-            let _ = self.runtime.block_on(async {
-                tokio::time::timeout(Duration::from_secs(10), stopping).await
-            });
+            let _ = self
+                .runtime
+                .block_on(async { tokio::time::timeout(Duration::from_secs(10), stopping).await });
         }
     }
 
@@ -377,6 +535,7 @@ impl Node {
             });
         }
         self.stop_net();
+        self.stop_remote();
     }
 
     /// The tenant's client of the node's public API.
@@ -401,11 +560,6 @@ impl Node {
     /// The VMMs the host runs.
     pub fn live_vmms(&self) -> usize {
         self.host.live().len()
-    }
-
-    /// Forgets a control process that cannot be stopped: its threads stay where they are.
-    pub fn abandon(&mut self, process: ControlProcess<SimBackend>) {
-        self.abandoned.push(process);
     }
 }
 

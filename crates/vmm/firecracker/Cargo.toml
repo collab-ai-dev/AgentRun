@@ -38,6 +38,8 @@ libc.workspace = true
 
 [dev-dependencies]
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
+# The spawn test gives the child a pipe's end.
+rustix = { workspace = true, features = ["pipe"] }
 tempfile.workspace = true
 
 [lints]

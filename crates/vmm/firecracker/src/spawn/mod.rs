@@ -59,14 +59,18 @@ impl SpawnBlock {
     /// number must be free: the control process reserves it before it opens anything else.
     pub fn reserve(threads: usize) -> io::Result<Self> {
         let leases = SpawnSlots::new(threads);
-        let null = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/null")?;
         let last = FIRST_SLOT_FD
             + i32::try_from(leases.total())
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?
             - 1;
+        // The open takes the lowest free number, the block's first: the source is moved above
+        // the block before any number is reserved.
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/null")?;
+        let null = rustix::io::fcntl_dupfd_cloexec(&opened, last + 1)?;
+        drop(opened);
         let mut numbers = Vec::new();
         let mut devnull = None;
         let mut slots = Vec::new();

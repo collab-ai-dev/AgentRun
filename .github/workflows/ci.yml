@@ -136,7 +136,7 @@ jobs:
         run: |
           set -o pipefail
           redis-server --port 6390 --bind 127.0.0.1 --save "" --appendonly no --daemonize yes
-          AGENTRUN_TEST_REDIS_URL=redis://127.0.0.1:6390 cargo test --locked -p agentrun-cp-derived -- --nocapture 2>&1 | tee redis.log
+          AGENTRUN_TEST_REDIS_URL=redis://127.0.0.1:6390 cargo test --locked -p agentrun-cp-derived --all-features -- --nocapture 2>&1 | tee redis.log
           ! grep -F "not run:" redis.log
 
   deny:

@@ -29,3 +29,4 @@
 0029-block-seal-a-local-COW-drive-or-cut-it-to-a-child-of.patch
 0030-block-the-queues-of-a-local-COW-drive-run-on-worker-.patch
 0031-block-restore-a-local-COW-drive-over-a-block-device-.patch
+0032-seccomp-a-local-COW-drive-s-worker-opens-a-cut-s-chi.patch

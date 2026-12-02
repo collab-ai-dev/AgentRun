@@ -191,36 +191,48 @@ fn a_writable_device_carries_a_filesystem() {
         backend,
     )
     .unwrap();
-    let block = device.block_path().to_path_buf();
-    let run = |command: &mut Command| {
-        let out = command.output().unwrap();
-        assert!(
-            out.status.success(),
-            "{command:?}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+    let block = std::path::PathBuf::from(device.block_path());
+    let run = |command: &mut Command| -> Result<(), String> {
+        let out = command.output().map_err(|e| format!("{command:?}: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{command:?}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ))
+        }
     };
-    run(Command::new("mkfs.ext4")
-        .args(["-q", "-F", "-b", "4096"])
-        .arg(&block));
     let mount = tempfile::tempdir().unwrap();
-    run(Command::new("mount").arg(&block).arg(mount.path()));
     let written: Vec<u8> = (0..3 << 20).map(|i| (i % 241) as u8).collect();
     let file = mount.path().join("payload");
-    std::fs::write(&file, &written).unwrap();
-    run(Command::new("sync").arg("-f").arg(&file));
-    run(Command::new("umount").arg(mount.path()));
-    run(Command::new("mount")
-        .args(["-o", "ro"])
-        .arg(&block)
-        .arg(mount.path()));
-    let read = std::fs::read(&file).unwrap();
-    run(Command::new("umount").arg(mount.path()));
-    assert!(read == written, "the file read back differs");
-    run(Command::new("e2fsck").args(["-f", "-n"]).arg(&block));
-    assert!(!device.failed());
+    // Every step runs before any assertion, so a failed one still takes the device down.
+    let steps = (|| -> Result<Vec<u8>, String> {
+        run(Command::new("mkfs.ext4")
+            .args(["-q", "-F", "-b", "4096"])
+            .arg(&block))?;
+        run(Command::new("mount").arg(&block).arg(mount.path()))?;
+        let wrote = std::fs::write(&file, &written).map_err(|e| e.to_string());
+        let synced = run(Command::new("sync").arg("-f").arg(&file));
+        run(Command::new("umount").arg(mount.path()))?;
+        wrote?;
+        synced?;
+        run(Command::new("mount")
+            .args(["-o", "ro"])
+            .arg(&block)
+            .arg(mount.path()))?;
+        let read = std::fs::read(&file).map_err(|e| e.to_string());
+        run(Command::new("umount").arg(mount.path()))?;
+        let read = read?;
+        run(Command::new("e2fsck").args(["-f", "-n"]).arg(&block))?;
+        Ok(read)
+    })();
+    let failed = device.failed();
     device.take_down(&control, &turns, || Ok(())).unwrap();
+    let read = steps.unwrap();
+    assert!(read == written, "the file read back differs");
+    assert!(!failed);
     // The ext4 superblock's magic, in the backing the device served.
     let magic = &disk_bytes.lock()[1024 + 0x38..1024 + 0x3a];
     assert_eq!(magic, &0xEF53u16.to_le_bytes());

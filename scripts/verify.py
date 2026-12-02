@@ -761,15 +761,18 @@ def musl_compiler(target):
     """The variables naming `target`'s musl C compiler: none where the caller set `CC_<target>`;
     else `<arch>-linux-musl-gcc` on PATH, or `musl-gcc` (musl-tools) for the host's own
     architecture; else, on Linux with the GNU cross compiler `<arch>-linux-gnu-gcc`, musl built
-    with it into the cache, and its archiver."""
+    with it into the cache, and its archiver. On aarch64 with them, the C flags its atomics need."""
     arch = target.split("-")[0]
     key = target.replace("-", "_")
+    # GCC's aarch64 libgcc calls glibc's `__getauxval` from its outline atomics, which musl does
+    # not define: C that uses atomics (jemalloc's) fails to link unless they are inline.
+    flags = {f"CFLAGS_{key}": "-mno-outline-atomics"} if arch == "aarch64" else {}
     if os.environ.get(f"CC_{key}"):
         return {}
     candidates = [f"{arch}-linux-musl-gcc"] + (["musl-gcc"] if arch == host_arch() else [])
     for cc in candidates:
         if have(cc):
-            return {f"CC_{key}": cc}
+            return dict(flags, **{f"CC_{key}": cc})
     cross = f"{arch}-linux-gnu-"
     if sys.platform != "linux" or not have(cross + "gcc"):
         raise GateFailure(
@@ -777,7 +780,7 @@ def musl_compiler(target):
             f"{' or '.join(candidates)}, or {cross}gcc to build one from musl {MUSL_RELEASE}, or set CC_{key}"
         )
     prefix = cached_musl(arch, cross)
-    found = {f"CC_{key}": os.path.join(prefix, "bin", "musl-gcc")}
+    found = dict(flags, **{f"CC_{key}": os.path.join(prefix, "bin", "musl-gcc")})
     if have(cross + "ar"):
         found[f"AR_{key}"] = cross + "ar"
     return found

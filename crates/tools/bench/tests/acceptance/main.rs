@@ -1,0 +1,65 @@
+//! The acceptance scenarios on this host: the real processes' code composed in this process
+//! (the node daemon's control and network processes over the simulated backend; the control
+//! store, API servers, admin worker, collector and public ingress of a cell) with the SDK and
+//! the CLI as the clients, and the guests' workload behind the simulated backend's agent port.
+//!
+//! Every scenario of the acceptance list either runs here (pass or fail) or is reported as
+//! needing a Linux/KVM host with the reason a mock would test nothing of ours. A scenario that
+//! fails because a feature is missing fails. The runner writes a scoreboard of every one.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![forbid(unsafe_code)]
+
+mod cell;
+mod cli;
+mod guest;
+mod link;
+mod node;
+mod r1;
+mod r2;
+mod raw;
+mod rest;
+mod runner;
+mod steps;
+
+/// With `AGENTRUN_ACCEPTANCE_LOG` set (an env filter such as `info`), every process's log goes
+/// to the file beside the scoreboard.
+fn logs() {
+    let Ok(filter) = std::env::var("AGENTRUN_ACCEPTANCE_LOG") else {
+        return;
+    };
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("acceptance.log");
+    let Ok(file) = std::fs::File::create(&path) else {
+        return;
+    };
+    let file = std::sync::Arc::new(file);
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+        .with_writer(move || LogFile(std::sync::Arc::clone(&file)))
+        .with_ansi(false)
+        .with_thread_names(true)
+        .try_init();
+}
+
+/// The shared log file; each write is one call on the file.
+struct LogFile(std::sync::Arc<std::fs::File>);
+
+impl std::io::Write for LogFile {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        (&*self.0).write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+fn main() {
+    logs();
+    let mut catalog = Vec::new();
+    catalog.extend(r1::catalog());
+    catalog.extend(r2::catalog());
+    catalog.extend(rest::catalog());
+    catalog.extend(cli::catalog());
+    runner::main(catalog)
+}

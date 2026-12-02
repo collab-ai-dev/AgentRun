@@ -962,12 +962,9 @@ async fn delete_profile<D: Driver + 'static>(
 /// The resize after a resume that named a size: its operation is derived from the resume's,
 /// so a retried resume resizes once.
 fn resume_resize(resume: Mutation, target: agentrun_domain::Size) -> Result<Mutation> {
-    let derived = agentrun_identity::SharedHash::new("agentrun-resume-resize")
-        .uuid(resume.operation_id.uuid())
-        .finish();
     let body = serde_json::json!({"vcpus": target.vcpus(), "mem_mib": target.mem_mib()});
     Ok(Mutation {
-        operation_id: OperationId::from_uuid(agentrun_identity::v8(&derived)),
+        operation_id: OperationId::resume_resize(resume.operation_id),
         digest: request_digest(DigestRoute::SandboxesResize, &body)
             .context(IdentitySnafu { what: "request" })?,
         run: None,

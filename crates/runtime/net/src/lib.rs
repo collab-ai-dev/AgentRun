@@ -8,6 +8,7 @@ mod conntrack;
 mod deny;
 mod digest;
 mod error;
+mod exchange;
 mod hub;
 mod ipam;
 mod joined;
@@ -22,6 +23,7 @@ mod policy;
 mod stock;
 mod sweep;
 pub mod sys;
+mod threads;
 
 pub use admission::{
     Admission, AdmissionKey, AdmissionPhase, AdmitPlan, Forward, LISTENER_V4, LISTENER_V6,
