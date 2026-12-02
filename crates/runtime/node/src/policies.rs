@@ -15,12 +15,20 @@
 //!   `contents/<digest>`), each written whole by a rename, by the maintenance pass; a start loads
 //!   them back, checking each content against the digest that names it.
 //!
+//! - **Bindings** name what a run's egress is judged by: a start resolves its network's pins (its
+//!   restrictions, its grants, the tenant's ceiling) and inline content into a composition, and
+//!   the binding is named by its effective digest (the composition, the inspection profile, the
+//!   node's deny set and the DNS servers). The egress workers and the policy table resolve an
+//!   admission's digest to its binding here; a binding is kept (`bindings/<digest>.json`) so a
+//!   restart restates the admissions of the runs that survive it.
+//!
 //! The transport is the caller's: [`PolicyCatalog::sync_request`] builds the call of one tenant,
 //! [`PolicyCatalog::apply_sync`] takes its answer, [`PolicyCatalog::missing_contents`] names the
 //! contents to read and [`PolicyCatalog::insert_document`] takes each.
 
 use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +36,8 @@ use std::time::Duration;
 use agentrun_error::{ErrorExt, InternalCode, StatusCode, stack_trace_debug};
 use agentrun_identity::TenantId;
 use agentrun_internal_api::models as internal;
-use agentrun_network_policy::{CanonicalPolicy, PolicyDigest};
+use agentrun_net::DnsServers;
+use agentrun_network_policy::{CanonicalPolicy, Composition, InspectionProfile, PolicyDigest};
 use ahash::{AHashMap, AHashSet};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -83,6 +92,13 @@ pub enum PolicyError {
         location: Location,
     },
 
+    #[snafu(display("a network the node cannot bind: {what}"))]
+    Unbindable {
+        what: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("cannot {what} {}", path.display()))]
     Io {
         what: &'static str,
@@ -103,6 +119,10 @@ impl PolicyError {
         InvalidSnafu { what: what.into() }.build()
     }
 
+    fn unbindable(what: impl Into<String>) -> Self {
+        UnbindableSnafu { what: what.into() }.build()
+    }
+
     fn io(what: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> Self {
         let path = path.to_path_buf();
         move |error| PolicyError::Io {
@@ -120,6 +140,7 @@ impl ErrorExt for PolicyError {
             PolicyError::Unavailable { .. } | PolicyError::Invalid { .. } => {
                 StatusCode::Internal(InternalCode::NetworkUnavailable)
             }
+            PolicyError::Unbindable { .. } => StatusCode::Internal(InternalCode::InvalidRequest),
             PolicyError::Io { .. } => StatusCode::Internal(InternalCode::StoreFailed),
         }
     }
@@ -263,6 +284,35 @@ struct State {
     visit: usize,
 }
 
+/// A binding as it is kept: the digests of its components, its profile and its DNS servers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeptBinding {
+    restrictions: Vec<PolicyDigest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grants: Option<Vec<PolicyDigest>>,
+    inspected: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dns: Vec<SocketAddr>,
+}
+
+/// What a binding's effective digest names: the composition a run's egress is judged by.
+#[derive(Clone, Debug)]
+pub struct BoundPolicy {
+    /// The effective digest: the composition, the profile, the node's deny set and the DNS
+    /// servers.
+    pub effective: PolicyDigest,
+    /// The components that intersect: the restrictions, the inline content and the tenant's
+    /// ceiling.
+    pub restrictions: Vec<Arc<CanonicalPolicy>>,
+    /// The grants; none where the selection names no grant list.
+    pub grants: Option<Vec<Arc<CanonicalPolicy>>>,
+    /// Whether the profile inspects.
+    pub inspected: bool,
+    /// The network's DNS servers; none asks the node's resolver.
+    pub dns: Vec<SocketAddr>,
+}
+
 #[derive(Debug)]
 struct CatalogInner {
     dir: Option<PathBuf>,
@@ -271,6 +321,10 @@ struct CatalogInner {
     unpersisted: Mutex<VecDeque<PolicyDigest>>,
     hints: Mutex<Hints>,
     syncing: Mutex<AHashSet<TenantId>>,
+    bindings: Mutex<AHashMap<PolicyDigest, KeptBinding>>,
+    unpersisted_bindings: Mutex<VecDeque<PolicyDigest>>,
+    /// The digest of the node's deny set, which every effective digest names.
+    deny_set: Mutex<[u8; 32]>,
 }
 
 /// The node's network policy catalog.
@@ -342,8 +396,17 @@ impl PolicyCatalog {
                 unpersisted: Mutex::new(VecDeque::new()),
                 hints: Mutex::new(Hints::default()),
                 syncing: Mutex::new(AHashSet::new()),
+                bindings: Mutex::new(AHashMap::new()),
+                unpersisted_bindings: Mutex::new(VecDeque::new()),
+                deny_set: Mutex::new([0; 32]),
             }),
         }
+    }
+
+    /// States the digest of the node's deny set, which every effective digest bound after it
+    /// names: the node states it once, before it serves.
+    pub fn set_deny_set(&self, digest: [u8; 32]) {
+        *self.inner.deny_set.lock() = digest;
     }
 
     /// The catalog kept under `dir`, with every scope and content kept there loaded back: a
@@ -352,7 +415,7 @@ impl PolicyCatalog {
     pub fn open(dir: &Path) -> Result<(Self, usize)> {
         let catalog = PolicyCatalog::with_dir(Some(dir.to_path_buf()));
         let mut skipped = 0;
-        for sub in ["scopes", "contents"] {
+        for sub in ["scopes", "contents", "bindings"] {
             let path = dir.join(sub);
             std::fs::create_dir_all(&path).map_err(PolicyError::io("create", &path))?;
         }
@@ -401,6 +464,29 @@ impl PolicyCatalog {
             }
         }
         drop(state);
+        let bindings = dir.join("bindings");
+        let entries = std::fs::read_dir(&bindings).map_err(PolicyError::io("read", &bindings))?;
+        let mut held = catalog.inner.bindings.lock();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(hex) = name.strip_suffix(".json") else {
+                continue;
+            };
+            let loaded = PolicyDigest::parse(&format!("sha256:{hex}"))
+                .ok()
+                .and_then(|digest| {
+                    let bytes = std::fs::read(entry.path()).ok()?;
+                    let kept: KeptBinding = serde_json::from_slice(&bytes).ok()?;
+                    Some((digest, kept))
+                });
+            match loaded {
+                Some((digest, kept)) => {
+                    held.insert(digest, kept);
+                }
+                None => skipped += 1,
+            }
+        }
+        drop(held);
         Ok((catalog, skipped))
     }
 
@@ -743,6 +829,182 @@ impl PolicyCatalog {
             .collect()
     }
 
+    // ---------------------------------------------------------------- bindings
+
+    /// The content a pin names, where the tenant's version still binds and its content is the
+    /// pinned one.
+    fn pin(
+        &self,
+        tenant: &TenantId,
+        pin: &internal::NetworkPolicyPin,
+    ) -> Result<Arc<CanonicalPolicy>> {
+        let policy = self.pinned(tenant, &pin.reference).ok_or_else(|| {
+            PolicyError::unavailable(format!(
+                "policy {}@{} of tenant {tenant} is not prepared here",
+                pin.reference.policy_id, pin.reference.version
+            ))
+        })?;
+        if policy.digest().to_string() != pin.content_digest {
+            return Err(PolicyError::unavailable(format!(
+                "policy {}@{} of tenant {tenant} pins content {} the node does not hold",
+                pin.reference.policy_id, pin.reference.version, pin.content_digest
+            )));
+        }
+        Ok(policy)
+    }
+
+    /// Binds a managed start's network: its pins resolved to content the tenant's scope still
+    /// binds (refused as `network_unavailable` naming the first that does not), its inline
+    /// content checked against the digest the binding names, the composition checked against
+    /// the profile, and the binding kept under its effective digest.
+    pub fn bind(
+        &self,
+        tenant: &TenantId,
+        binding: &internal::NetworkPolicyBinding,
+        inline: Option<&internal::NetworkPolicyDocument>,
+        profile: internal::NetworkInspectionProfile,
+        dns: Option<&internal::NetworkDns>,
+    ) -> Result<BoundPolicy> {
+        let profile = inspection(profile);
+        let dns = dns_servers(dns)?;
+        let dns = dns.as_ref();
+        if self.scope(tenant).is_some_and(|scope| scope.revoked) {
+            return Err(PolicyError::unavailable(format!(
+                "the network authority of tenant {tenant} is revoked"
+            )));
+        }
+        let mut restrictions = binding
+            .restrictions
+            .iter()
+            .map(|pin| self.pin(tenant, pin))
+            .collect::<Result<Vec<_>>>()?;
+        let grants = binding
+            .grants
+            .as_ref()
+            .map(|grants| {
+                grants
+                    .iter()
+                    .map(|pin| self.pin(tenant, pin))
+                    .collect::<Result<Vec<_>>>()
+            })
+            .transpose()?;
+        let ceiling = binding
+            .ceiling
+            .as_ref()
+            .map(|pin| self.pin(tenant, pin))
+            .transpose()?;
+        let unbindable = |error: PolicyError| PolicyError::unbindable(error.to_string());
+        let inline = match (inline, binding.inline_digest.as_deref()) {
+            (Some(document), Some(digest)) => {
+                Some(self.insert(canonical_of(document, digest).map_err(unbindable)?))
+            }
+            (Some(document), None) => Some(self.insert(canonical(document).map_err(unbindable)?)),
+            (None, Some(digest)) => Some(self.content_of(digest).ok_or_else(|| {
+                PolicyError::unavailable(format!(
+                    "the inline policy {digest} the binding names is not held here"
+                ))
+            })?),
+            (None, None) => None,
+        };
+        let composition = Composition::new(restrictions.clone(), grants.clone(), inline, ceiling)
+            .map_err(|error| PolicyError::unbindable(error.to_string()))?;
+        composition
+            .check_profile(profile)
+            .map_err(|error| PolicyError::unbindable(error.to_string()))?;
+        restrictions.extend(composition.inline().cloned());
+        restrictions.extend(composition.ceiling().cloned());
+        Ok(self.keep(restrictions, grants, profile, dns))
+    }
+
+    /// Binds a standalone start's network: its inline content alone (a standalone node holds no
+    /// tenant catalog, so a selection naming references is the caller's to refuse), or nothing,
+    /// which allows everything the node's deny set does not deny.
+    pub fn bind_inline(
+        &self,
+        inline: Option<&internal::NetworkPolicyDocument>,
+        profile: internal::NetworkInspectionProfile,
+        dns: Option<&internal::NetworkDns>,
+    ) -> Result<BoundPolicy> {
+        let profile = inspection(profile);
+        let dns = dns_servers(dns)?;
+        let dns = dns.as_ref();
+        let inline = inline
+            .map(|document| {
+                canonical(document)
+                    .map(|policy| self.insert(policy))
+                    .map_err(|error| PolicyError::unbindable(error.to_string()))
+            })
+            .transpose()?;
+        let composition = Composition::new(Vec::new(), None, inline.clone(), None)
+            .map_err(|error| PolicyError::unbindable(error.to_string()))?;
+        composition
+            .check_profile(profile)
+            .map_err(|error| PolicyError::unbindable(error.to_string()))?;
+        Ok(self.keep(inline.into_iter().collect(), None, profile, dns))
+    }
+
+    /// Names a composition by its effective digest and keeps it.
+    fn keep(
+        &self,
+        restrictions: Vec<Arc<CanonicalPolicy>>,
+        grants: Option<Vec<Arc<CanonicalPolicy>>>,
+        profile: InspectionProfile,
+        dns: Option<&DnsServers>,
+    ) -> BoundPolicy {
+        let restriction_digests: Vec<PolicyDigest> =
+            restrictions.iter().map(|policy| *policy.digest()).collect();
+        let grant_digests: Option<Vec<PolicyDigest>> = grants
+            .as_ref()
+            .map(|grants| grants.iter().map(|policy| *policy.digest()).collect());
+        let composition =
+            agentrun_net::composition_digest(&restriction_digests, grant_digests.as_deref());
+        let deny_set = *self.inner.deny_set.lock();
+        let effective = agentrun_net::effective_digest(&composition, profile, &deny_set, dns);
+        let servers: Vec<SocketAddr> = dns.map(|dns| dns.servers().to_vec()).unwrap_or_default();
+        let kept = KeptBinding {
+            restrictions: restriction_digests,
+            grants: grant_digests,
+            inspected: profile.inspects(),
+            dns: servers.clone(),
+        };
+        let fresh = self.inner.bindings.lock().insert(effective, kept).is_none();
+        if fresh && self.inner.dir.is_some() {
+            self.inner.unpersisted_bindings.lock().push_back(effective);
+        }
+        BoundPolicy {
+            effective,
+            restrictions,
+            grants,
+            inspected: profile.inspects(),
+            dns: servers,
+        }
+    }
+
+    /// The binding an admission's effective digest names, where the node bound it and holds
+    /// every content it names.
+    pub fn binding(&self, effective: &str) -> Option<BoundPolicy> {
+        let digest = PolicyDigest::parse(effective).ok()?;
+        let kept = self.inner.bindings.lock().get(&digest).cloned()?;
+        let contents = |digests: &[PolicyDigest]| -> Option<Vec<Arc<CanonicalPolicy>>> {
+            digests.iter().map(|digest| self.content(digest)).collect()
+        };
+        Some(BoundPolicy {
+            effective: digest,
+            restrictions: contents(&kept.restrictions)?,
+            grants: match &kept.grants {
+                Some(grants) => Some(contents(grants)?),
+                None => None,
+            },
+            inspected: kept.inspected,
+            dns: kept.dns,
+        })
+    }
+
+    /// The bindings held.
+    pub fn binding_count(&self) -> usize {
+        self.inner.bindings.lock().len()
+    }
+
     // ---------------------------------------------------------------- persistence
 
     /// Writes up to `most` contents and up to `most` scopes not yet kept, each whole by a rename;
@@ -780,6 +1042,31 @@ impl PolicyCatalog {
                 .filter_map(|tenant| Some((tenant, state.scopes.get(&tenant)?.clone())))
                 .collect()
         };
+        let bindings: Vec<(PolicyDigest, KeptBinding)> = {
+            let mut pending = self.inner.unpersisted_bindings.lock();
+            let take = most.min(pending.len());
+            let digests: Vec<PolicyDigest> = pending.drain(..take).collect();
+            let held = self.inner.bindings.lock();
+            digests
+                .into_iter()
+                .filter_map(|digest| Some((digest, held.get(&digest)?.clone())))
+                .collect()
+        };
+        for (digest, kept) in bindings {
+            let path = dir
+                .join("bindings")
+                .join(format!("{}.json", hex_of(digest.as_bytes())));
+            let kept_binding = serde_json::to_vec(&kept)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| write_whole(&path, &bytes).map_err(|error| error.to_string()));
+            match kept_binding {
+                Ok(()) => written += 1,
+                Err(error) => {
+                    tracing::warn!(%error, "a policy binding was not kept");
+                    self.inner.unpersisted_bindings.lock().push_back(digest);
+                }
+            }
+        }
         for (tenant, scope) in scopes {
             let path = dir.join("scopes").join(format!("{tenant}.json"));
             let written_scope = serde_json::to_vec(&scope)
@@ -801,8 +1088,49 @@ impl PolicyCatalog {
 
     /// Whether every content and scope is kept.
     pub fn is_persisted(&self) -> bool {
-        self.inner.unpersisted.lock().is_empty() && self.inner.state.lock().dirty.is_empty()
+        self.inner.unpersisted.lock().is_empty()
+            && self.inner.unpersisted_bindings.lock().is_empty()
+            && self.inner.state.lock().dirty.is_empty()
     }
+}
+
+/// The profile of a network's inspection.
+fn inspection(profile: internal::NetworkInspectionProfile) -> InspectionProfile {
+    match profile {
+        internal::NetworkInspectionProfile::Packet => InspectionProfile::Packet,
+        internal::NetworkInspectionProfile::HttpTlsSni => InspectionProfile::HttpTlsSni,
+    }
+}
+
+/// The port a DNS server that names none is asked on.
+const DNS_PORT: u16 = 53;
+
+/// A network's DNS servers: one to three, each an address and a port (53 where it names none);
+/// none where the network names no server.
+fn dns_servers(dns: Option<&internal::NetworkDns>) -> Result<Option<DnsServers>> {
+    let Some(dns) = dns.filter(|dns| !dns.servers.is_empty()) else {
+        return Ok(None);
+    };
+    let servers = dns
+        .servers
+        .iter()
+        .map(|server| {
+            let ip: std::net::IpAddr = server.address.parse().map_err(|_| {
+                PolicyError::unbindable(format!("a DNS server address {}", server.address))
+            })?;
+            let port = match server.port {
+                None => DNS_PORT,
+                Some(port) => u16::try_from(port)
+                    .ok()
+                    .filter(|port| *port > 0)
+                    .ok_or_else(|| PolicyError::unbindable(format!("a DNS server port {port}")))?,
+            };
+            Ok(SocketAddr::new(ip, port))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    DnsServers::new(servers)
+        .map(Some)
+        .map_err(|error| PolicyError::unbindable(error.to_string()))
 }
 
 fn hex_of(bytes: &[u8]) -> String {

@@ -967,7 +967,10 @@ async fn a_condemnation_is_recorded_answered_with_its_claims_and_forgotten() {
     let path = "/internal/v1/condemnations/drill/7";
     let body = json!({
         "mode": "enforce",
-        "candidates": [format!("blobs/sha256:{}", "ab".repeat(32)), "roots/sha256:00"],
+        "candidates": [
+            format!("blobs/sha256:{}", "ab".repeat(32)),
+            format!("roots/sha256:{}", "00".repeat(32)),
+        ],
     });
     let held = call(&router, "PUT", path, Some(CONTROL), &[], Some(body.clone())).await;
     assert_eq!(held.status, StatusCode::OK, "{:?}", held.body);
@@ -1135,4 +1138,236 @@ async fn a_preparation_hint_waits_in_the_node_s_policy_catalog() {
     assert_eq!(hints.len(), 1, "a newer hint replaces an older one");
     assert_eq!(hints[0].tenant, tenant());
     assert_eq!(hints[0].required[0].version, "v2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patch_relabels_a_live_row_and_replays() {
+    let node = TestNode::new();
+    let router = node.router();
+    let sandbox = node.create();
+    let body = json!({
+        "mutation": mutation(tenant()),
+        "labels": {"team": "a"},
+        "effective_lifecycle": {"ttl_secs": 900, "on_expiry": "pause", "auto_resume": false},
+    });
+    let path = format!("/internal/v1/sandboxes/{sandbox}");
+    let patched = call(
+        &router,
+        "PATCH",
+        &path,
+        Some(CONTROL),
+        &[],
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::OK, "{:#}", patched.body);
+    valid::<internal::NodeSandboxRecord>(&patched.body);
+    assert_eq!(patched.body["labels"]["team"], "a");
+    assert_eq!(patched.body["effective_lifecycle"]["ttl_secs"], 900);
+    let again = call(&router, "PATCH", &path, Some(CONTROL), &[], Some(body)).await;
+    assert!(again.replayed());
+    let other = call(
+        &router,
+        "PATCH",
+        &path,
+        Some(CONTROL),
+        &[],
+        Some(json!({"mutation": mutation(other_tenant()), "labels": {}})),
+    )
+    .await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sealed_pause_names_its_checkpoint_and_a_released_artifact_is_dropped() {
+    let node = TestNode::new();
+    let router = node.router();
+    let sandbox = node.create();
+    let id = sandbox.to_string();
+    let body = mutation(tenant());
+    let operation = body["operation_id"].as_str().unwrap().to_owned();
+    let paused = call(
+        &router,
+        "POST",
+        &verb(&id, "pause"),
+        Some(CONTROL),
+        &[],
+        Some(
+            json!({"mutation": body, "kind": "memory", "retention": "node_local", "reuse": "many"}),
+        ),
+    )
+    .await;
+    assert_eq!(paused.status, StatusCode::OK, "{:#}", paused.body);
+    let artifact = paused.body["checkpoint_artifact_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let disposition = call(
+        &router,
+        "GET",
+        &format!("/internal/v1/operations/{operation}/disposition"),
+        Some(CONTROL),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(disposition.status, StatusCode::OK, "{:#}", disposition.body);
+    valid::<internal::NodeOperationDisposition>(&disposition.body);
+    let sealed = &disposition.body["pause_sealed"];
+    assert_eq!(sealed["artifact"]["artifact_id"], artifact.as_str());
+    assert_eq!(sealed["state"], "paused_local_ready");
+    assert_eq!(sealed["resume_mode"], "memory_restore");
+    assert_eq!(
+        sealed["artifact"]["origin"]["node_id"],
+        node.engine().identity().node_id().as_str()
+    );
+    // An archive delay needs a control store to commit to: a standalone node refuses it.
+    let delayed = call(
+        &router,
+        "POST",
+        &verb(&node.create().to_string(), "pause"),
+        Some(CONTROL),
+        &[],
+        Some(json!({"mutation": mutation(tenant()), "kind": "memory", "retention": "node_local", "archive_after_secs": 60})),
+    )
+    .await;
+    assert_eq!(
+        delayed.status,
+        StatusCode::BAD_REQUEST,
+        "{:#}",
+        delayed.body
+    );
+    assert_eq!(delayed.code(), "unsupported_combination");
+
+    // The paused row stands on its checkpoint: a release is refused until the row ends.
+    let release = |artifact: String| {
+        let router = router.clone();
+        async move {
+            call(
+                &router,
+                "POST",
+                &format!("/internal/v1/artifacts/{artifact}:release"),
+                Some(CONTROL),
+                &[],
+                Some(json!({"tenant_id": tenant().as_str()})),
+            )
+            .await
+        }
+    };
+    let held = release(artifact.clone()).await;
+    assert_eq!(held.status, StatusCode::BAD_REQUEST, "{:#}", held.body);
+    node.engine()
+        .kill(
+            sandbox,
+            agentrun_node::Mutation {
+                operation_id: OperationId::from_uuid(Uuid::now_v7()),
+                digest: SemanticDigest::of_bytes(b"kill"),
+                run: None,
+            },
+        )
+        .unwrap();
+    // A snapshot the sandbox no longer stands on is dropped once, then answered not dropped.
+    let running = node.create();
+    let snapshot = node
+        .engine()
+        .snapshot(
+            running,
+            SnapshotRequest {
+                mutation: agentrun_node::Mutation {
+                    operation_id: OperationId::from_uuid(Uuid::now_v7()),
+                    digest: SemanticDigest::of_bytes(b"snapshot"),
+                    run: None,
+                },
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap();
+    let snapshot_id = snapshot.artifact_id.to_string();
+    let dropped = release(snapshot_id.clone()).await;
+    assert_eq!(dropped.status, StatusCode::OK, "{:#}", dropped.body);
+    valid::<internal::NodeArtifactReleaseResult>(&dropped.body);
+    assert_eq!(dropped.body["dropped"], true);
+    assert!(!node.engine().holds_artifact(&snapshot.artifact_id));
+    let again = release(snapshot_id).await;
+    assert_eq!(again.body["dropped"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_environment_of_a_run_is_read_and_updated_at_its_owner() {
+    let node = TestNode::new();
+    let router = node.router();
+    let sandbox = node.create();
+    let id = sandbox.to_string();
+    let path = format!("/internal/v1/sandboxes/{id}/environment");
+    let read = call(
+        &router,
+        "GET",
+        &format!("{path}?tenant_id={}", tenant()),
+        Some(CONTROL),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::OK, "{:#}", read.body);
+    valid::<internal::EnvironmentStatus>(&read.body);
+    assert_eq!(read.body["revision"], 0);
+    let epoch = read.body["epoch"].as_str().unwrap().to_owned();
+    let row = node.engine().get(sandbox).unwrap();
+    let mutation_body = mutation(tenant());
+    let update = json!({
+        "mutation": mutation_body,
+        "expected_instance": {"node_id": node.engine().identity().node_id().as_str(), "instance_uid": node.instance().uuid()},
+        "run": {"tenancy": row.entry().record.tenancy.0.to_string(), "execution_id": row.execution_id().unwrap().uuid()},
+        "update": {
+            "operation_id": mutation_body["operation_id"],
+            "expected_epoch": epoch,
+            "expected_revision": 0,
+            "mode": "replace",
+            "env": {"A": "1"},
+            "remove": [],
+        },
+    });
+    let updated = call(
+        &router,
+        "PUT",
+        &path,
+        Some(CONTROL),
+        &[],
+        Some(update.clone()),
+    )
+    .await;
+    assert_eq!(updated.status, StatusCode::OK, "{:#}", updated.body);
+    valid::<internal::EnvironmentStatus>(&updated.body);
+    assert_eq!(updated.body["revision"], 1);
+    assert_eq!(updated.body["names"], json!(["A"]));
+    let again = call(
+        &router,
+        "PUT",
+        &path,
+        Some(CONTROL),
+        &[],
+        Some(update.clone()),
+    )
+    .await;
+    assert!(again.replayed());
+    // Another incarnation is refused.
+    let mut stale = update;
+    stale["expected_instance"]["instance_uid"] = json!(Uuid::now_v7());
+    stale["mutation"] = mutation(tenant());
+    let refused = call(&router, "PUT", &path, Some(CONTROL), &[], Some(stale)).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:#}", refused.body);
+    let application = call(
+        &router,
+        "GET",
+        &format!(
+            "/internal/v1/sandboxes/{id}/application?tenant_id={}",
+            tenant()
+        ),
+        Some(CONTROL),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(application.status, StatusCode::OK, "{:#}", application.body);
+    valid::<internal::ApplicationStatus>(&application.body);
 }

@@ -24,7 +24,10 @@ pub use assembly::{
     LaidOutRestore, LayeredMemory, PublishedDisk, ResolvedTemplate, RestoreMemory, StartAssembly,
     TemplateHooks,
 };
-pub use guest::{CancelFlag, GuestAgent, GuestError, GuestTarget, HookOutcome, HookPoint};
+pub use guest::{
+    ApplicationRestart, CancelFlag, EnvironmentDelivery, EnvironmentMode, GuestAgent,
+    GuestApplication, GuestEnvironment, GuestError, GuestTarget, HookOutcome, HookPoint,
+};
 pub use link::LinkedGuest;
 pub use local::{
     HeldChains, HeldDrive, LocalAssembly, LocalSettings, MEMORY_BASE, MEMORY_WRITER, TemplateRecord,
@@ -41,7 +44,7 @@ pub use planes::{
 };
 pub use published::{KEPT_ROOT_BYTES, PublicationReads, PublishedCheckpoint, PublishedReader};
 pub use remote::{
-    ANSWER_BOUND, CANCEL_BOUND, NoRemote, RemoteChannel, RemoteFile, RemotePublication, RemoteStore,
-    RootRead,
+    ANSWER_BOUND, CANCEL_BOUND, NoRemote, RemoteChannel, RemoteFile, RemotePublication,
+    RemoteStore, RootRead,
 };
 pub use runs::derive as derive_run_table;

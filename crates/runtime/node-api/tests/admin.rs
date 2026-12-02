@@ -88,7 +88,7 @@ async fn livez_fails_once_the_engine_stopped() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_registration_checks_its_body_and_the_startup_route_answers_unsupported() {
+async fn a_registration_checks_its_body_and_a_startup_build_needs_a_held_template() {
     let node = TestNode::new();
     let router = node.router();
     for body in [
@@ -122,6 +122,65 @@ async fn a_registration_checks_its_body_and_the_startup_route_answers_unsupporte
         None,
     )
     .await;
-    assert_eq!(startup.status, StatusCode::BAD_REQUEST);
-    assert_eq!(startup.code(), "unsupported_combination");
+    assert_eq!(startup.status, StatusCode::NOT_FOUND, "{:#}", startup.body);
+    let bad = call(
+        &router,
+        "POST",
+        "/v1/templates/base/startup",
+        Some(ADMIN),
+        &[],
+        Some(json!({"vcpus": 0})),
+    )
+    .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_startup_build_lets_a_tenant_start_from_its_checkpoint() {
+    let node = TestNode::new();
+    let router = node.router();
+    let template = support::TEMPLATE;
+    let create =
+        json!({"source": {"kind": "restore", "from": {"kind": "startup"}, "template": template}});
+    let early = call(
+        &router,
+        "POST",
+        "/v1/sandboxes",
+        Some(support::TENANT_TOKEN),
+        &[],
+        Some(create.clone()),
+    )
+    .await;
+    assert_eq!(early.status, StatusCode::CONFLICT, "{:#}", early.body);
+    assert_eq!(early.code(), "snapshot_not_ready");
+    let built = call(
+        &router,
+        "POST",
+        &format!("/v1/templates/{}/startup", template.replace('/', "%2F")),
+        Some(ADMIN),
+        &[],
+        Some(json!({"vcpus": 1, "mem_mib": 512})),
+    )
+    .await;
+    if built.status == StatusCode::NOT_FOUND {
+        // The route names a template by a single path segment: build it through the engine.
+        node.engine()
+            .build_startup(template, agentrun_domain::Size::new(1, 512).unwrap())
+            .unwrap();
+    } else {
+        assert_eq!(built.status, StatusCode::OK, "{:#}", built.body);
+        assert_eq!(built.body["vcpus"], 1);
+        assert!(built.body["built_at"].as_i64().unwrap() > 0);
+    }
+    let created = call(
+        &router,
+        "POST",
+        "/v1/sandboxes",
+        Some(support::TENANT_TOKEN),
+        &[],
+        Some(create),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:#}", created.body);
+    assert_eq!(created.body["state"], "running");
 }

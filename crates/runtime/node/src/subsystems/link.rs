@@ -8,15 +8,20 @@ use std::time::{Duration, Instant};
 
 use agentrun_agent_link::{AgentLink, Connected, Error as LinkError, LinkConfig, VsockTarget};
 use agentrun_guest_wire::operations::{
-    AgentRequest, AgentResponse, HookFailure, HookOutcome as WireOutcome, HookPoint as WirePoint,
-    HookReason, RunHookRequest, SetOnlineMemoryRequest, SetOnlineVcpusRequest,
+    AgentRequest, AgentResponse, ApplicationStatus, EnvironmentApplyMode, HookFailure,
+    HookOutcome as WireOutcome, HookPoint as WirePoint, HookReason, RestartApplicationRequest,
+    RunHookRequest, SetEnvironmentRequest, SetMemoryGuardRequest, SetOnlineMemoryRequest,
+    SetOnlineVcpusRequest,
 };
 use agentrun_guest_wire::{
     Hello, HelloAck, IdempotencyKey, ReclaimGuestRequest, ReclaimStep, RestoreSeed,
 };
 use tokio::runtime::Handle;
 
-use crate::subsystems::{CancelFlag, GuestAgent, GuestError, GuestTarget, HookOutcome, HookPoint};
+use crate::subsystems::{
+    ApplicationRestart, CancelFlag, EnvironmentDelivery, EnvironmentMode, GuestAgent,
+    GuestApplication, GuestEnvironment, GuestError, GuestTarget, HookOutcome, HookPoint,
+};
 
 /// How often a readiness wait looks at its cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(10);
@@ -103,6 +108,22 @@ fn unexpected(response: &AgentResponse) -> GuestError {
     GuestError::Disqualified {
         reason: format!("the agent answered {}", response.operation()),
     }
+}
+
+/// The application as the engine reads the agent's status.
+fn application_of(status: ApplicationStatus) -> GuestApplication {
+    GuestApplication {
+        generation: status.generation,
+        phase: status.phase.as_str().to_owned(),
+        environment_epoch: status.environment_epoch,
+        environment_revision: status.environment_revision,
+        failure: status.failure,
+    }
+}
+
+/// A bound in whole milliseconds a wire field holds.
+fn millis_u32(bound: Duration) -> u32 {
+    u32::try_from(bound.as_millis()).unwrap_or(u32::MAX)
 }
 
 impl GuestAgent for LinkedGuest {
@@ -248,6 +269,135 @@ impl GuestAgent for LinkedGuest {
             bound,
         )? {
             AgentResponse::OnlineMemorySet(set) if set.plugged_mib >= plugged_mib => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn restart_application(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        environment: &std::collections::BTreeMap<String, String>,
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        // The take's environment replaces the guest's map, then the application is replaced
+        // under the version that delivery reached.
+        let delivered = self.set_environment(
+            target,
+            &format!("{key}:environment"),
+            &EnvironmentDelivery {
+                mode: EnvironmentMode::Replace,
+                entries: environment.clone(),
+                epoch: None,
+                revision: None,
+            },
+            deadline,
+        )?;
+        let application = self.replace_application(
+            target,
+            key,
+            &ApplicationRestart {
+                expected_epoch: delivered.epoch,
+                expected_revision: delivered.revision,
+                expected_generation: None,
+            },
+            deadline,
+        )?;
+        if application.phase == "ready" {
+            Ok(())
+        } else {
+            Err(GuestError::Unanswered {
+                reason: format!(
+                    "the application is {}: {}",
+                    application.phase,
+                    application.failure.unwrap_or_default()
+                ),
+            })
+        }
+    }
+
+    fn set_environment(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        delivery: &EnvironmentDelivery,
+        deadline: Instant,
+    ) -> Result<GuestEnvironment, GuestError> {
+        let mode = match delivery.mode {
+            EnvironmentMode::Read => EnvironmentApplyMode::Inherit,
+            EnvironmentMode::Merge => EnvironmentApplyMode::Merge,
+            EnvironmentMode::Replace => EnvironmentApplyMode::Replace,
+        };
+        let request = AgentRequest::SetEnvironment(SetEnvironmentRequest {
+            env: delivery.entries.clone(),
+            mode,
+            epoch: delivery.epoch.clone(),
+            revision: delivery.revision,
+            reader_gid: None,
+        });
+        let bound = deadline.saturating_duration_since(Instant::now());
+        match self.ask(target, key, request, bound)? {
+            AgentResponse::EnvironmentSet(snapshot) => Ok(GuestEnvironment {
+                epoch: snapshot.epoch,
+                revision: snapshot.revision,
+                entries: snapshot.env,
+            }),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn application(
+        &self,
+        target: &GuestTarget,
+        bound: Duration,
+    ) -> Result<GuestApplication, GuestError> {
+        let key = format!(
+            "{}:{}:application:read",
+            target.sandbox_id, target.generation.0
+        );
+        match self.ask(target, &key, AgentRequest::GetApplication, bound)? {
+            AgentResponse::Application(status) => Ok(application_of(status)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn replace_application(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        restart: &ApplicationRestart,
+        deadline: Instant,
+    ) -> Result<GuestApplication, GuestError> {
+        let bound = deadline.saturating_duration_since(Instant::now());
+        let request = AgentRequest::RestartApplication(RestartApplicationRequest {
+            expected_epoch: restart.expected_epoch.clone(),
+            expected_revision: restart.expected_revision,
+            expected_generation: restart.expected_generation,
+            wait_ms: millis_u32(bound),
+        });
+        match self.ask(target, key, request, bound)? {
+            AgentResponse::Application(status) => Ok(application_of(status)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn set_memory_guard(
+        &self,
+        target: &GuestTarget,
+        early_kill: bool,
+        bound: Duration,
+    ) -> Result<(), GuestError> {
+        let key = format!(
+            "{}:{}:memory-guard:{early_kill}",
+            target.sandbox_id, target.generation.0
+        );
+        match self.ask(
+            target,
+            &key,
+            AgentRequest::SetMemoryGuard(SetMemoryGuardRequest { early_kill }),
+            bound,
+        )? {
+            AgentResponse::MemoryGuardSet => Ok(()),
             other => Err(unexpected(&other)),
         }
     }

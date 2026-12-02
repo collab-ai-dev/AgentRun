@@ -31,6 +31,21 @@ const TABLE: &str = "condemnations";
 /// The most candidates one condemnation names.
 pub const MAX_CANDIDATES: usize = 100_000;
 
+/// A condemnation the node holds, as it reads back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeldCondemnation {
+    /// The origin it condemns copies of.
+    pub origin: String,
+    /// Its ID on that origin.
+    pub id: u64,
+    /// How it is enforced.
+    pub mode: CondemnationMode,
+    /// How many candidates it names.
+    pub candidates: usize,
+    /// How many of them the node claimed.
+    pub claimed: usize,
+}
+
 /// How a condemnation is enforced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -145,8 +160,8 @@ impl<D: Driver + 'static> Engine<D> {
             .context(StoreSnafu)
     }
 
-    /// The condemnations the node holds: (origin, id, mode, candidates, claimed).
-    pub fn condemnations(&self) -> Result<Vec<(String, u64, CondemnationMode, usize, usize)>> {
+    /// The condemnations the node holds.
+    pub fn condemnations(&self) -> Result<Vec<HeldCondemnation>> {
         let rows = self
             .core
             .store
@@ -156,13 +171,13 @@ impl<D: Driver + 'static> Engine<D> {
         rows.into_iter()
             .map(|row| {
                 let record: Record = row.body.decode(TABLE).context(StoreSnafu)?;
-                Ok((
-                    row.origin_id,
-                    row.condemnation_id,
-                    record.mode,
-                    record.candidates.len(),
-                    record.claimed.len(),
-                ))
+                Ok(HeldCondemnation {
+                    origin: row.origin_id,
+                    id: row.condemnation_id,
+                    mode: record.mode,
+                    candidates: record.candidates.len(),
+                    claimed: record.claimed.len(),
+                })
             })
             .collect()
     }

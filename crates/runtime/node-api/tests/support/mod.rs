@@ -756,6 +756,10 @@ pub struct Script {
     pub seeds: Vec<(SandboxId, String)>,
     /// Guests that disqualify themselves at their next answer.
     pub disqualify: Vec<SandboxId>,
+    /// Each guest's environment: its epoch, revision and map.
+    pub environments: BTreeMap<SandboxId, (String, u64, BTreeMap<String, String>)>,
+    /// Each guest's application generation.
+    pub applications: BTreeMap<SandboxId, u64>,
 }
 
 /// The fake guest link: a guest answers while its VMM runs and is not silent.
@@ -854,6 +858,96 @@ impl GuestAgent for FakeGuest {
             .lock()
             .sizes
             .push((target.sandbox_id, vcpus, plugged_mib));
+        Ok(())
+    }
+
+    fn set_environment(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        delivery: &agentrun_node::subsystems::EnvironmentDelivery,
+        _deadline: Instant,
+    ) -> Result<agentrun_node::subsystems::GuestEnvironment, GuestError> {
+        use agentrun_node::subsystems::EnvironmentMode;
+        let epoch = format!("{:032x}", target.generation.0);
+        let mut script = self.script.lock();
+        let held = script
+            .environments
+            .get(&target.sandbox_id)
+            .filter(|held| held.0 == epoch)
+            .cloned()
+            .unwrap_or((epoch, 0, BTreeMap::new()));
+        let (epoch, revision, map) = match delivery.mode {
+            EnvironmentMode::Read => held,
+            EnvironmentMode::Merge => {
+                let mut map = held.2;
+                map.extend(delivery.entries.clone());
+                (held.0, delivery.revision.unwrap_or(held.1 + 1), map)
+            }
+            EnvironmentMode::Replace => (
+                held.0,
+                delivery.revision.unwrap_or(held.1 + 1),
+                delivery.entries.clone(),
+            ),
+        };
+        script
+            .environments
+            .insert(target.sandbox_id, (epoch.clone(), revision, map.clone()));
+        Ok(agentrun_node::subsystems::GuestEnvironment {
+            epoch,
+            revision,
+            entries: map,
+        })
+    }
+
+    fn application(
+        &self,
+        target: &GuestTarget,
+        _bound: Duration,
+    ) -> Result<agentrun_node::subsystems::GuestApplication, GuestError> {
+        let script = self.script.lock();
+        let (epoch, revision) = script
+            .environments
+            .get(&target.sandbox_id)
+            .map_or((format!("{:032x}", target.generation.0), 0), |held| {
+                (held.0.clone(), held.1)
+            });
+        Ok(agentrun_node::subsystems::GuestApplication {
+            generation: script
+                .applications
+                .get(&target.sandbox_id)
+                .copied()
+                .unwrap_or(1),
+            phase: "running".to_owned(),
+            environment_epoch: epoch,
+            environment_revision: revision,
+            failure: None,
+        })
+    }
+
+    fn replace_application(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        _restart: &agentrun_node::subsystems::ApplicationRestart,
+        _deadline: Instant,
+    ) -> Result<agentrun_node::subsystems::GuestApplication, GuestError> {
+        let mut current = self.application(target, Duration::ZERO)?;
+        current.generation += 1;
+        current.phase = "ready".to_owned();
+        self.script
+            .lock()
+            .applications
+            .insert(target.sandbox_id, current.generation);
+        Ok(current)
+    }
+
+    fn set_memory_guard(
+        &self,
+        _target: &GuestTarget,
+        _early_kill: bool,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
         Ok(())
     }
 }

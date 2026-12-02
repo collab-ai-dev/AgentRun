@@ -115,6 +115,28 @@ pub enum EngineError {
         location: Location,
     },
 
+    #[snafu(display("template {template} has no startup checkpoint on this node yet"))]
+    SnapshotNotReady {
+        template: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("template {template} is not held here"))]
+    TemplateNotFound {
+        template: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the application of {sandbox} did not start: {reason}"))]
+    StartFailed {
+        sandbox: SandboxId,
+        reason: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("sandbox {sandbox} cannot be captured: {reason}"))]
     NotCapturable {
         sandbox: SandboxId,
@@ -367,6 +389,13 @@ impl ErrorExt for EngineError {
                 return StatusCode::Public(PublicCode::OwnerUnavailable.answer());
             }
             EngineError::GuestNotReady { .. } => I::GuestNotReady,
+            EngineError::StartFailed { .. } => I::StartFailed,
+            EngineError::SnapshotNotReady { .. } => {
+                return StatusCode::Public(PublicCode::SnapshotNotReady.answer());
+            }
+            EngineError::TemplateNotFound { .. } => {
+                return StatusCode::Public(PublicCode::NotFound.answer());
+            }
             EngineError::NotCapturable { .. } => {
                 return StatusCode::Public(PublicCode::NotCapturable.answer());
             }

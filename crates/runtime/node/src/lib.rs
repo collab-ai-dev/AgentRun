@@ -50,14 +50,20 @@ pub use engine::{
 };
 pub use entry::{
     ARTIFACT_PLACEHOLDER, ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage, ArchivedLease,
-    CancelOutcome, CarriedFile, Command, CondemnationMode, GuestKit, RegisterOutcome,
-    TemplateIdentity, TemplateRegistration, check_template_name, configured_registrations,
-    CreateOutcome, CreateRequest, FenceOutcome, ForkOutcome, ForkRequest, JobPhase, KillOutcome,
-    LifecyclePolicy, Mutation, NetworkBinding, PauseRequest, ProbeReport, PublicationKind,
-    PublicationOrder, PublicationStatus, RemoteCheckpoint, RemoteDisk, ResizeOutcome,
-    ResizeRequest, RestoreStatus, RollbackRequest, SandboxView, SnapshotOutcome, SnapshotRequest,
-    StartOptions, StartSource, StockBuild, SweepReport, TakeRequest, TemplateDisk, TemplatePull,
+    CancelOutcome, CarriedFile, Command, CondemnationMode, CreateOutcome, CreateRequest,
+    FenceOutcome, ForkOutcome, ForkRequest, GuestKit, HeldCondemnation, JobPhase, KillOutcome,
+    LifecyclePolicy, Mutation, NetworkBinding, PatchRequest, PauseRequest, ProbeReport,
+    PublicationKind, PublicationOrder, PublicationStatus, RegisterOutcome, RemoteCheckpoint,
+    RemoteDisk, ResizeOutcome, ResizeRequest, RestoreStatus, RollbackRequest, SandboxView,
+    SnapshotOutcome, SnapshotRequest, StartOptions, StartSource, StockBuild, SweepReport,
+    TakeRequest, TemplateDisk, TemplateIdentity, TemplatePull, TemplateRegistration,
     WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport, WarmProfile, accepts,
+    check_template_name, configured_registrations,
+};
+pub use entry::{
+    ApplicationRestartRequest, ApplicationView, ConfiguredDrive, EnvironmentChange,
+    EnvironmentUpdate, EnvironmentView, ResumeRequest, StartupCheckpoint, check_environment,
+    kernel_switcher, node_tenant, read_tools_drive, resume_size, sentry_boot_line, sentry_of,
 };
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};

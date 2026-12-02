@@ -223,9 +223,12 @@ fn a_managed_node_registers_through_a_tag_conflict_and_a_taken_tag_and_adopts_th
         assert!(!request.cpu.current_template.is_empty());
         let condemnations = engine.condemnations().unwrap();
         assert_eq!(condemnations.len(), 1, "the decided condemnation is held");
-        assert_eq!(condemnations[0].0, "origin-a");
-        assert_eq!(condemnations[0].1, 7);
-        assert_eq!(condemnations[0].3, 1, "held by the copies it dooms");
+        assert_eq!(condemnations[0].origin, "origin-a");
+        assert_eq!(condemnations[0].id, 7);
+        assert_eq!(
+            condemnations[0].candidates, 1,
+            "held by the copies it dooms"
+        );
         process.stop().await;
     });
 }

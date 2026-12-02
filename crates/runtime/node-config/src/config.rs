@@ -331,6 +331,17 @@ impl NodeConfiguration {
     }
 
     fn check_combinations(&self, check: &mut Check) {
+        // The node's own templates boot from its tools drive on a backend that boots one.
+        let real = matches!(
+            self.vmm.backend,
+            Some(crate::vmm::Backend::Firecracker | crate::vmm::Backend::CloudHv)
+        );
+        if real && !self.template.artifacts.is_empty() && self.vmm.tools_drive.is_none() {
+            check.fail(
+                "vmm.tools_drive",
+                "required where template.artifacts names a template",
+            );
+        }
         if self.capacity.memory.overcommit > 1.0 && !self.machine.balloon_free_page_reporting {
             check.fail(
                 "capacity.memory.overcommit",

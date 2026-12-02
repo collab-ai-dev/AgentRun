@@ -758,6 +758,21 @@ pub struct Script {
     pub restarts: Vec<(SandboxId, String, BTreeMap<String, String>)>,
     /// Guests whose application does not restart.
     pub fail_restart: Vec<SandboxId>,
+    /// Each guest's environment: its epoch, revision and map.
+    pub environments: BTreeMap<SandboxId, (String, u64, BTreeMap<String, String>)>,
+    /// Every environment delivery that changed a map: the sandbox, its key and its mode.
+    pub deliveries: Vec<(SandboxId, String, crate::subsystems::EnvironmentMode)>,
+    /// Each guest's application generation and phase.
+    pub applications: BTreeMap<SandboxId, (u64, String)>,
+    /// Every memory guard setting: the sandbox and its early kills.
+    pub guards: Vec<(SandboxId, bool)>,
+    /// Guests whose replaced application fails its readiness check.
+    pub fail_readiness: Vec<SandboxId>,
+}
+
+/// The epoch of a fake guest's run: its generation.
+fn fake_epoch(target: &GuestTarget) -> String {
+    format!("{:032x}", target.generation.0)
 }
 
 /// The fake guest link: a guest answers while its VMM runs and is not silent.
@@ -888,6 +903,168 @@ impl GuestAgent for FakeGuest {
                 reason: "the application did not become ready".to_owned(),
             });
         }
+        Ok(())
+    }
+
+    fn set_environment(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        delivery: &crate::subsystems::EnvironmentDelivery,
+        _deadline: Instant,
+    ) -> Result<crate::subsystems::GuestEnvironment, GuestError> {
+        use crate::subsystems::EnvironmentMode;
+        if !self.host.answers(target.backend_id) {
+            return Err(GuestError::Unanswered {
+                reason: "the guest is silent".into(),
+            });
+        }
+        let epoch = fake_epoch(target);
+        let mut script = self.script.lock();
+        let held = script
+            .environments
+            .entry(target.sandbox_id)
+            .or_insert_with(|| (epoch.clone(), 0, BTreeMap::new()))
+            .clone();
+        let (held_epoch, held_revision, held_map) = if held.0 == epoch {
+            held
+        } else {
+            // A new run of the guest starts a new epoch.
+            script
+                .environments
+                .insert(target.sandbox_id, (epoch.clone(), 0, BTreeMap::new()));
+            (epoch.clone(), 0, BTreeMap::new())
+        };
+        if delivery.mode == EnvironmentMode::Read {
+            return Ok(crate::subsystems::GuestEnvironment {
+                epoch: held_epoch,
+                revision: held_revision,
+                entries: held_map,
+            });
+        }
+        if delivery
+            .epoch
+            .as_ref()
+            .is_some_and(|asked| *asked != held_epoch)
+        {
+            return Err(GuestError::Disqualified {
+                reason: "another guest run".into(),
+            });
+        }
+        let map = match delivery.mode {
+            EnvironmentMode::Merge => {
+                let mut map = held_map.clone();
+                map.extend(delivery.entries.clone());
+                map
+            }
+            _ => delivery.entries.clone(),
+        };
+        let revision = delivery.revision.unwrap_or(held_revision + 1);
+        if revision < held_revision || (revision == held_revision && map != held_map) {
+            return Err(GuestError::Disqualified {
+                reason: "a revision the guest does not take".into(),
+            });
+        }
+        script.environments.insert(
+            target.sandbox_id,
+            (held_epoch.clone(), revision, map.clone()),
+        );
+        script
+            .deliveries
+            .push((target.sandbox_id, key.to_owned(), delivery.mode));
+        Ok(crate::subsystems::GuestEnvironment {
+            epoch: held_epoch,
+            revision,
+            entries: map,
+        })
+    }
+
+    fn application(
+        &self,
+        target: &GuestTarget,
+        _bound: Duration,
+    ) -> Result<crate::subsystems::GuestApplication, GuestError> {
+        let script = self.script.lock();
+        let (generation, phase) = script
+            .applications
+            .get(&target.sandbox_id)
+            .cloned()
+            .unwrap_or((1, "running".to_owned()));
+        let (epoch, revision) = script
+            .environments
+            .get(&target.sandbox_id)
+            .map_or((fake_epoch(target), 0), |(epoch, revision, _)| {
+                (epoch.clone(), *revision)
+            });
+        Ok(crate::subsystems::GuestApplication {
+            generation,
+            phase,
+            environment_epoch: epoch,
+            environment_revision: revision,
+            failure: None,
+        })
+    }
+
+    fn replace_application(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        restart: &crate::subsystems::ApplicationRestart,
+        _deadline: Instant,
+    ) -> Result<crate::subsystems::GuestApplication, GuestError> {
+        if !self.host.answers(target.backend_id) {
+            return Err(GuestError::Unanswered {
+                reason: "the guest is silent".into(),
+            });
+        }
+        let current = self.application(target, Duration::ZERO)?;
+        let mut script = self.script.lock();
+        if restart.expected_epoch != current.environment_epoch
+            || restart.expected_revision != current.environment_revision
+            || restart
+                .expected_generation
+                .is_some_and(|generation| generation != current.generation)
+        {
+            return Err(GuestError::Disqualified {
+                reason: "a restart of another version".into(),
+            });
+        }
+        let generation = current.generation + 1;
+        let phase = if script.fail_readiness.contains(&target.sandbox_id) {
+            "failed"
+        } else {
+            "ready"
+        };
+        script
+            .applications
+            .insert(target.sandbox_id, (generation, phase.to_owned()));
+        let environment = script
+            .environments
+            .get(&target.sandbox_id)
+            .map(|(_, _, map)| map.clone())
+            .unwrap_or_default();
+        script
+            .restarts
+            .push((target.sandbox_id, key.to_owned(), environment));
+        Ok(crate::subsystems::GuestApplication {
+            generation,
+            phase: phase.to_owned(),
+            environment_epoch: current.environment_epoch,
+            environment_revision: current.environment_revision,
+            failure: (phase == "failed").then(|| "the readiness check failed".to_owned()),
+        })
+    }
+
+    fn set_memory_guard(
+        &self,
+        target: &GuestTarget,
+        early_kill: bool,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        self.script
+            .lock()
+            .guards
+            .push((target.sandbox_id, early_kill));
         Ok(())
     }
 }

@@ -169,6 +169,18 @@ pub enum OperationRequest {
     },
     /// A touch.
     Touch,
+    /// A patch of labels and lifecycle.
+    Patch,
+    /// An update of the sandbox environment.
+    Environment {
+        /// The revision the guest's map reached.
+        revision: u64,
+    },
+    /// A restart of the template's application.
+    Application {
+        /// The application's generation it reached.
+        generation: u64,
+    },
 }
 
 impl OperationRequest {
@@ -182,6 +194,9 @@ impl OperationRequest {
             OperationRequest::Rollback { .. } => OperationKind::Rollback,
             OperationRequest::Resize { .. } => OperationKind::Resize,
             OperationRequest::Touch => OperationKind::Touch,
+            OperationRequest::Patch => OperationKind::Patch,
+            OperationRequest::Environment { .. } => OperationKind::Environment,
+            OperationRequest::Application { .. } => OperationKind::Application,
         }
     }
 

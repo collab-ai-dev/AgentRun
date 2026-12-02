@@ -19,9 +19,9 @@ use agentrun_domain::IdempotencyKey;
 use agentrun_error::{InternalCode, OperationKind};
 use agentrun_identity::{DigestRoute, OperationId, SandboxId, TenantId, request_digest};
 use agentrun_node::{
-    CreateOutcome, CreateRequest, Engine, ForkRequest, KillOutcome, LaneKind, LifecyclePolicy,
-    Mutation, PauseRequest, ResizeRequest, RollbackRequest, SandboxView, SnapshotRequest,
-    StartSource,
+    ApplicationRestartRequest, CreateOutcome, CreateRequest, Engine, ForkRequest, KillOutcome,
+    LaneKind, LifecyclePolicy, Mutation, PatchRequest, PauseRequest, ResizeRequest, ResumeRequest,
+    RollbackRequest, SandboxView, SnapshotRequest, StartSource,
 };
 use agentrun_node_store::NodeState;
 use agentrun_vmm_driver::Driver;
@@ -66,11 +66,17 @@ impl PublicRoutes {
             )
             .route("/v1/sandboxes/{target}/connect", post(connect::<D>))
             .route("/v1/sandboxes/{target}/ingress", post(ingress::<D>))
-            .route("/v1/sandboxes/{target}/environment", any(sub_resource::<D>))
-            .route("/v1/sandboxes/{target}/application", any(sub_resource::<D>))
+            .route(
+                "/v1/sandboxes/{target}/environment",
+                get(environment_read::<D>).put(environment_update::<D>),
+            )
+            .route(
+                "/v1/sandboxes/{target}/application",
+                get(application_read::<D>),
+            )
             .route(
                 "/v1/sandboxes/{target}/application/restart",
-                any(sub_resource::<D>),
+                post(application_restart::<D>),
             )
             .route(
                 "/v1/sandboxes/{target}/network-policy",
@@ -236,7 +242,7 @@ async fn create_inner<D: Driver + 'static>(
         sandbox,
         digest_of("a create", &request)?,
         wait,
-        shared.settings.native_network,
+        shared.settings.native(),
     )?;
     let owner = shared.owner.clone();
     let (mut record, sandbox) = shared
@@ -400,16 +406,32 @@ async fn patch<D: Driver + 'static>(
     let result = async {
         let (_, sandbox) = sandbox_of(&shared, &headers, &target)?;
         let request: public::PatchSandboxRequest = decode(&body, false)?;
-        let _ = mutation_of(
+        let mutation = mutation_of(
             &headers,
             sandbox.tenant(),
             &sandbox,
             DigestRoute::SandboxesPatch,
             &request,
         )?;
-        Err::<Response, _>(NodeApiError::unsupported(
-            "a patch of labels or lifecycle: the engine changes neither of a live row",
-        ))
+        if let Some(labels) = &request.labels {
+            agentrun_domain::check_labels(labels.len()).context(DomainSnafu)?;
+        }
+        let patch = PatchRequest {
+            mutation,
+            labels: request.labels.map(|labels| labels.into_iter().collect()),
+            lifecycle: request
+                .lifecycle
+                .as_ref()
+                .map(crate::start::public_lifecycle),
+        };
+        record_verb(
+            &shared,
+            LaneKind::Mutations,
+            sandbox,
+            mutation,
+            move |engine| Ok(engine.patch(sandbox, patch)?),
+        )
+        .await
     };
     answer(result.await, OperationKind::Other)
 }
@@ -516,17 +538,31 @@ async fn action_inner<D: Driver + 'static>(
                 DigestRoute::SandboxesResume,
                 &request,
             )?;
-            if request.restart_application == Some(true)
-                || request.vcpus.is_some()
-                || request.mem_mib.is_some()
-                || request.placement.is_some()
-            {
-                return Err(NodeApiError::unsupported(
-                    "a resume that restarts the application, resizes or places",
-                ));
-            }
+            // A standalone node is the only place a sandbox resumes: `local` and `any` both
+            // resume here.
+            let resume = ResumeRequest {
+                mutation,
+                vcpus: request.vcpus,
+                mem_mib: request.mem_mib,
+                restart_application: request.restart_application == Some(true),
+            };
             record_verb(shared, LaneKind::Starts, sandbox, mutation, move |engine| {
-                Ok(engine.resume(sandbox, mutation)?)
+                let resumed = engine.resume_with(sandbox, resume)?;
+                // The node is its own API server: a memory restore that names another size is
+                // resized after, once, under an operation derived from the resume's.
+                let Some(target) =
+                    agentrun_node::resume_size(resumed.entry(), resume.vcpus, resume.mem_mib)?
+                else {
+                    return Ok(resumed);
+                };
+                let resize = ResizeRequest {
+                    mutation: resume_resize(mutation, target)?,
+                    vcpus: Some(target.vcpus()),
+                    mem_mib: Some(target.mem_mib()),
+                    limits: None,
+                    budget: None,
+                };
+                Ok(engine.resize(sandbox, resize)?.sandbox)
             })
             .await
         }
@@ -697,7 +733,8 @@ async fn fork<D: Driver + 'static>(
             ))
         })
         .await?;
-    Ok(replayable(StatusCode::OK, &result, replayed))
+    // A standalone node answers every child settled: `201`.
+    Ok(replayable(StatusCode::CREATED, &result, replayed))
 }
 
 async fn snapshot<D: Driver + 'static>(
@@ -847,10 +884,10 @@ async fn list_profiles<D: Driver + 'static>(
             None => 100,
         };
         let after = param(&params, "cursor").map(str::to_owned);
-        let native = shared.settings.native_network;
+        let native = shared.settings.native();
         let list = shared
             .run(LaneKind::Reads, move |engine| {
-                crate::profiles::list(engine, tenant, after.as_deref(), limit, native)
+                crate::profiles::list(engine, tenant, after.as_deref(), limit, &native)
             })
             .await?;
         Ok(replayable(StatusCode::OK, &list, false))
@@ -865,10 +902,10 @@ async fn get_profile<D: Driver + 'static>(
 ) -> Response {
     let result = async {
         let tenant = shared.credentials.tenant(&headers)?;
-        let native = shared.settings.native_network;
+        let native = shared.settings.native();
         let found = shared
             .run(LaneKind::Reads, move |engine| {
-                crate::profiles::get(engine, tenant, &profile, native)
+                crate::profiles::get(engine, tenant, &profile, &native)
             })
             .await?;
         Ok(replayable(StatusCode::OK, &found, false))
@@ -886,10 +923,10 @@ async fn put_profile<D: Driver + 'static>(
         let tenant = shared.credentials.tenant(&headers)?;
         let request: public::WarmProfileRequest = decode(&body, false)?;
         keyed(&headers, DigestRoute::WarmProfilesPut, &request)?;
-        let native = shared.settings.native_network;
+        let native = shared.settings.native();
         let set = shared
             .run(LaneKind::Mutations, move |engine| {
-                crate::profiles::put(engine, tenant, &profile, request, native)
+                crate::profiles::put(engine, tenant, &profile, request, &native)
             })
             .await?;
         Ok(replayable(StatusCode::OK, &set, false))
@@ -909,10 +946,10 @@ async fn delete_profile<D: Driver + 'static>(
             DigestRoute::WarmProfilesDelete,
             &serde_json::Map::new(),
         )?;
-        let native = shared.settings.native_network;
+        let native = shared.settings.native();
         let last = shared
             .run(LaneKind::Mutations, move |engine| {
-                crate::profiles::delete(engine, tenant, &profile, native)
+                crate::profiles::delete(engine, tenant, &profile, &native)
             })
             .await?;
         Ok(replayable(StatusCode::OK, &last, false))
@@ -921,6 +958,146 @@ async fn delete_profile<D: Driver + 'static>(
 }
 
 // ---- what a standalone node does not offer
+
+/// The resize after a resume that named a size: its operation is derived from the resume's,
+/// so a retried resume resizes once.
+fn resume_resize(resume: Mutation, target: agentrun_domain::Size) -> Result<Mutation> {
+    let derived = agentrun_identity::SharedHash::new("agentrun-resume-resize")
+        .uuid(resume.operation_id.uuid())
+        .finish();
+    let body = serde_json::json!({"vcpus": target.vcpus(), "mem_mib": target.mem_mib()});
+    Ok(Mutation {
+        operation_id: OperationId::from_uuid(agentrun_identity::v8(&derived)),
+        digest: request_digest(DigestRoute::SandboxesResize, &body)
+            .context(IdentitySnafu { what: "request" })?,
+        run: None,
+    })
+}
+
+// ---- the environment and the application
+
+async fn environment_read<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+) -> Response {
+    let result = async {
+        let (_, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let view = shared
+            .run(LaneKind::Reads, move |engine| {
+                Ok(engine.environment(sandbox)?)
+            })
+            .await?;
+        let status: public::EnvironmentStatus = crate::record::same_shape(
+            "an environment",
+            &crate::control::environment_status(&view),
+        )?;
+        Ok(replayable(StatusCode::OK, &status, false))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn environment_update<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let (tenant, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let request: public::UpdateEnvironmentRequest = decode(&body, false)?;
+        let mutation = mutation_of(
+            &headers,
+            tenant,
+            &sandbox,
+            DigestRoute::SandboxesEnvironmentUpdate,
+            &request,
+        )?;
+        let internal_request = agentrun_internal_api::models::UpdateEnvironmentRequest {
+            operation_id: mutation.operation_id.uuid(),
+            expected_epoch: request.expected_epoch.clone(),
+            expected_revision: request.expected_revision,
+            mode: crate::record::same_shape("an environment update mode", &request.mode)?,
+            env: request.env.clone(),
+            remove: request.remove.clone(),
+            reader_gid: request.reader_gid,
+        };
+        let update = crate::control::environment_update_of(mutation, &internal_request)?;
+        let (view, replayed) = shared
+            .run(LaneKind::Mutations, move |engine| {
+                let replayed =
+                    journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
+                Ok((engine.update_environment(sandbox, update)?, replayed))
+            })
+            .await?;
+        let status: public::EnvironmentStatus = crate::record::same_shape(
+            "an environment",
+            &crate::control::environment_status(&view),
+        )?;
+        Ok(replayable(StatusCode::OK, &status, replayed))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn application_read<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+) -> Response {
+    let result = async {
+        let (_, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let view = shared
+            .run(LaneKind::Reads, move |engine| {
+                Ok(engine.application(sandbox)?)
+            })
+            .await?;
+        let status: public::ApplicationStatus = crate::record::same_shape(
+            "an application",
+            &crate::control::application_status(&view)?,
+        )?;
+        Ok(replayable(StatusCode::OK, &status, false))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn application_restart<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let (tenant, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let request: public::RestartApplicationRequest = decode(&body, false)?;
+        let mutation = mutation_of(
+            &headers,
+            tenant,
+            &sandbox,
+            DigestRoute::SandboxesApplicationRestart,
+            &request,
+        )?;
+        let restart = ApplicationRestartRequest {
+            mutation,
+            expected_epoch: request.expected_epoch.clone(),
+            expected_revision: request.expected_revision,
+            expected_generation: request.expected_generation,
+            timeout: request.timeout_ms.map(Duration::from_millis),
+        };
+        let (view, replayed) = shared
+            .run(LaneKind::Starts, move |engine| {
+                let replayed =
+                    journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
+                Ok((engine.restart_application(sandbox, restart)?, replayed))
+            })
+            .await?;
+        let status: public::ApplicationStatus = crate::record::same_shape(
+            "an application",
+            &crate::control::application_status(&view)?,
+        )?;
+        Ok(replayable(StatusCode::OK, &status, replayed))
+    };
+    answer(result.await, OperationKind::Other)
+}
 
 async fn sub_resource<D: Driver + 'static>(
     State(shared): State<Arc<Shared<D>>>,

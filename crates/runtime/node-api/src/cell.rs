@@ -77,6 +77,47 @@ fn backend_name(backend: internal::NodeBackend) -> &'static str {
     }
 }
 
+/// The fingerprint of what restores a checkpoint: the backend, its CPU template and its agent's
+/// wire.
+fn compatibility(backend: &str, cpu_template: &str, agent_wire: &str) -> Result<String> {
+    let compatibility = HashMap::from([
+        ("backend", backend.to_owned()),
+        ("cpu_template", cpu_template.to_owned()),
+        ("agent_wire", agent_wire.to_owned()),
+    ]);
+    Ok(digest_of("a compatibility", &compatibility)?.to_string())
+}
+
+/// A checkpoint the node sealed, as an operation's disposition names it: its identity, what
+/// restores it, and the incarnation that sealed it.
+pub(crate) fn sealed_descriptor<D: Driver + 'static>(
+    engine: &Engine<D>,
+    owner: &Owner,
+    artifact: &agentrun_identity::ArtifactId,
+) -> Result<internal::SealedArtifactDescriptor> {
+    let checkpoint = engine.checkpoint_record(artifact)?;
+    let agent_wire = format!("{}.0", checkpoint.agent_wire);
+    Ok(internal::SealedArtifactDescriptor {
+        artifact_id: artifact.to_string(),
+        tenant_id: artifact.tenant().to_string(),
+        compatibility_fingerprint: compatibility(
+            backend_name(owner.backend),
+            &checkpoint.cpu_template,
+            &agent_wire,
+        )?,
+        cpu_template: checkpoint.cpu_template.clone(),
+        restore_format: crate::facts::inventory::restore_format(engine),
+        agent_wire,
+        memory_base: None,
+        boot_fingerprint: digest_of("a boot shape", &checkpoint.boot_shape)?.to_string(),
+        origin: internal::NodeInstanceKey {
+            node_id: owner.node_id.clone(),
+            instance_uid: owner.instance,
+        },
+        operation_id: checkpoint.operation_id.uuid(),
+    })
+}
+
 /// The archived checkpoint as the commit names it.
 fn archive_artifact<D: Driver + 'static>(
     engine: &Engine<D>,
@@ -97,18 +138,13 @@ fn archive_artifact<D: Driver + 'static>(
         .map_err(|error| NodeApiError::invalid(format!("the archive's manifest: {error}")))?;
     let backend = backend_name(owner.backend);
     let agent_wire = format!("{}.0", checkpoint.agent_wire);
-    let compatibility = HashMap::from([
-        ("backend", backend.to_owned()),
-        ("cpu_template", checkpoint.cpu_template.clone()),
-        ("agent_wire", agent_wire.clone()),
-    ]);
     let copies = status.map(|status| status.copies.as_slice()).unwrap_or(&[]);
     Ok(internal::ArchiveArtifact {
         artifact_id: attempt.artifact.to_string(),
         pause_operation_id: checkpoint.operation_id.uuid(),
         manifest,
         manifest_digest: content.manifest_digest.to_string(),
-        compatibility_fingerprint: digest_of("a compatibility", &compatibility)?.to_string(),
+        compatibility_fingerprint: compatibility(backend, &checkpoint.cpu_template, &agent_wire)?,
         cpu_template: checkpoint.cpu_template.clone(),
         // The format the node's inventory states, so a restore of the archive is placed on a
         // node that reads it.

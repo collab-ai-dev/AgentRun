@@ -142,14 +142,11 @@ fn what_the_engine_does_not_run_is_unsupported_and_a_bad_field_invalid() {
             workload_create(&workload(edit), Some(&resources()), attempt(), MAX).unwrap_err();
         assert!(matches!(error, NodeApiError::Unsupported { .. }), "{error}");
     };
-    unsupported(|w| w["restart_application"] = json!(true));
     unsupported(|w| w["replica_period_secs"] = json!(60));
-    unsupported(|w| w["archive_after_secs"] = json!(60));
-    unsupported(|w| w["env"] = json!({"A": "1"}));
+    unsupported(|w| w["diagnostics"] = json!({"enabled": true}));
     unsupported(|w| w["network"]["required_capabilities"] = json!(["dns"]));
     unsupported(|w| w["rootfs"] = json!(["served"]));
     unsupported(|w| w["start"]["export_path"] = json!("/out"));
-    unsupported(|w| w["start"] = json!({"kind": "restore_startup_local", "template_ref": "x"}));
     let invalid = |edit: fn(&mut Value)| {
         let error =
             workload_create(&workload(edit), Some(&resources()), attempt(), MAX).unwrap_err();
@@ -163,6 +160,34 @@ fn what_the_engine_does_not_run_is_unsupported_and_a_bad_field_invalid() {
     };
     invalid(|w| w["tenant_id"] = json!("zzzzzzzz"));
     invalid(|w| w["budget_ms"] = json!(120_000));
+    // An application is replaced after a restore; a delay needs an archive target.
+    invalid(|w| w["restart_application"] = json!(true));
+    invalid(|w| w["archive_after_secs"] = json!(60));
+    invalid(|w| w["env"] = json!({"1BAD": "x"}));
+}
+
+#[test]
+fn a_start_carries_its_environment_guard_and_archive_timer_beside_the_create() {
+    let start = workload_start(
+        &workload(|w| {
+            w["env"] = json!({"A": "1", "B": ""});
+            w["memory_guard"] = json!({"early_kill": false});
+            w["diagnostics"] = json!({"enabled": false});
+            w["archive_target"] = json!("object_storage");
+            w["archive_after_secs"] = json!(300);
+        }),
+        Some(&resources()),
+        attempt(),
+        MAX,
+        false,
+    )
+    .unwrap();
+    let options = start.options;
+    assert_eq!(options.environment.len(), 2);
+    assert_eq!(options.early_kill, Some(false));
+    assert_eq!(options.archive_target.as_deref(), Some("object_storage"));
+    assert_eq!(options.archive_after_secs, Some(300));
+    assert!(!options.restart_application);
 }
 
 #[test]
@@ -237,10 +262,15 @@ fn a_public_create_takes_its_size_whole_or_not_at_all() {
     let startup = request(
         json!({"source": {"kind": "restore", "template": "t", "from": {"kind": "startup"}}}),
     );
-    assert!(matches!(
-        public_create(&startup, sandbox, digest, MAX),
-        Err(NodeApiError::Unsupported { .. })
-    ));
+    // A start from the template's startup checkpoint is the engine's to resolve.
+    assert_eq!(
+        public_create(&startup, sandbox, digest, MAX)
+            .unwrap()
+            .source,
+        StartSource::Startup {
+            template: "t".to_owned()
+        }
+    );
     let limited = request(
         json!({"source": {"kind": "boot", "template": "t"}, "limits": {"egress": {"bytes_per_sec": 1}, "disk": {}}}),
     );
@@ -339,4 +369,64 @@ fn a_boot_that_names_warm_stock_builds_it() {
         w["start"]["warm"] = json!({"key": ""});
     });
     assert!(workload_start(&empty, Some(&resources()), attempt(), MAX, false).is_err());
+}
+
+#[test]
+fn a_native_start_binds_its_network_in_the_catalog_under_its_effective_digest() {
+    let catalog = PolicyCatalog::in_memory();
+    let native = Native {
+        enabled: true,
+        catalog: Some(catalog.clone()),
+    };
+    let start = workload_start(
+        &workload(|_| {}),
+        Some(&resources()),
+        attempt(),
+        MAX,
+        native.clone(),
+    )
+    .unwrap();
+    let digest = start.options.network.unwrap().policy_digest;
+    let bound = catalog.binding(&digest).unwrap();
+    assert_eq!(bound.effective.to_string(), digest);
+    assert!(!bound.inspected, "the workload names the packet profile");
+    // A pin the node's catalog does not know refuses the start before anything is admitted.
+    let pinned = workload(|w| {
+        w["network"]["policy"]["restrictions"] = json!([{
+            "reference": {"policy_id": "egress", "version": "v1"},
+            "content_digest": format!("sha256:{}", "a".repeat(64)),
+        }]);
+    });
+    let refused = workload_start(&pinned, Some(&resources()), attempt(), MAX, native.clone());
+    assert!(
+        matches!(
+            refused,
+            Err(NodeApiError::Refused {
+                code: InternalCode::NetworkUnavailable,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    // A public create binds its inline document.
+    let request: public::CreateSandboxRequest = serde_json::from_value(json!({
+        "source": {"kind": "boot", "template": "t"},
+        "network": {
+            "egress_mode": "native",
+            "adapter_profile_version": 1,
+            "inspection": "http_tls_sni",
+            "policy": {"restrictions": [], "inline": {
+                "allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": ["10.0.0.0/8"]}]},
+                "deny": []
+            }},
+            "dns": {"servers": [{"address": "192.0.2.53"}]}
+        }
+    }))
+    .unwrap();
+    let public = public_start(&request, attempt().sandbox, attempt().digest, MAX, native).unwrap();
+    let bound = catalog
+        .binding(&public.options.network.unwrap().policy_digest)
+        .unwrap();
+    assert_eq!(bound.restrictions.len(), 1);
+    assert_eq!(bound.dns.len(), 1);
 }

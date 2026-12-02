@@ -381,3 +381,60 @@ fn a_failed_hint_waits_again_and_a_registration_required_answer_is_heard() {
     assert_eq!(catalog.queued_hints(), 1);
     assert!(!registration.is_registered());
 }
+
+#[test]
+fn an_archive_call_answered_registration_required_registers_the_node_again() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let address = runtime.block_on(async {
+        let router = axum::Router::new().route(
+            "/internal/v1/archives:abandon",
+            post(|| async {
+                (
+                    http::StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "code": "node_registration_required",
+                        "message": "register first",
+                        "retryable": false,
+                        "request_id": Uuid::now_v7(),
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        address
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let registration = Arc::new(super::Registration::default());
+    let client = CellClient::new(
+        &format!("http://{address}"),
+        "node-token".into(),
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .with_registration(Arc::clone(&registration));
+    // The link registered once; the archive calls share its client.
+    registration.accept();
+    assert!(registration.is_registered());
+    let archives: CellArchives<SimBackend> = CellArchives::new(
+        client.clone(),
+        AttemptNames::under(dir.path()),
+        Arc::new(OnceLock::new()),
+        runtime.handle().clone(),
+    );
+    assert!(
+        archives.abandon(&attempt()).is_err(),
+        "a refusal is no answer"
+    );
+    assert!(
+        !registration.is_registered(),
+        "the cell's answer drops the node back to registering"
+    );
+    assert!(Arc::ptr_eq(client.registration().unwrap(), &registration));
+}

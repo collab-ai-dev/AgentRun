@@ -56,9 +56,9 @@ fn a_condemnation_claims_what_the_node_holds_and_is_answered_again_as_recorded()
     assert_eq!(again, claimed);
     let held_now = engine.condemnations().unwrap();
     assert_eq!(held_now.len(), 1);
-    assert_eq!(held_now[0].0, "drill");
-    assert_eq!(held_now[0].2, CondemnationMode::Enforce);
-    assert_eq!((held_now[0].3, held_now[0].4), (6, 3));
+    assert_eq!(held_now[0].origin, "drill");
+    assert_eq!(held_now[0].mode, CondemnationMode::Enforce);
+    assert_eq!((held_now[0].candidates, held_now[0].claimed), (6, 3));
 
     // The unclaimed candidates are untrusted; the claimed ones are not.
     let untrusted_now = untrusted(&engine.core, [gone.as_str(), held.as_str()]).unwrap();

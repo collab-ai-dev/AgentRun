@@ -88,7 +88,22 @@ async fn a_create_of_what_the_node_cannot_run_is_refused() {
         "/v1/sandboxes",
         Some(TENANT_TOKEN),
         &[],
-        Some(json!({"source": {"kind": "boot", "template": TEMPLATE}, "env": {"A": "1"}})),
+        Some(json!({"source": {"kind": "boot", "template": TEMPLATE}, "toolkits": [{"toolkit": "t", "mount_path": "/t"}]})),
+    )
+    .await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{:#}", answer.body);
+    assert!(
+        ["unsupported_combination", "invalid_request"].contains(&answer.code()),
+        "{:#}",
+        answer.body
+    );
+    let answer = call(
+        &router,
+        "POST",
+        "/v1/sandboxes",
+        Some(TENANT_TOKEN),
+        &[],
+        Some(json!({"source": {"kind": "boot", "template": TEMPLATE}, "diagnostics": {"enabled": true}})),
     )
     .await;
     assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{:#}", answer.body);
@@ -417,8 +432,8 @@ async fn what_a_standalone_node_cannot_do_answers_unsupported_and_an_unknown_act
             format!("/v1/sandboxes/{id}:fork"),
             Some(json!({"count": 1, "publish": true})),
         ),
-        ("GET", format!("/v1/sandboxes/{id}/environment"), None),
         ("GET", format!("/v1/sandboxes/{id}/usage"), None),
+        ("GET", format!("/v1/sandboxes/{id}/diagnostics"), None),
         ("GET", "/v1/snapshots".to_owned(), None),
         (
             "GET",
@@ -510,7 +525,7 @@ async fn a_fork_restores_its_children_on_the_node_and_its_repeat_replays() {
         )
     };
     let answer = fork().await;
-    assert_eq!(answer.status, StatusCode::OK, "{:#}", answer.body);
+    assert_eq!(answer.status, StatusCode::CREATED, "{:#}", answer.body);
     let children = answer.body["sandboxes"].as_array().unwrap().clone();
     assert_eq!(children.len(), 2);
     for child in &children {
@@ -518,7 +533,7 @@ async fn a_fork_restores_its_children_on_the_node_and_its_repeat_replays() {
         assert_ne!(child["sandbox_id"], json!(id));
     }
     let again = fork().await;
-    assert_eq!(again.status, StatusCode::OK, "{:#}", again.body);
+    assert_eq!(again.status, StatusCode::CREATED, "{:#}", again.body);
     assert_eq!(
         again.body["sandboxes"]
             .as_array()
@@ -532,4 +547,146 @@ async fn a_fork_restores_its_children_on_the_node_and_its_repeat_replays() {
             .collect::<Vec<_>>(),
         "a retry answers the children already restored"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_patch_relabels_and_a_sized_resume_is_resized_after_its_restore() {
+    let node = TestNode::new();
+    let router = node.router();
+    let id = create(&router).await;
+    let patched = call(
+        &router,
+        "PATCH",
+        &format!("/v1/sandboxes/{id}"),
+        Some(TENANT_TOKEN),
+        &[("idempotency-key", &key())],
+        Some(json!({"labels": {"team": "b"}, "lifecycle": {"ttl_secs": 600}})),
+    )
+    .await;
+    assert_eq!(patched.status, StatusCode::OK, "{:#}", patched.body);
+    valid::<public::Sandbox>(&patched.body);
+    assert_eq!(patched.body["labels"]["team"], "b");
+
+    let sandbox = node.create_resizable();
+    let pause = call(
+        &router,
+        "POST",
+        &format!("/v1/sandboxes/{sandbox}:pause"),
+        Some(TENANT_TOKEN),
+        &[("idempotency-key", &key())],
+        None,
+    )
+    .await;
+    assert_eq!(pause.status, StatusCode::OK, "{:#}", pause.body);
+    // A size past the boot's maximum is refused before anything is written.
+    let refused = call(
+        &router,
+        "POST",
+        &format!("/v1/sandboxes/{sandbox}:resume"),
+        Some(TENANT_TOKEN),
+        &[("idempotency-key", &key())],
+        Some(json!({"vcpus": 9})),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:#}", refused.body);
+    let resume_key = key();
+    let resumed = call(
+        &router,
+        "POST",
+        &format!("/v1/sandboxes/{sandbox}:resume"),
+        Some(TENANT_TOKEN),
+        &[("idempotency-key", &resume_key)],
+        Some(json!({"vcpus": 3, "placement": "local"})),
+    )
+    .await;
+    assert_eq!(resumed.status, StatusCode::OK, "{:#}", resumed.body);
+    assert_eq!(resumed.body["state"], "running");
+    assert_eq!(resumed.body["vcpus"], 3, "resized after the restore");
+    // The retry resizes once: it answers the same size.
+    let again = call(
+        &router,
+        "POST",
+        &format!("/v1/sandboxes/{sandbox}:resume"),
+        Some(TENANT_TOKEN),
+        &[("idempotency-key", &resume_key)],
+        Some(json!({"vcpus": 3, "placement": "local"})),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::OK, "{:#}", again.body);
+    assert_eq!(again.body["vcpus"], 3);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_environment_is_read_updated_and_the_application_restarted() {
+    let node = TestNode::new();
+    let router = node.router();
+    let created = call(
+        &router,
+        "POST",
+        "/v1/sandboxes",
+        Some(TENANT_TOKEN),
+        &[],
+        Some(json!({"source": {"kind": "boot", "template": TEMPLATE}, "env": {"A": "1"}})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:#}", created.body);
+    let id = created.body["sandbox_id"].as_str().unwrap().to_owned();
+    let read = call(
+        &router,
+        "GET",
+        &format!("/v1/sandboxes/{id}/environment"),
+        Some(TENANT_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::OK, "{:#}", read.body);
+    valid::<public::EnvironmentStatus>(&read.body);
+    assert_eq!(read.body["names"], json!(["A"]));
+    assert_eq!(read.body["revision"], 1);
+    let epoch = read.body["epoch"].as_str().unwrap().to_owned();
+    let stale = call(
+        &router,
+        "PUT",
+        &format!("/v1/sandboxes/{id}/environment"),
+        Some(TENANT_TOKEN),
+        &[("idempotency-key", &key())],
+        Some(json!({"expected_epoch": epoch, "expected_revision": 9, "mode": "replace", "env": {}, "remove": []})),
+    )
+    .await;
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{:#}", stale.body);
+    let updated = call(
+        &router,
+        "PUT",
+        &format!("/v1/sandboxes/{id}/environment"),
+        Some(TENANT_TOKEN),
+        &[("idempotency-key", &key())],
+        Some(json!({"expected_epoch": epoch, "expected_revision": 1, "mode": "patch", "env": {"B": "2"}, "remove": ["A"]})),
+    )
+    .await;
+    assert_eq!(updated.status, StatusCode::OK, "{:#}", updated.body);
+    assert_eq!(updated.body["names"], json!(["B"]));
+    assert_eq!(updated.body["revision"], 2);
+    let application = call(
+        &router,
+        "GET",
+        &format!("/v1/sandboxes/{id}/application"),
+        Some(TENANT_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(application.status, StatusCode::OK, "{:#}", application.body);
+    valid::<public::ApplicationStatus>(&application.body);
+    let restarted = call(
+        &router,
+        "POST",
+        &format!("/v1/sandboxes/{id}/application/restart"),
+        Some(TENANT_TOKEN),
+        &[("idempotency-key", &key())],
+        Some(json!({"expected_epoch": epoch, "expected_revision": 2, "expected_generation": application.body["generation"]})),
+    )
+    .await;
+    assert_eq!(restarted.status, StatusCode::OK, "{:#}", restarted.body);
+    assert_eq!(restarted.body["phase"], "ready");
 }

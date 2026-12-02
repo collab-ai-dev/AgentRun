@@ -155,7 +155,7 @@ impl<D: Driver + 'static> NodeApi<D> {
             })
             .max(1);
         if !engine.settings().managed {
-            crate::profiles::restore(&engine, settings.native_network);
+            crate::profiles::restore(&engine, &settings.native());
         }
         let catalog = Arc::new(CatalogIndex::standard(1)?);
         let roster = RosterFeed::attach(engine.store());

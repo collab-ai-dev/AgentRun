@@ -16,6 +16,7 @@ fn table(state: NodeState) -> &'static [Command] {
             C::Rollback,
             C::Kill,
             C::Touch,
+            C::Patch,
             C::Resize,
             C::CancelCreate,
             C::Get,
@@ -23,7 +24,14 @@ fn table(state: NodeState) -> &'static [Command] {
         S::Snapshotting | S::Forking | S::Pausing | S::Resuming | S::RollingBack => {
             &[C::Kill, C::CancelCreate, C::Get]
         }
-        S::Paused => &[C::Resume, C::Kill, C::Pause, C::CancelCreate, C::Get],
+        S::Paused => &[
+            C::Resume,
+            C::Kill,
+            C::Pause,
+            C::Patch,
+            C::CancelCreate,
+            C::Get,
+        ],
         S::Archiving => &[C::Resume, C::Kill, C::CancelCreate, C::Get],
         S::Killing => &[C::Kill, C::CancelCreate, C::Get],
         S::Quarantined => &[C::Kill, C::CancelCreate, C::Get],

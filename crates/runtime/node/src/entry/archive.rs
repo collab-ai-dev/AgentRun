@@ -144,6 +144,26 @@ impl Archive {
     }
 }
 
+/// The archive a node's own pause of `entry` owes: the node's own, after the row's delay, where
+/// the row names an archive target other than `none` and a delay, and the node has a control
+/// store to commit it to; none otherwise.
+pub(crate) fn row_plan<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+) -> Option<ArchivePlan> {
+    let target = entry.record.archive_target.as_deref()?;
+    if target.is_empty() || target == "none" || !core.archives.available() {
+        return None;
+    }
+    entry
+        .record
+        .archive_after_secs
+        .map(|delay_secs| ArchivePlan {
+            owner: ArchiveOwner::Node,
+            delay_secs,
+        })
+}
+
 /// The archive row a seal writes beside its checkpoint's record.
 pub(crate) fn archive_row(
     sandbox: SandboxId,

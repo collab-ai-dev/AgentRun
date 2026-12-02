@@ -535,6 +535,14 @@ each private header is included at the end of its file in such a block; every ot
 `<linux/aspace.h>` that compiles to nothing without the option. The UMIP and vsyscall hooks extend the existing condition of their
 line, as the page says, so those two upstream lines change.
 
+### An executable mapping of a space descriptor
+
+[sentry/switcher.md](../sentry/switcher.md#errors-of-each-request) answers `EINVAL` for an executable `mmap` of a space descriptor
+(the thread's pages, the waiter page, a page of numbers). A space descriptor is a file of the kernel's anonymous inode, whose mount is
+`noexec`, so `do_mmap` refuses `PROT_EXEC` with `EPERM` before the device's `mmap` runs. **Meanwhile**: the answer is `EPERM`; the
+device's own check (and its `EINVAL`) stays for a mapping that reaches it, and no mapping of a space descriptor can become executable,
+since the device also clears `VM_MAYEXEC` (an `mprotect` to `PROT_EXEC` answers `EACCES`). The `page` self-test accepts either answer.
+
 ### The local COW engine's settle inside Firecracker
 
 [vmm/firecracker.md](../vmm/firecracker.md#local-cow-engine) bounds a running cut's settle at 150 ms of draining completions, and
@@ -656,6 +664,53 @@ and `unix` is written anew. They are read through the calling sentry thread's ow
 `/proc/self` or `/proc/net`. A namespace a process made shows the directory with no file. `sync` calls `syncfs` on each distinct
 root descriptor of the view's mounts, covered ones too.
 
+
+### The layers row of the tenant's user namespace
+
+The row "The layers" of [sentry/integration.md](../sentry/integration.md#the-user-namespace) ends mid-sentence ("A copy is
+`open_tree(OPEN_TREE_CLONE |"): a `|` inside its code span closes the table cell. **Meanwhile**: a copy is
+`open_tree(OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)` of the lower's and the disk's mounts, given the layers' namespace with
+`mount_setattr(MOUNT_ATTR_IDMAP)` and moved to `/run/agentrun-storage/idmap/{lower,root}`; the overlay and the direct subtrees
+stand on those copies. The namespace is made as the user namespace row says, by the agent's own binary in a hidden
+`--userns-child` mode, so no process of the agent forks.
+
+### The machine ID inside a sentry's tenant tree
+
+The tenant init makes the tree's `/etc/machine-id` "a link to the guest's machine ID file", which is
+`/run/agentrun-agent/machine-id` of the guest, outside the tree the sentry shows its tenant. **Meanwhile**: the link is
+`/run/agentrun-agent/machine-id`, and the tenant init binds the guest's `/run/agentrun-agent` read-only at the same path in the tree
+(the agent writes the file after the tenant init), so the link resolves inside the tenant's view.
+
+### The environment file before any environment
+
+[guest/linux-agent.md](../guest/linux-agent.md#environment) keeps the file "present even when empty" and has `--env-exec` validate it,
+but names no epoch for a guest that was never given an environment, and no status for a launch it refuses. **Meanwhile**: the agent
+publishes an empty file at its start under an epoch from the kernel's random UUID, revision 0. `--env-exec` exits 125 when it
+refuses (a malformed command line, a missing or refused file), 126 when the command cannot be executed and 127 when it is not
+found; a launcher whose uid the image does not list gets its number as `USER` and `/` as `HOME`.
+
+### What Android's readiness check runs
+
+[guest/linux-agent.md](../guest/linux-agent.md#android-mode) has `--android-ready` read `sys.boot_completed`, find a default route in
+"its table for the link", write back the address Android cleared and run `/vendor/bin/ipconfigstore`, without the commands or the
+ipconfigstore arguments. **Meanwhile**: the check runs Android's own `/system/bin/getprop sys.boot_completed` and
+`/system/bin/ip [-6] route show table all` through `--android-exec`, takes a default route over `eth0` in a table other than `main`
+and `local` as the link's table, writes back the IPv4 address, gateway neighbour and default route as the network init does, and runs
+`ipconfigstore` with no arguments once per check, to store what the link now holds.
+
+### Where the macOS agent disk is laid out
+
+The macOS and Windows agent disks share one layout under different GUIDs, and the two agents share no crate but the guest wire,
+whose recorded digest covers every source of it. **Meanwhile**: the macOS agent carries its own copy of the layout
+(`agentrun-agent-macos --agent-disk`), with the macOS GUIDs and `guest_os=macos`, and writes `<disk>.manifest` directly.
+
+### What `publish-tools` reads
+
+[artifacts/template-images.md](../artifacts/template-images.md#encoding-as-a-remote-image) gives `publish-tools` no arguments, and a
+kernel's attestation names neither its backend nor its architecture. **Meanwhile**: `publish-tools --origin <toml> --image <file>...
+[--kernel <firecracker|cloud-hv>:<arch>:<file>]...` reads each file's `<file>.manifest`, takes a Linux drive's architecture from its
+recorded `arch` key (an agent disk is x86_64), refuses a file whose bytes are not its attestation's digest or a drive that is not
+whole 2 MiB before anything is uploaded, uploads each under its content name, and prints the stage's body.
 ## Settled: sandbox-lab's behavior
 
 ### Base lock in a restore burst

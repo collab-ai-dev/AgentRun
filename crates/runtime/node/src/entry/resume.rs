@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use agentrun_domain::Size;
 use agentrun_error::Disposition;
 use agentrun_identity::{ExecutionId, SandboxId};
 use agentrun_launch::StartKind as PlanStart;
@@ -40,7 +41,132 @@ pub(crate) struct OwnRestore<'a> {
     pub deadline: Instant,
 }
 
+/// A local resume that may name a size and replace the template's application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResumeRequest {
+    /// The mutation.
+    pub mutation: Mutation,
+    /// The vCPUs the resumed sandbox runs at; none keeps the paused size's.
+    pub vcpus: Option<u32>,
+    /// The memory the resumed sandbox runs at, in MiB; none keeps the paused size's.
+    pub mem_mib: Option<u64>,
+    /// Replace the template's application once `after_restore` passed.
+    pub restart_application: bool,
+}
+
+impl ResumeRequest {
+    /// A resume at the paused size that keeps the application.
+    pub fn plain(mutation: Mutation) -> Self {
+        ResumeRequest {
+            mutation,
+            vcpus: None,
+            mem_mib: None,
+            restart_application: false,
+        }
+    }
+}
+
+/// Checks the size a resume of a memory checkpoint names against the row's boot shape, writing
+/// nothing: answers the size the caller resizes to after the restore, where it differs from the
+/// paused one. A vCPU change needs a resizable boot and a count in `1..=vcpus_max`, a memory
+/// change a memory resize and at most its maximum (each `409` otherwise); a memory shrink needs
+/// `grow_and_shrink` (`409`: a filesystem-only pause resizes down); a grow of one and a shrink of
+/// the other is `400`.
+pub fn resume_size(
+    entry: &SandboxEntry,
+    vcpus: Option<u32>,
+    mem_mib: Option<u64>,
+) -> Result<Option<Size>> {
+    let current = entry.record.size;
+    let boot = entry.record.boot_shape;
+    let target_vcpus = vcpus.unwrap_or(current.vcpus());
+    let target_mem = mem_mib.unwrap_or(current.mem_mib());
+    if target_vcpus == current.vcpus() && target_mem == current.mem_mib() {
+        return Ok(None);
+    }
+    let conflict = |what: &'static str| EngineError::conflict(entry.sandbox_id, entry.state, what);
+    if target_vcpus != current.vcpus()
+        && (!boot.resizable() || target_vcpus == 0 || target_vcpus > boot.vcpus_max())
+    {
+        return Err(conflict("a resume to a vCPU count its boot does not hold"));
+    }
+    if target_mem != current.mem_mib() {
+        let Some(resize) = boot.mem_resize() else {
+            return Err(conflict("a resume to a memory its boot does not resize to"));
+        };
+        if target_mem > resize.max_mib() {
+            return Err(conflict("a resume to a memory above its boot's maximum"));
+        }
+        if target_mem < current.mem_mib()
+            && resize.mode() != agentrun_domain::MemResizeMode::GrowAndShrink
+        {
+            return Err(conflict(
+                "a memory restore shrinks only a grow_and_shrink boot: pause it filesystem_only",
+            ));
+        }
+    }
+    let grows = target_vcpus > current.vcpus() || target_mem > current.mem_mib();
+    let shrinks = target_vcpus < current.vcpus() || target_mem < current.mem_mib();
+    if grows && shrinks {
+        return Err(EngineError::invalid(
+            "a resume grows one resource and shrinks the other: send them apart",
+        ));
+    }
+    Size::new(target_vcpus, target_mem)
+        .map(Some)
+        .map_err(|error| EngineError::invalid(error.to_string()))
+}
+
 impl<D: Driver + 'static> Engine<D> {
+    /// Resumes a paused sandbox from its checkpoint, and where the request says so replaces
+    /// its application once `after_restore` passed. A size the request names is checked before
+    /// anything is written; a memory restore runs at the paused size, and the caller resizes it
+    /// after ([`resume_size`] names the target).
+    pub fn resume_with(&self, sandbox: SandboxId, request: ResumeRequest) -> Result<SandboxView> {
+        let core = &self.core;
+        core.check_alive()?;
+        if request.vcpus.is_some() || request.mem_mib.is_some() {
+            let entry = live_row(core, sandbox)?;
+            // A replay is answered by the resume itself; a fresh request is checked first.
+            if core
+                .operation(&sandbox, &request.mutation.operation_id)?
+                .is_none()
+            {
+                resume_size(&entry, request.vcpus, request.mem_mib)?;
+            }
+        }
+        let resumed = self.resume(sandbox, request.mutation)?;
+        if !request.restart_application || resumed.state() != NodeState::Running {
+            return Ok(resumed);
+        }
+        let entry = live_row(core, sandbox)?;
+        let (backend, generation) = core.live.filed(&sandbox).ok_or_else(|| {
+            EngineError::recovering(format!("sandbox {sandbox}: the node does not hold its VM"))
+        })?;
+        let target = core
+            .target(&entry, backend, generation)
+            .ok_or_else(|| EngineError::invalid("a running row names no execution"))?;
+        // A restored guest may hold its map under a new epoch: the replacement reads it.
+        let deadline = Instant::now()
+            + core
+                .settings
+                .max_create_budget
+                .min(crate::entry::environment::MAX_RESTART);
+        crate::entry::environment::replace_at_start(
+            core,
+            &target,
+            request.mutation.operation_id,
+            None,
+            deadline,
+        )
+        .map_err(|reason| EngineError::StartFailed {
+            sandbox,
+            reason,
+            location: snafu::location!(),
+        })?;
+        Ok(resumed)
+    }
+
     /// Resumes a paused sandbox from its checkpoint.
     pub fn resume(&self, sandbox: SandboxId, mutation: Mutation) -> Result<SandboxView> {
         let core = &self.core;
@@ -247,6 +373,9 @@ pub(crate) fn commit_restored<D: Driver + 'static>(
     running.record.backend_id = Some(live.backend_id);
     running.record.deadline_ms = running_deadline(core, row.record.lifecycle.ttl_secs, now);
     running.record.end_reason = None;
+    // A restored guest holds its environment under its own epoch, which a reseed renews: the
+    // next read asks the guest.
+    running.record.environment = None;
     let backend = live.backend_id;
     if let Err(error) =
         crate::entry::admit::reopen_admission(core, &operation.operation_id, row, live.generation.0)
@@ -338,3 +467,7 @@ pub(crate) fn settle_failed_restore<D: Driver + 'static>(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "resume.test.rs"]
+mod tests;

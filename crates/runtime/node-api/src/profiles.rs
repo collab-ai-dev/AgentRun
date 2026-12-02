@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::error::{DomainSnafu, EncodeSnafu, IdentitySnafu, NodeApiError, Result, StoreSnafu};
-use crate::start::{CREATE_WAIT, PublicStart, public_network_binding};
+use crate::start::{CREATE_WAIT, Native, PublicStart, public_network_binding};
 
 /// The node database's metadata key the profiles are kept under.
 const PROFILES_KEY: &str = "standalone_warm_profiles";
@@ -174,7 +174,7 @@ fn write_all<D: Driver + 'static>(engine: &Engine<D>, profiles: &[StoredProfile]
 fn engine_profile<D: Driver + 'static>(
     engine: &Engine<D>,
     stored: &StoredProfile,
-    native: bool,
+    native: &Native,
 ) -> Result<WarmProfile> {
     let tenant = TenantId::parse(&stored.tenant_id).context(IdentitySnafu { what: "tenant" })?;
     let source = source_of(&stored.request)?;
@@ -241,7 +241,7 @@ fn engine_profile<D: Driver + 'static>(
 pub(crate) fn feed<D: Driver + 'static>(
     engine: &Engine<D>,
     profiles: &[StoredProfile],
-    native: bool,
+    native: &Native,
 ) {
     let built = profiles
         .iter()
@@ -262,7 +262,7 @@ pub(crate) fn feed<D: Driver + 'static>(
 }
 
 /// At a standalone node's start: the kept profiles, fed to the engine.
-pub(crate) fn restore<D: Driver + 'static>(engine: &Engine<D>, native: bool) {
+pub(crate) fn restore<D: Driver + 'static>(engine: &Engine<D>, native: &Native) {
     match read_all(engine) {
         Ok(profiles) => feed(engine, &profiles, native),
         Err(error) => tracing::warn!(%error, "the kept warm profiles were not read"),
@@ -278,7 +278,7 @@ fn now_ms<D: Driver + 'static>(engine: &Engine<D>) -> u64 {
 pub(crate) fn view<D: Driver + 'static>(
     engine: &Engine<D>,
     stored: &StoredProfile,
-    native: bool,
+    native: &Native,
 ) -> public::WarmProfile {
     let tenant = TenantId::parse(&stored.tenant_id).ok();
     let profile = engine_profile(engine, stored, native).ok();
@@ -361,7 +361,7 @@ pub(crate) fn put<D: Driver + 'static>(
     tenant: TenantId,
     id: &str,
     request: public::WarmProfileRequest,
-    native: bool,
+    native: &Native,
 ) -> Result<public::WarmProfile> {
     check_profile_id(id)?;
     let frozen = request.frozen_count.unwrap_or(0);
@@ -423,7 +423,7 @@ pub(crate) fn delete<D: Driver + 'static>(
     engine: &Engine<D>,
     tenant: TenantId,
     id: &str,
-    native: bool,
+    native: &Native,
 ) -> Result<public::WarmProfile> {
     check_profile_id(id)?;
     let mut all = read_all(engine)?;
@@ -462,7 +462,7 @@ pub(crate) fn list<D: Driver + 'static>(
     tenant: TenantId,
     after: Option<&str>,
     limit: usize,
-    native: bool,
+    native: &Native,
 ) -> Result<public::WarmProfileList> {
     let mut mine: Vec<StoredProfile> = read_all(engine)?
         .into_iter()
@@ -486,7 +486,7 @@ pub(crate) fn get<D: Driver + 'static>(
     engine: &Engine<D>,
     tenant: TenantId,
     id: &str,
-    native: bool,
+    native: &Native,
 ) -> Result<public::WarmProfile> {
     read_all(engine)?
         .iter()
@@ -561,7 +561,7 @@ pub(crate) fn take_first<D: Driver + 'static>(
         lifecycle: create.lifecycle.clone(),
         labels: create.labels.clone(),
         metadata: create.metadata.clone(),
-        restart_application: false,
+        restart_application: start.options.restart_application,
     };
     match engine.take_with(take, start.options.clone()) {
         Ok(outcome) => Some(outcome),

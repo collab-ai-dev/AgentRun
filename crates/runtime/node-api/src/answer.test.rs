@@ -100,8 +100,13 @@ fn a_create_answers_its_host_faults_as_capacity_and_its_doubt_as_create_ambiguou
         (W::CapacityUnavailable, 503, true)
     );
     assert_eq!(
-        row(I::ArtifactUnavailable, create),
+        row(I::RemoteUnavailable, create),
         (W::CapacityUnavailable, 503, true)
+    );
+    // An artifact that cannot be read now is no host fault: the create answers it as it is.
+    assert_eq!(
+        row(I::ArtifactUnavailable, create),
+        (W::ArtifactUnavailable, 503, true)
     );
     assert_eq!(
         row(I::Ambiguous, create),

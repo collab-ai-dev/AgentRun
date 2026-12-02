@@ -162,6 +162,34 @@ impl PolicySource for NoPolicies {
     }
 }
 
+/// The node's policy catalog as the native network's source: an admission's digest is the
+/// effective digest its start bound in the catalog, and resolves to that binding's composition
+/// while the catalog holds every content it names.
+#[derive(Clone, Debug)]
+pub struct CatalogPolicies {
+    catalog: agentrun_node::policies::PolicyCatalog,
+}
+
+impl CatalogPolicies {
+    /// The source over `catalog`.
+    pub fn new(catalog: agentrun_node::policies::PolicyCatalog) -> Self {
+        CatalogPolicies { catalog }
+    }
+}
+
+impl PolicySource for CatalogPolicies {
+    fn resolve(&self, digest: &str) -> Option<ResolvedPolicy> {
+        let bound = self.catalog.binding(digest)?;
+        Some(ResolvedPolicy {
+            effective: bound.effective,
+            restrictions: bound.restrictions,
+            grants: bound.grants,
+            inspected: bound.inspected,
+            dns: bound.dns,
+        })
+    }
+}
+
 /// What the native network is built from, derived from the node file.
 #[derive(Clone, Debug)]
 pub struct NativeSettings {
@@ -370,6 +398,11 @@ impl NativeHost {
     /// The node's names.
     pub fn names(&self) -> &HostNames {
         &self.settings.names
+    }
+
+    /// The digest of the node's deny set, which every effective digest names.
+    pub fn deny_set_digest(&self) -> [u8; 32] {
+        self.settings.policy.deny.digest()
     }
 }
 

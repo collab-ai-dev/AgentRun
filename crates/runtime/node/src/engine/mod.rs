@@ -230,6 +230,8 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) started_ms: i64,
     pub(crate) stock: WarmStock,
     pub(crate) warm_profiles: Mutex<Vec<crate::entry::WarmProfile>>,
+    /// The templates whose startup build runs.
+    pub(crate) startup_builds: Mutex<AHashSet<String>>,
     pub(crate) jobs: crate::entry::publish::JobTurns,
     pub(crate) pulls: crate::entry::pull::Pulls,
     pub(crate) marks: crate::entry::admit::Marks,
@@ -365,6 +367,7 @@ impl<D: Driver + 'static> Engine<D> {
             started_ms,
             stock: WarmStock::new(),
             warm_profiles: Mutex::new(Vec::new()),
+            startup_builds: Mutex::new(AHashSet::new()),
             jobs: crate::entry::publish::JobTurns::new(),
             pulls: crate::entry::pull::Pulls::new(),
             marks: crate::entry::admit::Marks::new(
@@ -468,6 +471,11 @@ impl<D: Driver + 'static> Engine<D> {
     /// The restores the restore gate holds.
     pub fn restores_held(&self) -> u64 {
         self.core.restore_gate.held()
+    }
+
+    /// The fork children waiting at the restore gate for a place.
+    pub fn restores_waiting(&self) -> usize {
+        self.core.restore_gate.waiting()
     }
 
     /// The probe record of a sandbox's agent.

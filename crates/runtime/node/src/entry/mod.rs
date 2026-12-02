@@ -9,8 +9,10 @@ pub(crate) mod condemn;
 pub(crate) mod create;
 mod death;
 mod delete;
+pub(crate) mod environment;
 pub(crate) mod fork;
 mod kill;
+mod patch;
 pub(crate) mod pause;
 mod probe;
 pub(crate) mod publish;
@@ -21,6 +23,7 @@ mod resize;
 pub(crate) mod resume;
 mod rollback;
 pub(crate) mod snapshot;
+mod startup;
 mod sweep;
 mod touch;
 pub(crate) mod unarchive;
@@ -41,17 +44,25 @@ use agentrun_vmm_driver::Driver;
 pub use admit::NetworkBinding;
 pub use archive::{ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage};
 pub use cancel::CancelOutcome;
-pub use condemn::CondemnationMode;
+pub use condemn::{CondemnationMode, HeldCondemnation};
+pub use environment::{
+    ApplicationRestartRequest, ApplicationView, EnvironmentChange, EnvironmentUpdate,
+    EnvironmentView, check_entries as check_environment,
+};
 pub use fork::{ForkOutcome, ForkRequest};
 pub use kill::KillOutcome;
+pub use patch::PatchRequest;
 pub use probe::ProbeReport;
 pub use publish::{JobPhase, PublicationKind, PublicationOrder, PublicationStatus};
 pub use pull::{TemplateDisk, TemplatePull};
 pub use register::{
-    GuestKit, RegisterOutcome, TemplateIdentity, TemplateRegistration, check_template_name,
-    configured_registrations,
+    ConfiguredDrive, GuestKit, RegisterOutcome, TemplateIdentity, TemplateRegistration,
+    check_template_name, configured_registrations, kernel_switcher, read_tools_drive,
+    sentry_boot_line, sentry_of,
 };
 pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk};
+pub use resume::{ResumeRequest, resume_size};
+pub use startup::{StartupCheckpoint, node_tenant};
 pub use sweep::SweepReport;
 pub use unarchive::{FenceOutcome, RestoreStatus};
 pub use warm::{
@@ -82,6 +93,8 @@ pub enum Command {
     Resize,
     /// Touch.
     Touch,
+    /// Patch of labels and lifecycle.
+    Patch,
     /// Cancel of a create.
     CancelCreate,
     /// Delete of an ended row.
@@ -92,7 +105,7 @@ pub enum Command {
 
 impl Command {
     /// Every command.
-    pub const ALL: [Command; 10] = [
+    pub const ALL: [Command; 11] = [
         Command::Kill,
         Command::Pause,
         Command::Resume,
@@ -100,6 +113,7 @@ impl Command {
         Command::Rollback,
         Command::Resize,
         Command::Touch,
+        Command::Patch,
         Command::CancelCreate,
         Command::DeleteRow,
         Command::Get,
@@ -115,6 +129,7 @@ impl Command {
             Command::Rollback => "rollback",
             Command::Resize => "resize",
             Command::Touch => "touch",
+            Command::Patch => "patch",
             Command::CancelCreate => "cancel-create",
             Command::DeleteRow => "delete",
             Command::Get => "get",
@@ -132,7 +147,7 @@ pub fn accepts(state: NodeState, command: Command) -> bool {
         C::Get | C::CancelCreate => true,
         C::Kill => !matches!(state, S::Ended),
         C::DeleteRow => matches!(state, S::Ended),
-        C::Pause => matches!(state, S::Running | S::Paused),
+        C::Pause | C::Patch => matches!(state, S::Running | S::Paused),
         C::Resume => matches!(state, S::Paused | S::Archiving),
         C::Snapshot | C::Rollback | C::Resize | C::Touch => matches!(state, S::Running),
     }
@@ -150,6 +165,12 @@ pub enum StartSource {
     Checkpoint {
         /// The checkpoint.
         artifact_id: ArtifactId,
+    },
+    /// A restore of a node-configured template's startup checkpoint: `snapshot_not_ready`
+    /// until one was built.
+    Startup {
+        /// The template.
+        template: String,
     },
 }
 
@@ -233,6 +254,18 @@ pub struct StartOptions {
     /// The start is a fork child its coordinator placed here: it waits at the restore gate for
     /// a place, within its budget, where a restore would be refused.
     pub fork_child: bool,
+    /// The tenant's archive target as the start names it (an origin, or `none`): a pause of
+    /// the sandbox carries it.
+    pub archive_target: Option<String>,
+    /// The delay after a pause's seal at which the node archives the sandbox itself: the
+    /// tenant's archive delay, which a node's own pause carries.
+    pub archive_after_secs: Option<u64>,
+    /// Whether the guest's memory guard ends processes early; none keeps the guest's default.
+    /// A guest told otherwise is told once it is ready.
+    pub early_kill: Option<bool>,
+    /// A restore replaces the template's application once its guest is ready, under the
+    /// start's environment: a replacement that is not ready fails the start.
+    pub restart_application: bool,
 }
 
 /// The tenancy and the lease of an archived resume's restore on its target node.
@@ -251,6 +284,10 @@ impl StartOptions {
             && self.network.is_none()
             && self.environment.is_empty()
             && self.archived.is_none()
+            && self.archive_target.is_none()
+            && self.archive_after_secs.is_none()
+            && self.early_kill.is_none()
+            && !self.restart_application
     }
 }
 

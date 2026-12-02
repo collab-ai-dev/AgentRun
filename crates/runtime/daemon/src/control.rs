@@ -17,6 +17,7 @@ use agentrun_identity::{InstanceId, NodeId, Uuid};
 use agentrun_launch::{
     Charge, ComponentRequests, GuestVolume, Overcommit, PPM, Sellable, SellableSettings,
 };
+use agentrun_metrics::Registry;
 use agentrun_node::egress::EgressSupervisor;
 use agentrun_node::subsystems::{
     ArchiveAuthority, GuestAgent, LinkedGuest, LocalAssembly, LocalSettings, NetPlane, NoLink,
@@ -26,7 +27,6 @@ use agentrun_node::{Background, Engine, EngineParts, EngineSettings, NodeIdentit
 use agentrun_node_api::{
     Credentials, NodeApi, NodeApiSettings, PlacementBounds, PublishedResolver,
 };
-use agentrun_metrics::Registry;
 use agentrun_node_config::{Listen, MemoryProtection, NodeConfiguration, TokenSource, Transport};
 use agentrun_node_store::{NodeStore, RowObserver, StoreConfig, StoreIdentity};
 use agentrun_ticket::{IssuerKey, KeyId, TicketIssuer};
@@ -154,7 +154,9 @@ fn launch_facts(
         physical_memory_mib,
         logical_cpus,
         guest_volumes: vec![GuestVolume::default_mixed(volume_mib)],
-        native_networking: configuration.network.native.enabled,
+        // The simulated backend takes a guest's network structurally, as it takes a jail's TAP
+        // queues: it sells its slots with no native plane.
+        native_networking: configuration.network.native.enabled || kind == BackendKind::Simulated,
         // The simulated backend's guests hold no memory of the host.
         free_page_reporting: kind == BackendKind::Simulated
             || configuration.machine.balloon_free_page_reporting,
@@ -418,7 +420,9 @@ pub fn mint_dev_ticket_key(configuration: &NodeConfiguration) -> Result<()> {
     let seed: [u8; 32] = agentrun_node::random_bytes()
         .map_err(|error| DaemonError::io("read random bytes for", seed_file, error))?;
     let kid_id = KeyId::parse(kid).map_err(boxed("read auth.ticket_kid"))?;
-    let public = TicketIssuer::new(kid_id, &seed).issuer_key().public_key_text();
+    let public = TicketIssuer::new(kid_id, &seed)
+        .issuer_key()
+        .public_key_text();
     if let Some(dir) = seed_file.parent() {
         std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
     }
@@ -481,7 +485,10 @@ fn control_metrics() -> &'static Registry {
 /// the control process's `argv[0]` as it was given, which must be absolute. Never the running
 /// image (`/proc/self/exe`) nor a resolved link: replacing the installed file must be seen as a
 /// new version.
-pub fn worker_executable(configuration: &NodeConfiguration, argv0: Option<PathBuf>) -> Result<PathBuf> {
+pub fn worker_executable(
+    configuration: &NodeConfiguration,
+    argv0: Option<PathBuf>,
+) -> Result<PathBuf> {
     if let Some(binary) = &configuration.network.native.workers.binary {
         return Ok(binary.clone());
     }
@@ -511,36 +518,86 @@ async fn prepare_workers(supervisor: Arc<EgressSupervisor>, stop: CancellationTo
     }
 }
 
-/// The archive calls of a managed node to its cell, with the node's `nodeIdentity` token; none
-/// on a standalone node, which archives nothing.
+/// The archive calls of a managed node to its cell over `client`, the client the control-plane
+/// link shares (so an answer `node_registration_required` to an archive call registers the node
+/// again); none on a standalone node, which archives nothing.
 pub fn cell_archives<B: Backend>(
-    configuration: &NodeConfiguration,
+    client: Option<CellClient>,
     system_dir: &Path,
-    identity: Option<HopIdentity>,
     interfaces: Arc<OnceLock<NodeApi<B>>>,
-) -> Result<Option<Arc<dyn ArchiveAuthority>>> {
-    let node = &configuration.node;
-    if !node.managed {
-        return Ok(None);
-    }
-    let (Some(url), Some(token)) = (&node.control_plane_url, &node.node_token_file) else {
-        return Err(DaemonError::refused(
-            "a managed node names node.control_plane_url and node.node_token_file",
-        ));
-    };
-    let token = read_token(Some(token))?.unwrap_or_default();
-    let client = CellClient::new(
-        url,
-        token,
-        identity,
-        Duration::from_secs(node.control_request_timeout_secs.max(1)),
-    )?;
-    Ok(Some(Arc::new(CellArchives::new(
+) -> Option<Arc<dyn ArchiveAuthority>> {
+    let client = client?;
+    Some(Arc::new(CellArchives::new(
         client,
         AttemptNames::under(system_dir),
         interfaces,
         tokio::runtime::Handle::current(),
-    ))))
+    )))
+}
+
+/// The architecture of the guests this host runs: its own.
+fn host_architecture() -> agentrun_vmm_ir::GuestArch {
+    if cfg!(target_arch = "aarch64") {
+        agentrun_vmm_ir::GuestArch::Aarch64
+    } else {
+        agentrun_vmm_ir::GuestArch::X86_64
+    }
+}
+
+/// The node's guest kit, where the node file names `vmm.tools_drive`: the drive read and
+/// hashed against its attestation, the backend's kernel's switcher revision read from its own
+/// (a kernel whose bytes are not its attestation's fails the start), the backend's base line
+/// and the machine's default size. A switcher revision other than the drive's sentry revision
+/// leaves the backend without the sentry, which is logged.
+pub fn guest_kit(
+    configuration: &NodeConfiguration,
+    kind: BackendKind,
+) -> Result<Option<agentrun_node::GuestKit>> {
+    let vmm = &configuration.vmm;
+    let Some(drive) = &vmm.tools_drive else {
+        if !configuration.template.artifacts.is_empty() {
+            tracing::warn!(
+                "vmm.tools_drive is not named: the node file's templates are not registered"
+            );
+        }
+        return Ok(None);
+    };
+    let read = agentrun_node::read_tools_drive(drive).map_err(boxed("read vmm.tools_drive"))?;
+    let (backend, kernel) = match kind {
+        BackendKind::Firecracker => (
+            agentrun_node_config::Backend::Firecracker,
+            vmm.firecracker.kernel.as_deref(),
+        ),
+        BackendKind::CloudHypervisor => (
+            agentrun_node_config::Backend::CloudHv,
+            vmm.cloud_hv.kernel.as_deref(),
+        ),
+        BackendKind::Simulated => (agentrun_node_config::Backend::Simulated, None),
+    };
+    let switcher = kernel
+        .map(agentrun_node::kernel_switcher)
+        .transpose()
+        .map_err(boxed("read the kernel's attestation"))?
+        .flatten();
+    if let (Some(sentry), Some(switcher)) = (&read.sentry_revision, &switcher)
+        && sentry != switcher
+    {
+        tracing::warn!(
+            sentry = %sentry,
+            switcher = %switcher,
+            backend = kind.as_str(),
+            "the kernel's switcher is not the drive's sentry: this backend runs no sentry guest"
+        );
+    }
+    let kit = agentrun_node::GuestKit::of_node_file(
+        &configuration.control(),
+        backend,
+        host_architecture(),
+        read.tools,
+    )
+    .map_err(boxed("build the guest kit"))?
+    .with_sentry(read.sentry_revision, switcher);
+    Ok(Some(kit))
 }
 
 /// The watchdog's verdict: whether the process makes progress.
@@ -717,8 +774,11 @@ impl<B: Backend> ControlProcess<B> {
         let ceiling = sellable(&configuration, B::KIND, &data_dir)?;
         let cpus = std::thread::available_parallelism()
             .map_or(1, |cpus| u32::try_from(cpus.get()).unwrap_or(u32::MAX));
-        let settings = EngineSettings::from_control(&configuration.control(), cpus, ceiling)
+        let mut settings = EngineSettings::from_control(&configuration.control(), cpus, ceiling)
             .map_err(boxed("settle the engine's settings"))?;
+        // The node's own templates boot from its guest kit: its tools drive and its kernel,
+        // read and checked against their attestations once, at start.
+        settings.guest = guest_kit(&configuration, B::KIND)?;
 
         progress.enter("raise the open-descriptor limit");
         match raise_descriptor_limit(descriptor_need(&configuration, &settings)) {
@@ -857,9 +917,18 @@ impl<B: Backend> ControlProcess<B> {
             node_identity.node_id().clone(),
             Arc::clone(&net),
         ));
+        // Every native start binds its network in the node's policy catalog, which resolves
+        // each admission's effective digest for the policy table and the egress workers.
+        let policies = crate::cell::open_policies(&configuration);
         let native = native_host
             .map(|host| {
-                let policies = Arc::new(crate::native::NoPolicies);
+                let policies: Arc<dyn crate::native::PolicySource> = match &policies {
+                    Some(catalog) => {
+                        catalog.set_deny_set(host.deny_set_digest());
+                        Arc::new(crate::native::CatalogPolicies::new(catalog.clone()))
+                    }
+                    None => Arc::new(crate::native::NoPolicies),
+                };
                 crate::native::NativeNetwork::compose(
                     host,
                     Arc::clone(&net),
@@ -876,12 +945,10 @@ impl<B: Backend> ControlProcess<B> {
         // The archive calls build their bodies through the node's interfaces, which exist once
         // the engine does.
         let interfaces: Arc<OnceLock<NodeApi<B>>> = Arc::new(OnceLock::new());
-        let archives = cell_archives::<B>(
-            &configuration,
-            &settings.system_dir,
-            hop_identity.clone(),
-            Arc::clone(&interfaces),
-        )?;
+        // One client of the cell, which the archive calls and the control-plane link share.
+        let cell = crate::cell::cell_client(&configuration)?;
+        let archives =
+            cell_archives::<B>(cell.clone(), &settings.system_dir, Arc::clone(&interfaces));
         let mounts = Arc::new(crate::mounts::NodeMounts::compose(
             &configuration,
             &driver,
@@ -938,7 +1005,7 @@ impl<B: Backend> ControlProcess<B> {
             native_network: configuration.network.native.enabled,
             ..NodeApiSettings::default()
         };
-        crate::cell::fill_settings(&mut api_settings, &configuration, &mounts);
+        crate::cell::fill_settings(&mut api_settings, &configuration, &mounts, policies.clone());
         api_settings.resolver = Some(Arc::new(
             PublishedResolver::new(published)
                 .with_node(&api_settings.agent_wires, &api_settings.cpu_template),
@@ -982,10 +1049,20 @@ impl<B: Backend> ControlProcess<B> {
         progress.enter("take inventory");
         let recovering = engine.clone();
         let told = Arc::clone(&manager);
-        // Inventory, then the mount sessions' reconciliation, then the settling phase.
+        let templates = configuration.template.clone();
+        // Inventory, then the mount sessions' reconciliation, then the settling phase; then
+        // the node file's templates are registered (a held one answers at once).
         let recovery = tokio::task::spawn_blocking(move || match mounts.start(&recovering) {
             Ok((inventory, settled)) => {
                 tracing::info!(?inventory, ?settled, "the node serves");
+                let held = recovering.register_configured(&templates);
+                if !templates.artifacts.is_empty() {
+                    tracing::info!(
+                        held,
+                        configured = templates.artifacts.len(),
+                        "the node file's templates are registered"
+                    );
+                }
                 told.status("serving");
             }
             Err(error) => tracing::error!(%error, "recovery failed"),
@@ -1001,7 +1078,11 @@ impl<B: Backend> ControlProcess<B> {
         .map_err(|error| DaemonError::io("start the link to", &node.run_dir, error))?;
 
         progress.enter("start the control-plane client and the placement owners");
-        crate::cell::start_link(&configuration, &api, control, facts, &draining)?;
+        crate::cell::start_link(&configuration, &api, control, facts, &draining, cell)?;
+        // A standalone node keeps what its starts bind; a managed node's policy loop does.
+        if let (false, Some(catalog)) = (configuration.node.managed, policies) {
+            tokio::spawn(crate::cell::keep_policies(catalog, draining.clone()));
+        }
 
         progress.enter("start the background loops");
         let background = engine

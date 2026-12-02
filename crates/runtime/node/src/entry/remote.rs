@@ -98,12 +98,21 @@ fn localize(value: &mut serde_json::Value, directory: &str) -> bool {
                 None => false,
             }
         }
-        serde_json::Value::Array(items) => items
-            .iter_mut()
-            .fold(false, |changed, item| localize(item, directory) || changed),
-        serde_json::Value::Object(map) => map
-            .values_mut()
-            .fold(false, |changed, item| localize(item, directory) || changed),
+        // Every item is visited: a change of one does not stop the others'.
+        serde_json::Value::Array(items) => {
+            let mut changed = false;
+            for item in items.iter_mut() {
+                changed |= localize(item, directory);
+            }
+            changed
+        }
+        serde_json::Value::Object(map) => {
+            let mut changed = false;
+            for item in map.values_mut() {
+                changed |= localize(item, directory);
+            }
+            changed
+        }
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
             false
         }
@@ -245,9 +254,11 @@ impl<D: Driver + 'static> Engine<D> {
             .files
             .iter()
             .map(|file| file.digest.as_str())
-            .chain(disks.iter().filter_map(|disk| {
-                disk.base.as_ref().map(|(_, image)| image.digest.as_str())
-            }))
+            .chain(
+                disks
+                    .iter()
+                    .filter_map(|disk| disk.base.as_ref().map(|(_, image)| image.digest.as_str())),
+            )
             .map(object_name_of);
         let condemned = untrusted(core, keys)?;
         if let Some(name) = condemned.first() {

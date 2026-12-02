@@ -24,6 +24,7 @@ use agentrun_artifact_format::{
     RootRole,
 };
 use agentrun_domain::{BootShape, SandboxClass, SandboxLimits, Size};
+use agentrun_guest_wire::boot::SentryArguments;
 use agentrun_identity::{ContentDigest, ObjectDigest};
 use agentrun_node_store::{BodyCodec, TemplateRow, WriterUse};
 use agentrun_vmm_driver::Driver;
@@ -62,9 +63,46 @@ pub struct GuestKit {
     pub free_page_hinting: bool,
     /// The guest's network profile.
     pub network_adapter_profile_version: u32,
+    /// The sentry revision the tools drive's attestation names, where the drive carries a
+    /// sentry.
+    pub sentry_revision: Option<String>,
+    /// The switcher revision the kernel's attestation names, where its kernel carries the
+    /// switcher.
+    pub switcher_revision: Option<String>,
 }
 
 impl GuestKit {
+    /// The kit with the revisions its tools drive's sentry and its kernel's switcher carry.
+    pub fn with_sentry(
+        mut self,
+        sentry_revision: Option<String>,
+        switcher_revision: Option<String>,
+    ) -> GuestKit {
+        self.sentry_revision = sentry_revision;
+        self.switcher_revision = switcher_revision;
+        self
+    }
+
+    /// Whether the kit serves a sentry guest: a drive that carries a sentry, an attested
+    /// kernel whose switcher revision is the sentry's, and an x86_64 Linux guest. `Err` with
+    /// why not.
+    pub fn serves_sentry(&self) -> std::result::Result<(), String> {
+        if self.runtime.os != agentrun_vmm_ir::GuestOs::Linux
+            || self.runtime.architecture != agentrun_vmm_ir::GuestArch::X86_64
+        {
+            return Err("a sentry guest is an x86_64 Linux guest".to_owned());
+        }
+        let Some(sentry) = &self.sentry_revision else {
+            return Err("the node's tools drive carries no sentry".to_owned());
+        };
+        match &self.switcher_revision {
+            Some(switcher) if switcher == sentry => Ok(()),
+            Some(switcher) => Err(format!(
+                "the kernel's switcher revision {switcher} is not the sentry's {sentry}"
+            )),
+            None => Err("the node's kernel is not attested with a switcher".to_owned()),
+        }
+    }
     /// The kit the node file gives a node of `backend` whose guests are of `architecture`,
     /// booting `tools`: the backend's runtime, kernel and base command line, the machine's
     /// default size and free page reporting, the template section's access-time mode (`noatime`
@@ -113,7 +151,215 @@ impl GuestKit {
             disk_atime,
             free_page_hinting: machine.balloon_free_page_reporting,
             network_adapter_profile_version: 1,
+            sentry_revision: None,
+            switcher_revision: None,
         })
+    }
+}
+
+/// The sentry arguments a start's `sentry` and `sentry_options` ask for: none for a start
+/// without the sentry. Options without the sentry, and a branch barrier without mitigations,
+/// are invalid.
+pub fn sentry_of(start: Option<&serde_json::Value>) -> Result<Option<SentryArguments>> {
+    let Some(start) = start else {
+        return Ok(None);
+    };
+    let sentry = start.get("sentry").and_then(serde_json::Value::as_bool) == Some(true);
+    let options = match start.get("sentry_options") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            serde_json::from_value::<agentrun_internal_api::models::TemplateSentryOptions>(
+                value.clone(),
+            )
+            .map_err(|error| invalid(format!("a start's sentry_options: {error}")))?,
+        ),
+    };
+    if !sentry {
+        if options.is_some() {
+            return Err(invalid("sentry_options are named only with sentry: true"));
+        }
+        return Ok(None);
+    }
+    let options = options.unwrap_or_default();
+    let arguments = SentryArguments {
+        cpu_mitigations: options.cpu_mitigations.unwrap_or(false),
+        indirect_branch_barrier: options.indirect_branch_barrier.unwrap_or(false),
+        user_namespace: options.user_namespace.unwrap_or(false),
+        landlock_file_rules: options.landlock_file_rules.unwrap_or(true),
+        tenant_root: options.tenant_root.unwrap_or(true),
+        randomize_kstack_offset: options.randomize_kstack_offset.unwrap_or(false),
+        init_on_alloc: options.init_on_alloc.unwrap_or(false),
+    };
+    if arguments.indirect_branch_barrier && !arguments.cpu_mitigations {
+        return Err(invalid(
+            "an indirect branch barrier needs cpu_mitigations: the kernel gives none without them",
+        ));
+    }
+    Ok(Some(arguments))
+}
+
+/// The boot line of a sentry guest: the node's base line less every argument the sentry owns,
+/// then the sentry's own, in their order.
+pub fn sentry_boot_line(base: &str, sentry: &SentryArguments) -> Result<String> {
+    let mut words: Vec<&str> = agentrun_guest_wire::boot::base_command_line(base, true)
+        .map_err(|error| invalid(format!("the node's base command line: {error}")))?;
+    words.extend(sentry.words());
+    Ok(words.join(" "))
+}
+
+/// The node's own tools drive as its attestation names it: the drive and its agent's wire, and
+/// the sentry revision it carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfiguredDrive {
+    /// The drive.
+    pub tools: ToolsDrive,
+    /// The sentry revision the drive carries, where it carries a sentry.
+    pub sentry_revision: Option<String>,
+}
+
+/// The SHA-256 of a file's bytes, in lowercase hexadecimal, and its length.
+fn file_sha256(path: &Path) -> Result<([u8; 32], u64)> {
+    use sha2::Digest as _;
+    let mut file = fs::File::open(path).map_err(io("open", path))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut length = 0u64;
+    loop {
+        let read = file.read(&mut buffer).map_err(io("read", path))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        length += read as u64;
+    }
+    Ok((hasher.finalize().into(), length))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes
+        .iter()
+        .fold(String::with_capacity(64), |mut out, byte| {
+            let _ = write!(out, "{byte:02x}");
+            out
+        })
+}
+
+/// The attestation file beside `path`: `<path>.manifest`.
+fn attestation_of(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".manifest");
+    PathBuf::from(name)
+}
+
+/// The most bytes an attestation holds.
+const MAX_ATTESTATION_BYTES: usize = 64 << 10;
+
+/// Reads the node's own tools drive at `path`: its attestation (`<path>.manifest`), checked as
+/// a Linux tools drive's, and its bytes, which must hash to the digest the attestation names.
+/// A drive that carries a sentry names a revision above 0.
+pub fn read_tools_drive(path: &Path) -> Result<ConfiguredDrive> {
+    let manifest = attestation_of(path);
+    let text = read_bounded(&manifest, MAX_ATTESTATION_BYTES, "a tools attestation")?;
+    let text = String::from_utf8(text).map_err(|_| {
+        invalid(format!(
+            "the attestation {} is not UTF-8",
+            manifest.display()
+        ))
+    })?;
+    let attestation = agentrun_guest_wire::ToolsAttestation::parse(&text)
+        .map_err(|error| invalid(format!("the attestation {}: {error}", manifest.display())))?;
+    let agentrun_guest_wire::attestation::ToolsAttestation::Drive(drive) = &attestation else {
+        return Err(invalid(format!(
+            "{} is not a Linux tools drive",
+            path.display()
+        )));
+    };
+    let (digest, size_bytes) = file_sha256(path)?;
+    attestation
+        .check_image_digest(&hex(&digest))
+        .map_err(|error| invalid(format!("the tools drive {}: {error}", path.display())))?;
+    let sentry_revision = match &drive.sentry {
+        None => None,
+        Some(sentry) => {
+            let revision = sentry.revision.parse::<u64>().ok().filter(|r| *r > 0);
+            if revision.is_none() {
+                return Err(invalid(format!(
+                    "the tools drive {} carries a sentry of revision {:?}: a revision is above 0",
+                    path.display(),
+                    sentry.revision
+                )));
+            }
+            Some(sentry.revision.clone())
+        }
+    };
+    Ok(ConfiguredDrive {
+        tools: ToolsDrive {
+            image: ImageFile {
+                path: host_path(path)?,
+                digest: ObjectDigest::from_bytes(digest),
+                size_bytes,
+            },
+            agent_wire: agentrun_artifact_format::AgentVersion {
+                major: drive.agent_wire_version.major,
+                minor: drive.agent_wire_version.minor,
+            },
+        },
+        sentry_revision,
+    })
+}
+
+/// The switcher revision a kernel's attestation (`<kernel>.manifest`) names: none for a kernel
+/// with no attestation or one that names `none`. An attestation whose `kernel_sha256` is not
+/// the kernel's, or whose revision is not a whole number above 0, fails.
+pub fn kernel_switcher(kernel: &Path) -> Result<Option<String>> {
+    let manifest = attestation_of(kernel);
+    if !manifest.exists() {
+        return Ok(None);
+    }
+    let text = read_bounded(&manifest, MAX_ATTESTATION_BYTES, "a kernel attestation")?;
+    let text = String::from_utf8(text).map_err(|_| {
+        invalid(format!(
+            "the attestation {} is not UTF-8",
+            manifest.display()
+        ))
+    })?;
+    let mut fields = std::collections::BTreeMap::new();
+    for line in text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| invalid(format!("{}: {line:?} is not key=value", manifest.display())))?;
+        fields.insert(key.trim().to_owned(), value.trim().to_owned());
+    }
+    if fields.get("schema_version").map(String::as_str) != Some("1") {
+        return Err(invalid(format!(
+            "{}: schema_version is not 1",
+            manifest.display()
+        )));
+    }
+    let named = fields
+        .get("kernel_sha256")
+        .ok_or_else(|| invalid(format!("{}: no kernel_sha256", manifest.display())))?;
+    let (digest, _) = file_sha256(kernel)?;
+    if *named != hex(&digest) {
+        return Err(invalid(format!(
+            "the kernel {} does not hash to its attestation's kernel_sha256",
+            kernel.display()
+        )));
+    }
+    match fields.get("switcher_revision").map(String::as_str) {
+        None | Some("none") => Ok(None),
+        Some(text) if text.parse::<u64>().is_ok_and(|revision| revision > 0) => {
+            Ok(Some(text.to_owned()))
+        }
+        Some(text) => Err(invalid(format!(
+            "{}: a switcher revision {text:?} is a whole number above 0 or none",
+            manifest.display()
+        ))),
     }
 }
 
@@ -185,6 +431,13 @@ fn invalid(what: impl Into<String>) -> EngineError {
     EngineError::invalid(what)
 }
 
+fn infeasible(what: &str) -> EngineError {
+    EngineError::refused(agentrun_launch::Refusal::new(
+        agentrun_launch::RefusalCode::NodeInfeasible,
+        what,
+    ))
+}
+
 fn unsupported(what: impl Into<String>) -> EngineError {
     EngineError::Unsupported {
         what: what.into(),
@@ -236,11 +489,6 @@ fn check_start(start: Option<&serde_json::Value>) -> Result<()> {
         .any(|argument| argument.as_str().is_none_or(str::is_empty))
     {
         return Err(invalid("a start's argv holds no empty argument"));
-    }
-    if start.get("sentry").and_then(serde_json::Value::as_bool) == Some(true) {
-        return Err(unsupported(
-            "a sentry start of a node-configured template on this node",
-        ));
     }
     Ok(())
 }
@@ -412,6 +660,7 @@ fn template_spec(
     lowers: &[Decoded],
     direct: Vec<String>,
     size: Size,
+    sentry: bool,
 ) -> Result<VmSpec> {
     let boot = BootShape::at_create(size, None, None).map_err(|e| invalid(e.to_string()))?;
     let images = lowers
@@ -451,7 +700,7 @@ fn template_spec(
         metadata_service: false,
         free_page_hinting: kit.free_page_hinting,
         disk_atime: kit.disk_atime,
-        sentry: false,
+        sentry,
     })
 }
 
@@ -548,6 +797,7 @@ impl<D: Driver + 'static> Engine<D> {
             )));
         }
         check_start(registration.start.as_ref())?;
+        let sentry = sentry_of(registration.start.as_ref())?;
         if !registration.mounts.is_empty() {
             return Err(unsupported(
                 "mount slots of a node-configured template: a live mount is never declared, and this node prepares no scratch base",
@@ -561,6 +811,17 @@ impl<D: Driver + 'static> Engine<D> {
             .guest
             .as_ref()
             .ok_or_else(|| unsupported("a template registration: the node has no guest kit"))?;
+        // A sentry start needs a backend that runs the switcher and the kit's tools pairing.
+        let boot_args = match &sentry {
+            None => kit.boot_args.clone(),
+            Some(arguments) => {
+                if !matches!(backend, "firecracker" | "cloud-hypervisor") {
+                    return Err(infeasible("a sentry guest: this backend offers none"));
+                }
+                kit.serves_sentry().map_err(|why| infeasible(&why))?;
+                sentry_boot_line(&kit.boot_args, arguments)?
+            }
+        };
         let (root_digest, root) = read_root(&registration.manifest)?;
         let identity = TemplateIdentity {
             backend: backend.to_owned(),
@@ -617,11 +878,25 @@ impl<D: Driver + 'static> Engine<D> {
             .map(|(_, document)| decode_image(data_dir, dir, document))
             .collect::<Result<Vec<_>>>()?;
         let device_only = Size::new(1, 1).map_err(|e| invalid(e.to_string()))?;
-        let probe = template_spec(kit, &upper, &lowers, root.direct.clone(), device_only)?;
+        let probe = template_spec(
+            kit,
+            &upper,
+            &lowers,
+            root.direct.clone(),
+            device_only,
+            sentry.is_some(),
+        )?;
         let probe = VmDescription::new(probe).map_err(|error| invalid(error.to_string()))?;
         check_description(&probe, core.driver.capabilities(), &HostProofs::ALL)
             .map_err(|error| unsupported(error.to_string()))?;
-        let spec = template_spec(kit, &upper, &lowers, root.direct, kit.default_size)?;
+        let spec = template_spec(
+            kit,
+            &upper,
+            &lowers,
+            root.direct,
+            kit.default_size,
+            sentry.is_some(),
+        )?;
         VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
         let identity_value =
             serde_json::to_value(&identity).map_err(|error| EngineError::Record {
@@ -635,7 +910,7 @@ impl<D: Driver + 'static> Engine<D> {
             spec,
             disk_mib: upper.size.div_ceil(1 << 20),
             kernel: kit.kernel.clone(),
-            boot_args: kit.boot_args.clone(),
+            boot_args,
             hooks: TemplateHooks::default(),
             agent_wire: kit.tools.agent_wire.major,
             network_adapter_profile_version: kit.network_adapter_profile_version,

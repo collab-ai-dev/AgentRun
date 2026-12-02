@@ -1,6 +1,7 @@
 //! What the engine needs of a guest's agent: the opening exchange of a start (with a restore's
 //! seed), the probe, the hooks around a capture and a restore, the memory shed before a capture,
-//! and the onlining of a resized guest.
+//! the onlining of a resized guest, the sandbox environment and the template's application, and
+//! the memory guard a create asks for.
 //!
 //! The agent link implements it over the VMM's hybrid vsock socket; the engine never speaks the
 //! guest wire itself.
@@ -99,6 +100,69 @@ pub enum HookOutcome {
     },
     /// No answer within the bound: recorded as a failure, and the operation goes on.
     Unanswered,
+}
+
+/// How a delivery of the sandbox environment applies its entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EnvironmentMode {
+    /// Answers the guest's map as it stands; the entries are ignored.
+    Read,
+    /// Overlays the entries on the guest's map.
+    Merge,
+    /// The entries are the whole map.
+    Replace,
+}
+
+/// A delivery of the sandbox environment to the guest: a versioned map. The agent refuses
+/// another guest run than `epoch` names and a revision below the one it holds; an equal revision
+/// needs equal values, so a retry of a delivery that landed is answered as it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvironmentDelivery {
+    /// How the entries apply.
+    pub mode: EnvironmentMode,
+    /// The entries.
+    pub entries: std::collections::BTreeMap<String, String>,
+    /// The guest run the delivery is for; none for a run's first delivery.
+    pub epoch: Option<String>,
+    /// The revision the guest's map reaches; none lets the agent count.
+    pub revision: Option<u64>,
+}
+
+/// The guest's environment once a delivery ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestEnvironment {
+    /// The guest run's epoch.
+    pub epoch: String,
+    /// The map's revision.
+    pub revision: u64,
+    /// The map; its values never leave the engine.
+    pub entries: std::collections::BTreeMap<String, String>,
+}
+
+/// The template's application as the guest reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestApplication {
+    /// The application's generation: one more at each launch or replacement.
+    pub generation: u64,
+    /// Its phase: `absent`, `running`, `stopping`, `starting`, `ready` or `failed`.
+    pub phase: String,
+    /// The environment epoch of its launch.
+    pub environment_epoch: String,
+    /// The environment revision of its launch.
+    pub environment_revision: u64,
+    /// Why the last launch or replacement failed.
+    pub failure: Option<String>,
+}
+
+/// A replacement of the template's application under the environment version it expects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApplicationRestart {
+    /// The environment epoch the guest must hold.
+    pub expected_epoch: String,
+    /// The environment revision the guest must hold.
+    pub expected_revision: u64,
+    /// The application generation the guest must be at; none takes any.
+    pub expected_generation: Option<u64>,
 }
 
 /// Why the engine could not have what it asked of a guest.
@@ -204,6 +268,59 @@ pub trait GuestAgent: Send + Sync {
     ) -> Result<(), GuestError> {
         Err(GuestError::Unanswered {
             reason: "the agent link restarts no application".to_owned(),
+        })
+    }
+
+    /// Delivers the sandbox environment under `key` before `deadline`, and answers the guest's
+    /// map once it is published. A link that speaks no environment answers that it has no
+    /// answer.
+    fn set_environment(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _delivery: &EnvironmentDelivery,
+        _deadline: Instant,
+    ) -> Result<GuestEnvironment, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link delivers no environment".to_owned(),
+        })
+    }
+
+    /// Reads the template's application, bounded by `bound`.
+    fn application(
+        &self,
+        _target: &GuestTarget,
+        _bound: Duration,
+    ) -> Result<GuestApplication, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link reads no application".to_owned(),
+        })
+    }
+
+    /// Replaces the template's application under `key`, under the environment version
+    /// `restart` expects, and waits for its readiness check before `deadline`; answers the
+    /// application as it then stands.
+    fn replace_application(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _restart: &ApplicationRestart,
+        _deadline: Instant,
+    ) -> Result<GuestApplication, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link restarts no application".to_owned(),
+        })
+    }
+
+    /// Tells the guest's memory guard whether it ends processes early, bounded by `bound`.
+    fn set_memory_guard(
+        &self,
+        _target: &GuestTarget,
+        _early_kill: bool,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link sets no memory guard".to_owned(),
         })
     }
 }

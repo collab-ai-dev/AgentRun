@@ -57,6 +57,8 @@ struct Admitted<'a> {
     operation: OperationId,
     admitted_at: Instant,
     options: &'a StartOptions,
+    /// The environment the start delivered, which the running commit records.
+    environment: parking_lot::Mutex<Option<crate::entry::environment::EnvironmentView>>,
 }
 
 /// How a start that may have a VM failed.
@@ -175,6 +177,19 @@ impl<D: Driver + 'static> Engine<D> {
                 offer,
                 options,
             ),
+            StartSource::Startup { template } => {
+                self.startup_artifact(template).and_then(|artifact_id| {
+                    self.create_restore(
+                        request,
+                        artifact_id,
+                        &attempt,
+                        received,
+                        warm,
+                        offer,
+                        options,
+                    )
+                })
+            }
         };
         if created.is_err() && !options.is_empty() {
             // A start that left no run gives back what it bound; a quarantined one keeps it
@@ -279,6 +294,59 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(self.end_failed(admitted, live, error));
             }
         }
+        // A restore that replaces its application does so under the start's environment, which
+        // the replacement delivers.
+        let replaces = options.restart_application
+            && admitted.entry.record.start.kind == agentrun_node_store::StartKind::Restore;
+        // Stock carries no tenant's environment or guard: its take delivers them.
+        if warm.is_none()
+            && (!options.environment.is_empty() || options.early_kill.is_some() || replaces)
+        {
+            let Some(target) = target_of(core, &admitted.entry, &live) else {
+                return Err(self.end_failed(
+                    admitted,
+                    live,
+                    EngineError::invalid("a started row names no execution"),
+                ));
+            };
+            // The sandbox environment, the run's first revision, before the application.
+            match crate::entry::environment::deliver_start(
+                core,
+                &target,
+                admitted.operation,
+                &options.environment,
+                deadline,
+            ) {
+                Ok(delivered) => *admitted.environment.lock() = delivered,
+                Err(error) => return Err(self.end_failed(admitted, live, error)),
+            }
+            // A create that turns the memory guard's early kills off tells the ready guest.
+            if let Some(early_kill) = options.early_kill {
+                let bound = deadline.saturating_duration_since(Instant::now());
+                if let Err(error) = core.guest.set_memory_guard(&target, early_kill, bound) {
+                    let error = guest_failure(sandbox, error);
+                    return Err(self.end_failed(admitted, live, error));
+                }
+            }
+            if replaces {
+                let delivered = admitted.environment.lock().clone();
+                let replaced = crate::entry::environment::replace_at_start(
+                    core,
+                    &target,
+                    admitted.operation,
+                    delivered.as_ref(),
+                    deadline,
+                );
+                if let Err(reason) = replaced {
+                    let error = EngineError::StartFailed {
+                        sandbox,
+                        reason,
+                        location: snafu::location!(),
+                    };
+                    return Err(self.end_failed(admitted, live, error));
+                }
+            }
+        }
         Ok(live)
     }
 
@@ -350,6 +418,17 @@ impl<D: Driver + 'static> Engine<D> {
                 .with_subject(RefusalSubject::Template(reference.to_owned())),
             )
         })?;
+        // A sentry guest boots only where the node's tools pairing serves the sentry now (a
+        // restore keeps its snapshot's guest and is not checked).
+        if template.spec.sentry
+            && let Some(kit) = &core.settings.guest
+            && let Err(why) = kit.serves_sentry()
+        {
+            return Err(EngineError::refused(
+                Refusal::new(RefusalCode::NodeInfeasible, why)
+                    .with_subject(RefusalSubject::Template(reference.to_owned())),
+            ));
+        }
         let size = request.size.unwrap_or(template.spec.size);
         let boot = BootShape::at_create(size, request.vcpus_resize, request.mem_resize)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
@@ -376,7 +455,7 @@ impl<D: Driver + 'static> Engine<D> {
         self.admit_mounts(sandbox, start, options)?;
 
         let now = core.now_ms();
-        let record = new_record(
+        let mut record = new_record(
             core,
             request,
             size,
@@ -392,6 +471,8 @@ impl<D: Driver + 'static> Engine<D> {
             now,
             received,
         )?;
+        record.archive_target = options.archive_target.clone();
+        record.archive_after_secs = options.archive_after_secs;
         let _building = self.reserve_warm(request, &record, warm)?;
         let mut guard = StartGuard::new(core);
         guard.hold_lease(
@@ -602,6 +683,8 @@ impl<D: Driver + 'static> Engine<D> {
             received,
         )?;
         record.cpu_template = checkpoint.cpu_template.clone();
+        record.archive_target = options.archive_target.clone();
+        record.archive_after_secs = options.archive_after_secs;
         if let Some(lease) = &options.archived {
             record.tenancy = lease.tenancy;
         }
@@ -869,6 +952,7 @@ impl<D: Driver + 'static> Engine<D> {
                     operation,
                     admitted_at: Instant::now(),
                     options,
+                    environment: parking_lot::Mutex::new(None),
                 })
             }
             Admit::Cancelled => Err(EngineError::Cancelled {
@@ -1059,6 +1143,9 @@ impl<D: Driver + 'static> Engine<D> {
             running_deadline(core, admitted.entry.record.lifecycle.ttl_secs, now);
         draft.record.served_from = Some(served_from);
         draft.record.timing = section(&timing)?;
+        if let Some(environment) = admitted.environment.lock().take() {
+            draft.record.environment = section(&environment)?;
+        }
         if let Some(warm) = warm {
             // Stock: `warm` with no business deadline, its readiness recorded.
             draft.state = NodeState::Warm;

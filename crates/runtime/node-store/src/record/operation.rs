@@ -33,6 +33,10 @@ text_enum! {
         TemplatePublish => "template_publish",
         /// A resize; a grow is recorded with its charge before anything changes.
         Resize => "resize",
+        /// An update of the sandbox environment, recorded once the guest holds it.
+        Environment => "environment",
+        /// A restart of the template's application, recorded with its outcome.
+        Application => "application",
     }
 }
 

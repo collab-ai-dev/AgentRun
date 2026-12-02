@@ -251,7 +251,8 @@ fn a_standalone_node_signs_with_the_seed_its_keys_list() {
     assert!(super::ticket_issuer(&configuration).is_err());
     super::mint_dev_ticket_key(&configuration).unwrap();
     let seed = configuration.auth.ticket_seed_file.clone().unwrap();
-    let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&seed).unwrap().permissions());
+    let mode =
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&seed).unwrap().permissions());
     assert_eq!(mode & 0o777, 0o600);
     let issuer = super::ticket_issuer(&configuration).unwrap().unwrap();
     assert_eq!(issuer.kid().as_str(), "dev");
@@ -261,10 +262,8 @@ fn a_standalone_node_signs_with_the_seed_its_keys_list() {
     assert_eq!(std::fs::read(&seed).unwrap(), before);
 
     // A listed key that is not the seed's public half refuses the start.
-    let other = agentrun_ticket::TicketIssuer::new(
-        agentrun_ticket::KeyId::parse("dev").unwrap(),
-        &[3; 32],
-    );
+    let other =
+        agentrun_ticket::TicketIssuer::new(agentrun_ticket::KeyId::parse("dev").unwrap(), &[3; 32]);
     std::fs::write(
         &configuration.auth.ticket_keys[0].public_key_file,
         other.issuer_key().public_key_text(),
@@ -278,10 +277,16 @@ fn the_data_plane_address_names_the_advertised_listener_and_its_scheme() {
     let mut configuration = agentrun_node_config::NodeConfiguration::default();
     configuration.network.ingress.listen =
         agentrun_node_config::Listen::Tcp("127.0.0.1:8443".parse().unwrap());
-    assert_eq!(super::data_plane_address(&configuration), "http://127.0.0.1:8443");
+    assert_eq!(
+        super::data_plane_address(&configuration),
+        "http://127.0.0.1:8443"
+    );
     configuration.network.ingress.advertise = Some("node1.example:7443".to_owned());
     configuration.network.ingress.transport = agentrun_node_config::Transport::Tls;
-    assert_eq!(super::data_plane_address(&configuration), "https://node1.example:7443");
+    assert_eq!(
+        super::data_plane_address(&configuration),
+        "https://node1.example:7443"
+    );
     configuration.network.ingress.advertise = None;
     configuration.network.ingress.listen =
         agentrun_node_config::Listen::Unix("/run/agentrun/ingress.sock".into());
@@ -296,8 +301,7 @@ fn an_egress_worker_runs_the_configured_binary_else_an_absolute_argv0() {
         super::worker_executable(&configuration, Some(absolute.clone())).unwrap(),
         absolute
     );
-    let error =
-        super::worker_executable(&configuration, Some("agentrund".into())).unwrap_err();
+    let error = super::worker_executable(&configuration, Some("agentrund".into())).unwrap_err();
     assert!(
         error
             .to_string()
@@ -310,4 +314,45 @@ fn an_egress_worker_runs_the_configured_binary_else_an_absolute_argv0() {
         super::worker_executable(&configuration, Some("agentrund".into())).unwrap(),
         std::path::PathBuf::from("/opt/agentrun/agentrund")
     );
+}
+
+#[test]
+fn the_guest_kit_reads_the_tools_drive_its_attestation_names() {
+    use sha2::Digest as _;
+    let dir = tempfile::tempdir().unwrap();
+    let mut configuration = agentrun_node_config::NodeConfiguration::default();
+    assert!(
+        super::guest_kit(&configuration, crate::backend::BackendKind::Simulated)
+            .unwrap()
+            .is_none(),
+        "a node file that names no drive has no kit"
+    );
+    let drive = dir.path().join("tools.erofs");
+    let bytes = vec![3u8; 4096];
+    std::fs::write(&drive, &bytes).unwrap();
+    let digest: String = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let other = "a".repeat(64);
+    std::fs::write(
+        dir.path().join("tools.erofs.manifest"),
+        format!(
+            "format=tools-erofs\nschema_version=1\nguest_roots=overlay-layers\nguest_init=/agentrun/init\n\
+             guest_tools=/run/agentrun-tools\ntools_version=2.6.0\nagent_wire_version=1.3\n\
+             tools_sha256={digest}\nbusybox_sha256={other}\nagent_sha256={other}\n\
+             guest_init_sha256={other}\nenvd_sha256=none\n"
+        ),
+    )
+    .unwrap();
+    configuration.vmm.tools_drive = Some(drive.clone());
+    let kit = super::guest_kit(&configuration, crate::backend::BackendKind::Simulated)
+        .unwrap()
+        .unwrap();
+    assert_eq!(kit.tools.image.size_bytes, 4096);
+    assert_eq!(kit.tools.agent_wire.major, 1);
+    assert!(kit.serves_sentry().is_err(), "the drive carries no sentry");
+    // A drive whose bytes are not its attestation's fails the start.
+    std::fs::write(&drive, b"other bytes").unwrap();
+    assert!(super::guest_kit(&configuration, crate::backend::BackendKind::Simulated).is_err());
 }

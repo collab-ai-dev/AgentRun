@@ -138,9 +138,21 @@ pub struct NodeApiSettings {
     pub templates: Option<Arc<crate::facts::TemplateHoldings>>,
     /// The remote process's peer endpoint key.
     pub peer_key: PeerKey,
-    /// The node's network policy catalog, where a source of the cell fills it; with none, a
-    /// preparation hint is refused `network_unavailable`.
+    /// The node's network policy catalog: a managed node's cell fills it, and on a node with
+    /// native networking every start's network is bound in it, named by its effective digest.
+    /// With none, a preparation hint is refused `network_unavailable`, and a native start's
+    /// binding is named by its selection's digest alone.
     pub policies: Option<PolicyCatalog>,
+}
+
+impl NodeApiSettings {
+    /// What a start's network is bound with.
+    pub(crate) fn native(&self) -> crate::start::Native {
+        crate::start::Native {
+            enabled: self.native_network,
+            catalog: self.policies.clone(),
+        }
+    }
 }
 
 impl Default for NodeApiSettings {

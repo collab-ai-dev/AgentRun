@@ -40,3 +40,68 @@ impl<D: Driver + 'static> Engine<D> {
             .context(StoreSnafu)
     }
 }
+
+impl<D: Driver + 'static> Engine<D> {
+    /// Drops this node's row of `artifact` of `tenant`, which nothing will consume here again,
+    /// and its checkpoint's files: idempotent, answers whether a row went. A checkpoint a row
+    /// stands on, an archive owes, or a publication runs on is refused: the caller's notice
+    /// raced a consumer.
+    pub fn release_artifact(
+        &self,
+        tenant: agentrun_identity::TenantId,
+        artifact: agentrun_identity::ArtifactId,
+    ) -> Result<bool> {
+        let core = &self.core;
+        core.check_alive()?;
+        if artifact.tenant() != tenant {
+            return Err(EngineError::invalid(format!(
+                "artifact {artifact} is not tenant {tenant}'s"
+            )));
+        }
+        let Some(row) = core
+            .store
+            .node()
+            .read(|view| view.artifact(&artifact))
+            .context(StoreSnafu)?
+        else {
+            return Ok(false);
+        };
+        let stands = core
+            .store
+            .live_rows()
+            .iter()
+            .any(|entry| entry.record.checkpoint() == Some(&artifact));
+        let archived = !core
+            .store
+            .node()
+            .read(|view| view.archives_of_artifact(&artifact))
+            .context(StoreSnafu)?
+            .is_empty();
+        let published = core
+            .store
+            .node()
+            .read(|view| view.publication_intent(&artifact))
+            .context(StoreSnafu)?
+            .is_some();
+        if stands || archived || published {
+            return Err(EngineError::Unsupported {
+                what: format!(
+                    "a release of artifact {artifact}: a row, an archive or a publication still holds it"
+                ),
+                location: snafu::location!(),
+            });
+        }
+        drop(row);
+        if let Ok(record) = crate::entry::create::load_checkpoint(core, &artifact) {
+            crate::entry::capture::remove_checkpoint(
+                core,
+                agentrun_identity::OperationId::new_create(),
+                std::path::Path::new(&record.directory),
+            )?;
+        }
+        core.store
+            .node()
+            .write(WriterUse::StepRecords, |txn| txn.delete_artifact(&artifact))
+            .context(StoreSnafu)
+    }
+}

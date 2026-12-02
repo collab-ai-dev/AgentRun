@@ -417,7 +417,8 @@ impl<D: Driver + 'static> Engine<D> {
             .map_or(0, |retry| retry.attempt);
         let operation = OperationId::own_pause(sandbox, cause, anchor, attempt);
         let outcome = (|| -> Result<()> {
-            let run = prepare_pause(core, entry, operation, None, false, None, true, None)?;
+            let plan = crate::entry::archive::row_plan(core, entry);
+            let run = prepare_pause(core, entry, operation, None, false, None, true, plan)?;
             let begun = core.journal(WriterUse::Step, &run.operation, None)?;
             if begun.is_replay() {
                 replay(begun.entry())?;

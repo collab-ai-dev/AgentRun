@@ -105,6 +105,11 @@ pub struct VmmSettings {
     pub backend: Option<Backend>,
     /// The virtiofsd binary; absent, no exporter, and a host directory fails closed.
     pub virtiofsd: Option<PathBuf>,
+    /// The plain tools drive the node's own templates boot from, its attestation beside it as
+    /// `<drive>.manifest`; a node file that names templates on a real backend names it.
+    pub tools_drive: Option<PathBuf>,
+    /// The tools drive that carries the SDK daemon; absent, a cold boot that runs it is refused.
+    pub tools_drive_envd: Option<PathBuf>,
     /// How a capture writes its pages.
     pub capture_writes: CaptureWrites,
     /// The io controller on VMM leaves.
@@ -380,6 +385,8 @@ impl VmmSettings {
                 &self.firecracker.cpu_template_helper,
             ),
             ("vmm.virtiofsd", &self.virtiofsd),
+            ("vmm.tools_drive", &self.tools_drive),
+            ("vmm.tools_drive_envd", &self.tools_drive_envd),
         ] {
             if let Some(path) = path {
                 check.absolute(key, path);

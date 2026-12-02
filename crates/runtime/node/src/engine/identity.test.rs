@@ -56,9 +56,8 @@ fn the_node_tag_is_drawn_once_for_the_node_id() {
     let key = OwnerKey::from_bytes([9; 32]);
     let node = NodeId::parse("node1").unwrap();
     let store = open();
-    let first =
-        NodeIdentity::establish(&store, node.clone(), store_identity.instance, key.clone())
-            .unwrap();
+    let first = NodeIdentity::establish(&store, node.clone(), store_identity.instance, key.clone())
+        .unwrap();
     let tag = first.node_tag();
     assert!(!first.tag_accepted());
     drop(store);

@@ -423,7 +423,11 @@ impl BackendInputs<'_> {
             let mib = crate::control::schedulable_memory_mib(self.configuration, kind, &data_dir)?;
             tree.write_vms_memory_max(mib.saturating_mul(1 << 20))
                 .map_err(|error| {
-                    DaemonError::io("hold the VMMs to the node's schedulable memory", tree.root(), error)
+                    DaemonError::io(
+                        "hold the VMMs to the node's schedulable memory",
+                        tree.root(),
+                        error,
+                    )
                 })?;
         }
         #[cfg(not(target_os = "linux"))]

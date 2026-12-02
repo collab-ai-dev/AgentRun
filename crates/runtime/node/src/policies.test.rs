@@ -365,3 +365,279 @@ fn what_the_catalog_keeps_is_loaded_back_and_a_damaged_content_is_skipped() {
     );
     assert_eq!(again.content_count(), 1);
 }
+
+/// A catalog that knows `egress@v1` (pinned to `egress`'s content) and `grant@v1`.
+fn catalog_with(
+    egress: &internal::NetworkPolicyDocument,
+    grant: &internal::NetworkPolicyDocument,
+) -> PolicyCatalog {
+    let catalog = PolicyCatalog::in_memory();
+    let record = |policy: &str, document: &internal::NetworkPolicyDocument, revision| {
+        internal::NetworkPolicyRecord {
+            metadata: metadata(
+                policy,
+                "v1",
+                &digest(document),
+                internal::NetworkPolicyVersionState::Active,
+                revision,
+            ),
+            document: document.clone(),
+        }
+    };
+    catalog
+        .apply_sync(
+            &tenant(),
+            &answer(
+                Vec::new(),
+                vec![record("egress", egress, 1), record("grant", grant, 2)],
+                true,
+                false,
+            ),
+        )
+        .unwrap();
+    catalog
+}
+
+fn pin(policy: &str, document: &internal::NetworkPolicyDocument) -> internal::NetworkPolicyPin {
+    internal::NetworkPolicyPin {
+        reference: reference(policy, "v1"),
+        content_digest: digest(document),
+    }
+}
+
+fn dns(servers: &[(&str, Option<u32>)]) -> internal::NetworkDns {
+    internal::NetworkDns {
+        servers: servers
+            .iter()
+            .map(|(address, port)| internal::NetworkDnsServer {
+                address: (*address).to_owned(),
+                port: *port,
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn a_binding_is_named_by_its_effective_digest_and_resolves_to_its_composition() {
+    let egress = document("10.0.0.0/8");
+    let grant = document("192.168.0.0/16");
+    let catalog = catalog_with(&egress, &grant);
+    let binding = internal::NetworkPolicyBinding {
+        mandatory_epoch: 3,
+        ceiling: None,
+        restrictions: vec![pin("egress", &egress)],
+        grants: Some(vec![pin("grant", &grant)]),
+        inline_digest: None,
+    };
+    let inspected = catalog
+        .bind(
+            &tenant(),
+            &binding,
+            None,
+            internal::NetworkInspectionProfile::HttpTlsSni,
+            None,
+        )
+        .unwrap();
+    assert!(inspected.inspected);
+    assert_eq!(inspected.restrictions.len(), 1);
+    assert_eq!(inspected.grants.as_ref().map(Vec::len), Some(1));
+    // The profile and the DNS servers are part of the name: each pair is a binding of its own.
+    let packet = catalog
+        .bind(
+            &tenant(),
+            &binding,
+            None,
+            internal::NetworkInspectionProfile::Packet,
+            None,
+        )
+        .unwrap();
+    assert_ne!(packet.effective, inspected.effective);
+    let resolver = catalog
+        .bind(
+            &tenant(),
+            &binding,
+            None,
+            internal::NetworkInspectionProfile::HttpTlsSni,
+            Some(&dns(&[("192.0.2.53", None), ("2001:db8::53", Some(5353))])),
+        )
+        .unwrap();
+    assert_ne!(resolver.effective, inspected.effective);
+    assert_eq!(
+        resolver.dns[0].port(),
+        53,
+        "a server that names no port is asked on 53"
+    );
+    assert_eq!(resolver.dns[1].port(), 5353);
+    assert_eq!(catalog.binding_count(), 3);
+    // The same network binds to the same name again.
+    let again = catalog
+        .bind(
+            &tenant(),
+            &binding,
+            None,
+            internal::NetworkInspectionProfile::HttpTlsSni,
+            None,
+        )
+        .unwrap();
+    assert_eq!(again.effective, inspected.effective);
+    assert_eq!(catalog.binding_count(), 3);
+    // An admission's digest resolves to the composition.
+    let resolved = catalog.binding(&inspected.effective.to_string()).unwrap();
+    assert_eq!(resolved.effective, inspected.effective);
+    assert_eq!(
+        resolved.restrictions[0].digest().to_string(),
+        digest(&egress)
+    );
+    assert!(resolved.inspected);
+    assert!(
+        catalog
+            .binding(&format!("sha256:{}", "0".repeat(64)))
+            .is_none()
+    );
+    assert!(catalog.binding("not a digest").is_none());
+    // A change of the node's deny set names every binding anew.
+    catalog.set_deny_set([7; 32]);
+    let denied = catalog
+        .bind(
+            &tenant(),
+            &binding,
+            None,
+            internal::NetworkInspectionProfile::HttpTlsSni,
+            None,
+        )
+        .unwrap();
+    assert_ne!(denied.effective, inspected.effective);
+}
+
+#[test]
+fn a_binding_the_tenant_s_scope_does_not_back_is_refused() {
+    let egress = document("10.0.0.0/8");
+    let grant = document("192.168.0.0/16");
+    let catalog = catalog_with(&egress, &grant);
+    let bind = |binding: &internal::NetworkPolicyBinding,
+                inline: Option<&internal::NetworkPolicyDocument>| {
+        catalog.bind(
+            &tenant(),
+            binding,
+            inline,
+            internal::NetworkInspectionProfile::HttpTlsSni,
+            None,
+        )
+    };
+    let unknown = internal::NetworkPolicyBinding {
+        restrictions: vec![internal::NetworkPolicyPin {
+            reference: reference("absent", "v1"),
+            content_digest: digest(&egress),
+        }],
+        ..Default::default()
+    };
+    let refused = bind(&unknown, None).unwrap_err();
+    assert_eq!(
+        refused.status_code(),
+        StatusCode::Internal(InternalCode::NetworkUnavailable)
+    );
+    // A pin whose content is not the version's.
+    let other = internal::NetworkPolicyBinding {
+        restrictions: vec![internal::NetworkPolicyPin {
+            reference: reference("egress", "v1"),
+            content_digest: digest(&grant),
+        }],
+        ..Default::default()
+    };
+    assert!(bind(&other, None).is_err());
+    // Inline content must be the content the binding names.
+    let inline = document("172.16.0.0/12");
+    let named = internal::NetworkPolicyBinding {
+        inline_digest: Some(digest(&egress)),
+        ..Default::default()
+    };
+    assert_eq!(
+        bind(&named, Some(&inline)).unwrap_err().status_code(),
+        StatusCode::Internal(InternalCode::InvalidRequest)
+    );
+    let matching = internal::NetworkPolicyBinding {
+        inline_digest: Some(digest(&inline)),
+        ..Default::default()
+    };
+    let bound = bind(&matching, Some(&inline)).unwrap();
+    assert_eq!(bound.restrictions.len(), 1, "inline content intersects");
+    // A domain rule cannot be enforced by packet rules.
+    let domains: internal::NetworkPolicyDocument = serde_json::from_value(json!({
+        "allow": {"mode": "rules", "rules": [{"transport": "tcp", "domains": ["example.com"]}]},
+        "deny": []
+    }))
+    .unwrap();
+    let packet = catalog
+        .bind_inline(
+            Some(&domains),
+            internal::NetworkInspectionProfile::Packet,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(
+        packet.status_code(),
+        StatusCode::Internal(InternalCode::InvalidRequest)
+    );
+    assert!(
+        catalog
+            .bind_inline(
+                Some(&domains),
+                internal::NetworkInspectionProfile::HttpTlsSni,
+                None
+            )
+            .is_ok()
+    );
+    // A revoked tenant binds nothing.
+    let mut revoked = answer(Vec::new(), Vec::new(), false, false);
+    revoked.revoked = true;
+    catalog.apply_sync(&tenant(), &revoked).unwrap();
+    assert!(bind(&matching, Some(&inline)).is_err());
+}
+
+#[test]
+fn an_empty_selection_binds_the_deny_set_alone_and_bindings_are_kept_across_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (catalog, _) = PolicyCatalog::open(dir.path()).unwrap();
+    let open = catalog
+        .bind_inline(None, internal::NetworkInspectionProfile::HttpTlsSni, None)
+        .unwrap();
+    assert!(open.restrictions.is_empty() && open.grants.is_none());
+    let inline = document("10.0.0.0/8");
+    let fenced = catalog
+        .bind_inline(
+            Some(&inline),
+            internal::NetworkInspectionProfile::Packet,
+            Some(&dns(&[("192.0.2.53", None)])),
+        )
+        .unwrap();
+    assert!(!catalog.is_persisted());
+    while catalog.persist(PERSIST_PER_PASS) > 0 {}
+    assert!(catalog.is_persisted());
+    let (again, skipped) = PolicyCatalog::open(dir.path()).unwrap();
+    assert_eq!(skipped, 0);
+    assert_eq!(again.binding_count(), 2);
+    let kept = again.binding(&fenced.effective.to_string()).unwrap();
+    assert_eq!(kept.restrictions[0].digest().to_string(), digest(&inline));
+    assert!(!kept.inspected);
+    assert_eq!(kept.dns, fenced.dns);
+    assert!(again.binding(&open.effective.to_string()).is_some());
+    // Bad DNS servers are refused.
+    assert!(
+        catalog
+            .bind_inline(
+                None,
+                internal::NetworkInspectionProfile::HttpTlsSni,
+                Some(&dns(&[("not an address", None)])),
+            )
+            .is_err()
+    );
+    assert!(
+        catalog
+            .bind_inline(
+                None,
+                internal::NetworkInspectionProfile::HttpTlsSni,
+                Some(&dns(&[("192.0.2.53", Some(70_000))])),
+            )
+            .is_err()
+    );
+}

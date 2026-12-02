@@ -28,10 +28,10 @@ use tonic::{Request, Response, Status, Streaming};
 
 pub use holdings::{Holding, Holdings, TemplateHoldings};
 pub(crate) use inventory::inventory;
-pub use report::{StateSnapshot, WarmCount};
 pub(crate) use report::{
     CatalogIndex, Published, ReportSources, StateEncoder, StatePublisher, TenantOrdinals,
 };
+pub use report::{StateSnapshot, WarmCount};
 pub use roster::RosterFeed;
 
 use crate::error::NodeApiError;

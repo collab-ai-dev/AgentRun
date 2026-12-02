@@ -276,7 +276,11 @@ impl RemoteChannel {
             left + PAST_DEADLINE,
         )? {
             wire::answer::Answer::Document(document) => Ok(document.data),
-            other => Err(refused("a root's read", format!("answered {other:?}"), false)),
+            other => Err(refused(
+                "a root's read",
+                format!("answered {other:?}"),
+                false,
+            )),
         }
     }
 

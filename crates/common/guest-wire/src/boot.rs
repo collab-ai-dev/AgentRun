@@ -164,6 +164,34 @@ pub struct SentryArguments {
     pub init_on_alloc: bool,
 }
 
+impl SentryArguments {
+    /// The kernel arguments of a sentry guest, in the node's order: `aspace=on`,
+    /// `ia32_emulation=off`, `oops=panic`, `mitigations=off` unless the start keeps mitigations,
+    /// then each option the start asks for.
+    pub fn words(&self) -> Vec<&'static str> {
+        let mut out = vec!["aspace=on", "ia32_emulation=off", "oops=panic"];
+        if !self.cpu_mitigations {
+            out.push("mitigations=off");
+        }
+        for (on, word) in [
+            (
+                self.indirect_branch_barrier,
+                "agentrun_sentry_branch_barrier=on",
+            ),
+            (self.user_namespace, "agentrun_sentry_userns=on"),
+            (!self.landlock_file_rules, "agentrun_sentry_file_rules=off"),
+            (!self.tenant_root, "agentrun_sentry_tenant_root=off"),
+            (self.randomize_kstack_offset, "randomize_kstack_offset=on"),
+            (self.init_on_alloc, "init_on_alloc=1"),
+        ] {
+            if on {
+                out.push(word);
+            }
+        }
+        out
+    }
+}
+
 /// One address family of the native network: the guest's address and prefix, and the gateway.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NetworkAddress {
@@ -302,28 +330,7 @@ impl BootArguments {
             out.push(format!("agentrun_dev_shm={mib}"));
         }
         if let Some(sentry) = &self.sentry {
-            out.extend(["aspace=on", "ia32_emulation=off", "oops=panic"].map(String::from));
-            if !sentry.cpu_mitigations {
-                out.push("mitigations=off".to_string());
-            }
-            for (on, word) in [
-                (
-                    sentry.indirect_branch_barrier,
-                    "agentrun_sentry_branch_barrier=on",
-                ),
-                (sentry.user_namespace, "agentrun_sentry_userns=on"),
-                (
-                    !sentry.landlock_file_rules,
-                    "agentrun_sentry_file_rules=off",
-                ),
-                (!sentry.tenant_root, "agentrun_sentry_tenant_root=off"),
-                (sentry.randomize_kstack_offset, "randomize_kstack_offset=on"),
-                (sentry.init_on_alloc, "init_on_alloc=1"),
-            ] {
-                if on {
-                    out.push(word.to_string());
-                }
-            }
+            out.extend(sentry.words().into_iter().map(String::from));
         }
         out.push(format!("agentrun_lower={}", self.lower));
         if !self.lower_devices.is_empty() {

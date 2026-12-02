@@ -580,7 +580,7 @@ impl<D: Driver + 'static> PlacementServer<D> {
                 digest: SemanticDigest::of_bytes(&request.workload),
             },
             shared.engine.settings().max_create_budget,
-            shared.settings.native_network,
+            shared.settings.native(),
         )
         .map_err(|error| reply_of_error(op, &error, phase))
     }
@@ -886,7 +886,8 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
             capacity_revision: self.shared.publisher.capacity_revision(),
             served_from: match start.create.source {
                 agentrun_node::StartSource::Template { .. } => wire::ServedFrom::Template,
-                agentrun_node::StartSource::Checkpoint { .. } => wire::ServedFrom::Snapshot,
+                agentrun_node::StartSource::Checkpoint { .. }
+                | agentrun_node::StartSource::Startup { .. } => wire::ServedFrom::Snapshot,
             } as i32,
             sandbox_id: start.create.sandbox_id.to_string(),
             record: Vec::new(),
@@ -988,7 +989,8 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
             capacity_revision: self.shared.publisher.capacity_revision(),
             served_from: match start.create.source {
                 agentrun_node::StartSource::Template { .. } => wire::ServedFrom::Template,
-                agentrun_node::StartSource::Checkpoint { .. } => wire::ServedFrom::Snapshot,
+                agentrun_node::StartSource::Checkpoint { .. }
+                | agentrun_node::StartSource::Startup { .. } => wire::ServedFrom::Snapshot,
             } as i32,
             sandbox_id: start.create.sandbox_id.to_string(),
             record: Vec::new(),

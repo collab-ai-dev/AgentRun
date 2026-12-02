@@ -10,10 +10,14 @@ use parking_lot::Mutex;
 
 use super::{ArtifactResolver, PublishedResolver, wire_major};
 
+/// One root read as the remote process was asked it: the artifact, its manifest, the root, the
+/// reading tenant and the root's chain.
+type AskedRead = (String, String, String, String, Option<String>);
+
 /// A remote process that records the root it was asked for and holds none.
 #[derive(Debug, Default)]
 struct Asked {
-    reads: Mutex<Vec<(String, String, String, String, Option<String>)>>,
+    reads: Mutex<Vec<AskedRead>>,
 }
 
 impl PublicationReads for Asked {

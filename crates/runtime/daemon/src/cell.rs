@@ -57,13 +57,16 @@ enum Transport {
     Cleartext(Box<Client<HttpConnector, Full<Bytes>>>),
 }
 
-/// A client of the cell's API servers.
+/// A client of the cell's API servers. A client that carries the node's [`Registration`] drops
+/// it back to registering on every answer `node_registration_required`, whichever call met it:
+/// the archive calls and the link share one client.
 #[derive(Clone)]
 pub struct CellClient {
     base: String,
     token: String,
     transport: Transport,
     timeout: Duration,
+    registration: Option<Arc<Registration>>,
 }
 
 impl std::fmt::Debug for CellClient {
@@ -113,7 +116,19 @@ impl CellClient {
             token,
             transport,
             timeout,
+            registration: None,
         })
+    }
+
+    /// The client that reports a `node_registration_required` answer to `registration`.
+    pub fn with_registration(mut self, registration: Arc<Registration>) -> Self {
+        self.registration = Some(registration);
+        self
+    }
+
+    /// The registration the client reports to, where it carries one.
+    pub fn registration(&self) -> Option<&Arc<Registration>> {
+        self.registration.as_ref()
     }
 
     /// POSTs `body` as JSON to `path`; answers the status and the body, at most
@@ -162,9 +177,16 @@ impl CellClient {
                 .to_bytes();
             Ok((status, body))
         };
-        tokio::time::timeout(self.timeout, exchange)
+        let (status, body) = tokio::time::timeout(self.timeout, exchange)
             .await
-            .map_err(|_| unanswered(format!("no answer within {:?}", self.timeout)))?
+            .map_err(|_| unanswered(format!("no answer within {:?}", self.timeout)))??;
+        if let Some(registration) = &self.registration
+            && registration_required(status, &body)
+        {
+            tracing::warn!(path, "the cell requires the node to register again");
+            registration.require();
+        }
+        Ok((status, body))
     }
 }
 
@@ -482,7 +504,7 @@ fn now_ms() -> i64 {
 }
 
 /// The client of a managed node's cell, with its `nodeIdentity` token and, for an https URL, the
-/// node's `[tls]` identity; none on a standalone node.
+/// node's `[tls]` identity, reporting to a fresh [`Registration`]; none on a standalone node.
 pub fn cell_client(configuration: &NodeConfiguration) -> Result<Option<CellClient>> {
     let node = &configuration.node;
     if !node.managed {
@@ -514,7 +536,7 @@ pub fn cell_client(configuration: &NodeConfiguration) -> Result<Option<CellClien
         identity,
         Duration::from_secs(node.control_request_timeout_secs.max(1)),
     )
-    .map(Some)
+    .map(|client| Some(client.with_registration(Arc::new(Registration::default()))))
 }
 
 /// The directory of the node's policy catalog: `network.native.policy_directory`, else
@@ -538,12 +560,13 @@ pub fn fact_streams(consumer_replicas: u64) -> usize {
 /// Fills what the node's interfaces state of the node beside the engine: the durable origin the
 /// node file names, the root realizations its starts serve, the mount plane's live providers,
 /// the template holdings under the system directory, the remote process's peer key (read where
-/// its range identity is), the fact stream bound, and on a managed node with native networking
-/// the network policy catalog its cell fills.
+/// its range identity is), the fact stream bound, and on a node with native networking the
+/// network policy catalog its starts bind in (which a managed node's cell fills).
 pub fn fill_settings(
     settings: &mut NodeApiSettings,
     configuration: &NodeConfiguration,
     mounts: &crate::mounts::NodeMounts,
+    policies: Option<PolicyCatalog>,
 ) {
     let node = &configuration.node;
     settings.origins = match &configuration.artifact_storage.origin {
@@ -570,24 +593,52 @@ pub fn fill_settings(
             .map(|identity| identity.public_key())
     });
     settings.fact_streams = fact_streams(node.consumer_replicas);
-    if node.managed && configuration.network.native.enabled {
-        let dir = policy_directory(configuration);
-        settings.policies = Some(match PolicyCatalog::open(&dir) {
-            Ok((catalog, skipped)) => {
-                if skipped > 0 {
-                    tracing::warn!(
-                        skipped,
-                        "kept policy objects that do not read are fetched again"
-                    );
-                }
-                catalog
-            }
-            Err(error) => {
-                tracing::warn!(%error, "the policy directory does not open: the catalog keeps nothing");
-                PolicyCatalog::in_memory()
-            }
-        });
+    settings.policies = policies;
+}
+
+/// The node's network policy catalog, on a node with native networking: the one kept under
+/// [`policy_directory`], else (a directory that does not open) one that keeps nothing. Every
+/// native start binds its network in it; a managed node's cell fills it.
+pub fn open_policies(configuration: &NodeConfiguration) -> Option<PolicyCatalog> {
+    if !configuration.network.native.enabled {
+        return None;
     }
+    let dir = policy_directory(configuration);
+    Some(match PolicyCatalog::open(&dir) {
+        Ok((catalog, skipped)) => {
+            if skipped > 0 {
+                tracing::warn!(
+                    skipped,
+                    "kept policy objects that do not read are fetched again"
+                );
+            }
+            catalog
+        }
+        Err(error) => {
+            tracing::warn!(%error, "the policy directory does not open: the catalog keeps nothing");
+            PolicyCatalog::in_memory()
+        }
+    })
+}
+
+/// Keeps what a standalone node's catalog binds, every [`policies::PASS_PERIOD`] until `stop`,
+/// then once more: a standalone node has no cell to synchronize with.
+pub async fn keep_policies(catalog: PolicyCatalog, stop: CancellationToken) {
+    let mut tick = tokio::time::interval(policies::PASS_PERIOD);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = stop.cancelled() => break,
+        }
+        let keeper = catalog.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || keeper.persist(policies::PERSIST_PER_PASS)).await;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        while !catalog.is_persisted() && catalog.persist(policies::PERSIST_PER_PASS) > 0 {}
+    })
+    .await;
 }
 
 /// The wait after `failures` failed registrations in a row: a beat, doubling to 30 s (or the
@@ -910,20 +961,32 @@ async fn policy_loop(
     .await;
 }
 
-/// Starts a managed node's control-plane link: the registration loop, with the node's addresses
-/// (`control` and `facts` as bound), and the network policy maintenance loop where the node
-/// holds a policy catalog. Both end at `stop`. None on a standalone node.
+/// Starts a managed node's control-plane link over `client` (none on a standalone node): the
+/// registration loop, with the node's addresses (`control` and `facts` as bound), and the
+/// network policy maintenance loop where the node holds a policy catalog. Both end at `stop`.
 pub fn start_link<D: agentrun_vmm_driver::Driver + 'static>(
     configuration: &NodeConfiguration,
     api: &NodeApi<D>,
     control: SocketAddr,
     facts: Option<SocketAddr>,
     stop: &CancellationToken,
+    client: Option<CellClient>,
 ) -> Result<Option<Arc<Registration>>> {
-    let Some(client) = cell_client(configuration)? else {
+    let Some(client) = client else {
         return Ok(None);
     };
-    let registration = Arc::new(Registration::default());
+    // The registration the client already reports to (the one the archive calls share), else
+    // a fresh one.
+    let (client, registration) = match client.registration().cloned() {
+        Some(registration) => (client, registration),
+        None => {
+            let registration = Arc::new(Registration::default());
+            (
+                client.with_registration(Arc::clone(&registration)),
+                registration,
+            )
+        }
+    };
     let addresses = node_addresses(configuration, control, facts);
     tokio::spawn(register_loop(
         api.clone(),

@@ -22,11 +22,12 @@ use agentrun_identity::{
 use agentrun_internal_api::models as internal;
 use agentrun_metrics::Registry;
 use agentrun_node::{
-    ArchivedLease, CancelOutcome, CondemnationMode, CreateOutcome, CreateRequest, Engine,
-    FenceOutcome, JobPhase,
-    KillOutcome, LaneKind, Mutation, PauseRequest, PublicationKind, PublicationOrder,
-    PublicationStatus, ResizeRequest, RestoreStatus, RollbackRequest, SandboxView, StartOptions,
-    StartSource, TakeRequest, WarmKillOutcome,
+    ApplicationRestartRequest, ArchiveOwner, ArchivePlan, ArchivedLease, CancelOutcome,
+    CondemnationMode, CreateOutcome, CreateRequest, Engine, EnvironmentChange, EnvironmentUpdate,
+    FenceOutcome, JobPhase, KillOutcome, LaneKind, Mutation, PatchRequest, PauseRequest,
+    PublicationKind, PublicationOrder, PublicationStatus, ResizeRequest, RestoreStatus,
+    ResumeRequest, RollbackRequest, SandboxView, StartOptions, StartSource, TakeRequest,
+    WarmKillOutcome,
 };
 use agentrun_node_store::{NodeState, OperationPhase};
 use agentrun_vmm_driver::Driver;
@@ -79,15 +80,15 @@ impl ControlVerbs {
             )
             .route(
                 "/internal/v1/sandboxes/{target}/environment",
-                get(read_unsupported).put(environment_update),
+                get(environment_read::<D>).put(environment_update::<D>),
             )
             .route(
                 "/internal/v1/sandboxes/{target}/application",
-                get(read_unsupported),
+                get(application_read::<D>),
             )
             .route(
                 "/internal/v1/sandboxes/{target}/application/restart",
-                post(application_restart),
+                post(application_restart::<D>),
             )
             .route(
                 "/internal/v1/sandboxes/{target}/network-policy",
@@ -132,7 +133,10 @@ impl ControlVerbs {
                     .get(publication_status::<D>)
                     .delete(publication_cancel::<D>),
             )
-            .route("/internal/v1/artifacts/{target}", post(artifact_action))
+            .route(
+                "/internal/v1/artifacts/{target}",
+                post(artifact_action::<D>),
+            )
             .route(
                 "/internal/v1/condemnations/{origin_id}/{condemnation_id}",
                 put(condemnation::<D>).delete(condemnation_forget::<D>),
@@ -333,7 +337,7 @@ async fn create_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -> R
             digest,
         },
         shared.engine.settings().max_create_budget,
-        shared.settings.native_network,
+        shared.settings.native(),
     )?;
     let resolver = shared.settings.resolver.clone();
     let owner = shared.owner.clone();
@@ -370,7 +374,9 @@ fn resolver_of(resolver: Option<&dyn ArtifactResolver>) -> Result<&dyn ArtifactR
 fn deadline_of(budget: std::time::Duration) -> u64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        });
     now.saturating_add(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX))
 }
 
@@ -554,14 +560,20 @@ async fn patch_inner<D: Driver + 'static>(
     }
     let sandbox = sandbox_id(id)?;
     let request: internal::NodeSandboxPatchRequest = decode(body)?;
-    let _ = mutation_of(&request.mutation, &sandbox, None)?;
-    // The row exists, or the patch is refused as not here.
-    shared
-        .run(LaneKind::Reads, move |engine| Ok(engine.get(sandbox)?))
-        .await?;
-    Err(NodeApiError::unsupported(
-        "a patch of labels or lifecycle: the engine changes neither of a live row",
-    ))
+    let mutation = mutation_of(&request.mutation, &sandbox, None)?;
+    let patch = PatchRequest {
+        mutation,
+        labels: request.labels.map(|labels| labels.into_iter().collect()),
+        lifecycle: request.effective_lifecycle.as_ref().map(lifecycle_policy),
+    };
+    record_verb(
+        shared,
+        LaneKind::Mutations,
+        sandbox,
+        mutation,
+        move |engine| Ok(engine.patch(sandbox, patch)?),
+    )
+    .await
 }
 
 async fn delete<D: Driver + 'static>(
@@ -759,28 +771,57 @@ async fn pause<D: Driver + 'static>(
     if request.handoff.is_some() {
         return Err(NodeApiError::unsupported("a migration's handoff"));
     }
-    if request.reuse.is_some() {
-        return Err(NodeApiError::unsupported(
-            "the reuse of a snapshot by a pause",
-        ));
-    }
+    // `reuse` is a hint of how often the snapshot is restored, never a promise: the node prices
+    // a clone of the checkpoint at its first restore either way.
     let mutation = mutation_of(&request.mutation, &sandbox, None)?;
+    let plan = pause_plan(&request)?;
     let pause = PauseRequest {
         mutation,
         filesystem_only: request.kind == internal::PauseKind::FilesystemOnly,
         drop_page_cache: request.drop_page_cache.unwrap_or(false),
         hook_timeout_ms: request.hook_timeout_ms.map(u64::from),
-        archived: request.retention == internal::PauseRetention::Archived
-            || request.archive_after_secs.is_some(),
+        archived: plan.is_some(),
     };
     record_verb(
         shared,
         LaneKind::Mutations,
         sandbox,
         mutation,
-        move |engine| Ok(engine.pause(sandbox, pause)?),
+        move |engine| Ok(engine.pause_archived(sandbox, pause, plan)?),
     )
     .await
+}
+
+/// The archive a pause owes: an archived pause archives at once and answers to its operation;
+/// a local pause with a delay is archived by the node itself that many seconds after its seal.
+/// A delay beside an archived retention, and either with no archive target, is refused.
+pub(crate) fn pause_plan(request: &internal::NodePauseRequest) -> Result<Option<ArchivePlan>> {
+    let target = request
+        .archive_target
+        .unwrap_or(internal::ArchiveTarget::ObjectStorage);
+    let plan = match (request.retention, request.archive_after_secs) {
+        (internal::PauseRetention::Archived, Some(_)) => {
+            return Err(NodeApiError::unsupported(
+                "an archive delay beside an archived retention",
+            ));
+        }
+        (internal::PauseRetention::Archived, None) => Some(ArchivePlan {
+            owner: ArchiveOwner::Operation,
+            delay_secs: 0,
+        }),
+        (internal::PauseRetention::NodeLocal, Some(delay_secs)) => Some(ArchivePlan {
+            owner: ArchiveOwner::Node,
+            delay_secs,
+        }),
+        (internal::PauseRetention::NodeLocal, None) => None,
+    };
+    if plan.is_some() && target == internal::ArchiveTarget::None {
+        return Err(NodeApiError::refused(
+            agentrun_error::InternalCode::Conflict,
+            "an archive needs the tenant's archive target",
+        ));
+    }
+    Ok(plan)
 }
 
 /// Runs a start of `sandbox` and answers its ready answer.
@@ -814,17 +855,14 @@ async fn resume<D: Driver + 'static>(
     body: &[u8],
 ) -> Result<Response> {
     let request: internal::NodeResumeRequest = decode(body)?;
-    if request.restart_application == Some(true) {
-        return Err(NodeApiError::unsupported(
-            "a resume that restarts the application",
-        ));
-    }
-    if request.vcpus.is_some() || request.mem_mib.is_some() || request.limits.is_some() {
-        return Err(NodeApiError::unsupported(
-            "a resume at another size or limits",
-        ));
-    }
     check_tenant(&sandbox, &request.tenant_id)?;
+    if let Some(limits_asked) = &request.limits {
+        // Limits come with a vCPU count: the API server resizes with them after the resume.
+        limits(limits_asked)?;
+        if request.vcpus.is_none() {
+            return Err(NodeApiError::invalid("a resume names limits with vcpus"));
+        }
+    }
     let mutation = Mutation {
         operation_id: OperationId::from_uuid(request.operation_id),
         digest: SemanticDigest::parse(&request.operation_digest).context(IdentitySnafu {
@@ -832,8 +870,14 @@ async fn resume<D: Driver + 'static>(
         })?,
         run: None,
     };
+    let resume = ResumeRequest {
+        mutation,
+        vcpus: request.vcpus,
+        mem_mib: request.mem_mib,
+        restart_application: request.restart_application == Some(true),
+    };
     ready_verb(shared, sandbox, mutation, move |engine| {
-        Ok(engine.resume(sandbox, mutation)?)
+        Ok(engine.resume_with(sandbox, resume)?)
     })
     .await
 }
@@ -1125,15 +1169,14 @@ async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
     };
     let options = StartOptions {
         mounts: live_mounts(request.mounts.as_ref(), request.live_fs.as_ref())?,
-        network: network_binding(&request.network, shared.settings.native_network)?,
+        network: network_binding(&request.network, &tenant, &shared.settings.native())?,
         environment: request
             .env
             .clone()
             .unwrap_or_default()
             .into_iter()
             .collect(),
-        archived: None,
-        fork_child: false,
+        ..StartOptions::default()
     };
     let owner = shared.owner.clone();
     let answer = shared
@@ -1345,6 +1388,8 @@ async fn disposition_inner<D: Driver + 'static>(
                     .as_ref()
                     .map(|view| record_of(engine, view, &owner))
                     .transpose()?;
+                let (pause_sealed, fork_source_sealed) =
+                    sealed_of(engine, &owner, &entry, view.as_ref(), record.as_ref());
                 return Ok(internal::NodeOperationDisposition {
                     operation_id: operation.uuid(),
                     disposition,
@@ -1354,8 +1399,8 @@ async fn disposition_inner<D: Driver + 'static>(
                         .and_then(SandboxView::execution_id)
                         .map(|id| id.uuid()),
                     sandbox: record,
-                    pause_sealed: None,
-                    fork_source_sealed: None,
+                    pause_sealed,
+                    fork_source_sealed,
                     checkpoint_failure: None,
                     error,
                     updated_at: entry
@@ -1403,6 +1448,71 @@ async fn disposition_inner<D: Driver + 'static>(
     Ok(json(StatusCode::OK, &answer))
 }
 
+/// What an applied pause or fork source sealed, as its disposition names it: the paused row's
+/// checkpoint, or the snapshot a fork source captured with its parent running on.
+fn sealed_of<D: Driver + 'static>(
+    engine: &Engine<D>,
+    owner: &Owner,
+    entry: &agentrun_node_store::OperationEntry,
+    view: Option<&SandboxView>,
+    record: Option<&internal::NodeSandboxRecord>,
+) -> (
+    Option<internal::NodePauseSealed>,
+    Option<internal::NodeForkSourceSealed>,
+) {
+    if entry.record.phase != OperationPhase::Applied {
+        return (None, None);
+    }
+    let Ok(request) = agentrun_node::OperationRequest::of(entry) else {
+        return (None, None);
+    };
+    match request {
+        agentrun_node::OperationRequest::Pause { artifact_id, .. } => {
+            let Some(view) = view.filter(|view| view.checkpoint() == Some(artifact_id)) else {
+                return (None, None);
+            };
+            let Ok(artifact) = crate::cell::sealed_descriptor(engine, owner, &artifact_id) else {
+                return (None, None);
+            };
+            let Ok(checkpoint) = engine.checkpoint_record(&artifact_id) else {
+                return (None, None);
+            };
+            let sealed = internal::NodePauseSealed {
+                sandbox_id: view.sandbox_id().to_string(),
+                source_execution_id: record
+                    .and_then(|record| record.execution_id)
+                    .unwrap_or_else(|| entry.operation_id.uuid()),
+                tenancy: checkpoint.tenancy.to_string(),
+                state: internal::node_pause_sealed::State::PausedLocalReady,
+                resume_mode: internal::ResumeMode::MemoryRestore,
+                artifact,
+                expires_at: record.map_or(0, |record| record.expires_at),
+            };
+            (Some(sealed), None)
+        }
+        agentrun_node::OperationRequest::ForkSource { artifact_id, .. } => {
+            let (Some(view), Ok(artifact)) = (
+                view,
+                crate::cell::sealed_descriptor(engine, owner, &artifact_id),
+            ) else {
+                return (None, None);
+            };
+            let Some(execution) = view.execution_id() else {
+                return (None, None);
+            };
+            let sealed = internal::NodeForkSourceSealed {
+                network_policy_content: None,
+                sandbox_id: view.sandbox_id().to_string(),
+                execution_id: execution.uuid(),
+                continuation: internal::ParentContinuation::Continued,
+                artifact,
+            };
+            (None, Some(sealed))
+        }
+        _ => (None, None),
+    }
+}
+
 // ---- verbs of subsystems the engine does not run yet
 
 async fn materialize(body: Bytes) -> Response {
@@ -1421,12 +1531,207 @@ async fn read_unsupported(Path(target): Path<String>, RawQuery(raw): RawQuery) -
     answer(result, OperationKind::Other)
 }
 
-async fn environment_update(body: Bytes) -> Response {
-    unsupported::<internal::NodeUpdateEnvironmentRequest>(&body, "an environment update")
+// ---- the environment and the application
+
+/// The wire status of an environment view.
+pub(crate) fn environment_status(
+    view: &agentrun_node::EnvironmentView,
+) -> internal::EnvironmentStatus {
+    internal::EnvironmentStatus {
+        epoch: view.epoch.clone(),
+        revision: view.revision,
+        names: view.names.clone(),
+        agent_applied: view.agent_applied,
+        file_applied: view.file_applied,
+        envd_applied: None,
+        operation_id: view.operation_id.map(|operation| operation.uuid()),
+        failure: None,
+        reader_gid: None,
+    }
 }
 
-async fn application_restart(body: Bytes) -> Response {
-    unsupported::<internal::NodeRestartApplicationRequest>(&body, "an application restart")
+/// The wire status of an application view.
+pub(crate) fn application_status(
+    view: &agentrun_node::ApplicationView,
+) -> Result<internal::ApplicationStatus> {
+    let phase = spelled::<internal::ApplicationPhase>(&view.phase)
+        .ok_or_else(|| NodeApiError::invalid(format!("an application phase {}", view.phase)))?;
+    Ok(internal::ApplicationStatus {
+        generation: view.generation,
+        phase,
+        environment_epoch: view.environment_epoch.clone(),
+        environment_revision: view.environment_revision,
+        execution_id: None,
+        failure: view.failure.clone(),
+        operation_id: view.operation_id.map(|operation| operation.to_string()),
+    })
+}
+
+/// The engine's update of the wire's environment update.
+pub(crate) fn environment_update_of(
+    mutation: Mutation,
+    update: &internal::UpdateEnvironmentRequest,
+) -> Result<EnvironmentUpdate> {
+    if update.reader_gid.is_some() {
+        return Err(NodeApiError::unsupported(
+            "a reader group of the environment file",
+        ));
+    }
+    let entries: std::collections::BTreeMap<String, String> =
+        update.env.clone().into_iter().collect();
+    agentrun_node::check_environment(&entries)
+        .map_err(|error| NodeApiError::invalid(error.to_string()))?;
+    let change = match update.mode {
+        internal::EnvironmentUpdateMode::Replace => {
+            if !update.remove.is_empty() {
+                return Err(NodeApiError::invalid("a replace removes no name"));
+            }
+            EnvironmentChange::Replace
+        }
+        internal::EnvironmentUpdateMode::Patch => EnvironmentChange::Patch,
+    };
+    Ok(EnvironmentUpdate {
+        mutation,
+        expected_epoch: update.expected_epoch.clone(),
+        expected_revision: update.expected_revision,
+        change,
+        entries,
+        remove: update.remove.clone(),
+    })
+}
+
+/// Refuses a verb that names another incarnation, or another run than the row's.
+fn check_incarnation<D: Driver + 'static>(
+    shared: &Shared<D>,
+    expected: &internal::NodeInstanceKey,
+) -> Result<()> {
+    let identity = shared.engine.identity();
+    if expected.node_id != identity.node_id().as_str()
+        || expected.instance_uid != identity.instance().uuid()
+    {
+        return StaleInstanceSnafu.fail();
+    }
+    Ok(())
+}
+
+fn run_of(fence: &internal::NodeRunFence) -> Result<(Tenancy, ExecutionId)> {
+    Ok((tenancy(&fence.tenancy)?, execution(fence.execution_id)))
+}
+
+/// Refuses a run fence of another tenancy than the row's.
+fn check_tenancy<D: Driver + 'static>(
+    engine: &Engine<D>,
+    sandbox: SandboxId,
+    tenancy: Tenancy,
+) -> Result<()> {
+    if engine.get(sandbox)?.entry().record.tenancy != tenancy {
+        return StaleRunSnafu {
+            sandbox: sandbox.to_string(),
+        }
+        .fail();
+    }
+    Ok(())
+}
+
+async fn environment_read<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(target): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let result = async {
+        let sandbox = sandbox_id(&target)?;
+        check_tenant(&sandbox, tenant_of(&query_params(raw.as_deref()))?.as_str())?;
+        let view = shared
+            .run(LaneKind::Reads, move |engine| {
+                Ok(engine.environment(sandbox)?)
+            })
+            .await?;
+        Ok(json(StatusCode::OK, &environment_status(&view)))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn environment_update<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let sandbox = sandbox_id(&target)?;
+        let request: internal::NodeUpdateEnvironmentRequest = decode(&body)?;
+        check_incarnation(&shared, &request.expected_instance)?;
+        let (tenancy, run) = run_of(&request.run)?;
+        let mutation = mutation_of(&request.mutation, &sandbox, Some(run))?;
+        let update = environment_update_of(mutation, &request.update)?;
+        let (view, replayed) = shared
+            .run(LaneKind::Mutations, move |engine| {
+                check_tenancy(engine, sandbox, tenancy)?;
+                let replayed =
+                    journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
+                Ok((engine.update_environment(sandbox, update)?, replayed))
+            })
+            .await?;
+        Ok(replayable(
+            StatusCode::OK,
+            &environment_status(&view),
+            replayed,
+        ))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn application_read<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(target): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let result = async {
+        let sandbox = sandbox_id(&target)?;
+        check_tenant(&sandbox, tenant_of(&query_params(raw.as_deref()))?.as_str())?;
+        let view = shared
+            .run(LaneKind::Reads, move |engine| {
+                Ok(engine.application(sandbox)?)
+            })
+            .await?;
+        Ok(json(StatusCode::OK, &application_status(&view)?))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn application_restart<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let (id, _) = split_action(&target);
+        let sandbox = sandbox_id(id)?;
+        let request: internal::NodeRestartApplicationRequest = decode(&body)?;
+        check_incarnation(&shared, &request.expected_instance)?;
+        let (tenancy, run) = run_of(&request.run)?;
+        let mutation = mutation_of(&request.mutation, &sandbox, Some(run))?;
+        let restart = ApplicationRestartRequest {
+            mutation,
+            expected_epoch: request.restart.expected_epoch.clone(),
+            expected_revision: request.restart.expected_revision,
+            expected_generation: request.restart.expected_generation,
+            timeout: request.restart.timeout_ms.map(Duration::from_millis),
+        };
+        let (view, replayed) = shared
+            .run(LaneKind::Starts, move |engine| {
+                check_tenancy(engine, sandbox, tenancy)?;
+                let replayed =
+                    journaled(engine, &sandbox, &mutation.operation_id, &mutation.digest)?;
+                Ok((engine.restart_application(sandbox, restart)?, replayed))
+            })
+            .await?;
+        Ok(replayable(
+            StatusCode::OK,
+            &application_status(&view)?,
+            replayed,
+        ))
+    };
+    answer(result.await, OperationKind::Other)
 }
 
 async fn network_policy_update(body: Bytes) -> Response {
@@ -1616,12 +1921,17 @@ async fn publication_cancel<D: Driver + 'static>(
     answer(result, OperationKind::Other)
 }
 
-async fn artifact_action(Path(target): Path<String>, body: Bytes) -> Response {
-    let (_, action) = split_action(&target);
+async fn artifact_action<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Response {
+    let (id, action) = split_action(&target);
     match action {
-        Some("release") => {
-            unsupported::<internal::NodeArtifactReleaseRequest>(&body, "an artifact's release")
-        }
+        Some("release") => answer(
+            artifact_release(&shared, id, &body).await,
+            OperationKind::Other,
+        ),
         Some("hold") => unsupported::<internal::NodeArtifactHoldRequest>(&body, "an artifact hold"),
         Some("prefetch") => {
             unsupported::<internal::NodeArtifactPrefetchRequest>(&body, "an artifact prefetch")
@@ -1633,6 +1943,29 @@ async fn artifact_action(Path(target): Path<String>, body: Bytes) -> Response {
             .build(),
         ),
     }
+}
+
+/// Drops the node's row of an artifact nothing will consume here again: idempotent.
+async fn artifact_release<D: Driver + 'static>(
+    shared: &Shared<D>,
+    id: &str,
+    body: &[u8],
+) -> Result<Response> {
+    let artifact = artifact_of(id)?;
+    let request: internal::NodeArtifactReleaseRequest = decode(body)?;
+    let tenant = TenantId::parse(&request.tenant_id).context(IdentitySnafu { what: "tenant" })?;
+    let dropped = shared
+        .run(LaneKind::Mutations, move |engine| {
+            Ok(engine.release_artifact(tenant, artifact)?)
+        })
+        .await?;
+    Ok(json(
+        StatusCode::OK,
+        &internal::NodeArtifactReleaseResult {
+            artifact_id: artifact.to_string(),
+            dropped,
+        },
+    ))
 }
 
 /// A condemnation's number, as its route names it.

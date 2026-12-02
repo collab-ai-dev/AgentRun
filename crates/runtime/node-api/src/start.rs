@@ -17,9 +17,11 @@ use std::time::Duration;
 
 use agentrun_api::models as public;
 use agentrun_domain::{MemResize, SandboxClass, SandboxLimits, Size, TokenRate, VcpusResize};
-use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, canon};
+use agentrun_error::{ErrorExt as _, InternalCode};
+use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, TenantId, canon};
 use agentrun_internal_api::models as internal;
 use agentrun_mounts::{Declaration, LiveFsCapture};
+use agentrun_node::policies::{PolicyCatalog, PolicyError};
 use agentrun_node::subsystems::LiveMounts;
 use agentrun_node::{
     CreateRequest, LifecyclePolicy, NetworkBinding, StartOptions, StartSource, StockBuild,
@@ -80,6 +82,29 @@ fn refuse_some<T>(value: &Option<T>, what: &str) -> Result<()> {
         ))),
         None => Ok(()),
     }
+}
+
+/// A recording of the guest's diagnostics is refused where a create turns it on: the node runs
+/// no recorder yet. A request that turns it off asks for nothing.
+fn refuse_diagnostics(enabled: Option<bool>) -> Result<()> {
+    if enabled == Some(true) {
+        return Err(NodeApiError::unsupported(
+            "a recording of guest diagnostics is not offered by this node",
+        ));
+    }
+    Ok(())
+}
+
+/// A start's environment, checked against the environment's bounds.
+fn environment_of(
+    env: Option<&std::collections::HashMap<String, String>>,
+) -> Result<BTreeMap<String, String>> {
+    let environment: BTreeMap<String, String> = env
+        .map(|env| env.clone().into_iter().collect())
+        .unwrap_or_default();
+    agentrun_node::check_environment(&environment)
+        .map_err(|error| NodeApiError::invalid(error.to_string()))?;
+    Ok(environment)
 }
 
 fn refuse_items<T>(value: &Option<Vec<T>>, what: &str) -> Result<()> {
@@ -222,14 +247,50 @@ pub(crate) fn live_mounts(
     Ok(LiveMounts { mounts, live_fs })
 }
 
+/// What a start's network is bound with: whether the node runs a native network, and the
+/// policy catalog that names each binding by its effective digest.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Native {
+    /// The node runs a native network.
+    pub enabled: bool,
+    /// The catalog bindings are kept in.
+    pub catalog: Option<PolicyCatalog>,
+}
+
+impl From<bool> for Native {
+    fn from(enabled: bool) -> Self {
+        Native {
+            enabled,
+            catalog: None,
+        }
+    }
+}
+
+/// The node's answer to a network its catalog does not bind.
+fn policy_refusal(error: PolicyError) -> NodeApiError {
+    match error.status_code() {
+        agentrun_error::StatusCode::Internal(InternalCode::InvalidRequest) => {
+            NodeApiError::invalid(error.to_string())
+        }
+        agentrun_error::StatusCode::Internal(code) => {
+            NodeApiError::refused(code, error.to_string())
+        }
+        agentrun_error::StatusCode::Public(_) => {
+            NodeApiError::refused(InternalCode::NetworkUnavailable, error.to_string())
+        }
+    }
+}
+
 /// The network a start's egress is admitted under: on a node with native networking, the
-/// network's policy, named by its canonical digest; elsewhere none, and a start that requires
-/// a capability of the native network is refused.
+/// network's composition bound in the node's catalog and named by its effective digest (by its
+/// selection's canonical digest on a node that keeps no catalog); elsewhere none, and a start
+/// that requires a capability of the native network is refused.
 pub(crate) fn network_binding(
     network: &internal::NodeNetworkInput,
-    native: bool,
+    tenant: &TenantId,
+    native: &Native,
 ) -> Result<Option<NetworkBinding>> {
-    if !native {
+    if !native.enabled {
         if !network.required_capabilities.is_empty() {
             return Err(NodeApiError::unsupported(
                 "a network the node's native network would serve",
@@ -237,8 +298,22 @@ pub(crate) fn network_binding(
         }
         return Ok(None);
     }
+    let Some(catalog) = &native.catalog else {
+        return Ok(Some(NetworkBinding {
+            policy_digest: digest_of("a network policy", &network.policy)?.to_string(),
+        }));
+    };
+    let bound = catalog
+        .bind(
+            tenant,
+            &network.policy,
+            network.inline.as_ref(),
+            network.inspection,
+            network.dns.as_ref(),
+        )
+        .map_err(policy_refusal)?;
     Ok(Some(NetworkBinding {
-        policy_digest: digest_of("a network policy", &network.policy)?.to_string(),
+        policy_digest: bound.effective.to_string(),
     }))
 }
 
@@ -253,21 +328,13 @@ pub(crate) fn workload_start(
     resources: Option<&internal::ResourceRequest>,
     attempt: Attempt,
     max_budget: Duration,
-    native_network: bool,
+    native: impl Into<Native>,
 ) -> Result<WorkloadStart> {
-    if workload.restart_application == Some(true) {
-        return Err(NodeApiError::unsupported(
-            "replacing the template's application",
-        ));
-    }
-    refuse_some(&workload.diagnostics, "guest diagnostics")?;
-    refuse_some(&workload.memory_guard, "a memory guard")?;
-    refuse_some(&workload.archive_after_secs, "an archive timer")?;
+    refuse_diagnostics(workload.diagnostics.as_ref().map(|d| d.enabled))?;
     refuse_some(&workload.replica_period_secs, "protection replicas")?;
-    if workload.env.as_ref().is_some_and(|env| !env.is_empty()) {
-        return Err(NodeApiError::unsupported("a start environment"));
-    }
-    let network = network_binding(&workload.network, native_network)?;
+    let environment = environment_of(workload.env.as_ref())?;
+    let tenant = attempt.sandbox.tenant();
+    let network = network_binding(&workload.network, &tenant, &native.into())?;
     if !workload.rootfs.is_empty()
         && !workload
             .rootfs
@@ -277,7 +344,6 @@ pub(crate) fn workload_start(
             "a root realization other than an assembled one",
         ));
     }
-    let tenant = attempt.sandbox.tenant();
     if workload.tenant_id != tenant.as_str() {
         return Err(NodeApiError::invalid(
             "the workload's tenant is not the sandbox's",
@@ -345,10 +411,24 @@ pub(crate) fn workload_start(
                 None,
             )
         }
-        internal::NodeStart::NodeRestoreStartupLocal(_)
-        | internal::NodeStart::NodeRestoreStartupRegistered(_) => {
+        internal::NodeStart::NodeRestoreStartupLocal(restore) => {
+            refuse_items(&restore.toolkit_mounts, "a toolkit mount")?;
+            refuse_some(&restore.export_path, "an export")?;
+            refuse_some(&restore.warm, "warm stock of a startup checkpoint")?;
+            (
+                StartSource::Startup {
+                    template: restore.template_ref.clone(),
+                },
+                None,
+                None,
+                live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
+                None,
+                None,
+            )
+        }
+        internal::NodeStart::NodeRestoreStartupRegistered(_) => {
             return Err(NodeApiError::unsupported(
-                "a start from a startup checkpoint",
+                "a start from a registered template's startup checkpoint",
             ));
         }
     };
@@ -393,11 +473,30 @@ pub(crate) fn workload_start(
             .map(|resources| resources.disk_mib)
             .filter(|disk| *disk > 0),
     };
+    let restore = matches!(create.source, StartSource::Checkpoint { .. });
+    if workload.restart_application == Some(true) && !restore {
+        return Err(NodeApiError::invalid(
+            "an application is replaced after a restore, not a boot",
+        ));
+    }
+    if workload
+        .archive_after_secs
+        .is_some_and(|_| workload.archive_target == internal::ArchiveTarget::None)
+    {
+        return Err(NodeApiError::invalid(
+            "an archive delay needs an archive target",
+        ));
+    }
     Ok(WorkloadStart {
         create,
         options: StartOptions {
             mounts,
             network,
+            environment,
+            archive_target: Some(workload.archive_target.to_string()),
+            archive_after_secs: workload.archive_after_secs.filter(|secs| *secs > 0),
+            early_kill: workload.memory_guard.as_ref().map(|guard| guard.early_kill),
+            restart_application: workload.restart_application == Some(true),
             ..StartOptions::default()
         },
         registered,
@@ -447,9 +546,9 @@ pub(crate) fn public_limits(asked: Option<&public::LimitsRequest>) -> Result<San
 /// document or nothing; the binding names the selection by its canonical digest.
 pub(crate) fn public_network_binding(
     network: &public::NetworkInput,
-    native: bool,
+    native: &Native,
 ) -> Result<NetworkBinding> {
-    if !native {
+    if !native.enabled {
         return Err(NodeApiError::unsupported(
             "a network: this node runs no native network",
         ));
@@ -460,8 +559,28 @@ pub(crate) fn public_network_binding(
             "a network policy reference: a standalone node holds no network policy",
         ));
     }
+    let Some(catalog) = &native.catalog else {
+        return Ok(NetworkBinding {
+            policy_digest: digest_of("a network policy", policy)?.to_string(),
+        });
+    };
+    let inline: Option<internal::NetworkPolicyDocument> = policy
+        .inline
+        .as_ref()
+        .map(|document| same_shape("an inline network policy", document))
+        .transpose()?;
+    let profile: internal::NetworkInspectionProfile =
+        same_shape("an inspection profile", &network.inspection)?;
+    let dns: Option<internal::NetworkDns> = network
+        .dns
+        .as_ref()
+        .map(|dns| same_shape("a network's DNS servers", dns))
+        .transpose()?;
+    let bound = catalog
+        .bind_inline(inline.as_ref(), profile, dns.as_ref())
+        .map_err(policy_refusal)?;
     Ok(NetworkBinding {
-        policy_digest: digest_of("a network policy", policy)?.to_string(),
+        policy_digest: bound.effective.to_string(),
     })
 }
 
@@ -501,21 +620,14 @@ pub(crate) fn public_start(
     sandbox: SandboxId,
     digest: SemanticDigest,
     budget: Duration,
-    native: bool,
+    native: impl Into<Native>,
 ) -> Result<PublicStart> {
-    if request.restart_application == Some(true) {
-        return Err(NodeApiError::unsupported(
-            "replacing the template's application",
-        ));
-    }
+    let native = native.into();
     refuse_some(&request.exports, "an export")?;
-    refuse_some(&request.diagnostics, "guest diagnostics")?;
-    refuse_some(&request.memory_guard, "a memory guard")?;
+    refuse_diagnostics(request.diagnostics.as_ref().map(|d| d.enabled))?;
     refuse_some(&request.source_policy, "a source policy")?;
     refuse_items(&request.toolkits, "a toolkit")?;
-    if request.env.as_ref().is_some_and(|env| !env.is_empty()) {
-        return Err(NodeApiError::unsupported("a start environment"));
-    }
+    let environment = environment_of(request.env.as_ref())?;
     if let Some(labels) = &request.labels {
         agentrun_domain::check_labels(labels.len()).context(DomainSnafu)?;
     }
@@ -523,7 +635,7 @@ pub(crate) fn public_start(
     let network = request
         .network
         .as_ref()
-        .map(|network| public_network_binding(network, native))
+        .map(|network| public_network_binding(network, &native))
         .transpose()?;
     let (source, size, vcpus_resize, mem_resize) = match &request.source {
         public::CreateSource::BootSource(boot) => {
@@ -565,32 +677,20 @@ pub(crate) fn public_start(
                 None,
                 None,
             ),
-            public::RestoreFrom::StartupRestore(_) => {
-                return Err(NodeApiError::unsupported(
-                    "a start from a startup checkpoint",
-                ));
-            }
+            public::RestoreFrom::StartupRestore(_) => (
+                StartSource::Startup {
+                    template: restore.template.clone(),
+                },
+                None,
+                None,
+                None,
+            ),
         },
     };
-    let lifecycle = match &request.lifecycle {
-        Some(asked) => LifecyclePolicy {
-            ttl_secs: asked.ttl_secs,
-            on_expiry: match asked.on_expiry {
-                Some(public::ExpiryAction::Pause) => ExpiryAction::Pause,
-                _ => ExpiryAction::Kill,
-            },
-            expiry_pause_kind: asked.expiry_pause_kind.map(|kind| {
-                match kind {
-                    public::PauseKind::Memory => "memory",
-                    public::PauseKind::FilesystemOnly => "filesystem_only",
-                }
-                .to_owned()
-            }),
-            auto_resume: asked.auto_resume.unwrap_or(true),
-            idle_timeout_secs: asked.idle_timeout_secs,
-        },
-        None => LifecyclePolicy::default(),
-    };
+    let lifecycle = request
+        .lifecycle
+        .as_ref()
+        .map_or_else(LifecyclePolicy::default, public_lifecycle);
     let take_first = matches!(source, StartSource::Template { .. })
         && vcpus_resize.is_none()
         && mem_resize.is_none()
@@ -625,16 +725,41 @@ pub(crate) fn public_start(
         metadata: BTreeMap::new(),
         disk_mib: None,
     };
+    let restart_application = request.restart_application == Some(true);
     Ok(PublicStart {
+        // Warm stock takes a tenant's environment only with a restart of its application.
+        take_first: take_first && (environment.is_empty() || restart_application),
         create,
         options: StartOptions {
             mounts,
             network,
+            environment,
+            early_kill: request.memory_guard.as_ref().map(|guard| guard.early_kill),
+            restart_application,
             ..StartOptions::default()
         },
         network: request.network.clone(),
-        take_first,
     })
+}
+
+/// The lifecycle policy a public request names.
+pub(crate) fn public_lifecycle(asked: &public::LifecycleRequest) -> LifecyclePolicy {
+    LifecyclePolicy {
+        ttl_secs: asked.ttl_secs,
+        on_expiry: match asked.on_expiry {
+            Some(public::ExpiryAction::Pause) => ExpiryAction::Pause,
+            _ => ExpiryAction::Kill,
+        },
+        expiry_pause_kind: asked.expiry_pause_kind.map(|kind| {
+            match kind {
+                public::PauseKind::Memory => "memory",
+                public::PauseKind::FilesystemOnly => "filesystem_only",
+            }
+            .to_owned()
+        }),
+        auto_resume: asked.auto_resume.unwrap_or(true),
+        idle_timeout_secs: asked.idle_timeout_secs,
+    }
 }
 
 #[cfg(test)]

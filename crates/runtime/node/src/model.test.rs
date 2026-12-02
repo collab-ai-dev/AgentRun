@@ -144,6 +144,14 @@ fn run(node: &FakeNode, sandbox: SandboxId, command: Command) -> Answer {
             },
         )),
         Command::Touch => class(&engine.touch(sandbox, mutation())),
+        Command::Patch => class(&engine.patch(
+            sandbox,
+            crate::PatchRequest {
+                mutation: mutation(),
+                labels: Some(std::collections::BTreeMap::new()),
+                lifecycle: None,
+            },
+        )),
         Command::CancelCreate => class(&engine.cancel_create(sandbox, None)),
         Command::DeleteRow => class(&engine.delete_row(sandbox, None)),
         Command::Get => class(&engine.get(sandbox)),
@@ -246,6 +254,7 @@ enum Case {
     TakeRestart,
     ArchivedPause,
     Fork,
+    Patch,
 }
 
 const WARM_KEY: &str = "boot:t0a1b2c3:none:2x2048:none.1:latency_sensitive:unlimited";
@@ -282,7 +291,7 @@ fn take_request(operation: OperationId) -> crate::TakeRequest {
     }
 }
 
-const CASES: [Case; 23] = [
+const CASES: [Case; 24] = [
     Case::CreateBoot,
     Case::CreateRestore,
     Case::Kill,
@@ -306,6 +315,7 @@ const CASES: [Case; 23] = [
     Case::TakeRestart,
     Case::ArchivedPause,
     Case::Fork,
+    Case::Patch,
 ];
 
 const FROZEN_KEY: &str =
@@ -435,6 +445,7 @@ fn setup(node: &FakeNode, case: Case) -> Setup {
         | Case::Pause
         | Case::Snapshot
         | Case::Touch
+        | Case::Patch
         | Case::ArchivedPause
         | Case::Fork => Setup {
             sandbox: node.create(),
@@ -574,6 +585,19 @@ fn command(node: &FakeNode, case: Case, setup: &Setup) {
             )
             .map(|_| ()),
         Case::Touch => engine.touch(id, mutation()).map(|_| ()),
+        Case::Patch => engine
+            .patch(
+                id,
+                crate::PatchRequest {
+                    mutation: mutation(),
+                    labels: Some(std::collections::BTreeMap::from([(
+                        "k".to_owned(),
+                        "v".to_owned(),
+                    )])),
+                    lifecycle: None,
+                },
+            )
+            .map(|_| ()),
         Case::WarmBuild => engine
             .build_warm(crate::entry::warm::warm_request(
                 node.boot_request(id),
@@ -764,9 +788,13 @@ fn expected(case: Case, committed: usize, total: usize) -> Expected {
             _ => State(S::Running),
         },
         // A fork source and its children leave the parent running.
-        Case::Snapshot | Case::Rollback | Case::Grow | Case::Shrink | Case::Touch | Case::Fork => {
-            State(S::Running)
-        }
+        Case::Snapshot
+        | Case::Rollback
+        | Case::Grow
+        | Case::Shrink
+        | Case::Touch
+        | Case::Patch
+        | Case::Fork => State(S::Running),
         Case::WarmBuild => match committed {
             0 => Absent,
             1 => State(S::Ended),
@@ -1178,6 +1206,11 @@ fn a_crash_at_every_point_of_a_resize() {
 #[test]
 fn a_crash_at_every_point_of_a_touch() {
     crash_case(Case::Touch);
+}
+
+#[test]
+fn a_crash_at_every_point_of_a_patch() {
+    crash_case(Case::Patch);
 }
 
 #[test]

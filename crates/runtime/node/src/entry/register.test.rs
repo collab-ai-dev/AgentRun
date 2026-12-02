@@ -11,7 +11,10 @@ use agentrun_node_store::NodeState;
 use agentrun_vmm_driver::Driver as _;
 use agentrun_vmm_ir::{DiskAtime, GuestArch, GuestRuntime, HostPath, ImageFile, ToolsDrive};
 
-use super::{GuestKit, RegisterOutcome, TemplateRegistration, check_template_name};
+use super::{
+    GuestKit, RegisterOutcome, TemplateRegistration, check_template_name, sentry_boot_line,
+    sentry_of,
+};
 use crate::subsystems::{StartAssembly, TemplateHooks};
 use crate::testing::{FakeNode, sandbox, tenant};
 
@@ -115,6 +118,8 @@ pub(crate) fn kit(dir: &Path) -> GuestKit {
         disk_atime: DiskAtime::Noatime,
         free_page_hinting: true,
         network_adapter_profile_version: 1,
+        sentry_revision: None,
+        switcher_revision: None,
     }
 }
 
@@ -296,4 +301,175 @@ fn the_node_file_s_templates_register_and_a_broken_one_is_skipped() {
     assert_eq!(registrations.iter().filter(|r| r.is_err()).count(), 1);
     assert_eq!(node.engine().register_configured(&settings), 1);
     assert!(node.assembly.resolve_template("py").is_ok());
+}
+
+#[test]
+fn a_sentry_start_is_checked_and_rewrites_the_base_line() {
+    assert_eq!(sentry_of(None).unwrap(), None);
+    assert_eq!(
+        sentry_of(Some(&serde_json::json!({"argv": ["x"]}))).unwrap(),
+        None
+    );
+    assert!(
+        sentry_of(Some(
+            &serde_json::json!({"argv": ["x"], "sentry_options": {"user_namespace": true}})
+        ))
+        .is_err(),
+        "options without the sentry are invalid"
+    );
+    assert!(
+        sentry_of(Some(&serde_json::json!({
+            "argv": ["x"], "sentry": true,
+            "sentry_options": {"indirect_branch_barrier": true}
+        })))
+        .is_err(),
+        "a barrier needs mitigations"
+    );
+    let defaults = sentry_of(Some(&serde_json::json!({"argv": ["x"], "sentry": true})))
+        .unwrap()
+        .unwrap();
+    assert!(defaults.landlock_file_rules && defaults.tenant_root);
+    let base = "console=off reboot=k panic=1 mitigations=auto nosmt=force nospectre_v2x quiet";
+    assert_eq!(
+        sentry_boot_line(base, &defaults).unwrap(),
+        "console=off reboot=k panic=1 nospectre_v2x quiet aspace=on ia32_emulation=off oops=panic mitigations=off"
+    );
+    let every = sentry_of(Some(&serde_json::json!({
+        "argv": ["x"], "sentry": true,
+        "sentry_options": {
+            "cpu_mitigations": true, "indirect_branch_barrier": true, "user_namespace": true,
+            "landlock_file_rules": false, "tenant_root": false,
+            "randomize_kstack_offset": true, "init_on_alloc": true
+        }
+    })))
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        sentry_boot_line("console=off", &every).unwrap(),
+        "console=off aspace=on ia32_emulation=off oops=panic agentrun_sentry_branch_barrier=on agentrun_sentry_userns=on agentrun_sentry_file_rules=off agentrun_sentry_tenant_root=off randomize_kstack_offset=on init_on_alloc=1"
+    );
+    // A base that names an argument the node renders is refused.
+    assert!(sentry_boot_line("aspace=on", &defaults).is_err());
+    assert!(sentry_boot_line("init=/sbin/init", &defaults).is_err());
+}
+
+#[test]
+fn the_tools_pairing_decides_whether_a_kit_serves_the_sentry() {
+    let dir = tempfile::tempdir().unwrap();
+    let plain = kit(dir.path());
+    assert!(plain.serves_sentry().is_err(), "no sentry on the drive");
+    let unattested = kit(dir.path()).with_sentry(Some("24".to_owned()), None);
+    assert!(unattested.serves_sentry().is_err());
+    let mismatched = kit(dir.path()).with_sentry(Some("24".to_owned()), Some("21".to_owned()));
+    assert!(mismatched.serves_sentry().unwrap_err().contains("21"));
+    let paired = kit(dir.path()).with_sentry(Some("24".to_owned()), Some("24".to_owned()));
+    assert!(paired.serves_sentry().is_ok());
+    let mut arm = paired.clone();
+    arm.runtime = GuestRuntime::linux(GuestArch::Aarch64);
+    assert!(arm.serves_sentry().is_err(), "the switcher is x86_64 only");
+}
+
+#[test]
+fn a_sentry_template_registers_only_on_a_backend_that_runs_the_switcher() {
+    let node = node();
+    let work = node.dir.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let manifest = overlay_root(&work, &work.join("origin"), 1, 0x41);
+    let mut asked = registration(&node, "sentry", manifest);
+    asked.start = Some(serde_json::json!({"argv": ["sh"], "sentry": true}));
+    let refused = node.engine().register_template(&asked).unwrap_err();
+    assert!(
+        refused.to_string().contains("offers none"),
+        "the fake backend runs no switcher: {refused}"
+    );
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn drive_attestation(tools_sha256: &str, sentry: Option<&str>) -> String {
+    let other = "a".repeat(64);
+    let mut text = format!(
+        "format=tools-erofs\nschema_version=1\nguest_roots=overlay-layers\nguest_init=/agentrun/init\n\
+         guest_tools=/run/agentrun-tools\ntools_version=2.6.0\nagent_wire_version=1.3\n\
+         tools_sha256={tools_sha256}\nbusybox_sha256={other}\nagent_sha256={other}\n\
+         guest_init_sha256={other}\nenvd_sha256=none\n"
+    );
+    if let Some(revision) = sentry {
+        text.push_str(&format!(
+            "sentry_sha256={}\nsentry_revision={revision}\n",
+            "b".repeat(64)
+        ));
+    }
+    text
+}
+
+#[test]
+fn a_tools_drive_is_read_from_its_attestation_and_must_hash_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let drive = dir.path().join("tools.erofs");
+    let bytes = vec![7u8; 8192];
+    fs::write(&drive, &bytes).unwrap();
+    let manifest = dir.path().join("tools.erofs.manifest");
+    fs::write(
+        &manifest,
+        drive_attestation(&sha256_hex(&bytes), Some("24")),
+    )
+    .unwrap();
+    let read = super::read_tools_drive(&drive).unwrap();
+    assert_eq!(read.tools.image.size_bytes, 8192);
+    assert_eq!(read.tools.agent_wire, AgentVersion { major: 1, minor: 3 });
+    assert_eq!(read.sentry_revision.as_deref(), Some("24"));
+    // Another image's digest, a sentry of revision 0 and no attestation are refused.
+    fs::write(&manifest, drive_attestation(&"c".repeat(64), None)).unwrap();
+    assert!(super::read_tools_drive(&drive).is_err());
+    fs::write(&manifest, drive_attestation(&sha256_hex(&bytes), Some("0"))).unwrap();
+    assert!(super::read_tools_drive(&drive).is_err());
+    fs::remove_file(&manifest).unwrap();
+    assert!(super::read_tools_drive(&drive).is_err());
+}
+
+#[test]
+fn a_kernel_s_attestation_names_its_switcher_and_must_hash_to_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let kernel = dir.path().join("vmlinux");
+    fs::write(&kernel, b"kernel bytes").unwrap();
+    assert_eq!(
+        super::kernel_switcher(&kernel).unwrap(),
+        None,
+        "no attestation"
+    );
+    let manifest = dir.path().join("vmlinux.manifest");
+    let attest = |sha: &str, revision: &str| {
+        fs::write(
+            &manifest,
+            format!(
+                "schema_version=1\nkernel_sha256={sha}\nkernel_release=6.18\nrecipe_sha256=x\nconfig_sha256=y\nswitcher_revision={revision}\n"
+            ),
+        )
+        .unwrap();
+    };
+    let own = sha256_hex(b"kernel bytes");
+    attest(&own, "24");
+    assert_eq!(
+        super::kernel_switcher(&kernel).unwrap().as_deref(),
+        Some("24")
+    );
+    attest(&own, "none");
+    assert_eq!(super::kernel_switcher(&kernel).unwrap(), None);
+    attest(&own, "x1");
+    assert!(
+        super::kernel_switcher(&kernel).is_err(),
+        "a malformed revision"
+    );
+    attest(&"0".repeat(64), "24");
+    assert!(
+        super::kernel_switcher(&kernel).is_err(),
+        "another kernel's digest"
+    );
 }

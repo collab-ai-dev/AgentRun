@@ -181,3 +181,14 @@ fn the_account_keys_parse_under_each_backend() {
     assert!(!parsed.cloud_hv.core_dumps);
     assert_eq!(parsed.cloud_hv.account_base, DEFAULT_ACCOUNT_BASE);
 }
+
+#[test]
+fn the_tools_drives_are_absolute_paths() {
+    let named = VmmSettings {
+        backend: Some(Backend::Simulated),
+        tools_drive: Some(PathBuf::from("tools.erofs")),
+        tools_drive_envd: Some(PathBuf::from("/srv/tools-envd.erofs")),
+        ..VmmSettings::default()
+    };
+    assert_eq!(keys(&named), ["vmm.tools_drive"]);
+}

@@ -594,6 +594,7 @@ token_env = "AGENTRUN_BETA_TOKEN"
 
 [vmm]
 backend = "cloud-hv"
+tools_drive = "/opt/agentrun/tools/tools-2.6.0.erofs"
 
 [vmm.cloud_hv]
 binary = "/opt/agentrun/bin/cloud-hypervisor-7a8b9c"

@@ -74,7 +74,11 @@ fn internal_row(
         I::WarmCeiling => (W::WarmCeiling, 503, true),
         I::RequestDeadlineExceeded | I::AttemptExpired => (W::AttemptExpired, 409, false),
         I::AttemptCancelled | I::Cancelled => (W::AttemptCancelled, 409, false),
-        I::ArtifactUnavailable | I::RemoteUnavailable | I::BackingFailed => {
+        // An artifact that cannot be read now is the artifact's answer on every operation; a
+        // remote process or a backing that failed is a create's host fault, which another node
+        // may serve.
+        I::ArtifactUnavailable => (W::ArtifactUnavailable, 503, true),
+        I::RemoteUnavailable | I::BackingFailed => {
             if create {
                 (W::CapacityUnavailable, 503, true)
             } else {

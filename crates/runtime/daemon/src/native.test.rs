@@ -290,3 +290,32 @@ fn the_listing_of_tables_keeps_inet_tables_with_their_comments() {
     );
     assert!(parse_tables(b"not json").is_err());
 }
+
+#[test]
+fn the_catalog_resolves_an_admission_s_digest_to_the_binding_its_start_kept() {
+    use agentrun_internal_api::models as internal;
+    let catalog = agentrun_node::policies::PolicyCatalog::in_memory();
+    let source = super::CatalogPolicies::new(catalog.clone());
+    let inline: internal::NetworkPolicyDocument = serde_json::from_value(serde_json::json!({
+        "allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": ["10.0.0.0/8"]}]},
+        "deny": []
+    }))
+    .unwrap();
+    let bound = catalog
+        .bind_inline(
+            Some(&inline),
+            internal::NetworkInspectionProfile::HttpTlsSni,
+            None,
+        )
+        .unwrap();
+    let resolved = source.resolve(&bound.effective.to_string()).unwrap();
+    assert_eq!(resolved.effective, bound.effective);
+    assert_eq!(resolved.restrictions.len(), 1);
+    assert!(resolved.grants.is_none());
+    assert!(resolved.inspected);
+    // The worker is sent the content, then the binding under the admission's digest.
+    let messages = resolved.messages(&bound.effective.to_string());
+    assert_eq!(messages.len(), 2);
+    // A digest no start bound leaves the slot denied.
+    assert!(source.resolve(DIGEST).is_none());
+}

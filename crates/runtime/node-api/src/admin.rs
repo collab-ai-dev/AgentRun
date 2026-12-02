@@ -9,8 +9,11 @@
 //!   `{template}` where the name is new, `200` where it held the same content, `409` where it holds
 //!   other content. The engine reads the manifests, decodes the images, saves the row and holds
 //!   the template.
-//! - `POST /v1/templates/{name}/startup` needs the startup builder, which the engine does not run
-//!   yet: it answers `unsupported_combination`, and no body is read.
+//! - `POST /v1/templates/{name}/startup` `{vcpus (1), mem_mib (512)}` builds the template's
+//!   startup checkpoint synchronously in a place of the mutations lane and answers
+//!   `{template, vcpus, mem_mib, built_at}`; a later build replaces it, a request during a build
+//!   is told to retry, and until one exists a start of the template from it answers
+//!   `snapshot_not_ready`.
 //! - `GET /livez` answers `200` while the engine runs; `GET /readyz` `200` in the serving phase.
 //!   Both carry the phase and the fence reasons; `readyz` also `traffic_degraded`.
 
@@ -77,7 +80,7 @@ impl OperatorRoutes {
             .route("/v1/drain", post(drain::<D>).delete(undrain::<D>))
             .route("/v1/info", get(info::<D>))
             .route("/v1/templates/{first}", put(template_register::<D>))
-            .route("/v1/templates/{first}/startup", post(template_startup))
+            .route("/v1/templates/{first}/startup", post(template_startup::<D>))
             .route_layer(from_fn_with_state(shared.clone(), gate::<D>))
             .with_state(shared)
     }
@@ -305,8 +308,69 @@ async fn register<D: Driver + 'static>(
     ))
 }
 
-async fn template_startup() -> Response {
-    refused(NodeApiError::unsupported(
-        "building a startup checkpoint: the node runs no startup builder",
+/// What `POST /v1/templates/{name}/startup` takes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartupBody {
+    #[serde(default = "one")]
+    vcpus: u32,
+    #[serde(default = "five_twelve")]
+    mem_mib: u64,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn five_twelve() -> u64 {
+    512
+}
+
+/// What a startup build answers.
+#[derive(Serialize)]
+struct StartupAnswer {
+    template: String,
+    vcpus: u32,
+    mem_mib: u64,
+    built_at: i64,
+}
+
+async fn template_startup<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Response {
+    answer(startup(&shared, name, &body).await)
+}
+
+async fn startup<D: Driver + 'static>(
+    shared: &Shared<D>,
+    name: String,
+    body: &[u8],
+) -> Result<Response> {
+    let body: StartupBody = if body.is_empty() {
+        StartupBody {
+            vcpus: one(),
+            mem_mib: five_twelve(),
+        }
+    } else {
+        serde_json::from_slice(body)
+            .map_err(|error| NodeApiError::invalid(format!("the body: {error}")))?
+    };
+    let size = agentrun_domain::Size::new(body.vcpus, body.mem_mib)
+        .map_err(|error| NodeApiError::invalid(error.to_string()))?;
+    let built = shared
+        .run(LaneKind::Mutations, move |engine| {
+            Ok(engine.build_startup(&name, size)?)
+        })
+        .await?;
+    Ok(json(
+        StatusCode::OK,
+        &StartupAnswer {
+            template: built.template,
+            vcpus: built.vcpus,
+            mem_mib: built.mem_mib,
+            built_at: built.built_at_ms,
+        },
     ))
 }

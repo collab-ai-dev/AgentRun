@@ -125,6 +125,8 @@ fn node() -> TestNode {
                 disk_atime: DiskAtime::Noatime,
                 free_page_hinting: true,
                 network_adapter_profile_version: 1,
+                sentry_revision: None,
+                switcher_revision: None,
             });
         },
         true,
