@@ -142,7 +142,6 @@ fn what_the_engine_does_not_run_is_unsupported_and_a_bad_field_invalid() {
             workload_create(&workload(edit), Some(&resources()), attempt(), MAX).unwrap_err();
         assert!(matches!(error, NodeApiError::Unsupported { .. }), "{error}");
     };
-    unsupported(|w| w["replica_period_secs"] = json!(60));
     unsupported(|w| w["network"]["required_capabilities"] = json!(["dns"]));
     unsupported(|w| w["rootfs"] = json!(["served"]));
     unsupported(|w| w["start"]["export_path"] = json!("/out"));
@@ -452,4 +451,18 @@ fn a_native_start_binds_its_network_in_the_catalog_under_its_effective_digest() 
         .unwrap();
     assert_eq!(bound.restrictions.len(), 1);
     assert_eq!(bound.dns.len(), 1);
+}
+
+#[test]
+fn a_replica_period_protects_the_run() {
+    let start = workload_create(
+        &workload(|w| w["replica_period_secs"] = json!(60)),
+        Some(&resources()),
+        attempt(),
+        MAX,
+    )
+    .unwrap();
+    assert_eq!(start.options.replica_period_secs, Some(60));
+    let unprotected = workload_create(&workload(|_| {}), Some(&resources()), attempt(), MAX).unwrap();
+    assert_eq!(unprotected.options.replica_period_secs, None);
 }

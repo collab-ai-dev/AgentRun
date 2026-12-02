@@ -28,6 +28,9 @@ pub struct StoreTemplateRecord {
     /// The copy of every object the version's manifests name, as its registration bound it.
     #[serde(rename = "copies", skip_serializing_if = "Option::is_none")]
     pub copies: Option<Vec<models::ObjectCopyRef>>,
+    /// The manifests of the images the template's root names (its layers and its image of metadata), as its registration carried them; handed to each node that starts the version.
+    #[serde(rename = "lower_manifests", skip_serializing_if = "Option::is_none")]
+    pub lower_manifests: Option<Vec<std::collections::HashMap<String, serde_json::Value>>>,
     #[serde(rename = "virtual_size")]
     pub virtual_size: u64,
     #[serde(rename = "distribution", deserialize_with = "Option::deserialize")]
@@ -83,6 +86,7 @@ impl StoreTemplateRecord {
             origin,
             durable_location: None,
             copies: None,
+            lower_manifests: None,
             virtual_size,
             distribution,
             flat_disk,

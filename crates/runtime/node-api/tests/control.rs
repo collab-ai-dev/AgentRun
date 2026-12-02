@@ -123,7 +123,7 @@ async fn a_create_the_engine_cannot_run_is_unsupported_and_a_bad_body_invalid() 
     let node = TestNode::new();
     let router = node.router();
     let mut body = create_body(&node, agentrun_identity::Uuid::now_v7());
-    body["workload"]["replica_period_secs"] = json!(60);
+    body["workload"]["rootfs"] = json!(["served"]);
     let answer = call(
         &router,
         "POST",
@@ -1053,7 +1053,7 @@ impl agentrun_node_api::ArtifactResolver for Recording {
         _registered: &internal::RegisteredTemplateRef,
         _reference: &str,
         _deadline_unix_ms: u64,
-    ) -> Result<agentrun_node::TemplatePull, agentrun_error::BoxError> {
+    ) -> Result<agentrun_node::RegisteredRoot, agentrun_error::BoxError> {
         unreachable!("no template is pulled here")
     }
 }

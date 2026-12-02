@@ -29,6 +29,9 @@ pub struct StoreTemplateRegistration {
     /// The copy of each object the manifests name, as the operator's tool uploaded it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
     #[serde(rename = "copies", skip_serializing_if = "Option::is_none")]
     pub copies: Option<Vec<models::ObjectCopyRef>>,
+    /// The manifests of the images the template's root names (its layers and its image of metadata), as the registration carried them, kept with the version.
+    #[serde(rename = "lower_manifests", skip_serializing_if = "Option::is_none")]
+    pub lower_manifests: Option<Vec<std::collections::HashMap<String, serde_json::Value>>>,
     #[serde(rename = "virtual_size")]
     pub virtual_size: u64,
     #[serde(rename = "grants", skip_serializing_if = "Option::is_none")]
@@ -69,6 +72,7 @@ impl StoreTemplateRegistration {
             durable_location,
             object_digests,
             copies: None,
+            lower_manifests: None,
             virtual_size,
             grants: None,
             start: None,

@@ -21,6 +21,7 @@ fn template(
         kernel: None,
         durable_location: None,
         copies: None,
+        lower_manifests: None,
     }
 }
 

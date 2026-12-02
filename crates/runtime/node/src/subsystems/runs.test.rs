@@ -62,6 +62,11 @@ fn the_newest_owner_of_a_page_wins_and_runs_join() {
     assert_eq!(RunTable::decode(&bytes).unwrap(), table);
 }
 
+/// One range of blocks of the base that hold data.
+fn blocks(first: u64, end: u64) -> Vec<std::ops::Range<u64>> {
+    std::iter::once(first..end).collect()
+}
+
 fn runs_of(table: &RunTable) -> Vec<(u64, u64, RunSource)> {
     table
         .runs
@@ -95,7 +100,7 @@ fn a_layer_owns_its_zeros_between_its_data_and_zero_runs_join_over_base_holes() 
         runs_of(&holes),
         vec![(1, 3, RunSource::Layer(1)), (6, 4, RunSource::Zero)]
     );
-    let data = super::derive_over(std::slice::from_ref(&layer), &[0], SIZE, Some(&[8..9]));
+    let data = super::derive_over(std::slice::from_ref(&layer), &[0], SIZE, Some(&blocks(8, 9)));
     assert_eq!(runs_of(&data).len(), 3);
 }
 
@@ -127,7 +132,7 @@ fn a_join_merges_the_writers_runs_over_a_cheap_gap_and_not_over_a_dear_one() {
         (4, Ownership::Data),
         (12, Ownership::Data),
     ]);
-    let base = [0..16];
+    let base = blocks(0, 16);
     let plan = super::plan(&writer, &[], &base, 16, 1024, super::JOIN_PAGES);
     assert_eq!(plan.copy, vec![1..4]);
     assert!(plan.zero.is_empty());
@@ -162,7 +167,7 @@ fn the_cap_merges_the_cheapest_first_and_copies_lower_layers_into_the_writer() {
         (6, Ownership::Data),
         (14, Ownership::Data),
     ]);
-    let base = [0..16];
+    let base = blocks(0, 16);
     let lowers = std::slice::from_ref(&lower);
     let before = derive(&[writer.clone(), lower.clone()], &[0, 0], SIZE);
     assert_eq!(before.runs.len(), 5);
@@ -187,7 +192,7 @@ fn zero_runs_over_a_gap_without_base_data_merge_for_nothing_and_stay_zero() {
     let lower = map(&[(3, Ownership::Zero), (9, Ownership::Zero)]);
     let writer = map(&[(0, Ownership::Data)]);
     // Data in the base only at page 1: the zero runs at 3 and 9 are apart by holes.
-    let base = [1..2];
+    let base = blocks(1, 2);
     let plan = super::plan(&writer, std::slice::from_ref(&lower), &base, 16, 1024, 0);
     assert!(plan.copy.is_empty() && plan.zero.is_empty(), "{plan:?}");
     assert_eq!(plan.runs, 2);

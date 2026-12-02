@@ -1787,6 +1787,11 @@ impl FakeNode {
         FakeNode::build(TemplateHooks::default(), |_| {}, true, None)
     }
 
+    /// [`FakeNode::local`] with its settings changed by `tune`.
+    pub fn local_with(tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
+        FakeNode::build(TemplateHooks::default(), tune, true, None)
+    }
+
     /// A node whose template's guest holds `hooks`, with its settings changed by `tune`.
     pub fn with(hooks: TemplateHooks, tune: impl FnOnce(&mut EngineSettings)) -> FakeNode {
         FakeNode::build(hooks, tune, false, None)
@@ -2150,6 +2155,9 @@ impl FakeNode {
                 network_adapter_profile_version: 1,
             },
             disk,
+            images: Vec::new(),
+            pool: Vec::new(),
+            copies: std::collections::BTreeMap::new(),
         }
     }
 

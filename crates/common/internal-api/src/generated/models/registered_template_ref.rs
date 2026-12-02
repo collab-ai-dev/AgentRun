@@ -20,6 +20,9 @@ pub struct RegisteredTemplateRef {
     /// The copy of each object the template's manifests name, as its registration bound it; a pulling node reads each object at that copy; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
     #[serde(rename = "copies", skip_serializing_if = "Option::is_none")]
     pub copies: Option<Vec<models::ObjectCopyRef>>,
+    /// The manifests of the images the template's root names (its layers and its image of metadata), as its registration carried them; a node takes each by the digest its root's chain document names, and refuses a root one of whose images none of them is.
+    #[serde(rename = "lower_manifests", skip_serializing_if = "Option::is_none")]
+    pub lower_manifests: Option<Vec<std::collections::HashMap<String, serde_json::Value>>>,
     #[serde(rename = "backend")]
     pub backend: models::NodeBackend,
     #[serde(rename = "startups")]
@@ -55,6 +58,7 @@ impl RegisteredTemplateRef {
             origin,
             durable_location: None,
             copies: None,
+            lower_manifests: None,
             backend,
             startups,
             level,

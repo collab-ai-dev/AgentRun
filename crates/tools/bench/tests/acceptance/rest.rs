@@ -61,7 +61,8 @@ fn r3() -> Vec<Scenario> {
             "R3",
             "A withdrawn host's replicated sandboxes restore elsewhere; nothing restores for a silent node",
             host_loss,
-        ),
+        )
+        .within(Duration::from_secs(300)),
         Scenario::linux(
             "r3.cloud-hypervisor-pvm",
             "R3",
@@ -250,7 +251,8 @@ fn vectors() -> Vec<Scenario> {
             "R3",
             "A replica commit delayed past an acknowledged release",
             v16,
-        ),
+        )
+        .within(Duration::from_secs(360)),
         Scenario::run(
             "v17.pause-during-partition",
             "R2",
@@ -1060,15 +1062,72 @@ fn v15() -> Outcome {
     })
 }
 
+/// The stage of `id`'s replica on node `index`, as its row records it.
+fn replica_stage(cell: &Cell, index: usize, id: &agentrun_sdk::SandboxId) -> Option<String> {
+    let control = cell.nodes[index].control().ok()?;
+    let sandbox = agentrun_identity::SandboxId::parse(&id.to_string()).ok()?;
+    let row = control
+        .engine()
+        .store()
+        .node()
+        .read(|view| view.replica(&sandbox))
+        .ok()??;
+    let body: serde_json::Value = row.body.decode("replicas").ok()?;
+    body["stage"].as_str().map(str::to_owned)
+}
+
 fn v16() -> Outcome {
-    let cell = protected_cell(1)?;
+    let cell = Cell::new(&CellSetup {
+        nodes: 1,
+        replicas: 1,
+        links: true,
+        tenant: "replica_period_secs = 30".to_owned(),
+        ..CellSetup::default()
+    })?;
     let client = cell.client(0)?;
     let created = cell.block_on(create_running(&client))?;
     ensure!(
         created.survives_node_failure,
         "a sandbox of a tenant whose policy sets a replica period is not protected, so no replica commit exists"
     );
-    Err("harness: the delayed commit needs a delay on the node's link to the cell".to_owned())
+    let id = id_of(&created)?;
+    // A round's commit is held on the node's path to the cell: the round is published, and the
+    // commit the next pass sends waits on the link. (The simulated guest reads no CPU time, so
+    // only its first round is busy: that round is the one delayed.)
+    let started = std::time::Instant::now();
+    while replica_stage(&cell, 0, &id).as_deref() != Some("committing") {
+        ensure!(
+            started.elapsed() < Duration::from_secs(120),
+            "no round reaches its commit"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let delay = Duration::from_secs(45);
+    cell.links[0].to_cell.delay(delay);
+    let delayed_at = std::time::Instant::now();
+    cell.block_on(async {
+        client.delete_sandbox(&id).await.ctx("the kill")?;
+        Ok::<_, String>(())
+    })?;
+    // While the commit has no decoded answer, the release is not sent: the row stays.
+    while delayed_at.elapsed() + Duration::from_secs(3) < delay {
+        ensure!(
+            replica_stage(&cell, 0, &id).is_some(),
+            "the replica was released while its commit had no answer"
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    crate::node::until(
+        "the commit is answered and the release sent",
+        Duration::from_secs(90),
+        || replica_stage(&cell, 0, &id).is_none(),
+    )?;
+    let anchor = cell.anchor(&id.to_string()).unwrap_or(serde_json::Value::Null);
+    ensure!(
+        anchor.get("replica").is_none_or(serde_json::Value::is_null),
+        "an anchor names a replica of the ended run: {anchor}"
+    );
+    Ok(())
 }
 
 fn v17() -> Outcome {

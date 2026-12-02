@@ -975,6 +975,7 @@ pub fn registered_ref(record: &internal::StoreTemplateRecord) -> internal::Regis
         kernel: record.tools.as_ref().and_then(|t| t.kernel.clone()),
         durable_location: record.durable_location.clone(),
         copies: record.copies.clone(),
+        lower_manifests: record.lower_manifests.clone(),
     }
 }
 

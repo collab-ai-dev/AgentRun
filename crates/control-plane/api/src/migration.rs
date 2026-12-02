@@ -823,9 +823,9 @@ impl ApiService {
             tenancy: tenancy.to_owned(),
             operation_id,
         };
-        let answer = self
+        let reply = self
             .client()
-            .verb::<internal::NodeRestoreStatus>(
+            .send(
                 target,
                 Method::POST,
                 &format!("/internal/v1/sandboxes/{sandbox}:restore-status"),
@@ -833,7 +833,25 @@ impl ApiService {
                 NODE_CALL,
             )
             .await?;
-        Ok(answer.body.state)
+        if !reply.status.is_success() {
+            return Err(crate::store::refusal_of(target.peer(), &reply));
+        }
+        // The state alone decides the step: the run's record is read by the confirm.
+        let value: serde_json::Value = serde_json::from_slice(&reply.body).map_err(|error| {
+            ApiError::Encode {
+                what: "restore status",
+                error,
+                location: snafu::location!(),
+            }
+        })?;
+        serde_json::from_value(value.get("state").cloned().unwrap_or_default()).map_err(|error| {
+            tracing::info!(body = %String::from_utf8_lossy(&reply.body), "a restore status");
+            ApiError::Encode {
+                what: "restore status",
+                error,
+                location: snafu::location!(),
+            }
+        })
     }
 
     async fn restore_handoff(
@@ -967,7 +985,13 @@ impl ApiService {
                     "the checkpoint is not held by the cell",
                 )
             })?;
-        let mut ready = convert::ready_descriptor(&artifact).ok_or_else(|| {
+        // A checkpoint its peers hold reads as sealed; with a durable location it restores as
+        // a ready one does.
+        let mut readable = artifact.clone();
+        if readable.held.is_some() && !readable.durable_locations.is_empty() {
+            readable.state = internal::ArtifactState::Ready;
+        }
+        let mut ready = convert::ready_descriptor(&readable).ok_or_else(|| {
             ApiError::refused(
                 PublicCode::ArtifactUnavailable,
                 "the checkpoint has no durable location to restore from",

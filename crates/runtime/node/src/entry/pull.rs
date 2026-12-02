@@ -9,8 +9,10 @@
 //! node's own answers `node_infeasible` before any place is taken; an object that cannot be
 //! fetched answers `node_fault`. A held template starts no pull.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::FileExt;
+use std::io::Read as _;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +29,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::engine::Engine;
 use crate::entry::capture::prepare_staging;
+use crate::entry::registered::{PoolPin, decoded_path};
 use crate::entry::warm::WarmSpec;
 use crate::entry::{CreateOutcome, CreateRequest, StartOptions, StartSource};
 use crate::error::{EngineError, Result, StaleInstanceSnafu};
@@ -65,6 +68,14 @@ pub struct TemplatePull {
     pub template: ResolvedTemplate,
     /// Its writable disk's base.
     pub disk: TemplateDisk,
+    /// The chain documents of the read-only images its VM names, each decoded into the decoded
+    /// store where the store does not hold it.
+    pub images: Vec<Vec<u8>>,
+    /// The files of the tools pool its VM names, fetched where the pool does not hold them.
+    pub pool: Vec<PoolPin>,
+    /// The copy at the origin of each object its documents name, by object name; an object
+    /// with none is read by its name alone.
+    pub copies: BTreeMap<String, String>,
 }
 
 /// A pull in flight, which later starts of the same template join.
@@ -351,38 +362,29 @@ impl<D: Driver + 'static> Engine<D> {
                     Ok(Some(path))
                 }
                 TemplateDisk::Chain { document } => {
-                    let document = DiskChainDocument::decode(document)
-                        .map(|frozen| frozen.into_parts().0)
-                        .map_err(|error| {
-                            fault(
-                                origin,
-                                format!("the template's chain does not decode: {error}"),
-                            )
-                        })?;
-                    let path = data
-                        .join("decoded")
-                        .join(format!("{}.img", document.assembly_digest()).replace(':', "-"));
-                    if fs::metadata(&path).is_ok_and(|meta| meta.len() == document.virtual_size) {
-                        return Ok(Some(path));
-                    }
-                    let files: Vec<RemoteFile> = document
-                        .lowers
-                        .iter()
-                        .enumerate()
-                        .map(|(index, layer)| RemoteFile {
-                            digest: layer.name.to_string(),
-                            size: layer.encoded_size,
-                            name: format!("layer-{index}"),
-                        })
-                        .collect();
-                    fetch(&files)?;
-                    let layers: Vec<PathBuf> =
-                        files.iter().map(|file| staging.join(&file.name)).collect();
-                    decode_chain(&document, &layers, &path)?;
-                    Ok(Some(path))
+                    decode_fetched(document, &pull.copies, data, &staging, "root", &fetch)
+                        .map(Some)
                 }
             }
         })();
+        // Each image the VM names, then each pinned file of the tools pool.
+        let pulled = pulled.and_then(|base| {
+            for (index, document) in pull.images.iter().enumerate() {
+                decode_fetched(
+                    document,
+                    &pull.copies,
+                    data,
+                    &staging,
+                    &format!("image-{index}"),
+                    &fetch,
+                )?;
+            }
+            for (index, pin) in pull.pool.iter().enumerate() {
+                pool_file(pin, data, &staging, index, &fetch)
+                    .map_err(|error| fault(origin, error.to_string()))?;
+            }
+            Ok(base)
+        });
         let _ = fs::remove_dir_all(&staging);
         let base = pulled?;
         if Instant::now() >= deadline {
@@ -395,6 +397,117 @@ impl<D: Driver + 'static> Engine<D> {
             .install_pulled(&pull.template, base.as_deref())
             .map_err(|error| fault(origin, format!("the pulled template is not held: {error}")))
     }
+}
+
+/// The key an object of a template is fetched by: its copy at the origin, else its name.
+fn key_of(name: &str, copies: &BTreeMap<String, String>) -> String {
+    match copies.get(name) {
+        Some(copy) => format!("objects/{name}.{copy}"),
+        None => name.to_owned(),
+    }
+}
+
+/// Decodes the chain `document` into the decoded store where it does not hold it, fetching its
+/// layers into `staging` (named after `label`) through `fetch`; answers the decoded image.
+fn decode_fetched(
+    document: &[u8],
+    copies: &BTreeMap<String, String>,
+    data: &Path,
+    staging: &Path,
+    label: &str,
+    fetch: &dyn Fn(&[RemoteFile]) -> Result<u64>,
+) -> Result<PathBuf> {
+    let document = DiskChainDocument::decode(document)
+        .map(|frozen| frozen.into_parts().0)
+        .map_err(|error| EngineError::ArtifactUnavailable {
+            what: format!("the template's chain does not decode: {error}"),
+            location: snafu::location!(),
+        })?;
+    let path = decoded_path(data, &document);
+    if fs::metadata(&path).is_ok_and(|meta| meta.len() == document.virtual_size) {
+        return Ok(path);
+    }
+    let files: Vec<RemoteFile> = document
+        .lowers
+        .iter()
+        .enumerate()
+        .map(|(index, layer)| RemoteFile {
+            digest: key_of(&layer.name.to_string(), copies),
+            size: layer.encoded_size,
+            name: format!("{label}-layer-{index}"),
+        })
+        .collect();
+    fetch(&files)?;
+    let layers: Vec<PathBuf> = files.iter().map(|file| staging.join(&file.name)).collect();
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|error| EngineError::Io {
+            what: "create the decoded store",
+            path: dir.to_path_buf(),
+            error,
+            location: snafu::location!(),
+        })?;
+    }
+    decode_chain(&document, &layers, &path)?;
+    Ok(path)
+}
+
+/// Holds `pin` in the tools pool: a file of its size already there is the pool's; otherwise it
+/// is fetched into `staging`, hashed against its digest, made read-only and placed.
+fn pool_file(
+    pin: &PoolPin,
+    data: &Path,
+    staging: &Path,
+    index: usize,
+    fetch: &dyn Fn(&[RemoteFile]) -> Result<u64>,
+) -> Result<PathBuf> {
+    let path = pin.path(data);
+    if fs::metadata(&path).is_ok_and(|meta| meta.len() == pin.size) {
+        return Ok(path);
+    }
+    let name = format!("pool-{index}");
+    fetch(&[RemoteFile {
+        digest: pin.key(),
+        size: pin.size,
+        name: name.clone(),
+    }])?;
+    let fetched = staging.join(&name);
+    let io = |what: &'static str, at: &Path| {
+        let at = at.to_path_buf();
+        move |error: std::io::Error| EngineError::Io {
+            what,
+            path: at,
+            error,
+            location: snafu::location!(),
+        }
+    };
+    let mut file = fs::File::open(&fetched).map_err(io("open a fetched pool file", &fetched))?;
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(io("hash a fetched pool file", &fetched))?;
+        if read == 0 {
+            break;
+        }
+        sha2::Digest::update(&mut hasher, buffer.get(..read).unwrap_or_default());
+    }
+    let digest = agentrun_identity::ObjectDigest::from_bytes(
+        sha2::Digest::finalize(hasher).into(),
+    );
+    if digest != pin.digest {
+        return Err(EngineError::ArtifactUnavailable {
+            what: format!("the pool file fetched for {} hashes to {digest}", pin.digest),
+            location: snafu::location!(),
+        });
+    }
+    fs::set_permissions(&fetched, fs::Permissions::from_mode(0o444))
+        .map_err(io("make a pool file read-only", &fetched))?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(io("create the tools pool", dir))?;
+    }
+    fs::rename(&fetched, &path).map_err(io("place a pool file", &path))?;
+    Ok(path)
 }
 
 /// Places a fetched image in the decoded store.

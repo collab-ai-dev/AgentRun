@@ -104,15 +104,49 @@ impl GuestKit {
         }
     }
     /// The kit the node file gives a node of `backend` whose guests are of `architecture`,
-    /// booting `tools`: the backend's runtime, kernel and base command line, the machine's
-    /// default size and free page reporting, the template section's access-time mode (`noatime`
-    /// where it names none).
+    /// booting `tools`: [`GuestBase::of_node_file`] with the tools drive.
     pub fn of_node_file(
         control: &agentrun_node_config::ControlSection<'_>,
         backend: agentrun_node_config::Backend,
         architecture: agentrun_vmm_ir::GuestArch,
         tools: ToolsDrive,
     ) -> Result<GuestKit> {
+        Ok(GuestBase::of_node_file(control, backend, architecture)?.with_tools(tools))
+    }
+}
+
+/// What every VM the node builds boots with besides its root and its tools: the node's guest
+/// runtime, kernel and base command line, its default size and its disks' access-time mode. A
+/// node-configured template adds the node's tools drive; a registered template the tools image
+/// and kernel its version pins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestBase {
+    /// The node's Linux guest runtime.
+    pub runtime: GuestRuntime,
+    /// The node's own kernel, which a version that pins none boots.
+    pub kernel: Option<HostPath>,
+    /// The node's base command line.
+    pub boot_args: String,
+    /// The size a boot that names none runs at.
+    pub default_size: Size,
+    /// The access-time mode of the guest's writable disks.
+    pub disk_atime: DiskAtime,
+    /// Whether the guest reports its free pages.
+    pub free_page_hinting: bool,
+    /// The guest's network profile.
+    pub network_adapter_profile_version: u32,
+}
+
+impl GuestBase {
+    /// The base the node file gives a node of `backend` whose guests are of `architecture`:
+    /// the backend's runtime, kernel and base command line, the machine's default size and
+    /// free page reporting, the template section's access-time mode (`noatime` where it names
+    /// none).
+    pub fn of_node_file(
+        control: &agentrun_node_config::ControlSection<'_>,
+        backend: agentrun_node_config::Backend,
+        architecture: agentrun_vmm_ir::GuestArch,
+    ) -> Result<GuestBase> {
         let vmm = control.vmm;
         // Only Firecracker's section names another guest system than Linux.
         let (os, kernel, boot_args) = match backend {
@@ -138,22 +172,35 @@ impl GuestKit {
             Some("relatime") => DiskAtime::Relatime,
             Some(other) => return Err(invalid(format!("template.disk_atime {other}"))),
         };
-        Ok(GuestKit {
+        Ok(GuestBase {
             runtime: GuestRuntime {
                 os,
                 architecture,
                 boot: agentrun_vmm_ir::GuestBoot::LinuxKernel,
             },
-            tools,
             kernel: kernel.map(|path| host_path(path)).transpose()?,
             boot_args: boot_args.unwrap_or_default(),
             default_size,
             disk_atime,
             free_page_hinting: machine.balloon_free_page_reporting,
             network_adapter_profile_version: 1,
+        })
+    }
+
+    /// The kit of this base booting `tools`.
+    pub fn with_tools(self, tools: ToolsDrive) -> GuestKit {
+        GuestKit {
+            runtime: self.runtime,
+            tools,
+            kernel: self.kernel,
+            boot_args: self.boot_args,
+            default_size: self.default_size,
+            disk_atime: self.disk_atime,
+            free_page_hinting: self.free_page_hinting,
+            network_adapter_profile_version: self.network_adapter_profile_version,
             sentry_revision: None,
             switcher_revision: None,
-        })
+        }
     }
 }
 
@@ -1055,4 +1102,4 @@ impl<D: Driver + 'static> Engine<D> {
 
 #[cfg(test)]
 #[path = "register.test.rs"]
-mod tests;
+pub(crate) mod tests;

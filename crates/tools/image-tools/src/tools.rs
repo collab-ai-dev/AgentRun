@@ -342,9 +342,10 @@ pub async fn publish_tools(request: &PublishTools) -> Result<ToolsReleaseStage> 
 
     let client = OriginClient::new(ClientSettings::default()).context(OriginSnafu)?;
     let origin = Origin::open(&request.origin, &client).context(OriginSnafu)?;
-    let mut sent = std::collections::BTreeSet::new();
+    // Each file once, under a new copy the stage names, so a node fetches it there by digest.
+    let mut sent: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     for (path, digest, size) in uploads {
-        if !sent.insert(digest.clone()) {
+        if sent.contains_key(&digest) {
             continue;
         }
         let Ok(object) = ObjectDigest::parse(&format!("sha256:{digest}")) else {
@@ -354,15 +355,27 @@ pub async fn publish_tools(request: &PublishTools) -> Result<ToolsReleaseStage> 
             action: "open the file",
             path: &path,
         })?;
+        let copy = PhysicalCopy::mint(ObjectName::Content(object));
         Upload {
             origin: &origin,
-            copy: PhysicalCopy::mint(ObjectName::Content(object)),
+            copy,
             size,
             resume: None,
         }
         .send(Arc::new(file), Arc::new(NoPermits))
         .await
         .context(OriginSnafu)?;
+        sent.insert(digest, copy.copy.to_string());
+    }
+    let copy_of = |digest: &str| {
+        sent.get(digest.strip_prefix("sha256:").unwrap_or(digest))
+            .cloned()
+    };
+    for image in &mut images {
+        image.copy = copy_of(&image.digest);
+    }
+    for kernel in &mut kernels {
+        kernel.copy = copy_of(&kernel.digest);
     }
     let mut stage = ToolsReleaseStage::new(images);
     if !kernels.is_empty() {

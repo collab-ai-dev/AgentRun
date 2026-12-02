@@ -378,6 +378,26 @@ fn resolver_of(resolver: Option<&dyn ArtifactResolver>) -> Result<&dyn ArtifactR
     })
 }
 
+/// The pull of the registered template `template` names, or none where the node holds it: its
+/// documents read through the resolver, its VM built by the engine.
+fn registered_pull<D: Driver + 'static>(
+    engine: &Engine<D>,
+    resolver: Option<&dyn ArtifactResolver>,
+    template: &internal::RegisteredTemplateRef,
+    reference: &str,
+    budget: std::time::Duration,
+) -> Result<Option<agentrun_node::TemplatePull>> {
+    if engine.holds_template(reference) {
+        return Ok(None);
+    }
+    let root = resolver_of(resolver)?
+        .template(template, reference, deadline_of(budget))
+        .context(crate::error::ResolveSnafu {
+            what: "a registered template",
+        })?;
+    Ok(Some(engine.registered_pull(root)?))
+}
+
 /// The Unix milliseconds at which a start of `budget` from now gives up.
 fn deadline_of(budget: std::time::Duration) -> u64 {
     let now = std::time::SystemTime::now()
@@ -411,13 +431,7 @@ pub(crate) fn start_workload<D: Driver + 'static>(
                 let StartSource::Template { reference } = &create.source else {
                     return Err(NodeApiError::invalid("a boot names its template"));
                 };
-                Some(
-                    resolver_of(resolver)?
-                        .template(&template, reference, deadline_of(create.budget))
-                        .context(crate::error::ResolveSnafu {
-                            what: "a registered template",
-                        })?,
-                )
+                registered_pull(engine, resolver, &template, reference, create.budget)?
             }
             Some(Registered::Snapshot(_)) => {
                 return Err(NodeApiError::invalid("warm stock is built by a boot"));
@@ -431,12 +445,10 @@ pub(crate) fn start_workload<D: Driver + 'static>(
             let StartSource::Template { reference } = &create.source else {
                 return Err(NodeApiError::invalid("a boot names its template"));
             };
-            let pull = resolver_of(resolver)?
-                .template(&template, reference, deadline_of(create.budget))
-                .context(crate::error::ResolveSnafu {
-                    what: "a registered template",
-                })?;
-            Ok(engine.create_pulling_with(create, pull, offer, options)?)
+            match registered_pull(engine, resolver, &template, reference, create.budget)? {
+                Some(pull) => Ok(engine.create_pulling_with(create, pull, offer, options)?),
+                None => Ok(engine.create_placed(create, offer, options)?),
+            }
         }
         Some(Registered::Snapshot(source)) => {
             if let StartSource::Checkpoint { artifact_id } = &create.source
@@ -969,6 +981,9 @@ async fn resize<D: Driver + 'static>(
     .await
 }
 
+/// The longest running time a lifecycle names, in seconds.
+const MAX_TTL_SECS: u64 = 604_800;
+
 /// The engine's create of an archived resume's restore.
 fn restore_create<D: Driver + 'static>(
     engine: &Engine<D>,
@@ -1054,8 +1069,11 @@ async fn restore<D: Driver + 'static>(
                     .expires_at
                     .saturating_sub(engine.now_ms())
                     .max(1_000);
-                create.lifecycle.ttl_secs =
-                    Some(u64::try_from(left_ms).unwrap_or(u64::MAX).div_ceil(1_000));
+                // A deadline past the longest TTL is no deadline the run counts down.
+                let left_secs = u64::try_from(left_ms).unwrap_or(u64::MAX).div_ceil(1_000);
+                if left_secs <= MAX_TTL_SECS {
+                    create.lifecycle.ttl_secs = Some(left_secs);
+                }
             }
             let artifact = descriptor_artifact(&request.source)?;
             // The kept copy restores as it lies; a checkpoint the node does not hold is

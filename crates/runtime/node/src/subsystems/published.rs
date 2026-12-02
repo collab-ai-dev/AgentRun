@@ -168,6 +168,16 @@ impl PublishedReader {
         }
     }
 
+    /// The documents of the registered template `reference` names, read before
+    /// `deadline_unix_ms`.
+    pub fn registered(
+        &self,
+        reference: &agentrun_internal_api::models::RegisteredTemplateRef,
+        deadline_unix_ms: u64,
+    ) -> Result<crate::entry::RegisteredRoot, BoxError> {
+        crate::entry::read_reference(&*self.reads, reference, deadline_unix_ms)
+    }
+
     /// The roots kept, and their bytes.
     pub fn kept(&self) -> (usize, usize) {
         let kept = self.kept.lock();

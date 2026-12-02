@@ -17,6 +17,9 @@ pub struct ToolsKernel {
     pub release: String,
     #[serde(rename = "switcher_revision", skip_serializing_if = "Option::is_none")]
     pub switcher_revision: Option<u32>,
+    /// The physical copy the release's upload wrote at the cell's durable origin (`objects/<digest>.<copy>`): a node that does not hold the kernel fetches it there. Absent, a node boots the kernel only from its own pool.
+    #[serde(rename = "copy", skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
 }
 
 impl ToolsKernel {
@@ -34,6 +37,7 @@ impl ToolsKernel {
             size_bytes,
             release,
             switcher_revision: None,
+            copy: None,
         }
     }
 }

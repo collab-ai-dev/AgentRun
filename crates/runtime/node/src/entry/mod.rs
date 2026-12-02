@@ -22,6 +22,7 @@ pub(crate) mod publish;
 pub(crate) mod pull;
 mod reads;
 mod register;
+pub(crate) mod registered;
 pub(crate) mod remote;
 pub(crate) mod replica;
 mod resize;
@@ -67,8 +68,11 @@ pub use reads::{
     BindingPhase, BindingView, ExportEntry, ExportsView, GuestMetrics, GuestSentry,
     GuestSentryLauncher, SnapshotView, UsageView,
 };
+pub use registered::{
+    PinnedTools, PoolPin, RegisteredRoot, RegisteredTemplate, read_reference, read_registered,
+};
 pub use register::{
-    ConfiguredDrive, GuestKit, RegisterOutcome, TemplateIdentity, TemplateRegistration,
+    ConfiguredDrive, GuestBase, GuestKit, RegisterOutcome, TemplateIdentity, TemplateRegistration,
     check_template_name, configured_registrations, kernel_switcher, read_tools_drive,
     sentry_boot_line, sentry_of,
 };

@@ -1089,10 +1089,10 @@ impl LocalAssembly {
         let base = dir.join(MEMORY_BASE);
         let Ok(meta) = fs::metadata(&base) else {
             // No base in the directory: every page counts as data, the costliest reading.
-            return Ok(vec![0..blocks]);
+            return Ok(std::iter::once(0..blocks).collect());
         };
         if std::os::unix::fs::FileTypeExt::is_block_device(&meta.file_type()) {
-            return Ok(vec![0..blocks]);
+            return Ok(std::iter::once(0..blocks).collect());
         }
         agentrun_chains::data_blocks(&base, size).map_err(chain_error("find a base's data"))
     }

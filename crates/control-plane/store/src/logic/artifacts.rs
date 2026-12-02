@@ -798,8 +798,9 @@ pub fn read(
     let Some(artifact) = load(tx, artifact_id, Lock::None, true)? else {
         return refuse(Refusal::NotFound, format!("no artifact {artifact_id}"));
     };
+    // A handoff's checkpoint its peers hold is the tenant's to restore, as a ready one is.
     if let Some(reader) = reader
-        && (artifact.state != "ready"
+        && ((artifact.state != "ready" && artifact.state != HELD)
             || !readable_by(&artifact.record, &artifact.record.grants, reader))
     {
         return refuse(Refusal::NotFound, format!("no artifact {artifact_id}"));

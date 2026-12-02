@@ -155,6 +155,9 @@ pub struct EngineSettings {
     /// The guest kit a node-configured template's VM is built from; none refuses a template
     /// registration.
     pub guest: Option<crate::entry::GuestKit>,
+    /// The guest base a registered template's VM is built from, with the tools its version
+    /// pins; none refuses a start of a registered template the node does not hold.
+    pub guest_base: Option<crate::entry::GuestBase>,
     /// The artifact root (`artifact_storage.root`): toolkit images live under it; none keeps
     /// them under the data directory.
     pub artifact_root: Option<PathBuf>,
@@ -263,6 +266,7 @@ impl EngineSettings {
             archive_retry_max: Duration::from_secs(300),
             fork_max: 16,
             guest: None,
+            guest_base: None,
             artifact_root: None,
             diagnostics: DiagnosticsSettings::default(),
             memory_object_compression: agentrun_publication::Compression::MEMORY_DEFAULT,

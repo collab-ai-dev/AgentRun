@@ -610,6 +610,7 @@ pub fn register(tx: &mut dyn Tx, request: &StoreTemplateRegistration) -> Result<
         origin: request.origin.clone(),
         durable_location: Some(request.durable_location.clone()),
         copies: request.copies.clone(),
+        lower_manifests: request.lower_manifests.clone(),
         virtual_size: request.virtual_size,
         distribution: None,
         flat_disk: false,
@@ -1040,6 +1041,7 @@ pub fn distributed(tx: &mut dyn Tx) -> Result<StoreDistributedTemplates> {
             kernel: record.tools.as_ref().and_then(|t| t.kernel.clone()),
             durable_location: record.durable_location.clone(),
             copies: record.copies.clone(),
+            lower_manifests: record.lower_manifests.clone(),
         });
     }
     Ok(StoreDistributedTemplates { templates: out })

@@ -600,6 +600,21 @@ pub fn guest_kit(
     Ok(Some(kit))
 }
 
+/// The node's guest base: the backend's kernel and base command line, the machine's default
+/// size and the template section's disk modes, for the guests of the host's architecture.
+pub fn guest_base(
+    configuration: &NodeConfiguration,
+    kind: BackendKind,
+) -> Result<agentrun_node::GuestBase> {
+    let backend = match kind {
+        BackendKind::Firecracker => agentrun_node_config::Backend::Firecracker,
+        BackendKind::CloudHypervisor => agentrun_node_config::Backend::CloudHv,
+        BackendKind::Simulated => agentrun_node_config::Backend::Simulated,
+    };
+    agentrun_node::GuestBase::of_node_file(&configuration.control(), backend, host_architecture())
+        .map_err(boxed("build the guest base"))
+}
+
 /// The watchdog's verdict: whether the process makes progress.
 type Verdict = Box<dyn Fn() -> bool + Send + Sync>;
 
@@ -779,6 +794,9 @@ impl<B: Backend> ControlProcess<B> {
         // The node's own templates boot from its guest kit: its tools drive and its kernel,
         // read and checked against their attestations once, at start.
         settings.guest = guest_kit(&configuration, B::KIND)?;
+        // A registered template boots the tools and kernel its version pins over the node's
+        // own guest base.
+        settings.guest_base = Some(guest_base(&configuration, B::KIND)?);
         settings.artifact_root = configuration.artifact_storage.root.clone();
 
         progress.enter("raise the open-descriptor limit");

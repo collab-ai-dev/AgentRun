@@ -18,6 +18,8 @@ pub struct Link {
     target: Arc<Mutex<SocketAddr>>,
     cut: Arc<AtomicBool>,
     carried: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+    /// Until when a connection waits before it is relayed, as `tc` delays a path.
+    held_until: Arc<Mutex<Option<tokio::time::Instant>>>,
 }
 
 impl Link {
@@ -32,6 +34,7 @@ impl Link {
             target: Arc::new(Mutex::new(target)),
             cut: Arc::new(AtomicBool::new(false)),
             carried: Arc::new(Mutex::new(Vec::new())),
+            held_until: Arc::new(Mutex::new(None)),
         };
         let serving = link.clone();
         runtime.spawn(async move {
@@ -41,7 +44,11 @@ impl Link {
                     continue;
                 }
                 let target = *serving.target.lock();
+                let held_until = *serving.held_until.lock();
                 let relay = tokio::spawn(async move {
+                    if let Some(until) = held_until {
+                        tokio::time::sleep_until(until).await;
+                    }
                     if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
                         let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
                     }
@@ -62,6 +69,15 @@ impl Link {
     /// Cuts the link: what it carries closes, and it refuses what comes until restored.
     pub fn cut(&self) {
         self.cut.store(true, Ordering::SeqCst);
+        for handle in self.carried.lock().drain(..) {
+            handle.abort();
+        }
+    }
+
+    /// Delays the link for `delay`: what it carries closes, and every connection made until
+    /// then waits that long before anything it sent is relayed.
+    pub fn delay(&self, delay: std::time::Duration) {
+        *self.held_until.lock() = Some(tokio::time::Instant::now() + delay);
         for handle in self.carried.lock().drain(..) {
             handle.abort();
         }

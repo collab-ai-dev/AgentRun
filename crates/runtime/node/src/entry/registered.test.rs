@@ -1,0 +1,383 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use agentrun_artifact_format::{AgentVersion, DiskChainDocument, Manifest, RootRole};
+use agentrun_domain::Size;
+use agentrun_error::BoxError;
+use agentrun_internal_api::models as internal;
+use agentrun_node_store::NodeState;
+use agentrun_vmm_ir::{DiskAtime, GuestArch, GuestRuntime, Root, RootBacking};
+use sha2::Digest as _;
+
+use super::{RegisteredTemplate, decoded_path, read_registered};
+use crate::entry::GuestBase;
+use crate::entry::register::tests::overlay_root;
+use crate::subsystems::PublicationReads;
+use crate::testing::{FakeNode, sandbox};
+
+const MIB: u64 = 1 << 20;
+
+/// The origin's documents, read from the fake remote's objects.
+struct Reads(Arc<crate::testing::FakeRemote>);
+
+impl PublicationReads for Reads {
+    fn read_root(&self, _read: crate::subsystems::RootRead<'_>) -> Result<Vec<u8>, BoxError> {
+        unreachable!("a template has no publication root")
+    }
+
+    fn fetch_document(&self, key: &str, _deadline_unix_ms: u64) -> Result<Vec<u8>, BoxError> {
+        let path = self.0.objects.lock().get(key).cloned().ok_or_else(|| {
+            BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a document".to_owned(),
+                reason: format!("the origin holds no {key}"),
+                retryable: false,
+                location: snafu::location!(),
+            })
+        })?;
+        Ok(fs::read(path).unwrap())
+    }
+}
+
+fn base() -> GuestBase {
+    GuestBase {
+        runtime: GuestRuntime::linux(GuestArch::X86_64),
+        kernel: None,
+        boot_args: "console=off".to_owned(),
+        default_size: Size::new(1, 512).unwrap(),
+        disk_atime: DiskAtime::Noatime,
+        free_page_hinting: true,
+        network_adapter_profile_version: 1,
+    }
+}
+
+fn node() -> FakeNode {
+    FakeNode::local_with(|settings| settings.guest_base = Some(base()))
+}
+
+/// The copy every object of a test origin is stored under.
+fn copy_of(index: usize) -> String {
+    format!("{:032x}", 0x0190_0000_0000_7000_8000_0000_0000_0000u128 + index as u128)
+}
+
+/// A file of `size` bytes and its digest.
+fn pinned_file(path: &Path, size: u64, fill: u8) -> String {
+    let bytes = vec![fill; usize::try_from(size).unwrap()];
+    fs::write(path, &bytes).unwrap();
+    let hex: String = sha2::Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("sha256:{hex}")
+}
+
+/// A registered template of `layers` layers published to the fake origin: every object under a
+/// copy of its own, and a tools image (and a kernel) beside them.
+struct Published {
+    reference: internal::RegisteredTemplateRef,
+    out: PathBuf,
+}
+
+fn publish(node: &FakeNode, layers: usize) -> Published {
+    let work = node.dir.path().join("work");
+    let out = node.dir.path().join("out");
+    fs::create_dir_all(&work).unwrap();
+    let manifest = overlay_root(&work, &out, layers, 0x41);
+    let upper: Manifest = Manifest::decode(&fs::read(&manifest).unwrap())
+        .unwrap()
+        .document()
+        .clone();
+    let chain = upper.blobs.iter().find(|b| b.name == "chain").unwrap();
+    let document = DiskChainDocument::decode(&fs::read(out.join(chain.digest.to_string())).unwrap())
+        .unwrap()
+        .into_parts()
+        .0;
+    let RootRole::OverlayUpper {
+        layers: lowers,
+        metadata,
+        ..
+    } = &document.root
+    else {
+        panic!("not an upper")
+    };
+    let lower_manifests: Vec<_> = metadata
+        .iter()
+        .chain(lowers.iter())
+        .map(|digest| {
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(out.join(digest.to_string())).unwrap()).unwrap();
+            value.as_object().unwrap().clone().into_iter().collect()
+        })
+        .collect();
+    let mut copies = Vec::new();
+    for (index, entry) in fs::read_dir(&out).unwrap().flatten().enumerate() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let copy = copy_of(index);
+        node.remote
+            .objects
+            .lock()
+            .insert(format!("objects/{name}.{copy}"), entry.path());
+        copies.push(internal::ObjectCopyRef {
+            name,
+            copy,
+            new: None,
+        });
+    }
+    let root_copy = copies
+        .iter()
+        .find(|c| c.name == chain.digest.to_string())
+        .unwrap()
+        .copy
+        .clone();
+    let tools_path = node.dir.path().join("tools.erofs");
+    let tools_digest = pinned_file(&tools_path, 2 * MIB, 0x7e);
+    let tools_copy = copy_of(900);
+    node.remote.objects.lock().insert(
+        format!("objects/{tools_digest}.{tools_copy}"),
+        tools_path,
+    );
+    let mut tools = internal::ToolsImage::new(
+        internal::tools_image::System::Linux,
+        internal::tools_image::Architecture::X8664,
+        internal::tools_image::Flavor::Envd,
+        tools_digest,
+        2 * MIB,
+        internal::tools_image::Format::ToolsErofs,
+        "1.3".to_owned(),
+    );
+    tools.copy = Some(tools_copy);
+    let kernel_path = node.dir.path().join("vmlinux");
+    let kernel_digest = pinned_file(&kernel_path, 4096, 0x6b);
+    let kernel_copy = copy_of(901);
+    node.remote.objects.lock().insert(
+        format!("objects/{kernel_digest}.{kernel_copy}"),
+        kernel_path,
+    );
+    let mut kernel = internal::ToolsKernel::new(
+        internal::tools_kernel::Architecture::X8664,
+        internal::tools_kernel::Backend::Firecracker,
+        kernel_digest,
+        4096,
+        "6.18".to_owned(),
+    );
+    kernel.copy = Some(kernel_copy);
+    let reference = internal::RegisteredTemplateRef {
+        runtime: Default::default(),
+        artifact_id: format!("art1-t0a1b2c3-{}", "0123456789abcdef".repeat(2)),
+        manifest_digest: upper_digest(&manifest),
+        origin: "origin-1".to_owned(),
+        durable_location: Some(format!(
+            "origin://origin-1/objects/{}.{root_copy}",
+            chain.digest
+        )),
+        copies: Some(copies),
+        lower_manifests: Some(lower_manifests),
+        backend: internal::NodeBackend::default(),
+        startups: Vec::new(),
+        level: internal::DistributionLevel::Head,
+        flat_disk: false,
+        flat_memory: false,
+        tools: Some(tools),
+        kernel: Some(kernel),
+    };
+    Published { reference, out }
+}
+
+fn upper_digest(manifest: &Path) -> String {
+    Manifest::decode(&fs::read(manifest).unwrap())
+        .unwrap()
+        .digest()
+        .to_string()
+}
+
+fn reads(node: &FakeNode) -> Reads {
+    Reads(Arc::clone(&node.remote))
+}
+
+#[test]
+fn a_reference_names_its_root_copies_and_pins() {
+    let node = node();
+    let published = publish(&node, 2);
+    let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+    assert!(template.root_key.starts_with("objects/sha256:"));
+    assert_eq!(template.lower_manifests.len(), 3);
+    let tools = template.tools.as_ref().unwrap();
+    assert_eq!(tools.agent_wire, AgentVersion { major: 1, minor: 3 });
+    assert!(!tools.agent_disk);
+    assert!(tools.file.key().starts_with("objects/sha256:"));
+    assert_eq!(template.kernel.as_ref().unwrap().size, 4096);
+
+    let mut nowhere = published.reference.clone();
+    nowhere.durable_location = None;
+    assert!(RegisteredTemplate::from_reference(&nowhere).is_err());
+    let mut elsewhere = published.reference.clone();
+    elsewhere.durable_location = Some("origin://origin-2/objects/x.y".to_owned());
+    assert!(RegisteredTemplate::from_reference(&elsewhere).is_err());
+}
+
+#[test]
+fn the_root_and_each_image_are_read_at_their_copies_in_attach_order() {
+    let node = node();
+    let published = publish(&node, 2);
+    let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+    let root = read_registered(&reads(&node), template, u64::MAX).unwrap();
+    let roles: Vec<&'static str> = root
+        .images
+        .iter()
+        .map(|bytes| DiskChainDocument::decode(bytes).unwrap().document().root.kind())
+        .collect();
+    assert_eq!(roles, ["overlay_metadata", "overlay_lower", "overlay_lower"]);
+    assert_eq!(
+        DiskChainDocument::decode(&root.root).unwrap().document().root.kind(),
+        "overlay_upper"
+    );
+    assert!(published.out.is_dir());
+}
+
+#[test]
+fn a_root_whose_image_the_reference_holds_no_manifest_of_is_refused() {
+    let node = node();
+    let mut published = publish(&node, 2);
+    published
+        .reference
+        .lower_manifests
+        .as_mut()
+        .unwrap()
+        .remove(1);
+    let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+    let error = read_registered(&reads(&node), template, u64::MAX).unwrap_err();
+    assert!(error.to_string().contains("do not hold"), "{error}");
+}
+
+#[test]
+fn a_root_document_that_is_not_its_name_is_refused() {
+    let node = node();
+    let published = publish(&node, 1);
+    let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+    // The root's key now serves another object's bytes.
+    let other = node
+        .remote
+        .objects
+        .lock()
+        .iter()
+        .find(|(key, _)| **key != template.root_key && key.starts_with("objects/"))
+        .map(|(_, path)| path.clone())
+        .unwrap();
+    node.remote
+        .objects
+        .lock()
+        .insert(template.root_key.clone(), other);
+    let error = read_registered(&reads(&node), template, u64::MAX).unwrap_err();
+    assert!(error.to_string().contains("is not"), "{error}");
+}
+
+#[test]
+fn a_registered_template_is_pulled_its_vm_built_from_the_pinned_tools_and_booted() {
+    let node = node();
+    let published = publish(&node, 2);
+    let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+    let root = read_registered(&reads(&node), template.clone(), u64::MAX).unwrap();
+    let engine = node.engine();
+    assert!(!engine.holds_template(&template.artifact));
+    let pull = engine.registered_pull(root).unwrap();
+    let data = node.dir.path();
+    let spec = pull.template.spec.clone();
+    let tools = template.tools.as_ref().unwrap();
+    assert_eq!(spec.tools.image.path.as_path(), tools.file.path(data));
+    assert_eq!(spec.tools.agent_wire.major, 1);
+    assert_eq!(pull.template.agent_wire, 1);
+    assert_eq!(
+        pull.template.kernel.as_ref().unwrap().as_path(),
+        template.kernel.as_ref().unwrap().path(data)
+    );
+    let overlay = spec.overlay.as_ref().unwrap();
+    assert_eq!(overlay.images.len(), 3);
+    assert_eq!(overlay.direct, ["/srv"]);
+    let Root::Block {
+        backing: RootBacking::LocalChain { writer, .. },
+        ..
+    } = spec.root.clone()
+    else {
+        panic!("a block root: {:?}", spec.root)
+    };
+    assert_eq!(pull.pool.len(), 2);
+
+    let id = sandbox();
+    let created = engine
+        .create_pulling(node.template_request(id, &template.artifact), pull)
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    assert!(engine.holds_template(&template.artifact));
+    // The root and every image decoded, the pinned files held read-only in the pool.
+    assert!(writer.as_path().exists());
+    for image in &overlay.images {
+        assert!(image.path.as_path().exists(), "{}", image.path.as_path().display());
+    }
+    let pooled = tools.file.path(data);
+    let mode = fs::metadata(&pooled).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o444);
+    assert!(template.kernel.as_ref().unwrap().path(data).exists());
+}
+
+#[test]
+fn a_pool_file_that_does_not_hash_to_its_pin_is_refused() {
+    let node = node();
+    let mut published = publish(&node, 1);
+    let tools = published.reference.tools.as_mut().unwrap();
+    // The origin's copy holds other bytes than the release's digest names.
+    let liar = node.dir.path().join("liar.erofs");
+    pinned_file(&liar, 2 * MIB, 0x00);
+    let key = format!("objects/{}.{}", tools.digest, tools.copy.as_ref().unwrap());
+    node.remote.objects.lock().insert(key, liar);
+    let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+    let root = read_registered(&reads(&node), template.clone(), u64::MAX).unwrap();
+    let engine = node.engine();
+    let pull = engine.registered_pull(root).unwrap();
+    let error = engine
+        .create_pulling(node.template_request(sandbox(), &template.artifact), pull)
+        .unwrap_err();
+    assert!(error.to_string().contains("hashes to"), "{error}");
+    assert!(!engine.holds_template(&template.artifact));
+    assert!(
+        !template
+            .tools
+            .as_ref()
+            .unwrap()
+            .file
+            .path(node.dir.path())
+            .exists()
+    );
+}
+
+#[test]
+fn an_overlay_root_on_an_agent_disk_and_a_node_with_no_guest_base_are_refused() {
+    let node = node();
+    let mut published = publish(&node, 1);
+    published.reference.tools.as_mut().unwrap().format =
+        internal::tools_image::Format::AgentDiskFat32;
+    let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+    let root = read_registered(&reads(&node), template, u64::MAX).unwrap();
+    assert!(node.engine().registered_pull(root).is_err());
+
+    let bare = FakeNode::local();
+    let published = publish(&bare, 1);
+    let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+    let root = read_registered(&reads(&bare), template, u64::MAX).unwrap();
+    let error = bare.engine().registered_pull(root).unwrap_err();
+    assert!(error.to_string().contains("guest base"), "{error}");
+}
+
+#[test]
+fn the_decoded_path_is_named_by_the_assembly() {
+    let node = node();
+    let published = publish(&node, 1);
+    let template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+    let root = read_registered(&reads(&node), template, u64::MAX).unwrap();
+    let document = DiskChainDocument::decode(&root.root).unwrap().into_parts().0;
+    let path = decoded_path(Path::new("/data"), &document);
+    assert!(path.starts_with("/data/decoded"));
+    assert!(!path.to_string_lossy().contains(':'));
+}

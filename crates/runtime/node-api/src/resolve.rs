@@ -16,7 +16,7 @@ use agentrun_error::{BoxError, InternalCode};
 use agentrun_identity::{ContentDigest, ObjectDigest, SandboxId};
 use agentrun_internal_api::models as internal;
 use agentrun_node::subsystems::{PublishedCheckpoint, PublishedReader};
-use agentrun_node::{RemoteCheckpoint, RemoteDisk, TemplatePull};
+use agentrun_node::{RegisteredRoot, RemoteCheckpoint, RemoteDisk};
 
 use crate::error::NodeApiError;
 
@@ -32,14 +32,14 @@ pub trait ArtifactResolver: Send + Sync + std::fmt::Debug {
         deadline_unix_ms: u64,
     ) -> Result<(RemoteCheckpoint, Vec<RemoteDisk>), BoxError>;
 
-    /// The registered template `registered` names, booted under `reference`: where it is
-    /// published, its VM and its writable disk's base, read before `deadline_unix_ms`.
+    /// The documents of the registered template `registered` names, booted under
+    /// `reference`, read before `deadline_unix_ms`: the engine builds its VM from them.
     fn template(
         &self,
         registered: &internal::RegisteredTemplateRef,
         reference: &str,
         deadline_unix_ms: u64,
-    ) -> Result<TemplatePull, BoxError>;
+    ) -> Result<RegisteredRoot, BoxError>;
 }
 
 /// The node's resolver: a published checkpoint through the root its durable location names.
@@ -169,20 +169,32 @@ impl ArtifactResolver for PublishedResolver {
     fn template(
         &self,
         registered: &internal::RegisteredTemplateRef,
-        _reference: &str,
-        _deadline_unix_ms: u64,
-    ) -> Result<TemplatePull, BoxError> {
-        // The reference names the template's durable location and the copy of each object its
-        // manifests name, so its objects are readable; what this node lacks is the VM of a
-        // registered guest runtime (a tools image and a kernel by digest, a whole-disk root).
-        let reason = match (&registered.durable_location, &registered.copies) {
-            (None, _) | (_, None) => "its reference names no durable location or no copies",
-            _ => "this node builds no VM of a registered guest runtime",
-        };
-        Err(boxed(NodeApiError::unsupported(format!(
-            "the pull of registered template {}: {reason}",
-            registered.artifact_id
-        ))))
+        reference: &str,
+        deadline_unix_ms: u64,
+    ) -> Result<RegisteredRoot, BoxError> {
+        if registered.artifact_id != reference {
+            return Err(boxed(NodeApiError::invalid(
+                "the start names another template than its reference",
+            )));
+        }
+        // The pinned tools' agent must speak a wire this node speaks.
+        if let Some(tools) = &registered.tools
+            && !self.agent_majors.is_empty()
+        {
+            let major = wire_major(&tools.agent_wire).ok_or_else(|| {
+                boxed(NodeApiError::invalid(format!(
+                    "the tools' agent wire {:?}",
+                    tools.agent_wire
+                )))
+            })?;
+            if !self.agent_majors.contains(&major) {
+                return Err(boxed(NodeApiError::refused(
+                    InternalCode::Infeasible,
+                    format!("the template's tools speak agent wire {major}, which this node does not"),
+                )));
+            }
+        }
+        self.reader.registered(registered, deadline_unix_ms)
     }
 }
 

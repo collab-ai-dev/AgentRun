@@ -6775,6 +6775,11 @@ components:
           maxItems: 4096
           description: The copy of each object the template's manifests name, as its registration bound it; a pulling node reads each object at that copy; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
           items: {$ref: "#/components/schemas/ObjectCopyRef"}
+        lower_manifests:
+          type: array
+          maxItems: 5
+          description: The manifests of the images the template's root names (its layers and its image of metadata), as its registration carried them; a node takes each by the digest its root's chain document names, and refuses a root one of whose images none of them is.
+          items: {type: object, additionalProperties: true}
         backend: {$ref: "#/components/schemas/NodeBackend"}
         startups:
           type: array
@@ -7334,6 +7339,11 @@ components:
           maxItems: 4096
           description: The copy of every object the version's manifests name, as its registration bound it.
           items: {$ref: "#/components/schemas/ObjectCopyRef"}
+        lower_manifests:
+          type: array
+          maxItems: 5
+          description: The manifests of the images the template's root names (its layers and its image of metadata), as its registration carried them; handed to each node that starts the version.
+          items: {type: object, additionalProperties: true}
         virtual_size: {type: integer, format: int64, minimum: 0}
         distribution:
           oneOf:
@@ -7384,6 +7394,11 @@ components:
           maxItems: 4096
           description: The copy of each object the manifests name, as the operator's tool uploaded it; the store binds each, inserting a `present` row for a new one and refusing a reused one that is not `present`. Absent binds no copy.
           items: {$ref: "#/components/schemas/ObjectCopyRef"}
+        lower_manifests:
+          type: array
+          maxItems: 5
+          description: The manifests of the images the template's root names (its layers and its image of metadata), as the registration carried them, kept with the version.
+          items: {type: object, additionalProperties: true}
         virtual_size: {type: integer, format: int64, minimum: 0}
         grants:
           type: array
@@ -7846,6 +7861,7 @@ components:
         agent_wire: {$ref: "#/components/schemas/AgentWire"}
         envd_version: {$ref: "#/components/schemas/EnvdVersion"}
         sentry_revision: {type: integer, format: int32, minimum: 1}
+        copy: {type: string, pattern: "^[0-9a-f]{32}$", description: "The physical copy the release's upload wrote at the cell's durable origin (`objects/<digest>.<copy>`): a node that does not hold the image fetches it there. Absent, a node boots the image only from its own pool."}
     ToolsKernel:
       type: object
       additionalProperties: false
@@ -7857,6 +7873,7 @@ components:
         size_bytes: {type: integer, format: int64, minimum: 1}
         release: {type: string, minLength: 1, maxLength: 64, pattern: "^[0-9A-Za-z._+-]+$"}
         switcher_revision: {type: integer, format: int32, minimum: 1}
+        copy: {type: string, pattern: "^[0-9a-f]{32}$", description: "The physical copy the release's upload wrote at the cell's durable origin (`objects/<digest>.<copy>`): a node that does not hold the kernel fetches it there. Absent, a node boots the kernel only from its own pool."}
     ToolsRelease:
       type: object
       additionalProperties: false

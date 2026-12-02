@@ -54,6 +54,9 @@ fn check_key<T: serde::Serialize>(
         .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))
 }
 
+/// The most images a root names besides its upper: 4 layers and an image of metadata.
+const MAX_LOWER_MANIFESTS: usize = 5;
+
 /// Checks an inline manifest against its digest: SHA-256 over the manifest's canonical JSON.
 fn check_manifest(manifest: &serde_json::Value, digest: &str) -> Result<()> {
     if !manifest.is_object() {
@@ -843,10 +846,23 @@ impl Resources {
             return Err(invalid("a published template takes no grants".to_owned()));
         }
         check_manifest(&request.manifest, &request.manifest_digest)?;
-        for (n, lower) in request.lower_manifests.iter().flatten().enumerate() {
-            if !lower.is_object() {
+        // A root names at most 4 layers and an image of metadata: the node takes each image's
+        // manifest from this list by the digest its root's chain names.
+        let lowers = request.lower_manifests.as_deref().unwrap_or_default();
+        if lowers.len() > MAX_LOWER_MANIFESTS {
+            return Err(invalid(format!(
+                "lower_manifests names {} images, more than a root's {MAX_LOWER_MANIFESTS}",
+                lowers.len()
+            )));
+        }
+        let mut lower_manifests = Vec::with_capacity(lowers.len());
+        for (n, lower) in lowers.iter().enumerate() {
+            let Some(object) = lower.as_object() else {
                 return Err(invalid(format!("lower_manifests[{n}] is not a manifest")));
-            }
+            };
+            agentrun_identity::canon(lower)
+                .map_err(|e| invalid(format!("lower_manifests[{n}]: {e}")))?;
+            lower_manifests.push(object.clone().into_iter().collect());
         }
         let copies = registration_copies(&request)?;
         let location = format!(
@@ -875,6 +891,7 @@ impl Resources {
             durable_location: location,
             object_digests,
             copies: Some(copies),
+            lower_manifests: (!lower_manifests.is_empty()).then_some(lower_manifests),
             virtual_size: request
                 .manifest
                 .get("virtual_size")

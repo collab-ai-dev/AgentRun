@@ -25,6 +25,9 @@ pub struct ToolsImage {
     pub envd_version: Option<String>,
     #[serde(rename = "sentry_revision", skip_serializing_if = "Option::is_none")]
     pub sentry_revision: Option<u32>,
+    /// The physical copy the release's upload wrote at the cell's durable origin (`objects/<digest>.<copy>`): a node that does not hold the image fetches it there. Absent, a node boots the image only from its own pool.
+    #[serde(rename = "copy", skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
 }
 
 impl ToolsImage {
@@ -48,6 +51,7 @@ impl ToolsImage {
             agent_wire,
             envd_version: None,
             sentry_revision: None,
+            copy: None,
         }
     }
 }

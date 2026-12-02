@@ -97,14 +97,15 @@ for suite in "${suites[@]}"; do
     fi
 done
 
-# The engine's and the block layer's own tests again on the filesystems a node's data
-# directories may be: XFS with reflinks and btrfs, each a loop mount made here, the tests run as
-# the calling user with their scratch files there.
+# The engine's, the chains' and the block layer's own tests again on the filesystems a node's
+# data directories may be: ext4, XFS with reflinks and btrfs, each a loop mount made here, the
+# tests run as the calling user with their scratch files there.
 filesystems=0
-for fs in xfs btrfs; do
+for fs in ext4 xfs btrfs; do
     filesystems=$((filesystems + 1))
-    label="filesystem $fs: agentrun-cow, agentrun-block-sys"
+    label="filesystem $fs: agentrun-cow, agentrun-chains, agentrun-block-sys"
     case "$fs" in
+        ext4) mkfs=(mkfs.ext4 -q -F) ;;
         xfs) mkfs=(mkfs.xfs -q -m reflink=1) ;;
         btrfs) mkfs=(mkfs.btrfs -q) ;;
     esac
@@ -126,7 +127,8 @@ for fs in xfs btrfs; do
             mkdir "$scratch/mnt" &&
             sudo -n mount -o loop "$scratch/image" "$scratch/mnt" &&
             sudo -n chmod 1777 "$scratch/mnt" &&
-            TMPDIR="$scratch/mnt" cargo test --locked -p agentrun-cow -p agentrun-block-sys
+            TMPDIR="$scratch/mnt" cargo test --locked -p agentrun-cow -p agentrun-chains \
+                -p agentrun-block-sys
     } || status=$?
     sudo -n umount "$scratch/mnt" 2>/dev/null || true
     rm -rf "$scratch"

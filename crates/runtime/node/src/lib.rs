@@ -65,8 +65,9 @@ pub use entry::{
 pub use entry::{
     ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, ConfiguredDrive,
     EnvironmentChange, EnvironmentUpdate, EnvironmentView, ExportEntry, ExportsView, GuestMetrics,
-    GuestSentry, GuestSentryLauncher, ResumeRequest, SnapshotView, StartupCheckpoint,
-    ToolkitImageRef, UsageView, check_environment, kernel_switcher, node_tenant, read_tools_drive,
+    GuestBase, GuestSentry, GuestSentryLauncher, PinnedTools, PoolPin, RegisteredRoot,
+    RegisteredTemplate, ResumeRequest, SnapshotView, StartupCheckpoint,
+    ToolkitImageRef, UsageView, check_environment, read_reference, read_registered, kernel_switcher, node_tenant, read_tools_drive,
     resume_size, sentry_boot_line, sentry_of, toolkits,
 };
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
