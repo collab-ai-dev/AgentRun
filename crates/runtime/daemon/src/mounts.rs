@@ -4,7 +4,8 @@
 //!
 //! - Host directories, external sockets and the scratch bases (`scratch-bases/` of the first
 //!   data directory) are registered always; the exporter where `vmm.virtiofsd` names a binary;
-//!   one live mount provider per `mounts.providers.<name>` that this build can serve.
+//!   one live mount provider per `mounts.providers.<name>`, each served by the node's mount
+//!   server ([`ServerProviders`]).
 //! - The ledger is the node store's `mount_sessions` and `mount_attachments`, bound to the
 //!   store once the engine over it exists ([`NodeMounts::bind`]).
 //! - Each sandbox's scratch deltas go to `scratch-deltas/` of the first data directory; no scratch
@@ -22,11 +23,15 @@ use agentrun_domain::ProviderName;
 use agentrun_identity::SandboxId;
 use agentrun_mounts::credential::Credentials;
 use agentrun_mounts::declaration::ScratchFs;
+use agentrun_mounts::provider::{AcquireDisposition, AcquireRequest, Health};
 use agentrun_mounts::reconcile::{ReconcileReport, reconcile_retry_delay};
 use agentrun_mounts::scratch::{
     BaseFormatter, MkfsFormatter, SCRATCH_BASES_DIR, ScratchBases, SparseDeltas,
 };
-use agentrun_mounts::{LiveProviderSpec, MountError, PlaneSettings, Provider, Providers};
+use agentrun_mounts::{
+    Endpoint, LiveProviderSpec, MountError, PlaneSettings, Provider, Providers, SessionIdentity,
+    SessionRecord,
+};
 use agentrun_node::subsystems::{MountPlane, PlaneMounts, StoreLedger};
 use agentrun_node::{Engine, EngineSettings, InventoryReport, SettleReport};
 use agentrun_node_config::{MountProvider, NodeConfiguration};
@@ -45,9 +50,8 @@ pub trait LiveProviders: Send + Sync {
     fn provider(&self, name: &ProviderName, settings: &MountProvider) -> Option<Arc<dyn Provider>>;
 }
 
-/// The live mount providers of this build: none. No mount server ships with it, so a provider
-/// the node file names is not registered, and a start that names it is refused as infeasible
-/// before any side effect, which placement remembers.
+/// No live mount provider: a provider the node file names is not registered, and a start that
+/// names it is refused as infeasible before any side effect, which placement remembers.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoLiveProviders;
 
@@ -58,6 +62,199 @@ impl LiveProviders for NoLiveProviders {
         _settings: &MountProvider,
     ) -> Option<Arc<dyn Provider>> {
         None
+    }
+}
+
+/// The live mount providers of this build: each `mounts.providers.<name>` of kind `s3` is served
+/// by the node's mount server (`<system_dir>/mount-server`), one daemon for every provider, started
+/// from the first provider's `server` binary (`agentrund mount-server`) where none answers.
+#[derive(Debug)]
+pub struct ServerProviders {
+    dir: PathBuf,
+    client: std::sync::OnceLock<Arc<agentrun_mount_server::client::Client>>,
+}
+
+impl ServerProviders {
+    /// The providers whose daemon serves `dir`.
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        ServerProviders {
+            dir: dir.into(),
+            client: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+impl LiveProviders for ServerProviders {
+    fn provider(&self, name: &ProviderName, settings: &MountProvider) -> Option<Arc<dyn Provider>> {
+        let client = self.client.get_or_init(|| {
+            Arc::new(agentrun_mount_server::client::Client::new(
+                self.dir.clone(),
+                settings.server.clone(),
+            ))
+        });
+        Some(Arc::new(ServerProvider {
+            name: name.clone(),
+            settings: settings.clone(),
+            client: Arc::clone(client),
+        }))
+    }
+}
+
+/// Where the node's mount server keeps its directory: under the system directory, which survives
+/// a node's restart, so a restarted node adopts the daemon and its sessions.
+pub fn mount_server_dir(system_dir: &Path) -> PathBuf {
+    system_dir.join("mount-server")
+}
+
+/// The bound on one probe of a session's server.
+const SERVER_PROBE_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// One live mount provider over the node's mount server: a session is one NFS server of the
+/// daemon, named by the session's ID; its store is the provider's endpoint, the volume its
+/// bucket and the subpath a prefix in it.
+#[derive(Debug)]
+pub struct ServerProvider {
+    name: ProviderName,
+    settings: MountProvider,
+    client: Arc<agentrun_mount_server::client::Client>,
+}
+
+fn provider_failure(reason: impl std::fmt::Display) -> agentrun_error::BoxError {
+    agentrun_error::BoxError::new(DaemonError::refused(reason.to_string()))
+}
+
+impl ServerProvider {
+    fn session_name(
+        session: &SessionRecord,
+    ) -> std::result::Result<agentrun_mount_server::protocol::SessionName, agentrun_error::BoxError>
+    {
+        agentrun_mount_server::protocol::SessionName::parse(session.id.as_str())
+            .map_err(agentrun_error::BoxError::new)
+    }
+
+    fn start_of(
+        &self,
+        request: &AcquireRequest<'_>,
+    ) -> std::result::Result<agentrun_mount_server::protocol::StartSession, agentrun_error::BoxError>
+    {
+        let SessionIdentity::Provider {
+            volume,
+            subpath,
+            access,
+            ..
+        } = &request.session.identity
+        else {
+            return Err(provider_failure(format!(
+                "provider {}: session {} is not a provider's",
+                self.name, request.session.id
+            )));
+        };
+        let credential = match request.credential {
+            Some(credential) => Some(agentrun_mount_server::protocol::Secret::new(
+                std::str::from_utf8(credential.expose())
+                    .map_err(|_| provider_failure("a live mount's credential is not text"))?,
+            )),
+            None => None,
+        };
+        Ok(agentrun_mount_server::protocol::StartSession {
+            session: Self::session_name(request.session)?,
+            store: agentrun_mount_server::protocol::StoreSpec {
+                endpoint: self.settings.endpoint.clone(),
+                region: self.settings.region.clone(),
+                product: self.settings.product.clone(),
+                bucket: volume.as_str().to_owned(),
+                prefix: subpath
+                    .as_ref()
+                    .map(|subpath| format!("{}/", subpath.as_str()))
+                    .unwrap_or_default(),
+            },
+            read_only: *access == agentrun_domain::MountAccess::ReadOnly,
+            cache_max_bytes: self.settings.cache_max_bytes,
+            credential,
+        })
+    }
+}
+
+impl Provider for ServerProvider {
+    fn acquire(
+        &self,
+        request: &AcquireRequest<'_>,
+    ) -> std::result::Result<Endpoint, agentrun_error::BoxError> {
+        let start = self.start_of(request)?;
+        let bound = request
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        let (port, adopted) = self
+            .client
+            .start(start, bound)
+            .map_err(agentrun_error::BoxError::new)?;
+        if adopted {
+            tracing::info!(provider = %self.name, session = %request.session.id, "a live mount server adopted what its cache owed");
+        }
+        Ok(Endpoint::NfsServer { port })
+    }
+
+    fn disposition(
+        &self,
+        session: &SessionRecord,
+    ) -> std::result::Result<AcquireDisposition, agentrun_error::BoxError> {
+        use agentrun_mount_server::protocol::SessionState;
+        Ok(match self.client.status(&Self::session_name(session)?) {
+            Ok(SessionState::Running { port }) => {
+                AcquireDisposition::Applied(Endpoint::NfsServer { port })
+            }
+            // A stopped session's cache is adopted by the next acquire of its identity.
+            Ok(SessionState::Stopped { .. } | SessionState::Absent) => {
+                AcquireDisposition::NotApplied
+            }
+            Err(error) => {
+                tracing::warn!(provider = %self.name, %error, "the mount server cannot say what an acquire did");
+                AcquireDisposition::Unknown
+            }
+        })
+    }
+
+    fn probe(
+        &self,
+        session: &SessionRecord,
+    ) -> std::result::Result<Health, agentrun_error::BoxError> {
+        use agentrun_mount_server::protocol::SessionState;
+        let state = self
+            .client
+            .status(&Self::session_name(session)?)
+            .map_err(agentrun_error::BoxError::new)?;
+        Ok(match (state, &session.endpoint) {
+            (SessionState::Running { port }, Some(Endpoint::NfsServer { port: recorded }))
+                if port == *recorded =>
+            {
+                if agentrun_mount_server::client::probe(port, SERVER_PROBE_BOUND) {
+                    Health::Healthy
+                } else {
+                    Health::Stale
+                }
+            }
+            (SessionState::Running { .. }, _) => Health::Stale,
+            (SessionState::Stopped { .. } | SessionState::Absent, _) => Health::Missing,
+        })
+    }
+
+    fn reacquire(
+        &self,
+        request: &AcquireRequest<'_>,
+    ) -> std::result::Result<Endpoint, agentrun_error::BoxError> {
+        self.acquire(request)
+    }
+
+    fn release(
+        &self,
+        session: &SessionRecord,
+    ) -> std::result::Result<(), agentrun_error::BoxError> {
+        let uploaded = self
+            .client
+            .stop(&Self::session_name(session)?)
+            .map_err(agentrun_error::BoxError::new)?;
+        tracing::info!(provider = %self.name, session = %session.id, uploaded, "a live mount server stopped");
+        Ok(())
     }
 }
 
@@ -112,7 +309,7 @@ impl NodeMounts {
                 data_dir,
                 sellable_disk_bytes: settings.ceiling.disk_mib().saturating_mul(1 << 20),
             },
-            &NoLiveProviders,
+            &ServerProviders::new(mount_server_dir(&configuration.node.system_dir)),
         )
     }
 

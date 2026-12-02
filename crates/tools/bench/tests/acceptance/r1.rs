@@ -74,6 +74,12 @@ pub fn catalog() -> Vec<Scenario> {
             lifecycle_fork,
         ),
         Scenario::run(
+            "r1.lifecycle.capture-again",
+            "R1",
+            "Later captures of one guest: two snapshots, a pause and resume, a snapshot and a fork after the resume, a rollback to the first",
+            lifecycle_capture_again,
+        ),
+        Scenario::run(
             "r1.lifecycle.rollback",
             "R1",
             "A rollback to a snapshot runs a new execution",
@@ -491,6 +497,80 @@ fn lifecycle_fork() -> Outcome {
         let child = id_of(&result.sandboxes[0])?;
         let (code, _) = exec(&client, &child, &["/bin/sh", "-c", "true"]).await?;
         ensure!(code == 0, "a child's exec answered {code}");
+        Ok(())
+    })
+}
+
+/// Writes `text` into the guest's `/tmp/mark` (a real guest's: the simulated guest keeps no
+/// files).
+async fn mark(client: &Client, id: &agentrun_sdk::SandboxId, text: &str) -> Outcome {
+    if !crate::real::is_real() {
+        return Ok(());
+    }
+    let script = format!("echo {text} > /tmp/mark");
+    let (code, _) = exec(client, id, &["/bin/sh", "-c", &script]).await?;
+    ensure!(code == 0, "the mark {text} answered {code}");
+    Ok(())
+}
+
+/// Whether the guest's `/tmp/mark` reads `text`.
+async fn marked(client: &Client, id: &agentrun_sdk::SandboxId, text: &str, when: &str) -> Outcome {
+    if !crate::real::is_real() {
+        return Ok(());
+    }
+    let (code, out) = exec(client, id, &["/bin/cat", "/tmp/mark"]).await?;
+    ensure!(
+        code == 0 && out.trim() == text,
+        "{when}: the mark reads {out:?} ({code}), not {text}"
+    );
+    Ok(())
+}
+
+fn lifecycle_capture_again() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    node.block_on(async {
+        let id = id_of(&create_running(&client).await?)?;
+        mark(&client, &id, "one").await?;
+        let first = snapshot(&client, &id).await?;
+        mark(&client, &id, "two").await?;
+        snapshot(&client, &id).await.map_err(|e| format!("the second snapshot: {e}"))?;
+        marked(&client, &id, "two", "after the second snapshot").await?;
+        let paused = pause(&client, &id, json!({})).await?;
+        ensure!(paused == "paused", "the pause after two snapshots answers `{paused}`");
+        client
+            .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
+            .await
+            .ctx("resume")?;
+        marked(&client, &id, "two", "after the resume").await?;
+        mark(&client, &id, "three").await?;
+        snapshot(&client, &id).await.map_err(|e| format!("the snapshot after the resume: {e}"))?;
+        let paused = pause(&client, &id, json!({})).await?;
+        ensure!(paused == "paused", "the second pause answers `{paused}`");
+        client
+            .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
+            .await
+            .ctx("the second resume")?;
+        marked(&client, &id, "three", "after the second resume").await?;
+        let outcome = client
+            .fork_sandbox(&id, &model::<ForkRequest>(json!({"count": 2}))?)
+            .await
+            .ctx("a fork of the resumed guest")?;
+        let ForkOutcome::Forked(result) = outcome else {
+            return Err("a standalone fork answered an operation".to_owned());
+        };
+        for child in &result.sandboxes {
+            marked(&client, &id_of(child)?, "three", "in a child").await?;
+        }
+        marked(&client, &id, "three", "in the fork's source").await?;
+        client
+            .rollback_sandbox(
+                &id,
+                &model::<RollbackRequest>(json!({"snapshot_id": first}))?,
+            )
+            .await
+            .ctx("rollback to the first snapshot")?;
+        marked(&client, &id, "one", "after the rollback").await?;
         Ok(())
     })
 }

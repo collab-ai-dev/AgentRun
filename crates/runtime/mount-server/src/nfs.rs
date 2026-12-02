@@ -204,10 +204,26 @@ impl<'a> Args<'a, '_> {
     }
 
     fn sattr(&mut self) -> Result<SetAttributes, Accept> {
-        let mode = if self.bool()? { Some(self.u32()?) } else { None };
-        let uid = if self.bool()? { Some(self.u32()?) } else { None };
-        let gid = if self.bool()? { Some(self.u32()?) } else { None };
-        let size = if self.bool()? { Some(self.u64()?) } else { None };
+        let mode = if self.bool()? {
+            Some(self.u32()?)
+        } else {
+            None
+        };
+        let uid = if self.bool()? {
+            Some(self.u32()?)
+        } else {
+            None
+        };
+        let gid = if self.bool()? {
+            Some(self.u32()?)
+        } else {
+            None
+        };
+        let size = if self.bool()? {
+            Some(self.u64()?)
+        } else {
+            None
+        };
         Ok(SetAttributes {
             mode,
             uid,
@@ -334,7 +350,9 @@ async fn nfs(
             let offset = a.u64()?;
             let count = a.u32()?;
             let _stable = a.u32()?;
-            let data = a.0.opaque(MAX_IO as usize).ok_or(Accept::GarbageArguments)?;
+            let data =
+                a.0.opaque(MAX_IO as usize)
+                    .ok_or(Accept::GarbageArguments)?;
             if data.len() != count as usize {
                 return Err(Accept::GarbageArguments);
             }
@@ -364,7 +382,11 @@ async fn nfs(
             } else {
                 None
             };
-            let set = if procedure == 9 { a.sattr()? } else { SetAttributes::default() };
+            let set = if procedure == 9 {
+                a.sattr()?
+            } else {
+                SetAttributes::default()
+            };
             let dir = match node {
                 Ok(id) => id,
                 Err(status) => return Ok(failed(status, |o| wcc(o, volume, None))),
@@ -463,15 +485,26 @@ async fn nfs(
             let mut complete = eof;
             let mut any = false;
             for entry in entries {
-                let size = 4 + 8 + 4 + entry.name.len().div_ceil(4) * 4 + 8
-                    + if procedure == 17 { 4 + 84 + 4 + 4 + 16 } else { 0 };
+                let size = 4
+                    + 8
+                    + 4
+                    + entry.name.len().div_ceil(4) * 4
+                    + 8
+                    + if procedure == 17 {
+                        4 + 84 + 4 + 4 + 16
+                    } else {
+                        0
+                    };
                 if used + size > budget {
                     complete = false;
                     break;
                 }
                 used += size;
                 any = true;
-                out.bool(true).u64(entry.id).opaque(entry.name.as_bytes()).u64(entry.cookie);
+                out.bool(true)
+                    .u64(entry.id)
+                    .opaque(entry.name.as_bytes())
+                    .u64(entry.cookie);
                 if procedure == 17 {
                     out.bool(true);
                     fattr(&mut out, volume, &entry.attributes);

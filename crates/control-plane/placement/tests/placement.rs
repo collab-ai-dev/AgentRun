@@ -191,6 +191,51 @@ async fn a_guest_fault_fails_and_a_host_fault_is_retried() {
 }
 
 #[tokio::test]
+async fn a_create_a_node_took_and_then_failed_for_its_host_goes_to_another_node() {
+    let pair = cell(&[("node-a", 0), ("node-b", 0)], settings()).await;
+    pair.nodes[0].on_create(OnCreate::CreatingThenFail(
+        Duration::from_millis(300),
+        wire::FailureClass::HostFault,
+    ));
+    pair.nodes[1].on_create(OnCreate::CreatingThenFail(
+        Duration::from_millis(300),
+        wire::FailureClass::HostFault,
+    ));
+    // Every node failed it after taking it: a host fault, never an internal error.
+    let why = pair.worker.place(request(1, 64)).await.unwrap_err();
+    assert!(
+        matches!(
+            why.reason,
+            Reason::Unplaced(Unplaced::HostFaults) | Reason::DeadlineExceeded
+        ),
+        "{:?}",
+        why.reason
+    );
+    let alone = cell(&[("node-a", 0)], settings()).await;
+    alone.nodes[0].on_create(OnCreate::CreatingThenFail(
+        Duration::from_millis(300),
+        wire::FailureClass::HostFault,
+    ));
+    let why = alone.worker.place(request(3, 64)).await.unwrap_err();
+    assert!(
+        matches!(
+            why.reason,
+            Reason::Unplaced(Unplaced::HostFaults) | Reason::DeadlineExceeded
+        ),
+        "alone: {:?}",
+        why.reason
+    );
+    let single = cell(&[("node-a", 0), ("node-b", 0)], settings()).await;
+    single.nodes[0].on_create(OnCreate::CreatingThenFail(
+        Duration::from_millis(300),
+        wire::FailureClass::HostFault,
+    ));
+    single.nodes[1].on_create(OnCreate::CreatingThenReady(Duration::from_millis(50)));
+    let placed = single.worker.place(request(2, 64)).await.unwrap();
+    assert_eq!(placed.node, single.nodes[1].key());
+}
+
+#[tokio::test]
 async fn a_creating_create_is_settled_by_the_node_push() {
     let cell = cell(&[("node-a", 0)], settings()).await;
     cell.nodes[0].on_create(OnCreate::CreatingThenReady(Duration::from_millis(50)));

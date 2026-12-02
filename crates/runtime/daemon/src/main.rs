@@ -161,6 +161,15 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
             id,
             socket,
         } => {
+            if egress::orphaned(&settings) {
+                // The node that installed this worker is gone: an exit the unit does not
+                // restart, so a removed node leaves no unit starting forever.
+                eprintln!(
+                    "{} is gone: the worker's node was removed",
+                    settings.display()
+                );
+                return Ok(ExitCode::from(egress::ORPHANED_EXIT));
+            }
             egress::run(
                 &settings,
                 id,

@@ -8,6 +8,7 @@ use std::net::TcpStream;
 use super::rpc::{RecordReader, Xdr, XdrOut, call, reply_body};
 
 /// One connection to a session's server.
+#[derive(Debug)]
 pub struct Nfs {
     stream: TcpStream,
     xid: u32,
@@ -15,6 +16,7 @@ pub struct Nfs {
 }
 
 /// What a call answered: the NFS status and the rest of the body.
+#[derive(Debug)]
 pub struct Reply {
     pub status: u32,
     pub body: Vec<u8>,
@@ -82,7 +84,12 @@ impl Nfs {
     pub fn create(&mut self, dir: &[u8], name: &str) -> Result<Vec<u8>, u32> {
         let mut args = XdrOut::default();
         args.opaque(dir).opaque(name.as_bytes()).u32(0);
-        args.bool(false).bool(false).bool(false).bool(false).u32(0).u32(0);
+        args.bool(false)
+            .bool(false)
+            .bool(false)
+            .bool(false)
+            .u32(0)
+            .u32(0);
         let reply = self.nfs(8, args);
         if reply.status != 0 {
             return Err(reply.status);
@@ -95,7 +102,12 @@ impl Nfs {
     pub fn mkdir(&mut self, dir: &[u8], name: &str) -> Result<Vec<u8>, u32> {
         let mut args = XdrOut::default();
         args.opaque(dir).opaque(name.as_bytes());
-        args.bool(false).bool(false).bool(false).bool(false).u32(0).u32(0);
+        args.bool(false)
+            .bool(false)
+            .bool(false)
+            .bool(false)
+            .u32(0)
+            .u32(0);
         let reply = self.nfs(9, args);
         if reply.status != 0 {
             return Err(reply.status);

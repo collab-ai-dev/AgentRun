@@ -149,7 +149,16 @@ pub fn collect(ctx: &ThreadContext, probes: &[Probe], out: &mut Vec<i16>) -> Sys
     if !entries.is_empty() {
         ctx.kernel.host().poll(&mut entries, Some(0))?;
         for (k, e) in entries.iter().enumerate() {
-            out[at[k]] = e.revents;
+            let i = at[k];
+            let queue = probes[i]
+                .file
+                .as_ref()
+                .is_some_and(|f| f.kind == FileKind::MessageQueue);
+            out[i] = if queue {
+                with_norm(e.revents) & probes[i].events
+            } else {
+                e.revents
+            };
         }
     }
     Ok(out.iter().filter(|&&r| r != 0).count())

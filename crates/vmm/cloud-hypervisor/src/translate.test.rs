@@ -135,3 +135,22 @@ fn a_firmware_guest_needs_firmware_and_a_macos_one_desktop_devices() {
     assert_eq!(config.input.len(), 1);
     assert!(!config.cpus.kvm_hyperv);
 }
+
+#[test]
+fn a_writable_disk_has_no_more_queues_than_the_guest_boots_vcpus() {
+    // The VMM refuses `vm.boot` of a disk with more queues than boot vCPUs.
+    let description = VmDescription::new(linux_spec("/c").unwrap()).unwrap();
+    let vcpus = description.spec().boot.vcpus_max();
+    let config = vm_config(&description, &translation(Path::new("/r"))).unwrap();
+    for disk in &config.disks {
+        assert!(
+            disk.num_queues <= vcpus,
+            "{} queues for {vcpus} vCPUs",
+            disk.num_queues
+        );
+    }
+    assert_eq!(disk_queues_for(4, 1), 1);
+    assert_eq!(disk_queues_for(4, 2), 2);
+    assert_eq!(disk_queues_for(4, 8), 4);
+    assert_eq!(disk_queues_for(0, 8), 1);
+}

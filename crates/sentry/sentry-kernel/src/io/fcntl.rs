@@ -224,7 +224,7 @@ fn sys_fcntl(ctx: &mut ThreadContext) -> SysResult<u64> {
             let limit = ctx
                 .process
                 .nofile_limit()
-                .min(crate::fs::fd::NR_OPEN as u64);
+                .min(crate::fs::fd::NR_OPEN_MAX as u64);
             if u64::from(min) >= limit {
                 return Err(Errno::EINVAL);
             }

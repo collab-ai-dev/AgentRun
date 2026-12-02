@@ -21,7 +21,8 @@ use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::warn_tail;
 use agentrun_vmm_driver::{
     Capture, CaptureForm, CaptureRequest, CapturedDisk, Checkpointed, CreateRequest, Driver,
-    DriverError, Ended, ExitStatus, ExitWatch, FileIdentity, HandleBack, MemorySource, ProbeLine,
+    DriverError, Ended, ExitStatus, ExitWatch, FileIdentity, HandleBack, MemoryForm, MemorySource,
+    ProbeLine,
     ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, SnapshotDescription, StartRequest,
     Vm, VmShape, VmUsage,
 };
@@ -34,6 +35,26 @@ use crate::checkpoint::{self, SimCheckpoint};
 use crate::fault::{Call, Fault};
 use crate::guest::{AgentBehavior, Server, SimulatedGuest};
 use crate::host::{Edge, SimHost, SimProcess, VmState};
+
+/// The writer of a guest's next memory layer, in its chain directory.
+pub const MEMORY_WRITER: &str = "memory.cow";
+
+/// The chain directory of a VM's writable disks: the directory of the first writable drive's
+/// file.
+fn chain_dir(description: &VmDescription) -> Option<PathBuf> {
+    description
+        .layout()
+        .drives()
+        .iter()
+        .filter(|slot| !slot.read_only)
+        .find_map(|slot| {
+            let file = fs::canonicalize(slot.path.as_path()).ok()?;
+            fs::metadata(&file)
+                .is_ok_and(|meta| meta.is_file())
+                .then(|| file.parent().map(Path::to_path_buf))
+                .flatten()
+        })
+}
 
 /// The owner manifest schema the simulated backend writes.
 pub const SIM_OWNER_MANIFEST_VERSION: u32 = 1;
@@ -387,6 +408,7 @@ impl SimBackend {
     ) -> Result<Capture> {
         let operation = form.operation();
         let before = self.expect_state(vm, operation, &[VmState::Running, VmState::Suspended])?;
+        self.check_memory_form(vm, request, operation)?;
         let after = match form {
             CaptureForm::Resumes => before,
             CaptureForm::Ends | CaptureForm::Held => VmState::Held,
@@ -448,6 +470,7 @@ impl SimBackend {
             }
         };
         vm.process.set_state(after);
+        self.captured(vm, request, form)?;
         let layout = description.layout();
         Ok(Capture {
             form,
@@ -466,6 +489,70 @@ impl SimBackend {
                 .collect(),
             description,
         })
+    }
+
+    /// Refuses a capture's memory form where Firecracker refuses it: an image of every page
+    /// only at a booted guest's first capture (a backend of Cloud Hypervisor's kind dumps every
+    /// page at any capture), a layer only over memory the guest stands on, with the writer of
+    /// the layer in its chain directory where the VM keeps one.
+    fn check_memory_form(
+        &self,
+        vm: &SimVm,
+        request: &CaptureRequest<'_>,
+        operation: &'static str,
+    ) -> Result<()> {
+        if self.config.backend_kind == BackendKind::CloudHypervisor {
+            return Ok(());
+        }
+        let state = vm.process.state.lock();
+        match request.memory {
+            MemoryForm::Image => {
+                if state.manifest.memory != MemoryState::BOOTED || state.captured {
+                    return Err(DriverError::unsupported(
+                        operation,
+                        "an image holds every page only at a booted guest's first capture; a full dump is refused",
+                    ));
+                }
+            }
+            MemoryForm::Diff => {}
+            MemoryForm::Layered => {
+                match &state.manifest.memory {
+                    MemoryState::Layered { .. } | MemoryState::Booted { base: Some(_), .. } => {}
+                    _ => {
+                        return Err(DriverError::unsupported(
+                            operation,
+                            "the guest's memory stands on no base a layer can lie over",
+                        ));
+                    }
+                };
+                // Where the VM keeps a chain directory, the writer must stand in it.
+                let writer = chain_dir(&state.manifest.spec).map(|dir| dir.join(MEMORY_WRITER));
+                if writer.is_some_and(|writer| !writer.is_file()) {
+                    return Err(DriverError::failed(
+                        operation,
+                        Disposition::NotApplied,
+                        "no memory writer stands for the layer",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records a capture that stood: a booted guest's image becomes the memory it stands on.
+    fn captured(&self, vm: &SimVm, request: &CaptureRequest<'_>, form: CaptureForm) -> Result<()> {
+        let first_image = {
+            let mut state = vm.process.state.lock();
+            state.captured = true;
+            request.memory == MemoryForm::Image && state.manifest.memory == MemoryState::BOOTED
+        };
+        if first_image && form.guest_runs_after() {
+            let base = HostPath::from_path(&request.dir.join(checkpoint::MEMORY_FILE)).ok();
+            self.update_manifest(vm, |manifest| {
+                manifest.memory = MemoryState::Booted { base, top: None };
+            })?;
+        }
+        Ok(())
     }
 
     fn write_checkpoint(
@@ -640,6 +727,13 @@ impl Driver for SimBackend {
                         top: None,
                     }
                 }
+                MemorySource::Layers { base, layers, .. } => MemoryState::Layered {
+                    base: HostPath::from_path(base).map_err(|error| {
+                        DriverError::unsupported("restore", error.to_string())
+                    })?,
+                    top: layers.first().and_then(|path| HostPath::from_path(path).ok()),
+                    devices: Vec::new(),
+                },
                 _ => MemoryState::BOOTED,
             };
             self.start(

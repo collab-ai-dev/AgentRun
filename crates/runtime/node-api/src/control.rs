@@ -1087,6 +1087,12 @@ async fn restore<D: Driver + 'static>(
     let spec = &request.restore_spec;
     let options = StartOptions {
         mounts: live_mounts(spec.mounts.as_ref(), spec.live_fs.as_ref())?,
+        // The restored guest holds its toolkit mounts and exports: the run serves them again.
+        toolkits: crate::start::restored_toolkits(
+            spec.toolkit_mounts.as_ref(),
+            spec.export_path.as_ref(),
+            spec.exports.as_ref(),
+        ),
         archive_target: Some(request.archive_target.to_string()),
         archive_after_secs: request.archive_after_secs.filter(|secs| *secs > 0),
         replica_period_secs: request.replica_period_secs,

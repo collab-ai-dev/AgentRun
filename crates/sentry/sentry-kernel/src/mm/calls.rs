@@ -726,10 +726,17 @@ pub fn mremap(ctx: &mut ThreadContext) -> SysResult<u64> {
         let bad = !aligned(new_addr)
             || new_len > USER_TOP
             || new_addr.checked_add(new_len).is_none_or(|e| e > USER_TOP)
-            || (new_addr < old_end.max(old + PAGE) && new_addr + new_len > old)
+            || (new_addr < old_end && new_addr + new_len > old)
             || m.reserved_hit(new_addr, new_addr + new_len, false);
         if bad {
             return Err(Errno::EINVAL);
+        }
+        // A copy (old length 0) onto its own source: the place is unmapped first, and then the
+        // source is gone.
+        if old_len == 0 && new_addr <= old && old < new_addr + new_len {
+            ctx.space.unmap(new_addr, new_len)?;
+            m.cut(new_addr, new_addr + new_len);
+            return Err(Errno::EFAULT);
         }
     }
     // 7.

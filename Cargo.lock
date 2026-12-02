@@ -524,6 +524,7 @@ dependencies = [
  "agentrun-launch",
  "agentrun-layer-codec",
  "agentrun-metrics",
+ "agentrun-mount-server",
  "agentrun-mounts",
  "agentrun-net",
  "agentrun-network-policy",

@@ -342,6 +342,9 @@ pub fn write_file(
 ) -> SysResult<u64> {
     match file.kind {
         FileKind::Directory => Err(Errno::EISDIR),
+        FileKind::Socket if crate::net::calls::write_too_long(file, vectors.total) => {
+            Err(Errno::EMSGSIZE)
+        }
         // A socket the sentry must see the bytes of (a netlink rewrite, a credential token), or a
         // message that one request of the guest would split.
         FileKind::Socket

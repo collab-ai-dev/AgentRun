@@ -62,6 +62,10 @@ pub struct ToolkitStart {
     /// The guest path exports land under.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub export_path: Option<String>,
+    /// The exports a restored guest already holds under the export path, each at its index:
+    /// a restore elsewhere serves the checkpoint's exports as they were.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exports: Vec<ExportEntry>,
 }
 
 impl ToolkitStart {
@@ -97,6 +101,30 @@ impl ToolkitStart {
             }
             paths.push(mount.path.as_str());
         }
+        if !self.exports.is_empty() && self.export_path.is_none() {
+            return Err(invalid("exports need an export path"));
+        }
+        if self.exports.len() > MAX_EXPORTS {
+            return Err(invalid("a sandbox holds at most 16 exports"));
+        }
+        for (at, export) in self.exports.iter().enumerate() {
+            // An export takes the count of entries before it.
+            let index = self.mounts.len() + at;
+            if export.index as usize != index {
+                return Err(invalid(format!(
+                    "export `{}` takes index {index}",
+                    export.name
+                )));
+            }
+            digest_hex(&export.digest)?;
+            if export.name.is_empty()
+                || export.name.contains('/')
+                || export.name.starts_with('.')
+                || self.exports[..at].iter().any(|e| e.name == export.name)
+            {
+                return Err(invalid(format!("an export name `{}`", export.name)));
+            }
+        }
         paths.extend(self.export_path.as_deref());
         paths.extend(others);
         let parsed = paths
@@ -110,11 +138,20 @@ impl ToolkitStart {
     /// The images the start holds before its admission.
     pub fn images(&self) -> Vec<ToolkitImageRef> {
         let mut images: Vec<ToolkitImageRef> = Vec::new();
-        for mount in &self.mounts {
-            if !images.iter().any(|image| image.digest == mount.digest) {
+        let held = self
+            .mounts
+            .iter()
+            .map(|mount| (&mount.digest, mount.size_bytes))
+            .chain(
+                self.exports
+                    .iter()
+                    .map(|export| (&export.digest, export.size_bytes)),
+            );
+        for (digest, size_bytes) in held {
+            if !images.iter().any(|image| image.digest == *digest) {
                 images.push(ToolkitImageRef {
-                    digest: mount.digest.clone(),
-                    size_bytes: mount.size_bytes,
+                    digest: digest.clone(),
+                    size_bytes,
                 });
             }
         }
@@ -127,7 +164,9 @@ impl ToolkitStart {
         if self.is_empty() {
             return None;
         }
-        Some(self.mounts.iter().map(mount_entry).collect())
+        let mut table: Vec<ExportTableEntry> = self.mounts.iter().map(mount_entry).collect();
+        table.extend(self.exports.iter().map(export_entry));
+        Some(table)
     }
 
     /// The guest's toolkit mounts.
@@ -221,7 +260,7 @@ pub(crate) fn sections_of(
     let exports = match &start.export_path {
         Some(path) => crate::engine::section(&ExportsView {
             export_path: Some(path.clone()),
-            exports: Vec::new(),
+            exports: start.exports.clone(),
         })?,
         None => None,
     };

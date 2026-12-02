@@ -391,3 +391,168 @@ fn a_restarted_adapter_reads_its_sandboxes_back_from_the_store_and_tears_them_do
     );
     assert!(deltas.iter().all(|delta| !delta.as_path().exists()));
 }
+
+#[test]
+fn a_capture_that_drops_scratch_disks_has_the_guest_unmount_each_in_name_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = plane_over(
+        dir.path(),
+        Arc::new(MemoryLedger::new()),
+        Backend::Firecracker,
+    );
+    mounts.plane().reconcile(&|_| false).unwrap();
+    let sandbox = crate::testing::sandbox();
+    mounts
+        .admit_live(
+            sandbox,
+            StartKind::Boot,
+            &requested(vec![scratch("data"), scratch("cache")]),
+        )
+        .unwrap();
+    // A memory pause that stays here keeps them.
+    assert!(mounts.capture_unmounts(sandbox, false).is_empty());
+    let dropped = mounts.capture_unmounts(sandbox, true);
+    assert!(dropped.live.is_empty());
+    let names: Vec<_> = dropped.scratch.iter().map(|d| d.name.to_string()).collect();
+    assert_eq!(names, ["cache", "data"]);
+    assert_eq!(dropped.scratch[1].data_disk, 1);
+    assert_eq!(dropped.scratch[1].guest_path.as_str(), "/data");
+    // What a capture's unmount parked is held for the guest's mount again, once.
+    let block = agentrun_guest_wire::operations::MountBlockRequest {
+        generation: 1,
+        name: "cache".into(),
+        device: "/dev/vdc".into(),
+        guest_path: "/cache".into(),
+        fs: agentrun_guest_wire::operations::BlockFilesystem::Ext4,
+        root: None,
+    };
+    mounts.hold_remounts(sandbox, vec![block.clone()]);
+    assert_eq!(mounts.take_remounts(sandbox), vec![block]);
+    assert!(mounts.take_remounts(sandbox).is_empty());
+}
+
+#[test]
+fn a_simulated_guest_unmounts_nothing_before_a_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = plane(dir.path());
+    let sandbox = crate::testing::sandbox();
+    mounts
+        .admit_live(sandbox, StartKind::Boot, &requested(vec![scratch("cache")]))
+        .unwrap();
+    assert!(mounts.capture_unmounts(sandbox, true).is_empty());
+}
+
+/// An exporter that answers one socket for every directory, as a virtiofsd it started would.
+#[derive(Debug)]
+struct OneSocket(HostPath);
+
+impl agentrun_mounts::Provider for OneSocket {
+    fn acquire(
+        &self,
+        _request: &agentrun_mounts::provider::AcquireRequest<'_>,
+    ) -> Result<agentrun_mounts::Endpoint, agentrun_error::BoxError> {
+        Ok(agentrun_mounts::Endpoint::Socket {
+            path: self.0.clone(),
+        })
+    }
+
+    fn disposition(
+        &self,
+        _session: &SessionRecord,
+    ) -> Result<agentrun_mounts::provider::AcquireDisposition, agentrun_error::BoxError> {
+        Ok(agentrun_mounts::provider::AcquireDisposition::Applied(
+            agentrun_mounts::Endpoint::Socket {
+                path: self.0.clone(),
+            },
+        ))
+    }
+
+    fn probe(
+        &self,
+        _session: &SessionRecord,
+    ) -> Result<agentrun_mounts::provider::Health, agentrun_error::BoxError> {
+        Ok(agentrun_mounts::provider::Health::Healthy)
+    }
+
+    fn reacquire(
+        &self,
+        request: &agentrun_mounts::provider::AcquireRequest<'_>,
+    ) -> Result<agentrun_mounts::Endpoint, agentrun_error::BoxError> {
+        self.acquire(request)
+    }
+
+    fn release(&self, _session: &SessionRecord) -> Result<(), agentrun_error::BoxError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_cloud_hypervisor_boot_joins_a_host_directory_as_a_virtio_fs_device_and_its_capture_is_refused()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    let plane = agentrun_mounts::MountPlane::new(
+        Arc::new(MemoryLedger::new()),
+        Providers::new(Arc::new(ScratchBases::new(
+            host(dir.path(), "scratch-bases"),
+            Arc::new(NoFormat),
+        )))
+        .with_exporter(Arc::new(OneSocket(host(dir.path(), "fs.sock")))),
+        Credentials::new(None),
+        Arc::new(SparseDeltas),
+        CapabilityMatrix::cloud_hypervisor(),
+        PlaneSettings::new(host(dir.path(), "scratch-deltas"), 1 << 40),
+    );
+    let mounts = PlaneMounts::new(Arc::new(plane));
+    mounts.plane().reconcile(&|_| false).unwrap();
+    let directory = Declaration::new(DeclarationFields {
+        name: MountName::parse("work").unwrap(),
+        guest_path: GuestPath::parse("/workspace").unwrap(),
+        source: Source::HostDirectory(agentrun_mounts::declaration::HostDirectory {
+            path: HostPath::from_path(&shared).unwrap(),
+            access: agentrun_domain::MountAccess::Exclusive,
+        }),
+        snapshot_policy: SnapshotPolicy::Excluded,
+        device_profile: None,
+        cache: None,
+    })
+    .unwrap();
+    let sandbox = crate::testing::sandbox();
+    mounts
+        .admit_live(
+            sandbox,
+            StartKind::Boot,
+            &requested(vec![directory.clone()]),
+        )
+        .expect("a boot carries a live filesystem");
+    let mounted = mounts
+        .set_up_live(
+            sandbox,
+            OperationId::new_create(),
+            Tenancy(1),
+            ExecutionGeneration(1),
+        )
+        .unwrap();
+    assert_eq!(mounted.filesystems.len(), 1);
+    assert_eq!(mounted.filesystems[0].tag, "work");
+    assert_eq!(
+        mounted.filesystems[0].socket.as_path(),
+        dir.path().join("fs.sock")
+    );
+    assert_eq!(mounted.guest_filesystems.len(), 1);
+    assert_eq!(
+        mounted.guest_filesystems[0].guest_path.as_str(),
+        "/workspace"
+    );
+    // No checkpoint detaches it here: the sandbox is not captured.
+    let refused = mounts.capturable(sandbox).unwrap_err();
+    assert!(refused.contains("live_fs_checkpoint"), "{refused}");
+    // A restore keeps its checkpoint's devices: refused before any room.
+    let other = crate::testing::sandbox();
+    assert!(matches!(
+        mounts.admit_live(other, StartKind::Restore, &requested(vec![directory])),
+        Err(MountRefusal::Infeasible { .. })
+    ));
+    mounts.release(sandbox).unwrap();
+}

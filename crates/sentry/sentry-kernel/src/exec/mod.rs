@@ -401,6 +401,8 @@ struct Prepared {
     comm: Vec<u8>,
     /// A file of the exec the worn identity may not read: the process becomes undumpable.
     unreadable: bool,
+    /// The owner (uid, gid) of each file the identity may not read.
+    unreadable_owners: Vec<(u32, u32)>,
 }
 
 fn prepare(
@@ -420,6 +422,7 @@ fn prepare(
     let mut target = given.clone();
     let mut levels = 0;
     let mut unreadable = false;
+    let mut unreadable_owners = Vec::new();
     let mut comm = basename(&given).to_vec();
     let program = loop {
         let opened = if levels == 0 {
@@ -434,7 +437,6 @@ fn prepare(
         } else {
             open(ctx, AT_FDCWD, &target, true)?
         };
-        unreadable |= opened.file.unreadable;
         let mut head = [0u8; SCRIPT_HEAD];
         let mut n = 0;
         while n < head.len() {
@@ -444,8 +446,16 @@ fn prepare(
             }
             n += got;
         }
+        // Only the program that runs (and its ELF interpreter) decides the dump flag: a script
+        // the identity may not read runs a readable interpreter, which stays dumpable.
         match shebang(&head[..n])? {
-            None => break opened,
+            None => {
+                if opened.file.unreadable {
+                    unreadable = true;
+                    unreadable_owners.push((opened.file.uid, opened.file.gid));
+                }
+                break opened;
+            }
             Some(line) => {
                 if levels == 0 && inaccessible {
                     return Err(Errno::ENOENT);
@@ -473,7 +483,10 @@ fn prepare(
                     e
                 }
             })?;
-            unreadable |= opened.file.unreadable;
+            if opened.file.unreadable {
+                unreadable = true;
+                unreadable_owners.push((opened.file.uid, opened.file.gid));
+            }
             let ie = elf::parse(&mut |off, buf| opened.read(&*host, off, buf), true)?;
             Some((opened, ie))
         }
@@ -487,7 +500,40 @@ fn prepare(
         given,
         comm,
         unreadable,
+        unreadable_owners,
     })
+}
+
+/// Whether a live thread of another process shares the caller's filesystem context
+/// (`CLONE_FS`): such an exec is unsafe, as the kernel judges it. One count decides the common
+/// case of no sharing.
+fn fs_shared_outside(ctx: &ThreadContext) -> bool {
+    let mine = ctx.thread.fs.context.get();
+    // The slot's reference and this one.
+    if Arc::strong_count(&mine) <= 2 {
+        return false;
+    }
+    let table = ctx.kernel.table.lock();
+    table.threads().any(|t| {
+        t.alive()
+            && t.process().is_some_and(|p| !Arc::ptr_eq(&p, &ctx.process))
+            && Arc::ptr_eq(&t.fs.context.get(), &mine)
+    })
+}
+
+/// The user namespace a new image's memory belongs to: `ns`, walked up while some file the
+/// exec could not read has an owner or group the namespace does not map.
+fn memory_userns(ns: &crate::task::userns::NsRef, owners: &[(u32, u32)]) -> crate::task::userns::NsRef {
+    use crate::task::userns::{from_kernel_gid, from_kernel_uid};
+    let mut ns = ns.clone();
+    while ns.is_some()
+        && owners.iter().any(|&(uid, gid)| {
+            from_kernel_uid(&ns, uid).is_none() || from_kernel_gid(&ns, gid).is_none()
+        })
+    {
+        ns = ns.as_ref().and_then(|n| n.parent().clone());
+    }
+    ns
 }
 
 /// The base name of a path.
@@ -629,6 +675,7 @@ fn install(ctx: &mut ThreadContext, p: Prepared, envp: &[Vec<u8>], first: bool) 
         end_other_threads(ctx)?;
     }
     // 6 and 7. The credentials, under the credential guard.
+    let shared_fs = fs_shared_outside(ctx);
     let guard = ctx.process.cred_guard.lock();
     let old = ctx.thread.creds.get();
     let honor = !p.program.file.nosuid && !old.no_new_privs;
@@ -638,7 +685,7 @@ fn install(ctx: &mut ThreadContext, p: Prepared, envp: &[Vec<u8>], first: bool) 
         p.program.file.gid,
         p.program.file.mode,
         honor,
-        old.no_new_privs || traced,
+        old.no_new_privs || traced || shared_fs,
         // The sixteen of a root tenant in the first namespace; all in a namespace a process made.
         if old.userns.is_some() {
             old.caps.bounding
@@ -687,6 +734,9 @@ fn install(ctx: &mut ThreadContext, p: Prepared, envp: &[Vec<u8>], first: bool) 
     {
         let mut s = ctx.process.state.lock();
         s.dumpable = !p.unreadable && old.euid == old.ruid && old.egid == old.rgid;
+        // The memory's user namespace: the caller's, or for a file it may not read whose owner
+        // that namespace does not map, the nearest ancestor that maps it.
+        s.mm_userns = memory_userns(&old.userns, &p.unreadable_owners);
         if decided.secure {
             s.pdeath_signal = 0;
         }

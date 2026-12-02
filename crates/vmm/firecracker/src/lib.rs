@@ -38,6 +38,7 @@ pub mod proofs;
 pub mod rounds;
 pub mod slow_steps;
 pub mod spawn;
+pub mod vcpu_proof;
 mod vm;
 pub mod written;
 

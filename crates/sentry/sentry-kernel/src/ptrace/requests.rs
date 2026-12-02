@@ -352,11 +352,14 @@ fn serve(
 }
 
 /// The tracee's address space; an undumpable target needs the tracer's recorded credentials to
-/// hold `CAP_SYS_PTRACE` (`EIO`).
+/// hold `CAP_SYS_PTRACE` over its memory's user namespace as it is now (`EIO`).
 fn tracee_space(thread: &Thread, trace: &Trace) -> SysResult<Arc<dyn crate::platform::Space>> {
     let process = thread.process().ok_or(Errno::EIO)?;
-    if !process.state.lock().dumpable && !trace.creds.has(CAP_SYS_PTRACE) {
-        return Err(Errno::EIO);
+    {
+        let s = process.state.lock();
+        if !s.dumpable && !trace.creds.capable_over(&s.mm_userns, CAP_SYS_PTRACE) {
+            return Err(Errno::EIO);
+        }
     }
     thread.space().ok_or(Errno::EIO)
 }

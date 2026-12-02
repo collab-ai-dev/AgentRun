@@ -716,6 +716,58 @@ fn a_full_image_is_refused_after_the_first_capture() {
 }
 
 #[test]
+fn a_booted_guest_that_runs_on_after_its_image_writes_its_next_capture_into_a_layer() {
+    let node = node();
+    let vm = node.create(&node.description()).unwrap();
+    let first = node.checkpoint_dir("img1");
+    node.driver
+        .snapshot(op(), &vm, capture(&first, MemoryForm::Image))
+        .unwrap();
+    // The node stands the writer of the next layer on the image, in the VM's chain directory.
+    let chain = node.writer.parent().unwrap().to_path_buf();
+    let image = first.join("memory.diff");
+    fs::hard_link(&image, chain.join("memory.base")).unwrap();
+    let size = fs::metadata(&image).unwrap().len();
+    agentrun_chains::Writer::create(
+        &chain,
+        "memory.cow",
+        agentrun_cow::delta::ParentKind::RawFile,
+        "memory.base",
+        size,
+        WriterOptions {
+            allocate_ahead: 0,
+            ..WriterOptions::default()
+        },
+    )
+    .unwrap();
+    let vmm = node.vmm(&vm);
+    vmm.clear();
+    let second = node.checkpoint_dir("layer2");
+    let captured = node
+        .driver
+        .snapshot(op(), &vm, capture(&second, MemoryForm::Layered))
+        .unwrap();
+    assert_eq!(captured.memory, MemoryForm::Layered);
+    let requests = vmm.requests();
+    let create = &requests[1].body;
+    assert_eq!(
+        create["mem_file_path"].as_str().unwrap(),
+        chain.join("memory.cow").to_str().unwrap()
+    );
+    assert_eq!(
+        create["mem_file_offset"].as_u64().unwrap(),
+        agentrun_cow::delta::payload_offset(size)
+    );
+    let manifest = CheckpointManifest::read(&second).unwrap().unwrap();
+    assert_eq!(manifest.memory_form, ManifestForm::Layered);
+    // The guest runs on: its next capture is a layer again, into the writer the node stands.
+    let third = node.checkpoint_dir("layer3");
+    node.driver
+        .snapshot(op(), &vm, capture(&third, MemoryForm::Layered))
+        .unwrap();
+}
+
+#[test]
 fn a_checkpoint_seals_each_disk_in_place_and_ends_the_vmm() {
     let node = node();
     let vm = node.create(&node.description()).unwrap();

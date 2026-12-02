@@ -199,7 +199,16 @@ pub fn open_path(
     let file = match opened {
         Opened::Tree(t) => {
             let tree = t.tree().ok_or(Errno::EACCES)?;
-            trees::open(ctx, tree, &path::tree_path(&t.rel), flags, mode)?
+            let file = trees::open(ctx, tree, &path::tree_path(&t.rel), flags, mode)?;
+            // A directory of a tree that has no one place (a devpts instance, an mqueue mount)
+            // is a base at the view path its open went through.
+            if file.kind == FileKind::PseudoDir
+                && matches!(tree, trees::Tree::Devpts(_) | trees::Tree::Mqueue)
+            {
+                file.at_view_path(t.path.clone().into(), t.mount.id)
+            } else {
+                file
+            }
         }
         Opened::Real(t, fd, id) => {
             // The type check: anything but a regular file, a directory, a link, a FIFO and a

@@ -47,7 +47,12 @@ fn handle_args(handle: &[u8]) -> XdrOut {
 }
 
 fn no_sattr(out: &mut XdrOut) {
-    out.bool(false).bool(false).bool(false).bool(false).u32(0).u32(0);
+    out.bool(false)
+        .bool(false)
+        .bool(false)
+        .bool(false)
+        .u32(0)
+        .u32(0);
 }
 
 #[tokio::test]

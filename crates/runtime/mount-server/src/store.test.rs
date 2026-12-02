@@ -13,8 +13,14 @@ fn a_credential_names_its_key_in_either_spelling() {
 
 #[test]
 fn a_credential_without_both_halves_is_refused_without_echoing_it() {
-    for text in ["access_key_id=AKID\n", "secret_access_key=xyz\n", "just-a-token-value\n"] {
-        let error = parse_credential(&Secret::new(text)).unwrap_err().to_string();
+    for text in [
+        "access_key_id=AKID\n",
+        "secret_access_key=xyz\n",
+        "just-a-token-value\n",
+    ] {
+        let error = parse_credential(&Secret::new(text))
+            .unwrap_err()
+            .to_string();
         assert!(!error.contains("AKID") && !error.contains("xyz") && !error.contains("token"));
     }
 }

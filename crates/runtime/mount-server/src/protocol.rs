@@ -180,7 +180,9 @@ pub enum Response {
         uploaded: u64,
     },
     /// The request failed; the text is scrubbed of the session's credential.
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 /// Encodes a message as one line.

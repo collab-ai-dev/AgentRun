@@ -303,6 +303,13 @@ pub fn stat_target(ctx: &ThreadContext, t: &Target, follow: bool) -> SysResult<S
         return match trees::lookup(ctx, tree, &tree_path(&t.rel))? {
             Node::Plain(s) => Ok(s),
             Node::Object { stat, .. } if follow => Ok(stat),
+            // A followed namespace link (`pid:[4026531836]`) is the namespace's file.
+            Node::Magic(Some(text)) if follow && !text.starts_with(b"/") => {
+                match trees::namespace_node(&text)? {
+                    Node::Plain(s) => Ok(s),
+                    _ => Err(Errno::ELOOP),
+                }
+            }
             Node::Link(_) | Node::Magic(_) if follow => Err(Errno::ELOOP),
             Node::Link(text) => Ok(link_stat(text.len())),
             // `fd` links have size 0.

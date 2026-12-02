@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::context::ThreadContext;
 use crate::fs::trees::{Node as ViewNode, Tree, Trees};
-use crate::fs::types::{O_DIRECTORY, S_IFCHR, S_IFDIR, S_IFLNK, S_IFREG, Stat, make_dev};
+use crate::fs::types::{O_CREAT, O_DIRECTORY, O_TRUNC, S_IFCHR, S_IFDIR, S_IFLNK, S_IFREG, Stat, make_dev};
 use crate::fs::{FileKind, OpenFile};
 use crate::io::file::{
     Device, FileRef, O_ACCMODE, O_RDONLY, SentryFile, SentryKind, Sink, sentry_file,
@@ -69,6 +69,8 @@ pub enum Dir {
     System,
     /// A directory of a guest sysfs tree, by its path below the tree's root.
     GuestSys(SysTree, Vec<u8>),
+    /// The root of an mqueue mount: the queues of the reader's IPC namespace.
+    Mqueue,
 }
 
 /// The cgroup2 files `/sys/fs/cgroup` shows where the sentry's cgroup has them.
@@ -150,6 +152,8 @@ pub enum FileNode {
     GuestSys(SysTree, Vec<u8>),
     /// `/proc/<pid>/mem`.
     Mem(Arc<Process>),
+    /// A queue of an mqueue mount, by its name.
+    Queue(Vec<u8>),
 }
 
 /// A device node.
@@ -187,7 +191,7 @@ pub enum Node {
 
 /// A path a link of `/proc` shows, as a reader with a root of its own sees it: below that root, from
 /// it; a path outside it as it is.
-fn below_reader_root(ctx: &ThreadContext, text: Vec<u8>) -> Vec<u8> {
+pub(crate) fn below_reader_root(ctx: &ThreadContext, text: Vec<u8>) -> Vec<u8> {
     let root = ctx.thread.fs.context.get().state().root.clone();
     let Some(root) = root.filter(|r| **r != *b"/") else {
         return text;
@@ -242,6 +246,14 @@ pub fn resolve(ctx: &ThreadContext, tree: Tree, inner: &[u8]) -> SysResult<Node>
         Tree::Sys => resolve_sys(ctx, &path),
         Tree::Dev => resolve_dev(ctx, &path),
         Tree::Devpts(n) => resolve_devpts(ctx, n, &path),
+        Tree::Mqueue => match path.as_slice() {
+            [] => Ok(Node::Dir(Dir::Mqueue)),
+            [name] if crate::ipc::mq::tree_queue(ctx, name).is_some() => {
+                Ok(Node::File(FileNode::Queue(name.to_vec())))
+            }
+            [_] => Err(Errno::ENOENT),
+            _ => Err(Errno::ENOTDIR),
+        },
         _ => Err(Errno::ENOENT),
     }
 }
@@ -555,6 +567,47 @@ fn resolve_devpts(ctx: &ThreadContext, instance: u32, path: &[&[u8]]) -> SysResu
     }
 }
 
+/// A `chmod` (`Some` mode) or `chown` (`Some` IDs, -1 kept) of a devpts terminal's node: the
+/// owner or `CAP_FOWNER` changes the mode; `CAP_CHOWN` the owner, and the owner its group to one of
+/// its own (`EPERM`). `None` for a node that is no terminal.
+pub fn change_terminal(
+    ctx: &ThreadContext,
+    tree: Tree,
+    inner: &[u8],
+    mode: Option<u32>,
+    ids: Option<(u32, u32)>,
+) -> Option<SysResult<()>> {
+    let Ok(Node::Device(DevNode::Pts { instance, index })) = resolve(ctx, tree, inner) else {
+        return None;
+    };
+    let t = match devpts::instance(ctx, instance).map(|d| d.terminal(index)) {
+        Ok(Some(t)) => t,
+        Ok(None) => return Some(Err(Errno::ENOENT)),
+        Err(e) => return Some(Err(e)),
+    };
+    let creds = ctx.thread.creds.get();
+    let mut node = t.node.lock();
+    let (uid, gid, old_mode) = *node;
+    let owner = creds.fsuid == uid;
+    if let Some(m) = mode {
+        if !owner && !creds.has(crate::task::cred::CAP_FOWNER) {
+            return Some(Err(Errno::EPERM));
+        }
+        *node = (uid, gid, m & 0o7777);
+    }
+    if let Some((new_uid, new_gid)) = ids {
+        let new_uid = if new_uid == u32::MAX { uid } else { new_uid };
+        let new_gid = if new_gid == u32::MAX { gid } else { new_gid };
+        let chown = creds.has(crate::task::cred::CAP_CHOWN);
+        let own_group = new_gid == creds.fsgid || creds.groups.contains(&new_gid);
+        if (new_uid != uid && !chown) || (new_gid != gid && !chown && !(owner && own_group)) {
+            return Some(Err(Errno::EPERM));
+        }
+        *node = (new_uid, new_gid, old_mode);
+    }
+    Some(Ok(()))
+}
+
 /// The devpts instance a node of `tree` at `inner` belongs to: a devpts tree's own, the first for
 /// `/dev/pts` and below it, none elsewhere.
 fn devpts_instance_of(tree: Tree, inner: &[u8]) -> Option<u32> {
@@ -628,8 +681,33 @@ pub fn stat_of(ctx: &ThreadContext, tree: Tree, inner: &[u8], node: &Node) -> Sy
         ..Stat::default()
     };
     Ok(match node {
-        Node::Dir(_) => Stat {
+        // An mqueue mount's root is sticky and open to all, as the kernel makes it.
+        Node::Dir(Dir::Mqueue) => Stat {
             nlink: 2,
+            mode: S_IFDIR | 0o1777,
+            ..base
+        },
+        // A queue's file shows the queue's owner and mode; its size is the kernel's 80.
+        Node::File(FileNode::Queue(name)) => {
+            let q = crate::ipc::mq::tree_queue(ctx, name).ok_or(Errno::ENOENT)?;
+            Stat {
+                mode: S_IFREG | u32::from(q.mode),
+                uid: q.uid,
+                gid: q.gid,
+                size: 80,
+                ..base
+            }
+        }
+        Node::Dir(d) => Stat {
+            // A directory counts 2 links plus one for each directory in it: a process's
+            // directory and its `task` count theirs.
+            nlink: match d {
+                Dir::Task(_) | Dir::Pid(..) => {
+                    2 + list(ctx, d).map_or(0, |v| v.iter().filter(|e| e.1 == DT_DIR).count())
+                        as u64
+                }
+                _ => 2,
+            },
             mode: S_IFDIR | if devpts { 0o755 } else { 0o555 },
             ..base
         },
@@ -905,6 +983,11 @@ pub fn list(ctx: &ThreadContext, dir: &Dir) -> SysResult<Vec<(Vec<u8>, u8)>> {
                 add(&i.to_string(), DT_CHR);
             }
         }
+        Dir::Mqueue => {
+            for name in crate::ipc::mq::tree_names(ctx) {
+                out.push((name, DT_REG));
+            }
+        }
     }
     Ok(out)
 }
@@ -915,6 +998,9 @@ pub fn render(ctx: &ThreadContext, node: &FileNode) -> SysResult<Vec<u8>> {
     match node {
         // Its content is read through its own file.
         FileNode::Mem(_) => Ok(Vec::new()),
+        FileNode::Queue(name) => crate::ipc::mq::tree_queue(ctx, name)
+            .map(|q| q.status(|p| proc::local(ctx, p.id())))
+            .ok_or(Errno::ENOENT),
         FileNode::Own(n) => proc::root_file(ctx, n),
         FileNode::Guest(n) => ctx.kernel.host().guest_proc(n.as_bytes()),
         FileNode::Pid(p, t, n) => {
@@ -1046,7 +1132,7 @@ impl PseudoFile {
                 SeekEnd::Invalid,
                 proc::ROOT_SPLICE.contains(n),
             ),
-            FileNode::Fdinfo(..) | FileNode::Net(..) => {
+            FileNode::Fdinfo(..) | FileNode::Net(..) | FileNode::Queue(_) => {
                 (SentryKind::Proc { sysctl: false }, SeekEnd::Invalid, false)
             }
         };
@@ -1329,7 +1415,8 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
         }
         Node::Ns(ns) => Ok(crate::proc::ns::ns_file(&ctx.kernel, ns, status)),
         Node::Dir(dir) => {
-            if flags & O_ACCMODE != O_RDONLY {
+            // No directory opens to be written, truncated or made.
+            if flags & O_ACCMODE != O_RDONLY || flags & (O_TRUNC | O_CREAT) != 0 {
                 return Err(Errno::EISDIR);
             }
             let stat = stat_of(ctx, tree, inner, &Node::Dir(dir.clone()))?;
@@ -1341,6 +1428,12 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
                 mirror: open_mirror(ctx, &path, O_DIRECTORY),
             });
             Ok(sentry_file(FileKind::PseudoDir, status, d, Some(path)))
+        }
+        Node::File(FileNode::Queue(name)) => {
+            if flags & O_DIRECTORY != 0 {
+                return Err(Errno::ENOTDIR);
+            }
+            crate::ipc::mq::open_in_tree(ctx, &name, flags, path)
         }
         Node::File(FileNode::Mem(p)) => {
             if flags & O_DIRECTORY != 0 {

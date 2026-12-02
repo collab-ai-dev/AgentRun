@@ -46,6 +46,10 @@ use crate::volume::{Volume, VolumeSettings};
 /// How often a server's write-back looks for quiet owed files.
 pub const WRITE_BACK_TICK: Duration = Duration::from_secs(1);
 
+/// How often a server lists its store again for what other writers changed: within it, and the
+/// guest's attribute cache (at most 60 s on a cached mount), a change of another node shows.
+pub const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
 /// The most calls one NFS connection has in flight.
 pub const CALLS_PER_CONNECTION: usize = 16;
 
@@ -116,8 +120,7 @@ impl Daemon {
                 what: "open",
                 path: &path,
             })?;
-        if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err()
-        {
+        if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err() {
             return ConflictSnafu {
                 what: format!("the mount server directory {}", dir.display()),
                 reason: "another daemon serves it",
@@ -295,11 +298,7 @@ impl Daemon {
             // A stop that failed held it: it serves again.
             self.servers.lock().remove(&start.session);
             let (port, _) = self
-                .launch(
-                    &start,
-                    Arc::clone(&server.volume),
-                    server.manifest.port,
-                )
+                .launch(&start, Arc::clone(&server.volume), server.manifest.port)
                 .await?;
             return Ok((port, true));
         }
@@ -510,11 +509,18 @@ async fn connection(server: Arc<Server>, stream: TcpStream) {
 }
 
 async fn write_back(server: Arc<Server>) {
+    let mut listed = tokio::time::Instant::now();
     loop {
         tokio::select! {
             () = server.stop.cancelled() => return,
             () = tokio::time::sleep(WRITE_BACK_TICK) => {
                 server.volume.flush(false).await;
+                if listed.elapsed() >= REFRESH_INTERVAL {
+                    listed = tokio::time::Instant::now();
+                    if let Err(error) = server.volume.refresh().await {
+                        tracing::warn!(session = %server.manifest.session, %error, "the store's listing failed");
+                    }
+                }
             }
         }
     }

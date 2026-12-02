@@ -185,7 +185,20 @@ impl Client {
         }
     }
 
-    /// Where a session stands; a daemon that does not answer serves nothing.
+    /// Whether a daemon listens: its socket exists and takes a connection. A daemon that died
+    /// leaves its socket's file, which refuses every connection.
+    fn listening(&self) -> bool {
+        match UnixStream::connect(self.layout.socket()) {
+            Ok(_) => true,
+            Err(error) => !matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ),
+        }
+    }
+
+    /// Where a session stands; no daemon listening serves nothing, since every server runs in
+    /// the daemon.
     pub fn status(&self, session: &SessionName) -> Result<SessionState> {
         match self.call(
             &Request::Status {
@@ -195,7 +208,7 @@ impl Client {
         ) {
             Ok(Response::Status(state)) => Ok(state),
             Ok(other) => unexpected(&other),
-            Err(_) if !self.layout.socket().exists() => Ok(SessionState::Absent),
+            Err(_) if !self.listening() => Ok(SessionState::Absent),
             Err(error) => Err(error),
         }
     }

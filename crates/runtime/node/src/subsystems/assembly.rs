@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use agentrun_artifact_format::DiskChainDocument;
 use agentrun_error::BoxError;
 use agentrun_identity::{BackendId, ExecutionGeneration, ObjectDigest, SandboxId};
-use agentrun_vmm_driver::Capture;
+use agentrun_vmm_driver::{Capture, MemoryForm};
 use agentrun_vmm_ir::{HostPath, RestoreMode, VmDescription, VmSpec};
 
 /// The hooks a template's guest holds.
@@ -245,6 +245,13 @@ pub trait StartAssembly: Send + Sync {
         _generation: ExecutionGeneration,
     ) -> Option<LayeredMemory> {
         None
+    }
+
+    /// How the next capture of the run of `sandbox` at `generation` writes the guest's memory:
+    /// a layer where the run stands a memory writer on memory it maps (a restore's, or the
+    /// image an earlier capture wrote), else an image of every page the guest wrote.
+    fn memory_form(&self, _sandbox: SandboxId, _generation: ExecutionGeneration) -> MemoryForm {
+        MemoryForm::Image
     }
 
     /// Whether this node serves a published closure's memory and disks from the remote

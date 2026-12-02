@@ -26,6 +26,7 @@ agentrun-launch.workspace = true
 agentrun-layer-codec.workspace = true
 agentrun-metrics.workspace = true
 agentrun-mounts.workspace = true
+agentrun-mount-server.workspace = true
 agentrun-net.workspace = true
 agentrun-network-policy.workspace = true
 agentrun-node.workspace = true
@@ -66,6 +67,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 agentrun-artifact-format.workspace = true
+agentrun-mount-server = { workspace = true, features = ["test-support"] }
 agentrun-cow.workspace = true
 agentrun-publication.workspace = true
 agentrun-ublk.workspace = true

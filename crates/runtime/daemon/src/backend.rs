@@ -514,14 +514,22 @@ pub trait Backend: Driver + Sized + 'static {
     const KIND: BackendKind;
     /// The file a checkpoint of this backend holds its memory in.
     const MEMORY_FILE: &'static str;
+    /// The backend captures a guest that stands on memory (a restore's, or an earlier
+    /// capture's image) as a layer over it, where a full image is refused.
+    const LAYERED_MEMORY: bool = false;
 
     /// Composes the driver.
     fn compose(inputs: &BackendInputs<'_>) -> Result<Self>;
+
+    /// Runs the start-up proofs that boot a VM, and tells the driver what they found. A proof
+    /// that fails leaves its feature off; the node starts either way.
+    fn run_start_proofs(&self, _configuration: &NodeConfiguration) {}
 }
 
 impl Backend for SimBackend {
     const KIND: BackendKind = BackendKind::Simulated;
     const MEMORY_FILE: &'static str = agentrun_vmm_simulated::MEMORY_FILE;
+    const LAYERED_MEMORY: bool = true;
 
     fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
         // The VMs outlive the control process: one that starts again in this process adopts
@@ -609,6 +617,7 @@ pub fn firecracker_config(
 impl Backend for FirecrackerDriver {
     const KIND: BackendKind = BackendKind::Firecracker;
     const MEMORY_FILE: &'static str = agentrun_vmm_firecracker::manifest::MEMORY_FILE;
+    const LAYERED_MEMORY: bool = true;
 
     fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
         let (config, host_config) = firecracker_config(inputs)?;
@@ -616,6 +625,34 @@ impl Backend for FirecrackerDriver {
         let host = NodeHost::new(host_config, inputs.runtime.clone())
             .map_err(boxed("prepare the Firecracker host"))?;
         FirecrackerDriver::new(config, host).map_err(boxed("compose the Firecracker driver"))
+    }
+
+    fn run_start_proofs(&self, configuration: &NodeConfiguration) {
+        let decided = |enabled: bool, found: &str| {
+            tracing::info!(
+                process = "control",
+                capability = HostCapability::FirecrackerVcpuResize.as_str(),
+                choice = "auto",
+                enabled,
+                found,
+                "capability decided"
+            );
+        };
+        let Some(kernel) = configuration.vmm.firecracker.kernel.as_deref() else {
+            decided(false, "no proof ran: vmm.firecracker.kernel names no kernel");
+            self.set_vcpu_cgroup_proved(false);
+            return;
+        };
+        match self.prove_vcpu_cgroup(kernel) {
+            Ok(found) => {
+                decided(true, &found);
+                self.set_vcpu_cgroup_proved(true);
+            }
+            Err(why) => {
+                decided(false, &why);
+                self.set_vcpu_cgroup_proved(false);
+            }
+        }
     }
 }
 

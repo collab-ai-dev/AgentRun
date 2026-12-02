@@ -907,6 +907,10 @@ impl<B: Backend> ControlProcess<B> {
             host: qualified.host.as_ref(),
             netns: qualified.netns.clone(),
         })?;
+        // The proofs that boot a VM (Firecracker's): each answers before the node serves.
+        if B::KIND == BackendKind::Firecracker {
+            tokio::task::block_in_place(|| driver.run_start_proofs(&configuration));
+        }
 
         progress.enter("build the engine and the mount plane");
         let node_identity = NodeIdentity::establish(&store, node_id, identity.instance, key)
@@ -922,12 +926,14 @@ impl<B: Backend> ControlProcess<B> {
             &settings.system_dir,
             node_identity.process_epoch().to_string(),
         );
+        let mut local = LocalSettings::new(
+            &data_dir,
+            settings.system_dir.join("templates"),
+            B::MEMORY_FILE,
+        );
+        local.layered_memory = B::LAYERED_MEMORY;
         let assembly: Arc<dyn StartAssembly> = Arc::new(
-            LocalAssembly::open(LocalSettings::new(
-                &data_dir,
-                settings.system_dir.join("templates"),
-                B::MEMORY_FILE,
-            ))
+            LocalAssembly::open(local)
             .map_err(|error| DaemonError::component("open the local assembly", error))?
             .with_backings(Arc::new(backings)),
         );

@@ -85,6 +85,10 @@ pub struct LocalSettings {
     pub writer: WriterOptions,
     /// The tiers a capture keeps its hold within.
     pub fold: FoldPolicy,
+    /// The backend captures memory as layers: a restore stands a memory writer on the image it
+    /// maps, and a guest that runs on after a capture stands one on what the capture held, so
+    /// each later capture is a layer over that memory.
+    pub layered_memory: bool,
 }
 
 impl LocalSettings {
@@ -101,6 +105,7 @@ impl LocalSettings {
             memory_file: memory_file.into(),
             writer: WriterOptions::default(),
             fold: FoldPolicy::default(),
+            layered_memory: false,
         }
     }
 }
@@ -856,12 +861,22 @@ impl LocalAssembly {
         let name = hold_name(checkpoint)?;
         let hold = Hold::open(&self.root, &name).ok();
         let image = checkpoint.join(&self.settings.memory_file);
+        let mut layered = None;
         if let Some(hold) = &hold {
             let head = memory_head(&name);
             if fs::symlink_metadata(hold.dir().join(&head)).is_ok() {
-                let layered = self.lay_out_memory(vm, hold, &head, checkpoint)?;
-                self.layered.lock().insert((sandbox, generation.0), layered);
+                layered = Some(self.lay_out_memory(vm, hold, &head, checkpoint)?);
             }
+        }
+        if layered.is_none()
+            && served.is_none()
+            && self.settings.layered_memory
+            && fs::metadata(&image).is_ok_and(|meta| meta.is_file())
+        {
+            layered = Some(self.stand_on_image(vm.path(), &image)?);
+        }
+        if let Some(layered) = layered {
+            self.layered.lock().insert((sandbox, generation.0), layered);
         }
         Ok(LaidOutRestore {
             spec,
@@ -978,8 +993,7 @@ impl LocalAssembly {
             None
         };
         let base = vm.file(MEMORY_BASE);
-        symlink(checkpoint.join(MEMORY_BASE), &base)
-            .map_err(io_error("name a memory base", &base))?;
+        link_base(&checkpoint.join(MEMORY_BASE), &base)?;
         agentrun_chains::Writer::create(
             vm.path(),
             MEMORY_WRITER,
@@ -1024,7 +1038,96 @@ impl LocalAssembly {
         if result.is_err() {
             let _ = Hold::open(&self.root, &name).map(Hold::release);
         }
-        result.map(Some)
+        let held = result?;
+        if capture.form.guest_runs_after()
+            && self.settings.layered_memory
+            && let Some(dir) = slots.first().and_then(|slot| slot.path.parent())
+            && let Err(error) = self.stand_next_writer(dir, capture, &held)
+        {
+            // The capture stands; the guest's next capture finds no writer and is refused.
+            tracing::warn!(dir = %dir.display(), %error, "no memory writer stands for the next capture");
+        }
+        Ok(Some(held))
+    }
+
+    /// Stands the memory writer of the next capture of a guest that runs on after `capture`, in
+    /// its chain directory `dir`: over the image a booted guest's first capture wrote, or over
+    /// the layer a layered capture sealed, laid out as its hold keeps the chain. A writer that
+    /// stands already is kept.
+    fn stand_next_writer(
+        &self,
+        dir: &Path,
+        capture: &Capture,
+        held: &HeldChains,
+    ) -> Result<(), BoxError> {
+        let writer = dir.join(MEMORY_WRITER);
+        let standing = fs::symlink_metadata(&writer).is_ok()
+            && !is_sealed(&writer).map_err(chain_error("read a memory writer"))?;
+        if standing {
+            return Ok(());
+        }
+        match (capture.memory, &held.memory) {
+            (MemoryForm::Layered, Some(head)) => {
+                let hold =
+                    Hold::open(&self.root, &held.hold).map_err(chain_error("open a hold"))?;
+                let chain = hold
+                    .chain(head)
+                    .map_err(chain_error("read a memory chain"))?;
+                for sealed in chain.sealed() {
+                    replace_link(&hold.dir().join(&sealed.name), &dir.join(&sealed.name))?;
+                }
+                match fs::remove_file(&writer) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_error("remove a sealed memory writer", &writer)(error)),
+                }
+                agentrun_chains::Writer::create(
+                    dir,
+                    MEMORY_WRITER,
+                    ParentKind::SealedDelta,
+                    head,
+                    chain.size(),
+                    self.settings.writer,
+                )
+                .map_err(chain_error("create a memory writer"))?;
+                Ok(())
+            }
+            (MemoryForm::Image, _) => {
+                let image = capture.dir.join(&self.settings.memory_file);
+                if fs::metadata(&image).is_ok_and(|meta| meta.is_file()) {
+                    self.stand_on_image(dir, &image)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Stands a memory writer on the memory image `image` in the chain directory `dir`: the
+    /// image linked there as the base, which the VMM maps, and a writer of its size over it.
+    /// Answers the memory a restore maps.
+    fn stand_on_image(&self, dir: &Path, image: &Path) -> Result<LayeredMemory, BoxError> {
+        let base = dir.join(MEMORY_BASE);
+        link_base(image, &base)?;
+        let size = fs::metadata(&base)
+            .map_err(io_error("read a memory base", &base))?
+            .len();
+        if fs::symlink_metadata(dir.join(MEMORY_WRITER)).is_err() {
+            agentrun_chains::Writer::create(
+                dir,
+                MEMORY_WRITER,
+                ParentKind::RawFile,
+                MEMORY_BASE,
+                size,
+                self.settings.writer,
+            )
+            .map_err(chain_error("create a memory writer"))?;
+        }
+        Ok(LayeredMemory {
+            base,
+            layers: Vec::new(),
+            runs: None,
+        })
     }
 
     fn seal_into(
@@ -1565,6 +1668,40 @@ fn runs_name(head: &str) -> String {
     format!("{head}.runs")
 }
 
+/// Names the memory base `from` as `to` in a run's chain directory: a file by a hard link (a
+/// copy across filesystems), which the VMM reaches where it may read; a device by a symlink to
+/// its node.
+fn link_base(from: &Path, to: &Path) -> Result<(), BoxError> {
+    let meta = fs::metadata(from).map_err(io_error("read a memory base", from))?;
+    if !meta.is_file() {
+        return match symlink(from, to) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                Err(io_error("name a memory base", to)(error))
+            }
+            _ => Ok(()),
+        };
+    }
+    if fs::symlink_metadata(to).is_ok() {
+        return Ok(());
+    }
+    agentrun_chains::link_or_copy(from, to)
+        .map(drop)
+        .map_err(chain_error("link a memory base"))
+}
+
+/// Hard-links `from` as `to`, in place of another file of that name.
+fn replace_link(from: &Path, to: &Path) -> Result<(), BoxError> {
+    use std::os::unix::fs::MetadataExt;
+    let source = fs::metadata(from).map_err(io_error("read a held file", from))?;
+    if let Ok(found) = fs::symlink_metadata(to) {
+        if (found.dev(), found.ino()) == (source.dev(), source.ino()) {
+            return Ok(());
+        }
+        fs::remove_file(to).map_err(io_error("remove a stale name", to))?;
+    }
+    link_file(from, to)
+}
+
 /// Hard-links `from` as `to` unless `to` is that file already.
 fn link_file(from: &Path, to: &Path) -> Result<(), BoxError> {
     match fs::hard_link(from, to) {
@@ -1692,6 +1829,14 @@ impl StartAssembly for LocalAssembly {
         generation: ExecutionGeneration,
     ) -> Option<LayeredMemory> {
         self.layered.lock().remove(&(sandbox, generation.0))
+    }
+
+    fn memory_form(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> MemoryForm {
+        if fs::symlink_metadata(self.run_dir(sandbox, generation).join(MEMORY_WRITER)).is_ok() {
+            MemoryForm::Layered
+        } else {
+            MemoryForm::Image
+        }
     }
 
     fn serves_remote(&self) -> bool {

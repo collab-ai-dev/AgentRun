@@ -9,7 +9,7 @@ use std::time::Instant;
 use agentrun_error::Disposition;
 use agentrun_identity::{ArtifactId, ArtifactPurpose, OperationId, SandboxId};
 use agentrun_node_store::{NodeState, OperationDraft, OperationPhase, SandboxEntry, WriterUse};
-use agentrun_vmm_driver::{CaptureRequest, Driver, MemoryForm};
+use agentrun_vmm_driver::{CaptureRequest, Driver};
 
 use crate::engine::{
     Access, Core, Engine, ErrorRecord, OperationRequest, SNAPSHOT_KIND, advance, applied, begin,
@@ -198,14 +198,20 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
             "sandbox {sandbox}: the node does not hold its VM"
         )));
     };
-    if let Err(error) = core.mounts.detach(sandbox) {
-        core.live.file(sandbox, live);
-        let error = Core::<D>::subsystem("mount plane", "detach mounts", error);
+    // The guest runs on: its live mounts' servers stay, and it unmounts them, and the scratch
+    // disks a fork's children do not carry, for the capture alone.
+    let target = core.target(snapshotting, live.backend_id, live.generation);
+    let unmounted = match &target {
+        Some(target) => crate::entry::capture_mounts::unmount(core, target, &operation, true),
+        None => Ok(()),
+    };
+    if let Err(error) = unmounted {
+        // Refused before the capture: the guest runs on.
         return Err(capture_failed(
             core,
             snapshotting,
             &run.operation,
-            None,
+            Some(live),
             Disposition::NotApplied,
             error,
         )?);
@@ -217,11 +223,17 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
         &live.vm,
         CaptureRequest {
             dir: &run.staging,
-            memory: MemoryForm::Image,
+            memory: core.assembly.memory_form(sandbox, live.generation),
             deadline: Instant::now() + core.settings.hook_bound,
         },
     );
-    let _ = core.mounts.reattach(sandbox);
+    crate::entry::capture_mounts::mount_again(
+        core,
+        snapshotting,
+        target.as_ref(),
+        &operation,
+        false,
+    );
     let capture = match captured {
         Ok(capture) => {
             kp::kp_s2(&operation);

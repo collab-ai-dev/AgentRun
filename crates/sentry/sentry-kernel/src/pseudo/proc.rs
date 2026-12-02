@@ -776,8 +776,9 @@ fn major_minor(dev: u64) -> (u64, u64) {
 }
 
 /// `maps`: one line a mapping, as the kernel prints it: the range, the rights and the sharing,
-/// the offset (0 for no file), the device and inode, then the name past column 73.
-fn maps(p: &Process) -> Vec<u8> {
+/// the offset (0 for no file), the device and inode, then the name past column 73. A file's
+/// path shows as the reader sees it: below a root of its own, from that root.
+fn maps(ctx: &ThreadContext, p: &Process) -> Vec<u8> {
     if ended(p) {
         return Vec::new();
     }
@@ -789,7 +790,11 @@ fn maps(p: &Process) -> Vec<u8> {
             Backing::File(f) => {
                 let name = match f.sysv {
                     Some(key) => format!("/SYSV{key:08x} (deleted)"),
-                    None => String::from_utf8_lossy(&f.path).into_owned(),
+                    None => String::from_utf8_lossy(&super::trees::below_reader_root(
+                        ctx,
+                        f.path.to_vec(),
+                    ))
+                    .into_owned(),
                 };
                 (f.dev, f.ino, Some(name))
             }
@@ -845,11 +850,11 @@ fn maps(p: &Process) -> Vec<u8> {
 /// counted resident and private (the switcher answers counts of a whole space only), anonymous
 /// for a private mapping of no file; `VmFlags` from the mapping's rights and marks. The rollup
 /// sums the counts under one line that spans the mappings.
-fn smaps(p: &Process, rollup: bool) -> Vec<u8> {
+fn smaps(ctx: &ThreadContext, p: &Process, rollup: bool) -> Vec<u8> {
     if ended(p) {
         return Vec::new();
     }
-    let lines = String::from_utf8(maps(p)).unwrap_or_default();
+    let lines = String::from_utf8(maps(ctx, p)).unwrap_or_default();
     let map = p.mm.map.get();
     let m = map.lock();
     let mut o = String::new();
@@ -1184,7 +1189,7 @@ pub fn small(
         }
         "maps" => {
             drop(s);
-            maps(p)
+            maps(ctx, p)
         }
         "mounts" | "mountinfo" => {
             drop(s);
@@ -1192,7 +1197,7 @@ pub fn small(
         }
         "smaps" | "smaps_rollup" => {
             drop(s);
-            smaps(p, name == "smaps_rollup")
+            smaps(ctx, p, name == "smaps_rollup")
         }
         _ => return Err(Errno::ENOENT),
     })

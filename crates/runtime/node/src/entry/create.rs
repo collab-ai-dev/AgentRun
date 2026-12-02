@@ -324,6 +324,25 @@ impl<D: Driver + 'static> Engine<D> {
         {
             return Err(self.end_failed(admitted, live, error));
         }
+        // At the readiness barrier, each live filesystem by its tag.
+        if !mounted.guest_filesystems.is_empty() {
+            let Some(target) = target_of(core, &admitted.entry, &live) else {
+                return Err(self.end_failed(
+                    admitted,
+                    live,
+                    EngineError::invalid("a started row names no execution"),
+                ));
+            };
+            if let Err(error) = core.guest.mount_filesystems(
+                &target,
+                live.generation.0,
+                &mounted.guest_filesystems,
+                deadline,
+            ) {
+                let error = guest_failure(sandbox, error);
+                return Err(self.end_failed(admitted, live, error));
+            }
+        }
         // After readiness, each scratch disk first, from the drive its boot attached.
         if !mounted.blocks.is_empty() {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
@@ -693,9 +712,11 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(error);
             }
         };
-        // The scratch disks' drives join the specification after the template's data disks.
+        // The scratch disks' drives join the specification after the template's data disks, and
+        // the live filesystems' devices after the template's.
         let template_disks = spec.data_disks.len();
         spec.data_disks.extend(mounted.data_disks.iter().cloned());
+        spec.filesystems.extend(mounted.filesystems.iter().cloned());
 
         let laid = match core
             .assembly
@@ -1468,7 +1489,7 @@ impl<D: Driver + 'static> Engine<D> {
             live.vm,
             agentrun_vmm_driver::CaptureRequest {
                 dir: &staging,
-                memory: agentrun_vmm_driver::MemoryForm::Image,
+                memory: core.assembly.memory_form(sandbox, generation),
                 deadline: Instant::now() + core.settings.hook_bound,
             },
         );

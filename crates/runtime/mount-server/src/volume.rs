@@ -201,7 +201,11 @@ impl Node {
             kind,
             children: BTreeMap::new(),
             size: 0,
-            mode: if kind == Kind::Dir { DIR_MODE } else { FILE_MODE },
+            mode: if kind == Kind::Dir {
+                DIR_MODE
+            } else {
+                FILE_MODE
+            },
             uid: 0,
             gid: 0,
             atime: at,
@@ -288,8 +292,7 @@ impl Volume {
     /// journal was adopted.
     pub async fn open(store: Store, settings: VolumeSettings) -> Result<(Volume, bool)> {
         let blobs = settings.cache.join("blobs");
-        let journal: Journal =
-            read_json(&settings.cache.join(Journal::FILE))?.unwrap_or_default();
+        let journal: Journal = read_json(&settings.cache.join(Journal::FILE))?.unwrap_or_default();
         let adopted = !journal.is_empty();
         if !adopted {
             remove_tree(&settings.cache)?;
@@ -464,7 +467,11 @@ impl Volume {
 
     fn find(state: &State, key: &str) -> Option<u64> {
         let mut at = ROOT;
-        for segment in key.trim_end_matches('/').split('/').filter(|s| !s.is_empty()) {
+        for segment in key
+            .trim_end_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+        {
             at = *state.nodes.get(&at)?.children.get(segment)?;
         }
         Some(at)
@@ -574,7 +581,11 @@ impl Volume {
             nlink,
             uid: node.uid,
             gid: node.gid,
-            size: if node.kind == Kind::Dir { 4096 } else { node.size },
+            size: if node.kind == Kind::Dir {
+                4096
+            } else {
+                node.size
+            },
             fileid: id,
             atime: node.atime,
             mtime: node.mtime,
@@ -680,8 +691,11 @@ impl Volume {
 
     /// Up to `count` bytes of file `id` at `offset`, and whether they end the file.
     pub async fn read(&self, id: u64, offset: u64, count: u32) -> Answer<(Vec<u8>, bool)> {
-        self.ensure_cached(id).await?;
-        let (file, size) = {
+        let mut opened = None;
+        // Another read's fetch may push this file out of the cache between the fetch and the
+        // open: fetch it again.
+        for _ in 0..3 {
+            self.ensure_cached(id).await?;
             let mut state = self.state.lock();
             state.tick += 1;
             let tick = state.tick;
@@ -692,10 +706,13 @@ impl Volume {
             node.used = tick;
             node.atime = Time::now();
             let size = node.size;
-            let blob = node.blob.ok_or(Status::Io)?;
-            let file = fs::File::open(self.blob_path(blob)).map_err(|e| io_status(&e))?;
-            (file, size)
-        };
+            if let Some(blob) = node.blob {
+                let file = fs::File::open(self.blob_path(blob)).map_err(|e| io_status(&e))?;
+                opened = Some((file, size));
+                break;
+            }
+        }
+        let (file, size) = opened.ok_or(Status::Io)?;
         if offset >= size {
             return Ok((Vec::new(), true));
         }
@@ -776,7 +793,7 @@ impl Volume {
                 node.blob = Some(blob);
                 node.used = tick;
                 state.cached += size;
-                self.evict(&mut state);
+                self.evict(&mut state, Some(id));
                 Ok(())
             }
             _ => {
@@ -787,15 +804,16 @@ impl Volume {
     }
 
     /// Drops clean files from the cache, least recently used first, while it holds more than
-    /// its bound. An owed file stays.
-    fn evict(&self, state: &mut State) {
+    /// its bound. An owed file stays, and so does `keep` (the file a call is reading): a file
+    /// larger than the bound is served from the cache past it.
+    fn evict(&self, state: &mut State, keep: Option<u64>) {
         if state.cached <= self.cache_max {
             return;
         }
         let mut clean: Vec<(u64, u64)> = state
             .nodes
             .iter()
-            .filter(|(_, n)| n.blob.is_some() && n.owed == 0 && n.stored)
+            .filter(|(id, n)| n.blob.is_some() && n.owed == 0 && n.stored && Some(**id) != keep)
             .map(|(id, n)| (n.used, *id))
             .collect();
         clean.sort_unstable();
@@ -827,24 +845,27 @@ impl Volume {
     fn owe(&self, state: &mut State, id: u64) {
         state.generation += 1;
         let generation = state.generation;
-        let key = Volume::key_of(state, id);
+        let mut first = false;
         if let Some(node) = state.nodes.get_mut(&id) {
+            first = node.owed == 0;
             node.owed = generation;
             node.written = Some(Instant::now());
         }
-        if let Some(key) = key {
-            state.deletes.remove(&key);
+        // The journal names each owed file once: only a file's first write since the store had
+        // it changes what the journal holds (a rename rewrites it itself).
+        if first {
+            if let Some(key) = Volume::key_of(state, id) {
+                state.deletes.remove(&key);
+            }
+            self.save_journal(state);
         }
-        self.save_journal(state);
     }
 
     /// Writes `data` at `offset` of file `id`; answers its attributes after.
     pub async fn write(&self, id: u64, offset: u64, data: &[u8]) -> Answer<Attributes> {
         self.writable()?;
         self.ensure_cached(id).await?;
-        let end = offset
-            .checked_add(data.len() as u64)
-            .ok_or(Status::FBig)?;
+        let end = offset.checked_add(data.len() as u64).ok_or(Status::FBig)?;
         let mut state = self.state.lock();
         let node = state.nodes.get_mut(&id).ok_or(Status::Stale)?;
         if node.kind == Kind::Dir {
@@ -1376,6 +1397,100 @@ impl Volume {
         Ok(Some(()))
     }
 
+    // ---- the namespace's refresh
+
+    /// Lists the store again and takes in what other writers changed: a key that appeared, a
+    /// file of another size or time (its cached bytes dropped), a key that went. Nothing this
+    /// server owes the store, or holds to delete, is touched. Answers how many nodes changed.
+    pub async fn refresh(&self) -> Result<u64> {
+        let listed = self.store.list().await?;
+        let mut state = self.state.lock();
+        let mut changed = 0u64;
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for object in &listed {
+            seen.insert(object.key.clone());
+            if state.deletes.contains(&object.key) {
+                continue;
+            }
+            match Volume::find(&state, &object.key) {
+                None => {
+                    Volume::add_listed(&mut state, object);
+                    changed += 1;
+                }
+                Some(id) => {
+                    let blob_path = |blob| self.blob_path(blob);
+                    let Some(node) = state.nodes.get_mut(&id) else {
+                        continue;
+                    };
+                    if object.key.ends_with('/') || node.kind == Kind::Dir {
+                        node.stored = true;
+                        continue;
+                    }
+                    let modified = object.modified.map(Time::of);
+                    let differs = node.size != object.size
+                        || modified.is_some_and(|at| node.stored && at != node.mtime);
+                    if node.owed == 0 && differs {
+                        let dropped = node.blob.take().map(|blob| {
+                            let _ = fs::remove_file(blob_path(blob));
+                            node.size
+                        });
+                        node.size = object.size;
+                        if let Some(at) = modified {
+                            node.mtime = at;
+                            node.ctime = at;
+                        }
+                        node.stored = true;
+                        if let Some(size) = dropped {
+                            state.cached = state.cached.saturating_sub(size);
+                        }
+                        changed += 1;
+                    }
+                }
+            }
+        }
+        // What went from the store: clean files it held, then directories left with nothing.
+        let gone: Vec<u64> = state
+            .nodes
+            .iter()
+            .filter(|(id, n)| {
+                **id != ROOT
+                    && n.kind == Kind::File
+                    && n.stored
+                    && n.owed == 0
+                    && Volume::key_of(&state, **id).is_some_and(|key| !seen.contains(&key))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in gone {
+            if let Some(blob) = state.nodes.get(&id).and_then(|n| n.blob) {
+                let _ = fs::remove_file(self.blob_path(blob));
+            }
+            Volume::unlink(&mut state, id);
+            changed += 1;
+        }
+        loop {
+            let empty: Vec<u64> = state
+                .nodes
+                .iter()
+                .filter(|(id, n)| **id != ROOT && n.kind == Kind::Dir && n.children.is_empty())
+                .filter_map(|(id, _)| {
+                    let key = format!("{}/", Volume::key_of(&state, *id)?);
+                    let kept = state.markers.contains(&key)
+                        || seen.iter().any(|listed| listed.starts_with(&key));
+                    (!kept).then_some(*id)
+                })
+                .collect();
+            if empty.is_empty() {
+                break;
+            }
+            for id in empty {
+                Volume::unlink(&mut state, id);
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
     // ---- the write-back
 
     /// What the cache owes the store.
@@ -1464,7 +1579,7 @@ impl Volume {
                             }
                         }
                     }
-                    self.evict(&mut state);
+                    self.evict(&mut state, None);
                     self.save_journal(&mut state);
                 }
                 Err(error) => tracing::warn!(%key, %error, "an upload to the store failed"),

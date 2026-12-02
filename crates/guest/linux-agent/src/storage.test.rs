@@ -412,3 +412,85 @@ fn an_unknown_owner_refuses_the_disk_and_owners_resolve_by_name_or_uid() {
     assert!(Storage::new().mount_block(&sys, &request).is_err());
     assert!(sys.calls().is_empty(), "nothing mounted");
 }
+
+fn filesystem(
+    tag: &str,
+    path: &str,
+    read_only: bool,
+) -> agentrun_guest_wire::operations::VirtioFsMount {
+    agentrun_guest_wire::operations::VirtioFsMount {
+        tag: tag.into(),
+        mount_point: path.into(),
+        read_only,
+    }
+}
+
+#[test]
+fn a_live_filesystem_is_mounted_by_its_tag_once_and_unmounted_strictly() {
+    use agentrun_guest_wire::operations::{
+        FilesystemMountMode, MountFilesystemsRequest, UnmountFilesystemsRequest,
+    };
+    let sys = FakeSys::default();
+    let storage = Storage::new();
+    let request = MountFilesystemsRequest {
+        generation: 1,
+        mode: FilesystemMountMode::Coldplug,
+        mounts: vec![
+            filesystem("models", "/models", true),
+            filesystem("work", "/workspace", false),
+        ],
+    };
+    let answer = storage.mount_filesystems(&sys, &request).unwrap();
+    assert_eq!(answer.mounts.len(), 2);
+    assert!(answer.mounts[0].read_only && !answer.mounts[1].read_only);
+    let calls = sys.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(
+        calls[0].starts_with("mount virtiofs models /models"),
+        "{calls:?}"
+    );
+    assert!(sys.top("/models").unwrap().read_only);
+    // Again: both are found mounted from their tags.
+    storage.mount_filesystems(&sys, &request).unwrap();
+    assert!(sys.calls().is_empty());
+    // A busy one refuses its unmount, naming its holders.
+    sys.busy.lock().push("/workspace".into());
+    let refused = storage
+        .unmount_filesystems(
+            &sys,
+            &UnmountFilesystemsRequest {
+                generation: 1,
+                mounts: vec![filesystem("work", "/workspace", false)],
+            },
+        )
+        .unwrap_err();
+    assert!(refused.message.contains("busy"), "{refused:?}");
+    sys.busy.lock().clear();
+    let unmounted = storage
+        .unmount_filesystems(
+            &sys,
+            &UnmountFilesystemsRequest {
+                generation: 1,
+                mounts: vec![
+                    filesystem("work", "/workspace", false),
+                    filesystem("models", "/models", true),
+                ],
+            },
+        )
+        .unwrap();
+    assert_eq!(unmounted.tags, ["work", "models"]);
+    assert!(sys.top("/workspace").is_none() && sys.top("/models").is_none());
+    // A bad tag is refused before any call.
+    assert!(
+        storage
+            .mount_filesystems(
+                &sys,
+                &MountFilesystemsRequest {
+                    generation: 1,
+                    mode: FilesystemMountMode::Coldplug,
+                    mounts: vec![filesystem("a/b", "/x", false)],
+                },
+            )
+            .is_err()
+    );
+}

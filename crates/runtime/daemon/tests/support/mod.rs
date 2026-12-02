@@ -28,7 +28,7 @@ use agentrun_node::{
     CreateRequest, Engine, EngineSettings, LifecyclePolicy, ManualClock, Mutation, StartSource,
 };
 use agentrun_node_store::StoreIdentity;
-use agentrun_vmm_driver::Capture;
+use agentrun_vmm_driver::{Capture, MemoryForm};
 use agentrun_vmm_ir::test_support::linux_spec;
 use agentrun_vmm_ir::{RestoreMode, VmDescription, VmSpec};
 use agentrun_vmm_simulated::{MEMORY_FILE, SimBackend, SimHost};
@@ -61,12 +61,15 @@ pub fn mutation() -> Mutation {
 }
 
 /// The test assembly: the test VM description under the node's directory; a restore maps the
-/// simulated checkpoint's memory placeholder.
+/// simulated checkpoint's memory. A run that stands on memory (a restore's, or a booted guest's
+/// first image it runs on over) captures layers, as a node over Firecracker does.
 #[derive(Debug)]
 pub struct SimAssembly {
     pub dir: PathBuf,
     pub hooks: TemplateHooks,
     pub released: Mutex<Vec<(SandboxId, BackendId)>>,
+    /// Each sandbox's run, and whether it stands on memory.
+    pub runs: Mutex<BTreeMap<SandboxId, (u64, bool)>>,
 }
 
 impl StartAssembly for SimAssembly {
@@ -93,21 +96,23 @@ impl StartAssembly for SimAssembly {
 
     fn lay_out_boot(
         &self,
-        _sandbox: SandboxId,
-        _generation: ExecutionGeneration,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
         _template: &ResolvedTemplate,
         spec: VmSpec,
     ) -> Result<VmSpec, BoxError> {
+        self.runs.lock().insert(sandbox, (generation.0, false));
         Ok(spec)
     }
 
     fn lay_out_restore(
         &self,
-        _sandbox: SandboxId,
-        _generation: ExecutionGeneration,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
         checkpoint: &Path,
         saved: &VmDescription,
     ) -> Result<LaidOutRestore, BoxError> {
+        self.runs.lock().insert(sandbox, (generation.0, true));
         Ok(LaidOutRestore {
             spec: saved.spec().clone(),
             memory: RestoreMemory {
@@ -120,15 +125,27 @@ impl StartAssembly for SimAssembly {
 
     fn seal(
         &self,
-        _sandbox: SandboxId,
+        sandbox: SandboxId,
         capture: &Capture,
     ) -> Result<Option<serde_json::Value>, BoxError> {
+        if capture.form.guest_runs_after()
+            && let Some((_, stands)) = self.runs.lock().get_mut(&sandbox)
+        {
+            *stands = true;
+        }
         Ok(Some(serde_json::json!({ "disks": capture.disks.len() })))
     }
 
     fn release(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
         self.released.lock().push((sandbox, backend_id));
         Ok(())
+    }
+
+    fn memory_form(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> MemoryForm {
+        match self.runs.lock().get(&sandbox) {
+            Some((run, true)) if *run == generation.0 => MemoryForm::Layered,
+            _ => MemoryForm::Image,
+        }
     }
 }
 
@@ -172,6 +189,7 @@ impl Node {
             dir: dir.path().to_path_buf(),
             hooks,
             released: Mutex::new(Vec::new()),
+            runs: Mutex::new(BTreeMap::new()),
         });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

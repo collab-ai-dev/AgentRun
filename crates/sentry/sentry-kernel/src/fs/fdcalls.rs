@@ -1,6 +1,6 @@
 //! The descriptor calls: `close`, `dup`, `dup2`, `dup3`, `close_range`.
 
-use super::fd::{self, NR_OPEN};
+use super::fd::{self, NR_OPEN_MAX};
 use super::types::{CLOSE_RANGE_CLOEXEC, CLOSE_RANGE_UNSHARE, O_CLOEXEC};
 use crate::context::ThreadContext;
 use crate::platform::{Errno, SysResult};
@@ -41,7 +41,7 @@ pub fn sys_dup3(ctx: &mut ThreadContext) -> SysResult<u64> {
 /// Puts `old`'s file at `new`: `new` at or above the soft limit `EBADF`, then `old` (`EBADF`);
 /// the replaced entry ends with no lock held, its flush error answering nobody.
 fn dup_to(ctx: &mut ThreadContext, old: u32, new: u32, cloexec: bool) -> SysResult<u64> {
-    if u64::from(new) >= ctx.process.nofile_limit() || new >= NR_OPEN as u32 {
+    if u64::from(new) >= ctx.process.nofile_limit() || new >= NR_OPEN_MAX as u32 {
         return Err(Errno::EBADF);
     }
     let file = fd::file(ctx, old as i32)?;

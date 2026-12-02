@@ -357,13 +357,14 @@ impl HostIo for LinuxHost {
         Some((text, base))
     }
 
-    /// Through the calling sentry thread's own `/proc/<pid>/task/<tid>/net`, never `/proc/self`
-    /// or `/proc/net`; a name of anything but the alphabet of the files is none.
+    /// Through the calling sentry thread's own `/proc/self/task/<tid>/net` (the one process
+    /// directory a confined sentry's rules name), never `/proc/net`; a name of anything but the
+    /// alphabet of the files is none.
     fn guest_net(&self, name: &[u8]) -> SysResult<Vec<u8>> {
         if name.is_empty() || !name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(Errno::ENOENT);
         }
-        let mut path = format!("/proc/{}/task/{}/net/", self.pid(), sys::gettid()).into_bytes();
+        let mut path = format!("/proc/self/task/{}/net/", sys::gettid()).into_bytes();
         path.extend_from_slice(name);
         sys::read_file(-100, &path, 1 << 20)
     }
@@ -629,9 +630,22 @@ impl HostNet for LinuxHost {
         plain(libc::SYS_fchmod, args(&[fd as u64, u64::from(mode)])).map(drop)
     }
 
+    /// A path the sentry bound below a held directory (`/proc/self/fd/<dir>/<name>`) is looked up
+    /// in that directory, since the walk follows no magic link; any other path as it is.
     fn net_unix_key(&self, path: &[u8]) -> SysResult<(u64, u64)> {
-        let flags = (libc::O_PATH | libc::O_CLOEXEC) as u64;
-        let fd = sys::openat2(-100, path, flags, 0, RESOLVE_NO_MAGICLINKS)?;
+        let flags = (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
+        let held = path
+            .strip_prefix(b"/proc/self/fd/")
+            .and_then(|rest| {
+                let slash = rest.iter().position(|&b| b == b'/')?;
+                let dir = std::str::from_utf8(&rest[..slash]).ok()?.parse::<i32>().ok()?;
+                let name = &rest[slash + 1..];
+                (!name.is_empty() && !name.contains(&b'/')).then_some((dir, name))
+            });
+        let fd = match held {
+            Some((dir, name)) => sys::openat2(dir, name, flags, 0, RESOLVE_NO_MAGICLINKS)?,
+            None => sys::openat2(-100, path, flags, 0, RESOLVE_NO_MAGICLINKS)?,
+        };
         let st = sys::fstat(fd);
         let _ = sys::close(fd);
         st.map(|s| (s.st_dev, s.st_ino))

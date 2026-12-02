@@ -250,7 +250,8 @@ each, from the device the drive's position gives (`/dev/vd<x>` in the device lay
 the slots' placeholders and the live mounts. **Meanwhile**: a restore, a take and stock refuse a scratch disk as infeasible (a restore
 keeps its checkpoint's drives); no capture unmounts one yet (the strict unmount and its parked `tmpfs` are built in the agent,
 `unmount_block`, and no node path sends it); a live filesystem (virtio-fs) still joins no specification, so a node whose backend would
-mount one refuses it as infeasible before any side effect.
+mount one refuses it as infeasible before any side effect. *(Since: a capture sends `unmount_block`, and a boot's specification takes the live
+filesystems; see "Found while building the live mount provider".)*
 
 ### One virtiofsd for a shared exporter session
 
@@ -269,9 +270,14 @@ running as the VMM account, connects to it, and no start reaches the exporter un
 
 `mounts.providers.<name>` names a server binary ([node/mounts.md](../node/mounts.md#settings)), and the verification provider is
 one daemon under `<system_dir>/mount-server` that takes each credential over a control socket, but no page or schema states that
-socket's messages or the manifests a restart adopts. **Meanwhile**: the build registers no live mount provider: a provider the node
-file names is logged at start, and a start that names it is refused as infeasible before any side effect, which placement
-remembers. The node's composition takes a provider for each configured name through one seam, where a provider client plugs in.
+socket's messages or the manifests a restart adopts. **Reading taken** (built; "Found while building the live mount provider" has the
+rest): one JSON object a line each way over `<system_dir>/mount-server/control.sock` (mode 0600 in a 0700 directory, a peer of another
+uid refused on Linux): `hello` (pid, start time, version), `start` (the session ID the ledger derived, the store, read-only, the cache
+bound and the credential's text: the one message that carries it), `status` (`running` on a port, `stopped` with what its cache owes,
+or `absent`) and `stop` (sends the store what it owes, then forgets the session). The daemon's manifest (`daemon.json`: pid and start
+time) lets a restarted node adopt it, and each session's (`sessions/<id>.json`: port and store, never the credential) with the cache's
+journal lets a restarted daemon adopt what a session's cache owes at the session's next start. A provider's `server` is the node's own
+binary: `agentrund mount-server --dir <dir>`.
 
 ### Who asks the cell for present copies
 
@@ -1847,7 +1853,9 @@ and the guest to the row again, so a retry finishes a call a crash or a worker c
 row's table, an export recorded after the admission opened included; a reconnect of a worker's feed restates the plane's, which the
 call extended. A take of warm stock holds the images before any stock moves, opens a fresh admission with the table (stock's own
 admission carries none) and has the guest mount the toolkits after its live mounts. **Meanwhile**: a restore on another node does not
-carry toolkit mounts or exports (its specification's are not admitted).
+carry toolkit mounts or exports (its specification's are not admitted). *(Since: a restore of a specification (an archived resume, a move's
+target) takes its toolkit mounts, export path and exports at their indexes; a restore of a published snapshot through
+`NodeRestoreSnapshot*` still carries none, since those starts name no toolkit field on the wire.)*
 
 ### An overlay over an NFS lower on the test host
 
@@ -1855,3 +1863,60 @@ The Ubuntu 7.0 kernel of the build VM refuses an overlay's copy-up from an NFS l
 of a writable toolkit mount fails while a new file succeeds. The pinned guest kernel copies up from the export server's tree: in a
 Firecracker guest a writable toolkit mount took a changed file and a new one, the tree's file unchanged. **Meanwhile**: a toolkit's
 upper on a host kernel is not a supported layout; nothing runs a toolkit mount outside a guest.
+
+## Found while building the live mount provider
+
+### The crate of the mount server
+
+[architecture/crates.md](../architecture/crates.md#the-crate-table) names no crate for the verification provider's daemon, whose
+writable NFSv3 server and S3 client are a data path that `agentrun-mounts` (no SQL, no VM, no store client) should not own.
+**Reading taken**: `agentrun-mount-server` (`crates/runtime/mount-server`) holds the daemon, its control protocol and manifests, the
+NFSv3 and MOUNT programs over a session's volume, the S3 side (through `agentrun-origin`) and the node's blocking client;
+`agentrun-daemon` composes the provider (`ServerProviders`, one client and so one daemon for every configured provider) and runs the
+daemon as `agentrund mount-server`. Its fake S3 store and NFS client are behind the `test-support` feature.
+
+### A live mount's store, credential and namespace
+
+The pages give a provider `endpoint`, `region`, `product` and `cache_max_bytes`, and a mount a `volume` and `subpath`, but not how they
+map onto a store or what the credential file holds. **Reading taken**: the volume is the bucket, the subpath a prefix in it
+(`<subpath>/`); `product = "aws"` addresses the bucket by virtual host, any other by path; an absent region signs `us-east-1`. The
+credential file is `key=value` (or `key: value`) lines naming `access_key_id` and `secret_access_key` (an `aws_` prefix taken too); a
+mount with no credential is refused at its start. A server lists its prefix once at its start and every 30 s after, taking in what
+other writers changed (a key that appeared or went, a file of another size or time, its cached bytes dropped) and never touching what
+it owes the store; a directory is a marker object (`dir/`) or implied by the keys under it, and an implied one that loses its last entry
+is given a marker so it stays. The store keeps no mode or owner: a file is 0666 and a directory 0777, owned by root, until a `SETATTR`
+changes them for the server's life; links, symlinks and devices are refused (`NFS3ERR_NOTSUPP`), and a rename uploads each file under
+its new key and deletes the old one, since the store has no rename.
+
+### When a live mount's writes reach the store
+
+"A write reaches the server before the guest is answered" and "each uploads what it holds and stops" leave open when a write reaches the
+store while the server runs. **Reading taken**: a `WRITE` answers `FILE_SYNC` once the bytes are in the session's cache (a whole-file
+cache under the daemon's directory, never synced: the verification provider promises nothing past its process); a file is uploaded
+once quiet for 2 s, at once past the cache bound, and every owed file, delete and marker at the stop, which answers only once the store
+has them all. A stop whose upload fails keeps the server unserving with its volume and credential in memory, so the plane's next release
+sends it again; a daemon that dies leaves the cache's journal, which the session's next start (the reconciliation's reacquire, or a
+resume's acquire, both of which carry the credential) adopts and uploads. Clean files leave the cache least recently used first past
+`cache_max_bytes`; an owed file, and the file a read is serving, never does.
+
+### The guest's unmounts around a capture
+
+[node/mounts.md](../node/mounts.md#pause-and-resume) has the agent unmount each live mount strictly before egress closes under
+`detach_on_pause`, and the scratch disks' table names the captures that drop the disks, but no engine path sent either. **Reading
+taken**: before a pause's admission closes, the guest unmounts (`unmount_nfs`) each live mount under `detach_on_pause` and, where the
+capture may leave this memory or this node (an archived pause, a move, a pause of the disks alone), each scratch disk (`unmount_block`,
+in name order); a snapshot (any snapshot may be a fork's source) unmounts both, keeps the live mounts' servers, and has the guest mount
+both again after the capture. A busy mount refuses the capture as `not_capturable` (`live_fs_busy`, with the holders the guest named)
+with the guest running on, after mounting again what was unmounted; a capture that fails after the unmounts sets the live mounts up
+again (their servers acquired again where the capture released them), reopens the admission with their forwards and has the guest
+mount them and the parked disks again, under keys of the operation so a later attempt is not answered from an earlier one.
+**Meanwhile**: a restore of a capture that dropped the disks lays out their checkpointed drives as before and sends no `mount_block`, so
+its guest keeps the parked paths until the disks are mounted again; the devices a capture's unmount named are held in memory alone.
+
+### Live filesystems in a boot and at a capture
+
+**Reading taken**: a boot joins each live filesystem's virtio-fs device to its specification after the template's, and the readiness
+barrier has the agent mount each by its tag (`mount_filesystems`, `coldplug`, waiting up to 10 s for the device) before the scratch
+disks; any other start still refuses one before any side effect. **Meanwhile**: the checkpoint of a VM with live filesystems (detach each
+device, wait until the guest reports it absent, reattach after) is in `agentrun-mounts` but no engine path drives it, so a sandbox with
+a live filesystem is not captured (`not_capturable`, `live_fs_checkpoint`).

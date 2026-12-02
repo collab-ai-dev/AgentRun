@@ -404,19 +404,9 @@ pub(crate) fn lend_network<D: Driver + 'static>(
 }
 
 /// Opens another admission of a run that goes on, or starts again, under the binding its row
-/// names, with the forwards of its last admission: a pause whose capture failed, a resume, a
-/// rollback. A row that names no network opens none.
-pub(crate) fn reopen_admission<D: Driver + 'static>(
-    core: &Core<D>,
-    operation: &OperationId,
-    entry: &agentrun_node_store::SandboxEntry,
-    generation: u64,
-) -> Result<Option<u32>> {
-    reopen_admission_with(core, operation, entry, generation, None)
-}
-
-/// [`reopen_admission`], with `forwards` in place of the last admission's where named: a resume
-/// whose live mounts' servers were acquired again on other ports.
+/// names, with `forwards` where named (a run whose live mounts' servers were acquired again on
+/// other ports), else the forwards of its last admission: a pause whose capture failed, a
+/// resume, a rollback. A row that names no network opens none.
 pub(crate) fn reopen_admission_with<D: Driver + 'static>(
     core: &Core<D>,
     operation: &OperationId,

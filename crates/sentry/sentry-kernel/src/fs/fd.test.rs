@@ -151,7 +151,7 @@ fn an_install_at_the_limit_answers_emfile() {
     );
     t.remove(1);
     assert_eq!(t.insert(pipe(), 0, false, 3).map(|x| x.0), Ok(1));
-    assert!(t.insert(pipe(), NR_OPEN, false, u64::MAX).is_err());
+    assert!(t.insert(pipe(), NR_OPEN_MAX, false, u64::MAX).is_err());
 }
 
 #[test]

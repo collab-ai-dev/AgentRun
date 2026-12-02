@@ -78,11 +78,7 @@ impl Layout {
 
     /// Makes the directories, readable by the node's account alone.
     pub fn make(&self) -> Result<()> {
-        for dir in [
-            self.dir.clone(),
-            self.sessions(),
-            self.dir.join("cache"),
-        ] {
+        for dir in [self.dir.clone(), self.sessions(), self.dir.join("cache")] {
             fs::create_dir_all(&dir).context(FileSnafu {
                 what: "make",
                 path: &dir,
@@ -117,7 +113,9 @@ impl Layout {
             match read_json::<SessionManifest>(&path) {
                 Ok(Some(manifest)) => manifests.push(manifest),
                 Ok(None) => {}
-                Err(error) => tracing::warn!(path = %path.display(), %error, "a session manifest does not read"),
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "a session manifest does not read")
+                }
             }
         }
         manifests.sort_by(|a, b| a.session.cmp(&b.session));

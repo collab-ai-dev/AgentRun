@@ -897,3 +897,295 @@ fn a_snapshot_crashed_at_its_driver_return_is_settled_without_sealing_the_runnin
         "the running writer {newest} was sealed: {writers:?}"
     );
 }
+
+/// An assembly whose backend takes memory layers: every guest that has a memory image to stand
+/// on captures layers over it.
+fn layered_fixture() -> Fixture {
+    let fixture = fixture();
+    let mut settings = LocalSettings::new(
+        fixture.dir.path().join("data"),
+        fixture.dir.path().join("templates"),
+        "memory.img",
+    );
+    settings.layered_memory = true;
+    let assembly = LocalAssembly::open(settings).unwrap();
+    Fixture {
+        dir: fixture.dir,
+        assembly,
+    }
+}
+
+/// Writes the checkpoint's memory image: `pages` pages of holes, each page of `written` holding
+/// its index plus one.
+fn write_image(capture: &Capture, pages: u64, written: &[u64]) -> PathBuf {
+    use std::os::unix::fs::FileExt;
+    let path = capture.dir.join("memory.img");
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(pages * 4096).unwrap();
+    for page in written {
+        file.write_all_at(&[*page as u8 + 1; 4096], page * 4096)
+            .unwrap();
+    }
+    path
+}
+
+fn expected_memory(pages: u64, written: &[u64]) -> Vec<u8> {
+    let mut memory = vec![0u8; (pages * 4096) as usize];
+    for page in written {
+        memory[(page * 4096) as usize..((page + 1) * 4096) as usize].fill(*page as u8 + 1);
+    }
+    memory
+}
+
+#[test]
+fn a_restore_of_an_image_stands_a_memory_writer_on_the_image_and_takes_layers_after() {
+    use std::os::unix::fs::MetadataExt;
+    const PAGES: u64 = 16;
+    let fixture = layered_fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    // A booted guest has no memory to stand on: its first capture is an image.
+    assert_eq!(
+        fixture
+            .assembly
+            .memory_form(sandbox, ExecutionGeneration(1)),
+        MemoryForm::Image
+    );
+    let capture = fixture.capture("img-1", &spec, CaptureForm::Ends);
+    let image = write_image(&capture, PAGES, &[1, 5]);
+    fixture.assembly.seal(sandbox, &capture).unwrap().unwrap();
+    fixture
+        .assembly
+        .unwind(sandbox, ExecutionGeneration(1))
+        .unwrap();
+
+    let saved = VmDescription::new(spec.clone()).unwrap();
+    let laid = fixture
+        .assembly
+        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved)
+        .unwrap();
+    let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
+    let layered = fixture
+        .assembly
+        .memory_layers(sandbox, ExecutionGeneration(2))
+        .expect("the image is the base of a layered memory");
+    assert!(layered.layers.is_empty());
+    assert!(layered.runs.is_none());
+    // The base is a link of the image in the run's directory, which the VMM may read: never a
+    // path into the checkpoint.
+    assert_eq!(layered.base, run.join(super::MEMORY_BASE));
+    let base = fs::symlink_metadata(&layered.base).unwrap();
+    assert!(base.is_file(), "the base is a hard link");
+    assert_eq!(base.ino(), fs::metadata(&image).unwrap().ino());
+    let writer = run.join(super::MEMORY_WRITER);
+    assert!(!is_sealed(&writer).unwrap());
+    assert_eq!(
+        fixture
+            .assembly
+            .memory_form(sandbox, ExecutionGeneration(2)),
+        MemoryForm::Layered
+    );
+
+    // The restored guest's capture is a layer over the image.
+    write_memory_page(&writer, 3, 4);
+    let mut second = fixture.capture("img-2", &laid.spec, CaptureForm::Ends);
+    second.memory = MemoryForm::Layered;
+    let held: HeldChains =
+        serde_json::from_value(fixture.assembly.seal(sandbox, &second).unwrap().unwrap())
+            .unwrap();
+    let head = held.memory.unwrap();
+    let hold = Hold::open(fixture.assembly.delta_root(), "img-2").unwrap();
+    let kept = second.dir.join(super::MEMORY_BASE);
+    assert_eq!(
+        fs::metadata(&kept).unwrap().ino(),
+        fs::metadata(&image).unwrap().ino()
+    );
+    assert_eq!(
+        read_memory(&hold, &head, &kept, PAGES),
+        expected_memory(PAGES, &[1, 3, 5])
+    );
+}
+
+#[test]
+fn a_guest_that_runs_on_after_its_captures_takes_each_later_capture_as_a_layer() {
+    const PAGES: u64 = 16;
+    let fixture = layered_fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(1));
+    let form = || {
+        fixture
+            .assembly
+            .memory_form(sandbox, ExecutionGeneration(1))
+    };
+    assert_eq!(form(), MemoryForm::Image);
+
+    // The booted guest's first capture is its image; it runs on over that image.
+    let first = fixture.capture("run-1", &spec, CaptureForm::Resumes);
+    let image = write_image(&first, PAGES, &[0, 7]);
+    fixture.assembly.seal(sandbox, &first).unwrap().unwrap();
+    assert_eq!(form(), MemoryForm::Layered);
+    let writer = run.join(super::MEMORY_WRITER);
+    assert!(!is_sealed(&writer).unwrap());
+
+    // Each later capture seals a layer, and a new writer stands on it.
+    let mut written = vec![0, 7];
+    let mut kept = None;
+    for (cycle, page) in [2u64, 9, 7].into_iter().enumerate() {
+        write_memory_page(&writer, page, page as u8 + 1);
+        written.push(page);
+        let name = format!("run-{}", cycle + 2);
+        let mut capture = fixture.capture(&name, &spec, CaptureForm::Resumes);
+        capture.memory = MemoryForm::Layered;
+        let held: HeldChains =
+            serde_json::from_value(fixture.assembly.seal(sandbox, &capture).unwrap().unwrap())
+                .unwrap();
+        let head = held.memory.unwrap();
+        let hold = Hold::open(fixture.assembly.delta_root(), &name).unwrap();
+        let base = capture.dir.join(super::MEMORY_BASE);
+        assert_eq!(
+            read_memory(&hold, &head, &base, PAGES),
+            expected_memory(PAGES, &written),
+            "capture {name}"
+        );
+        assert_eq!(hold.chain(&head).unwrap().sealed().len(), cycle + 1);
+        // The guest runs on: a fresh writer over the layer the capture sealed.
+        assert!(!is_sealed(&writer).unwrap(), "capture {name}");
+        let chain = DiskChain::from_writer(&run, super::MEMORY_WRITER).unwrap();
+        assert_eq!(chain.head().unwrap().name, head);
+        assert_eq!(form(), MemoryForm::Layered);
+        kept = Some((capture, head));
+    }
+    // The image is the chain's base however often the guest was captured.
+    let (capture, _) = kept.unwrap();
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(
+        fs::metadata(capture.dir.join(super::MEMORY_BASE))
+            .unwrap()
+            .ino(),
+        fs::metadata(&image).unwrap().ino()
+    );
+}
+
+#[test]
+fn a_node_whose_backend_takes_no_layers_restores_an_image_as_the_image() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let capture = fixture.capture("whole-1", &spec, CaptureForm::Resumes);
+    write_image(&capture, 4, &[1]);
+    fixture.assembly.seal(sandbox, &capture).unwrap().unwrap();
+    let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(1));
+    assert!(!run.join(super::MEMORY_WRITER).exists());
+    assert_eq!(
+        fixture
+            .assembly
+            .memory_form(sandbox, ExecutionGeneration(1)),
+        MemoryForm::Image
+    );
+    let saved = VmDescription::new(spec).unwrap();
+    fixture
+        .assembly
+        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved)
+        .unwrap();
+    assert!(
+        fixture
+            .assembly
+            .memory_layers(sandbox, ExecutionGeneration(2))
+            .is_none()
+    );
+    assert_eq!(
+        fixture
+            .assembly
+            .memory_form(sandbox, ExecutionGeneration(2)),
+        MemoryForm::Image
+    );
+}
+
+fn snapshot_request() -> crate::SnapshotRequest {
+    crate::SnapshotRequest {
+        mutation: crate::testing::mutation(),
+        hook_timeout_ms: None,
+    }
+}
+
+#[test]
+fn a_second_snapshot_of_a_booted_guest_is_a_layer_over_its_first_image() {
+    let node = crate::testing::FakeNode::layered();
+    let id = crate::testing::sandbox();
+    node.engine().create(node.boot_request(id)).unwrap();
+    node.engine().snapshot(id, snapshot_request()).unwrap();
+    node.engine().snapshot(id, snapshot_request()).unwrap();
+    node.engine().snapshot(id, snapshot_request()).unwrap();
+    assert_eq!(
+        node.host.memory_forms(),
+        vec![MemoryForm::Image, MemoryForm::Layered, MemoryForm::Layered]
+    );
+}
+
+#[test]
+fn a_pause_and_a_snapshot_after_a_resume_are_layers_over_the_memory_it_resumed() {
+    use agentrun_node_store::NodeState;
+
+    let node = crate::testing::FakeNode::layered();
+    let id = crate::testing::sandbox();
+    node.engine().create(node.boot_request(id)).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            node.engine().pause(id, pause()).unwrap().state(),
+            NodeState::Paused
+        );
+        let resumed = node
+            .engine()
+            .resume(id, crate::testing::mutation())
+            .unwrap();
+        assert_eq!(resumed.state(), NodeState::Running);
+    }
+    node.engine().snapshot(id, snapshot_request()).unwrap();
+    assert_eq!(
+        node.engine().pause(id, pause()).unwrap().state(),
+        NodeState::Paused
+    );
+    let mut expected = vec![MemoryForm::Image];
+    expected.extend([MemoryForm::Layered; 4]);
+    assert_eq!(node.host.memory_forms(), expected);
+}
+
+#[test]
+fn a_fork_of_a_resumed_guest_and_a_fork_of_a_fork_child_are_layers() {
+    use agentrun_node_store::NodeState;
+
+    let node = crate::testing::FakeNode::layered();
+    let id = crate::testing::sandbox();
+    node.engine().create(node.boot_request(id)).unwrap();
+    node.engine().pause(id, pause()).unwrap();
+    node.engine()
+        .resume(id, crate::testing::mutation())
+        .unwrap();
+    let fork = |parent| {
+        node.engine()
+            .fork(
+                parent,
+                crate::ForkRequest {
+                    mutation: crate::testing::mutation(),
+                    count: 2,
+                    hook_timeout_ms: None,
+                    child: node.boot_request(crate::testing::sandbox()),
+                },
+            )
+            .unwrap()
+    };
+    let forked = fork(id);
+    assert!(forked.failure.is_none(), "{:?}", forked.failure);
+    assert_eq!(forked.children.len(), 2);
+    let child = forked.children[0].sandbox_id();
+    let again = fork(child);
+    assert!(again.failure.is_none(), "{:?}", again.failure);
+    for sandbox in again.children.iter().chain(&forked.children) {
+        assert_eq!(sandbox.state(), NodeState::Running);
+    }
+    assert_eq!(
+        node.host.memory_forms(),
+        vec![MemoryForm::Image, MemoryForm::Layered, MemoryForm::Layered]
+    );
+}

@@ -21,7 +21,10 @@ fn a_call_reads_back_through_the_record_reader() {
             groups: vec![]
         })
     );
-    assert_eq!(Xdr::new(parsed.arguments).opaque(64), Some(&[1, 2, 3, 4][..]));
+    assert_eq!(
+        Xdr::new(parsed.arguments).opaque(64),
+        Some(&[1, 2, 3, 4][..])
+    );
 }
 
 #[test]

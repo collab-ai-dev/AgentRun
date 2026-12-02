@@ -415,6 +415,9 @@ fn make_task(
                 let mut n = ProcessState::new(s.pgid, s.sid, s.rlimits);
                 n.comm = s.comm;
                 n.coredump_filter = s.coredump_filter;
+                // The memory's flags go with it: its dump flag and its user namespace.
+                n.dumpable = s.dumpable;
+                n.mm_userns = s.mm_userns.clone();
                 n.oom_score_adj = s.oom_score_adj;
                 n.oom_floor = s.oom_floor;
                 n.proc.personality = s.proc.personality;

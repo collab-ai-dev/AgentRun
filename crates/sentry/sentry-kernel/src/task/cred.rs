@@ -329,7 +329,8 @@ impl Credentials {
         Ok(n)
     }
 
-    /// `setresuid`: with no change the credentials stay whole, the filesystem ID among them.
+    /// `setresuid`: with no change, the effective ID equal to the filesystem ID too, the credentials
+    /// stay whole.
     pub fn set_resuid(&self, r: u32, e: u32, s: u32) -> SysResult<Credentials> {
         let cap = self.has_own(CAP_SETUID);
         let ok = |v: u32| v == NO_ID || cap || v == self.ruid || v == self.euid || v == self.suid;
@@ -337,7 +338,7 @@ impl Credentials {
             return Err(Errno::EPERM);
         }
         if (r == NO_ID || r == self.ruid)
-            && (e == NO_ID || e == self.euid)
+            && (e == NO_ID || (e == self.euid && e == self.fsuid))
             && (s == NO_ID || s == self.suid)
         {
             return Ok(self.clone());
@@ -405,7 +406,7 @@ impl Credentials {
             return Err(Errno::EPERM);
         }
         if (r == NO_ID || r == self.rgid)
-            && (e == NO_ID || e == self.egid)
+            && (e == NO_ID || (e == self.egid && e == self.fsgid))
             && (s == NO_ID || s == self.sgid)
         {
             return Ok(self.clone());

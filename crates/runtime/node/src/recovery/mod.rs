@@ -495,7 +495,13 @@ impl<D: Driver + 'static> Engine<D> {
                         }
                         exiting = Some(backend);
                     }
-                    let captured = captured_on_disk(core, &run.directory, CaptureForm::Ends)?;
+                    let captured = captured_on_disk(
+                        core,
+                        &run.directory,
+                        CaptureForm::Ends,
+                        core.assembly
+                            .memory_form(sandbox, ExecutionGeneration(generation)),
+                    )?;
                     seal_pause(&self.core, entry, &run, &captured, exiting)?;
                     report.sealed += 1;
                     return Ok(());
@@ -527,7 +533,13 @@ impl<D: Driver + 'static> Engine<D> {
                 core.gate.gate(sandbox, GateState::Unsettled);
                 if sealed_on_disk(core, &run.directory, &run.staging) {
                     // A snapshot's guest runs on: its disks were cut, not sealed in place.
-                    let captured = captured_on_disk(core, &run.directory, CaptureForm::Resumes)?;
+                    let captured = captured_on_disk(
+                        core,
+                        &run.directory,
+                        CaptureForm::Resumes,
+                        core.assembly
+                            .memory_form(sandbox, ExecutionGeneration(generation)),
+                    )?;
                     seal_snapshot(&self.core, entry, &run, &captured)?;
                     report.sealed += 1;
                     return Ok(());
@@ -1109,6 +1121,7 @@ fn captured_on_disk<D: Driver + 'static>(
     core: &Core<D>,
     directory: &Path,
     form: CaptureForm,
+    memory: MemoryForm,
 ) -> Result<Captured> {
     let description =
         describe(core, directory).ok_or_else(|| EngineError::ArtifactUnavailable {
@@ -1120,7 +1133,7 @@ fn captured_on_disk<D: Driver + 'static>(
             form,
             dir: directory.to_path_buf(),
             files: Vec::new(),
-            memory: MemoryForm::Image,
+            memory,
             memory_bytes: description.memory_bytes(),
             disks: Vec::new(),
             description,

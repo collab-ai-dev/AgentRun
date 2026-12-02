@@ -451,13 +451,19 @@ fn bind_unix(ctx: &mut ThreadContext, s: &Socket, raw: i32, a: &[u8]) -> SysResu
                 Some(n) => [prefix.as_slice(), n.as_slice()].concat(),
                 None => full.clone(),
             };
+            // The bound file takes the socket's own mode (a `fchmod` of the socket changed it)
+            // less the umask, as the kernel makes it.
             let umask = ctx.thread.fs.context.get().umask();
-            if umask != 0 {
-                host.net_set_mode(raw, 0o777 & !umask)?;
+            let own = match host.net_file_stat(raw) {
+                Ok(st) if st.mode & 0o7777 != 0 => st.mode & 0o7777,
+                _ => 0o777,
+            };
+            if umask & own != 0 {
+                host.net_set_mode(raw, own & !umask)?;
             }
             let bound = host.net_bind(raw, &addr::path_address(&guest));
-            if umask != 0 {
-                let _ = host.net_set_mode(raw, 0o777);
+            if umask & own != 0 {
+                let _ = host.net_set_mode(raw, own);
             }
             bound?;
             if let Some(n) = &short {
@@ -1270,6 +1276,13 @@ fn fault_answer(s: &Socket, total: u64) -> Errno {
     } else {
         Errno::EFAULT
     }
+}
+
+/// Whether a write of `total` bytes to `file` is an ICMP echo or an IPv4 UDP datagram longer than
+/// the guest takes (`EMSGSIZE` before any byte is read).
+pub fn write_too_long(file: &OpenFile, total: u64) -> bool {
+    total > 65_535
+        && socket_of(file).is_some_and(|s| fault_answer(s, total) == Errno::EMSGSIZE)
 }
 
 /// The named credentials' checks: unmapped IDs `EINVAL`; another PID needs `CAP_SYS_ADMIN`; a uid
@@ -2105,16 +2118,18 @@ fn recv_one(
         // its sender.
         *half.unread_sender.lock() = (data.len() >= want).then_some(sender);
     }
+    // A part the guest shows with PID 0 carried no identity: it is no rest of a part that came
+    // with a token, whose guest credentials name the sentry.
     let creds = received.creds.map(|(pid, _, _)| {
-        token_sender
-            .or_else(|| s.half.as_ref().and_then(|h| *h.unread_sender.lock()))
-            .or_else(|| {
-                if pid == 0 {
-                    None
-                } else {
-                    s.half.as_ref().and_then(|h| h.peer())
-                }
-            })
+        token_sender.or_else(|| {
+            if pid == 0 {
+                None
+            } else {
+                s.half
+                    .as_ref()
+                    .and_then(|h| (*h.unread_sender.lock()).or_else(|| h.peer()))
+            }
+        })
     });
     let name = tenant_addr(ctx, &s, &m.name);
     Ok((

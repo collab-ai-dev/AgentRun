@@ -592,3 +592,19 @@ fn a_registration_keeps_its_mount_slots_and_a_create_binds_them() {
     ];
     assert!(node.engine().register_template(&registration).is_err());
 }
+
+#[test]
+fn a_node_file_that_names_no_command_line_boots_the_quiet_default() {
+    for backend in [
+        agentrun_node_config::Backend::Firecracker,
+        agentrun_node_config::Backend::CloudHv,
+    ] {
+        let configuration = agentrun_node_config::NodeConfiguration::default();
+        let base =
+            super::GuestBase::of_node_file(&configuration.control(), backend, GuestArch::Aarch64)
+                .unwrap();
+        assert_eq!(base.boot_args, super::DEFAULT_BOOT_ARGS);
+        assert!(base.boot_args.split(' ').any(|word| word == "console=off"));
+        assert!(base.boot_args.split(' ').any(|word| word == "quiet"));
+    }
+}

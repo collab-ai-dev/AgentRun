@@ -488,3 +488,34 @@ fn toolkit_mounts_and_an_export_path_go_to_the_engine() {
     assert_eq!(toolkits.mounts[0].mode, agentrun_node::ToolkitMode::Rw);
     assert_eq!(toolkits.mounts[0].path, "/opt/tools");
 }
+
+#[test]
+fn a_restore_s_specification_carries_its_toolkit_mounts_and_exports() {
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let mounts = vec![internal::NodeToolkitMount {
+        toolkit: "tk-tools".to_owned(),
+        digest: digest.clone(),
+        size_bytes: 10,
+        path: "/opt/tools".to_owned(),
+        mode: internal::NodeToolkitMountMode::Ro,
+        index: 0,
+    }];
+    let exports = vec![internal::NodeExport {
+        toolkit: "tk-data".to_owned(),
+        name: "data".to_owned(),
+        digest: digest.clone(),
+        size_bytes: 11,
+        index: 1,
+    }];
+    let path = "/exports".to_owned();
+    let start = restored_toolkits(Some(&mounts), Some(&path), Some(&exports));
+    assert_eq!(start.mounts.len(), 1);
+    assert_eq!(start.export_path.as_deref(), Some("/exports"));
+    assert_eq!(start.exports.len(), 1);
+    assert_eq!(
+        (start.exports[0].index, start.exports[0].name.as_str()),
+        (1, "data")
+    );
+    assert!(start.check(std::iter::empty()).is_ok());
+    assert!(restored_toolkits(None, None, None).is_empty());
+}

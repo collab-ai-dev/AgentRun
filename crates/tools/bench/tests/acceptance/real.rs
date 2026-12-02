@@ -27,7 +27,8 @@
 //! - `AGENTRUN_ACCEPTANCE_LOGS`: where each process's log is kept (default `<dir>/acceptance-logs`);
 //! - `AGENTRUN_ACCEPTANCE_DAEMON_LOG`: the processes' log filter (default `info`);
 //! - `AGENTRUN_ACCEPTANCE_POOL`: the VMM process pool's depth (default 0: every VMM hosts a VM);
-//! - `AGENTRUN_ACCEPTANCE_MEM_MIB`: the machine's default guest memory (default 512).
+//! - `AGENTRUN_ACCEPTANCE_MEM_MIB`: the machine's default guest memory (default 512);
+//! - `AGENTRUN_ACCEPTANCE_SNAPSHOT_MODE`: the node file's `snapshot.mode` (default: the backend's).
 
 use std::io::{BufRead as _, BufReader};
 use std::os::unix::net::UnixDatagram;
@@ -275,10 +276,10 @@ remote_rootfs = {{ manifest_path = "{manifest}" }}
         first = 0x10000 + index * 0x1000,
         last = 0x10fff + index * 0x1000,
         root = root.display(),
-        snapshot = if backend == Backend::CloudHypervisor {
-            "\n[snapshot]\nmode = \"full\"\n"
-        } else {
-            ""
+        snapshot = match (backend, std::env::var("AGENTRUN_ACCEPTANCE_SNAPSHOT_MODE")) {
+            (_, Ok(mode)) => format!("\n[snapshot]\nmode = {mode:?}\n"),
+            (Backend::CloudHypervisor, _) => "\n[snapshot]\nmode = \"full\"\n".to_owned(),
+            _ => String::new(),
         },
     ))
 }

@@ -67,6 +67,9 @@ pub struct ProcessState {
     // Image.
     pub comm: [u8; 16],
     pub dumpable: bool,
+    /// The user namespace of the memory: the one an undumpable image's attach needs
+    /// `CAP_SYS_PTRACE` over (none is the first).
+    pub mm_userns: super::userns::NsRef,
     pub coredump_filter: u32,
     // Limits.
     pub rlimits: Rlimits,
@@ -116,6 +119,7 @@ impl ProcessState {
             pdeath_signal: 0,
             comm: [0; 16],
             dumpable: true,
+            mm_userns: None,
             coredump_filter: 0x33,
             rlimits,
             oom_score_adj: 0,

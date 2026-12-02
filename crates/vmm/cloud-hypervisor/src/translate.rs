@@ -128,6 +128,12 @@ fn limiter_if_any(rate: Option<TokenRate>) -> Option<RateLimiterConfig> {
     (!config.is_empty()).then_some(config)
 }
 
+/// The queues of a writable disk of a VM that boots `vcpus`: `disk_queues`, at most one per
+/// boot vCPU (the VMM refuses a disk of more queues than boot vCPUs), at least one.
+pub fn disk_queues_for(disk_queues: u32, vcpus: u32) -> u32 {
+    disk_queues.min(vcpus).max(1)
+}
+
 /// One drive's configuration.
 pub fn disk_config(
     slot: &DriveSlot,
@@ -300,7 +306,7 @@ pub fn vm_config(description: &VmDescription, with: &Translation<'_>) -> Result<
                 slot,
                 with.run_dir,
                 spec.limits,
-                with.disk_queues,
+                disk_queues_for(with.disk_queues, spec.boot.vcpus_max()),
                 with.optimal_io_bytes,
             )
         })

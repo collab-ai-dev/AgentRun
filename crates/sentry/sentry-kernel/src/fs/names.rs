@@ -38,6 +38,23 @@ fn tree_answer(ctx: &ThreadContext, p: &Parent, exists_answer: Errno) -> Errno {
     }
 }
 
+/// The answer of a change of a name that exists in a `/proc` directory: the directory of a
+/// process or a thread is immutable (`EPERM`); another refuses the write by its mode (`EACCES`)
+/// unless the caller holds `CAP_DAC_OVERRIDE`, and then `/proc` refuses the change (`EPERM`).
+fn proc_change_answer(ctx: &ThreadContext, p: &Parent) -> Errno {
+    if super::meta::immutable_proc_dir(&p.target.rel)
+        || ctx
+            .thread
+            .creds
+            .get()
+            .has(crate::task::cred::CAP_DAC_OVERRIDE)
+    {
+        Errno::EPERM
+    } else {
+        Errno::EACCES
+    }
+}
+
 /// Whether the name exists, looked at with no follow.
 fn name_exists(ctx: &mut ThreadContext, p: &Parent) -> SysResult<bool> {
     let view = fs_state(ctx).view.clone();
@@ -256,7 +273,18 @@ fn unlink(ctx: &mut ThreadContext, dirfd: i32, addr: u64, flags: u32) -> SysResu
         {
             return Err(Errno::ENOTDIR);
         }
-        return Err(tree_answer(ctx, &par, Errno::EPERM));
+        // A name of an mqueue mount unlinks its queue.
+        if par.target.tree() == Some(Tree::Mqueue) && !rmdir && !par.trailing {
+            if par.target.mount.read_only() {
+                return Err(Errno::EROFS);
+            }
+            if !path::tree_path(&par.target.rel).iter().all(|&b| b == b'/') {
+                return Err(Errno::ENOENT);
+            }
+            return crate::ipc::mq::unlink_in_tree(ctx, &par.name).map(|()| 0);
+        }
+        let answer = proc_change_answer(ctx, &par);
+        return Err(tree_answer(ctx, &par, answer));
     }
     if par.target.mount.read_only() {
         return Err(Errno::EROFS);
@@ -435,7 +463,7 @@ fn rename_in_tree(ctx: &mut ThreadContext, op: &Parent, np: &Parent, flags: u32)
     Err(if flags & RENAME_NOREPLACE != 0 {
         Errno::EEXIST
     } else {
-        Errno::EPERM
+        proc_change_answer(ctx, op)
     })
 }
 
@@ -514,7 +542,8 @@ fn link(
                 let new_path = path::read_nonempty(ctx, new)?;
                 let np = parent(ctx, nd, &new_path)?;
                 if np.target.tree() == Some(Tree::Proc) {
-                    return Err(tree_answer(ctx, &np, Errno::EXDEV));
+                    // The new name is looked up first: an existing one `EEXIST`.
+                    return Err(tree_answer(ctx, &np, Errno::EEXIST));
                 }
                 return Err(Errno::EXDEV);
             }

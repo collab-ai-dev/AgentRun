@@ -15,7 +15,7 @@ use agentrun_identity::{ArtifactId, OperationId, SandboxId};
 use agentrun_node_store::{
     NodeState, OperationDraft, OperationPhase, SandboxEntry, SnapshotRecord, WriterUse,
 };
-use agentrun_vmm_driver::{CaptureRequest, Driver, MemoryForm};
+use agentrun_vmm_driver::{CaptureRequest, Driver};
 use snafu::ResultExt;
 
 use crate::engine::{
@@ -424,7 +424,16 @@ pub(crate) fn run_pause<D: Driver + 'static>(
         }
     };
 
-    // Step 10: the admission closed and egress held, mounts detached, memory shed.
+    // Step 10: the guest's unmounts while the network still reaches the live mounts' servers,
+    // the admission closed and egress held, mounts detached, memory shed. A capture that may
+    // leave this node or this memory (an archive, a move, the disks alone) drops the scratch
+    // disks.
+    let drops_scratch = run.archive.is_some() || run.handoff.is_some() || run.filesystem_only();
+    if let Err(error) =
+        crate::entry::capture_mounts::unmount(core, &target, &operation, drops_scratch)
+    {
+        return Err(runs_on(core, &pausing, &checkpointing, live, error)?);
+    }
     let prepared = crate::entry::admit::close_admission(core, &operation, sandbox)
         .and_then(|()| {
             core.network
@@ -476,12 +485,13 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     }
     // The VMM exits as the checkpoint ends it; its layout stays until the seal took the disks.
     let _release = core.hold_release(backend);
+    let memory = core.assembly.memory_form(sandbox, generation);
     let checkpointed = core.driver.checkpoint(
         operation,
         live.vm,
         CaptureRequest {
             dir: &run.staging,
-            memory: MemoryForm::Image,
+            memory,
             deadline: Instant::now() + core.settings.hook_bound,
         },
     );
@@ -640,16 +650,18 @@ pub(crate) fn runs_on<D: Driver + 'static>(
     error: EngineError,
 ) -> Result<EngineError> {
     let sandbox = pausing.sandbox_id;
-    let generation = live.generation.0;
+    let target = core.target(pausing, live.backend_id, live.generation);
     core.live.file(sandbox, live);
     let _ = core.network.open_egress(sandbox);
-    let _ = core.mounts.reattach(sandbox);
-    // The run goes on after its network closed: another admission, another mark.
-    if let Err(error) =
-        crate::entry::admit::reopen_admission(core, &operation.operation_id, pausing, generation)
-    {
-        tracing::warn!(%sandbox, %error, "a run that goes on was not admitted again");
-    }
+    // The run goes on after its network closed: another admission, another mark, forwarding
+    // its live mounts' servers, which the guest mounts again with what else it unmounted.
+    crate::entry::capture_mounts::mount_again(
+        core,
+        pausing,
+        target.as_ref(),
+        &operation.operation_id,
+        true,
+    );
     let mut running = pausing.to_draft();
     running.state = NodeState::Running;
     running.updated_at_ms = core.now_ms();

@@ -329,6 +329,20 @@ pub trait GuestAgent: Send + Sync {
         })
     }
 
+    /// Has the guest mount its live filesystems (virtio-fs) by their tags at the readiness
+    /// barrier of the run at `generation`, waiting for each device, before `deadline`.
+    fn mount_filesystems(
+        &self,
+        _target: &GuestTarget,
+        _generation: u64,
+        _filesystems: &[agentrun_mounts::plane::GuestFilesystem],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link mounts no live filesystem".to_owned(),
+        })
+    }
+
     /// Has the guest mount a scratch disk from its device, before `deadline`.
     fn mount_block(
         &self,
@@ -339,6 +353,51 @@ pub trait GuestAgent: Send + Sync {
         Err(GuestError::Unanswered {
             reason: "the agent link mounts no scratch disk".to_owned(),
         })
+    }
+
+    /// Has the guest unmount the live mounts `names` strictly (a busy one refuses, naming its
+    /// holders), at the mounts' `generation`, under `key`, before `deadline`. A link that speaks
+    /// no mount answers as having unmounted them.
+    fn unmount_live(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _generation: u64,
+        _names: &[String],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Ok(())
+    }
+
+    /// Has the guest unmount a scratch disk strictly under `key` (a busy one refuses, naming its
+    /// holders; the path is parked on an empty read-only `tmpfs`), before `deadline`. Answers
+    /// the device it was mounted from, where the guest mounted it.
+    fn unmount_block(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _request: &agentrun_guest_wire::operations::UnmountBlockRequest,
+        _deadline: Instant,
+    ) -> Result<Option<String>, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link unmounts no scratch disk".to_owned(),
+        })
+    }
+
+    /// Has the guest mount its live mounts and scratch disks again under `key`, after a capture
+    /// that unmounted them and that it runs on from, before `deadline`.
+    fn mount_again(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        live: &[GuestLiveMount],
+        blocks: &[agentrun_guest_wire::operations::MountBlockRequest],
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        for block in blocks {
+            self.mount_block(target, block, deadline)?;
+        }
+        self.mount_live(target, live, deadline)
     }
 
     /// Restarts the template's application under `key` with the caller's `environment`, and

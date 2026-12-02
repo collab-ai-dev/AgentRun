@@ -313,6 +313,14 @@ impl GuestPlatform for LinuxGuest {
                 .storage
                 .mount_export(&crate::storage::KernelMounts, &request)
                 .map(AgentResponse::ExportMounted),
+            AgentRequest::MountFilesystems(request) => self
+                .storage
+                .mount_filesystems(&crate::storage::KernelMounts, &request)
+                .map(AgentResponse::FilesystemsMounted),
+            AgentRequest::UnmountFilesystems(request) => self
+                .storage
+                .unmount_filesystems(&crate::storage::KernelMounts, &request)
+                .map(AgentResponse::FilesystemsUnmounted),
             AgentRequest::MountBlock(request) => self
                 .storage
                 .mount_block(&crate::storage::KernelMounts, &request)

@@ -21,9 +21,8 @@ fn the_layout_is_private_and_lists_its_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let layout = Layout::new(dir.path().join("mount-server"));
     layout.make().unwrap();
-    let mode = std::os::unix::fs::PermissionsExt::mode(
-        &fs::metadata(layout.dir()).unwrap().permissions(),
-    );
+    let mode =
+        std::os::unix::fs::PermissionsExt::mode(&fs::metadata(layout.dir()).unwrap().permissions());
     assert_eq!(mode & 0o777, 0o700);
     assert!(layout.session_manifests().unwrap().is_empty());
     for (name, port) in [("prov-b", 2), ("prov-a", 1)] {
@@ -40,7 +39,10 @@ fn the_layout_is_private_and_lists_its_sessions() {
 #[test]
 fn a_manifest_names_no_credential() {
     let text = serde_json::to_string(&manifest("prov-a", 1)).unwrap();
-    assert!(!text.contains("credential") && !text.contains("secret"), "{text}");
+    assert!(
+        !text.contains("credential") && !text.contains("secret"),
+        "{text}"
+    );
 }
 
 #[test]

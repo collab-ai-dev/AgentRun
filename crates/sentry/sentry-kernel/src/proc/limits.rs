@@ -46,6 +46,7 @@ pub fn set_limit(
     resource: u32,
     new: Rlimit,
     privileged: bool,
+    nr_open: u64,
 ) -> SysResult<Rlimit> {
     if resource as usize >= RLIMITS {
         return Err(Errno::EINVAL);
@@ -58,7 +59,7 @@ pub fn set_limit(
     if new.hard > old.hard && !privileged {
         return Err(Errno::EPERM);
     }
-    if resource == RLIMIT_NOFILE && new.hard > NR_OPEN {
+    if resource == RLIMIT_NOFILE && new.hard > nr_open {
         return Err(Errno::EPERM);
     }
     s.rlimits.set(resource, new.soft, new.hard)?;
@@ -85,7 +86,13 @@ pub fn setrlimit(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
     let new = read_limit(ctx, ctx.arg(1))?;
     let privileged = ctx.thread.creds.get().has(CAP_SYS_RESOURCE);
-    set_limit(&ctx.process, resource, new, privileged)?;
+    set_limit(
+        &ctx.process,
+        resource,
+        new,
+        privileged,
+        ctx.kernel.pseudo.sysctl_value(b"fs/nr_open"),
+    )?;
     Ok(0)
 }
 
@@ -133,7 +140,13 @@ pub fn prlimit64(ctx: &mut ThreadContext) -> SysResult<u64> {
         }
     }
     let old = match new {
-        Some(n) => set_limit(&target, resource, n, privileged)?,
+        Some(n) => set_limit(
+            &target,
+            resource,
+            n,
+            privileged,
+            ctx.kernel.pseudo.sysctl_value(b"fs/nr_open"),
+        )?,
         None => target.state.lock().rlimits.get(resource),
     };
     if old_addr != 0 {

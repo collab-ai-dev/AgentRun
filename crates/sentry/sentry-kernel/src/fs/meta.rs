@@ -300,7 +300,17 @@ fn access(ctx: &mut ThreadContext, dirfd: i32, addr: u64, mode: u32, flags: u32)
     }
     let creds = ctx.thread.creds.get();
     let guest = flags & AT_EACCESS != 0 || (creds.fsuid == creds.ruid && creds.fsgid == creds.rgid);
-    let real_root = creds.ruid == 0 && creds.has(crate::task::cred::CAP_DAC_OVERRIDE);
+    // The check with real IDs takes the kernel's override: the effective set becomes the
+    // permitted one for a real root and empty for anyone else, unless `NO_SETUID_FIXUP` is set.
+    let real_caps = if creds.securebits & crate::task::cred::SECBIT_NO_SETUID_FIXUP != 0 {
+        creds.caps.effective
+    } else if creds.ruid == 0 {
+        creds.caps.permitted
+    } else {
+        0
+    };
+    let real_root =
+        creds.userns.is_none() && real_caps & (1 << crate::task::cred::CAP_DAC_OVERRIDE) != 0;
     let check = |ctx: &ThreadContext, s: &Stat, at: Option<(i32, &[u8])>, m: &Mount| {
         if mode & X_OK != 0 && s.is_reg() && m.has(MNT_NOEXEC) {
             return Err(Errno::EACCES);
@@ -344,10 +354,33 @@ fn access(ctx: &mut ThreadContext, dirfd: i32, addr: u64, mode: u32, flags: u32)
             let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
             resolve(ctx, dirfd, &p, follow, |ctx, t| {
                 let s = path::stat_target(ctx, t, follow)?;
+                if mode & W_OK != 0
+                    && t.tree() == Some(trees::Tree::Proc)
+                    && s.is_dir()
+                    && immutable_proc_dir(&t.rel)
+                {
+                    return Err(Errno::EPERM);
+                }
                 let at = t.real(Errno::EACCES).ok();
                 check(ctx, &s, at, &t.mount)
             })
         }
+    }
+}
+
+/// Whether a path inside `/proc` names the directory of a process or of a thread (`<id>` or
+/// `<id>/task/<tid>`), which is immutable: a write access answers `EPERM` whatever its mode and
+/// the caller's capabilities.
+pub fn immutable_proc_dir(rel: &[u8]) -> bool {
+    let number = |n: &[u8]| !n.is_empty() && n.iter().all(u8::is_ascii_digit);
+    let names: Vec<&[u8]> = rel
+        .split(|&b| b == b'/')
+        .filter(|n| !n.is_empty() && *n != b".")
+        .collect();
+    match names.as_slice() {
+        [id] => number(id),
+        [id, task, tid] => number(id) && *task == b"task" && number(tid),
+        _ => false,
     }
 }
 
@@ -457,7 +490,21 @@ fn change_path(
             if s.is_link() && matches!(change, Change::Mode(_)) {
                 return Err(Errno::EOPNOTSUPP);
             }
-            if t.tree().is_some() {
+            if let Some(tree) = t.tree() {
+                // A terminal's node of a devpts instance takes its mode and owner.
+                let (mode, ids) = match change {
+                    Change::Mode(m) => (Some(m), None),
+                    Change::Owner(u, g) => (None, Some((u, g))),
+                    Change::Times(_) => (None, None),
+                };
+                if mode.is_some() || ids.is_some() {
+                    let inner = path::tree_path(&t.rel);
+                    if let Some(r) =
+                        crate::pseudo::trees::change_terminal(ctx, tree, &inner, mode, ids)
+                    {
+                        return r.map(|()| 0);
+                    }
+                }
                 return Err(Errno::EPERM);
             }
             let fd = opath(ctx, t)?;
@@ -720,6 +767,7 @@ pub fn sys_truncate(ctx: &mut ThreadContext) -> SysResult<u64> {
         let fd = opath(ctx, t)?;
         if len as u64 > limit {
             host.access_at(fd.raw(), b"", W_OK, 0)?;
+            crate::io::sig::raise_thread(ctx, crate::signals::SIGXFSZ);
             return Err(Errno::EFBIG);
         }
         host.truncate_fd(fd.raw(), len)?;
@@ -842,24 +890,37 @@ fn dents64(ctx: &mut ThreadContext, fd: i32, count: u32) -> SysResult<Vec<u8>> {
 }
 
 /// The `getdents64` records of a directory of the sentry's own, from the object's position: `.`
-/// and `..`, then its entries; `d_ino` is an entry's index plus 1,000 and `d_off` the index plus
-/// 1. A first record that does not fit answers `EINVAL`.
+/// and `..`, then its entries. An entry's position is its index plus 2, except in a directory of
+/// numbers only, listed ascending (`fd`, `fdinfo`, `task`), where it is the number plus 2, so a
+/// listing that changes between two reads (a close of a listed descriptor) skips no entry, as the
+/// kernel's positions do. `d_ino` is the position plus 1,000 and `d_off` the position plus 1. A
+/// first record that does not fit answers `EINVAL`.
 fn sentry_dents64(ctx: &ThreadContext, file: &OpenFile, count: usize) -> SysResult<Vec<u8>> {
     const SEEK_SET: u32 = 0;
     const SEEK_CUR: u32 = 1;
     const DT_DIR: u8 = 4;
     let o = crate::io::file::sentry_of(file).ok_or(Errno::ENOTDIR)?;
     let entries = o.list(ctx).ok_or(Errno::ENOTDIR)??;
-    let start = o.seek(0, SEEK_CUR)? as usize;
-    let mut out = Vec::new();
-    let mut at = start;
-    let total = entries.len() + 2;
-    while at < total {
-        let (name, kind): (&[u8], u8) = match at {
-            0 => (b".", DT_DIR),
-            1 => (b"..", DT_DIR),
-            i => (&entries[i - 2].0, entries[i - 2].1),
+    let start = o.seek(0, SEEK_CUR)?;
+    let number = |n: &[u8]| -> Option<u64> {
+        if n.is_empty() || n.len() > 18 || !n.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(n).ok()?.parse().ok()
+    };
+    let numbers: Option<Vec<u64>> = entries.iter().map(|(n, _)| number(n)).collect();
+    let numbers = numbers.filter(|v| v.windows(2).all(|w| w[0] < w[1]));
+    let mut items: Vec<(u64, &[u8], u8)> = vec![(0, b".", DT_DIR), (1, b"..", DT_DIR)];
+    for (i, (name, kind)) in entries.iter().enumerate() {
+        let pos = match &numbers {
+            Some(v) => v[i] + 2,
+            None => i as u64 + 2,
         };
+        items.push((pos, name, *kind));
+    }
+    let mut out = Vec::new();
+    let mut next = None;
+    for (pos, name, kind) in items.into_iter().filter(|it| it.0 >= start) {
         let reclen = (19 + name.len() + 1).next_multiple_of(8);
         if out.len() + reclen > count {
             if out.is_empty() {
@@ -868,16 +929,16 @@ fn sentry_dents64(ctx: &ThreadContext, file: &OpenFile, count: usize) -> SysResu
             break;
         }
         let mut r = vec![0u8; reclen];
-        r[0..8].copy_from_slice(&(at as u64 + 1000).to_ne_bytes());
-        r[8..16].copy_from_slice(&(at as i64 + 1).to_ne_bytes());
+        r[0..8].copy_from_slice(&(pos + 1000).to_ne_bytes());
+        r[8..16].copy_from_slice(&(pos as i64 + 1).to_ne_bytes());
         r[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
         r[18] = kind;
         r[19..19 + name.len()].copy_from_slice(name);
         out.extend_from_slice(&r);
-        at += 1;
+        next = Some(pos + 1);
     }
-    if at != start {
-        o.seek(at as i64, SEEK_SET)?;
+    if let Some(n) = next {
+        o.seek(n as i64, SEEK_SET)?;
     }
     Ok(out)
 }

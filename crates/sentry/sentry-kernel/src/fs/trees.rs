@@ -124,7 +124,7 @@ fn bare(tree: Tree, inner: &[u8]) -> SysResult<Node> {
 
 /// The node of a namespace mount: a file with nothing below it, whose inode is the namespace's
 /// ID, read from the link text `<kind>:[<id>]` the mount keeps as its inner path.
-fn namespace_node(inner: &[u8]) -> SysResult<Node> {
+pub(crate) fn namespace_node(inner: &[u8]) -> SysResult<Node> {
     let text = inner.strip_prefix(b"/").unwrap_or(inner);
     if text.contains(&b'/') {
         return Err(Errno::ENOTDIR);

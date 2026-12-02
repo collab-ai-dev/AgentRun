@@ -275,8 +275,12 @@ pub fn may_access(
     if !cap && !ids {
         return false;
     }
-    if !cap && !target.state.lock().dumpable {
-        return false;
+    // An undumpable image needs the capability over its memory's user namespace.
+    {
+        let s = target.state.lock();
+        if !s.dumpable && !mine.capable_over(&s.mm_userns, CAP_SYS_PTRACE) {
+            return false;
+        }
     }
     cap || (crate::task::userns::same(&mine.userns, &theirs.userns)
         && theirs.caps.permitted & !mine.caps.permitted == 0)

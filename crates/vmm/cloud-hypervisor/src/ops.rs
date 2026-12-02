@@ -321,7 +321,10 @@ impl Inner {
                             slot,
                             &run_dir,
                             description.spec().limits,
-                            self.config.disk_queues,
+                            translate::disk_queues_for(
+                                self.config.disk_queues,
+                                description.spec().boot.vcpus_max(),
+                            ),
                             self.config.optimal_io_bytes(),
                         )
                     })

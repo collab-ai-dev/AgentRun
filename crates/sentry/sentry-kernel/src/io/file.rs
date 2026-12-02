@@ -315,6 +315,15 @@ pub fn poll_source(file: &OpenFile) -> PollSource {
     if let Some(fd) = file.raw() {
         return PollSource::Fd(fd);
     }
+    // A message queue polls its eventfd: 0 empty, 1 with messages, `2^64 - 2` full.
+    if let Some(q) = file
+        .object
+        .as_ref()
+        .and_then(|o| o.as_any().downcast_ref::<crate::ipc::mq::MqFile>())
+        && let Some(fd) = q.queue.eventfd()
+    {
+        return PollSource::Fd(fd.raw());
+    }
     match sentry_of(file) {
         Some(o) => o.poll_source(),
         None => PollSource::Always(DEFAULT_POLLMASK),

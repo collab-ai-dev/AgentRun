@@ -208,7 +208,8 @@ pub fn syscall_entry(ctx: &mut ThreadContext) -> bool {
         return true;
     }
     send_resume_signal(ctx, &out);
-    if ctx.thread.work() & WORK_SYSEMU != 0 {
+    // `SYSEMU` as it was when the call stopped decides the skip, whatever the resume asks now.
+    if work & WORK_SYSEMU != 0 {
         ctx.result.rax_final = true;
         return true;
     }
@@ -248,7 +249,13 @@ pub fn syscall_exit(ctx: &mut ThreadContext) {
 /// mark), or `None` when the tracer took it away. A tracer that went delivers the original.
 pub fn signal_stop(ctx: &mut ThreadContext, info: SigInfo) -> Option<SigInfo> {
     let out = stop(ctx, StopKind::Signal, info.signo as i32, Some(info));
-    if ctx.thread.work() & WORK_TRACED == 0 || (out.gone && out.resume.is_none()) {
+    // A `SIGKILL` that ended the stop (`PTRACE_KILL`) is the end: the stopped signal goes.
+    if pending_for(&ctx.thread, &ctx.process, SIGKILL) {
+        return None;
+    }
+    // A detach with a signal delivers that signal; a trace that ended with no resume delivers
+    // the original.
+    if out.resume.is_none() && (ctx.thread.work() & WORK_TRACED == 0 || out.gone) {
         let mut i = info;
         i.marks |= MARK_TRACED;
         return Some(i);
@@ -297,6 +304,11 @@ pub fn group_stop(ctx: &mut ThreadContext, signo: u32, seq: u64) -> bool {
         trace.state.lock().listening = true;
         crate::signals::wait_stopped(ctx);
         trace.state.lock().listening = false;
+        // The end of a listen traps again (`EVENT_STOP`) before any signal is taken.
+        if ctx.thread.work() & WORK_TRACED != 0 && !pending_for(&ctx.thread, &ctx.process, SIGKILL)
+        {
+            set_work_bits(&ctx.thread, WORK_PTRACE_INTERRUPT, 0);
+        }
     }
     true
 }
@@ -419,15 +431,31 @@ pub fn exit_event(ctx: &mut ThreadContext) {
                 .map_or(0, |s| s.wait_status());
             event(ctx, PTRACE_EVENT_EXIT, status as u32 as u64);
         }
-        let status = ctx
-            .process
-            .state
-            .lock()
-            .exiting
-            .map_or(0, |s| s.wait_status());
-        trace.state.lock().exit_status = Some(status);
-        if let Some(tp) = trace.tracer_process.upgrade() {
-            tp.signals.waiters.wake(&**ctx.kernel.host());
+        let (status, replaced) = {
+            let s = ctx.process.state.lock();
+            let me = ctx.thread.id();
+            (
+                s.exiting.map_or(0, |s| s.wait_status()),
+                me == ctx.process.id() && s.exec_tid != 0 && s.exec_tid != me,
+            )
+        };
+        if replaced {
+            // The first thread that another thread's exec replaces: its trace ends with no
+            // report, and the exec takes its ID.
+            if let Some(tp) = trace.tracer_process.upgrade() {
+                tp.ptrace
+                    .tracees
+                    .lock()
+                    .retain(|t| !Arc::ptr_eq(t, &ctx.thread));
+            }
+            trace.state.lock().ended = true;
+            *ctx.thread.ptrace.trace.lock() = None;
+            set_work_bits(&ctx.thread, 0, WORK_TRACE_MASK);
+        } else {
+            trace.state.lock().exit_status = Some(status);
+            if let Some(tp) = trace.tracer_process.upgrade() {
+                tp.signals.waiters.wake(&**ctx.kernel.host());
+            }
         }
     }
     release_tracer(&ctx.kernel, &ctx.thread, &ctx.process);

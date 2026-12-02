@@ -52,6 +52,7 @@ fn a_group_s_unit_has_the_worker_s_properties() {
         "User=990",
         "Restart=always",
         "RestartSec=200ms",
+        "RestartPreventExitStatus=78 203 226",
         "WatchdogSec=20s",
         "TimeoutStartSec=20s",
         "TimeoutStopSec=10s",
@@ -252,4 +253,20 @@ fn the_supervisor_retains_the_executable_and_starts_its_groups_as_transient_unit
     // Retained again, the executable and the version are the same ones.
     let again = super::retain(&configuration, &source).unwrap();
     assert_eq!(again, version);
+}
+
+#[test]
+fn a_worker_whose_version_is_gone_is_an_orphan_its_unit_does_not_restart() {
+    let dir = short_dir("o");
+    let settings = dir.path().join("versions").join("v").join("settings.json");
+    assert!(super::orphaned(&settings), "a missing settings file");
+    std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    std::fs::write(&settings, b"{}").unwrap();
+    assert!(!super::orphaned(&settings));
+    assert!(super::FINAL_EXITS.contains(&super::ORPHANED_EXIT));
+    let unit = WorkerUnit::of(&configuration(), id(), &"ab".repeat(32), &"cd".repeat(32));
+    assert!(
+        unit.properties()
+            .contains(&"RestartPreventExitStatus=78 203 226".to_owned())
+    );
 }

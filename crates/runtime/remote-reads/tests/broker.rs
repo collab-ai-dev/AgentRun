@@ -219,6 +219,42 @@ fn a_layer_reads_through_the_broker_from_blocking_threads() {
 }
 
 #[test]
+fn a_blocking_read_from_a_blocking_lane_of_a_runtime_is_served() {
+    let runtime = runtime();
+    let name = ObjectName::Content(ObjectDigest::from_bytes([1; 32]));
+    let bytes = pattern(100_000, 3);
+    let fake = Fake::new(name, Bytes::from(bytes.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let broker = Arc::new(broker(
+        &runtime,
+        BrokerSettings::default(),
+        vec![fake as Arc<dyn RemoteSource>],
+        dir.path(),
+    ));
+    let object = ObjectRef::new(name, 100_000);
+    let lane = Arc::clone(&broker);
+    let read = runtime
+        .block_on(runtime.spawn_blocking(move || {
+            let mut buf = vec![0u8; 50_000];
+            lane.read_blocking(&object, 1_000, &mut buf, ReadKind::Guest)
+                .map(|()| buf)
+        }))
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, bytes[1_000..51_000]);
+    // A current-thread runtime's own thread is refused: no task runs while it waits.
+    let current = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let error = current.block_on(async {
+        let mut buf = [0u8; 10];
+        broker.read_blocking(&object, 60_000, &mut buf, ReadKind::Guest)
+    });
+    assert!(matches!(error, Err(ReadError::OnRuntimeThread { .. })), "{error:?}");
+}
+
+#[test]
 fn a_blocking_read_on_a_runtime_thread_is_refused() {
     let runtime = runtime();
     let name = ObjectName::Content(ObjectDigest::from_bytes([1; 32]));
@@ -231,7 +267,11 @@ fn a_blocking_read_on_a_runtime_thread_is_refused() {
         dir.path(),
     );
     let object = ObjectRef::new(name, 100_000);
-    let error = runtime.block_on(async {
+    let current = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let error = current.block_on(async {
         let mut buf = [0u8; 10];
         broker.read_blocking(&object, 0, &mut buf, ReadKind::Guest)
     });

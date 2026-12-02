@@ -482,6 +482,23 @@ impl FairScheduler {
         self.put_queued(entry)
     }
 
+    /// Returns to its tenant's queue an operation whose charge already left: a create a node took
+    /// whose report reached the node's capacity before the node failed it. Its next grant raises
+    /// `last`, the grant of the attempt that failed.
+    pub fn requeue_reported(
+        &mut self,
+        create: QueuedCreate,
+        last: Option<AdmissionGrant>,
+    ) -> Result<()> {
+        if self.places.contains_key(&create.operation) {
+            return invalid("requeued create", "the operation is already held");
+        }
+        self.put_queued(Entry {
+            create,
+            grant: last,
+        })
+    }
+
     /// Admits a queued operation: it leaves the queue with an `admitted` charge, and the grant
     /// is its first, or the next of its last.
     pub fn admit(&mut self, operation: OperationId) -> Result<AdmissionGrant> {

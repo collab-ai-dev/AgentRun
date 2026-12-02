@@ -23,7 +23,7 @@ use agentrun_artifact_format::ObjectName;
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use snafu::ResultExt;
-use tokio::runtime::Handle;
+use tokio::runtime::{Handle, RuntimeFlavor};
 use tokio::time::Instant;
 
 use crate::cache::ChunkStore;
@@ -31,7 +31,7 @@ use crate::discovery::Holder;
 use crate::engine::Engine;
 use crate::error::{
     ConfigSnafu, DeadlineExceededSnafu, LocalSnafu, OnRuntimeThreadSnafu, OutOfRangeSnafu, Result,
-    UnavailableSnafu,
+    RuntimeGoneSnafu, UnavailableSnafu,
 };
 use crate::fetch::{self, FetchJob};
 use crate::flight::{Flight, FlightEnd};
@@ -404,8 +404,8 @@ impl RangeBroker {
             .await
     }
 
-    /// The same read from a thread that is not an async runtime's: local classes answer on this
-    /// thread; a fetch blocks it on the broker's runtime.
+    /// The same read from a thread that may block: local classes answer on this thread; a fetch
+    /// blocks it on the broker's runtime. Refused on a current-thread runtime's own thread.
     pub fn read_blocking(
         &self,
         object: &ObjectRef,
@@ -416,13 +416,38 @@ impl RangeBroker {
         let Some(mut lacks) = self.inner.read_local(object, offset, buf, kind)? else {
             return Ok(());
         };
-        if Handle::try_current().is_ok() {
-            return OnRuntimeThreadSnafu.fail();
-        }
         let inner = Arc::clone(&self.inner);
-        self.inner
-            .runtime
-            .block_on(async move { inner.read_rest(object, offset, buf, kind, &mut lacks).await })
+        match Handle::try_current() {
+            // A thread of no runtime: the fetch runs on it, on the broker's runtime.
+            Err(_) => self.inner.runtime.block_on(async move {
+                inner.read_rest(object, offset, buf, kind, &mut lacks).await
+            }),
+            // A current-thread runtime's own thread runs no task while it waits.
+            Ok(current) if current.runtime_flavor() == RuntimeFlavor::CurrentThread => {
+                OnRuntimeThreadSnafu.fail()
+            }
+            // A thread of a multi-thread runtime (a blocking lane), where a `block_on` would
+            // panic: the fetch is a task of the broker's runtime, and this thread waits for its
+            // bytes.
+            Ok(_) => {
+                let object = *object;
+                let mut owned = buf.to_vec();
+                let (answered, answer) = std::sync::mpsc::sync_channel(1);
+                self.inner.runtime.spawn(async move {
+                    let read = inner
+                        .read_rest(&object, offset, &mut owned, kind, &mut lacks)
+                        .await;
+                    let _ = answered.send(read.map(|()| owned));
+                });
+                match answer.recv() {
+                    Ok(read) => {
+                        buf.copy_from_slice(&read?);
+                        Ok(())
+                    }
+                    Err(_) => RuntimeGoneSnafu.fail(),
+                }
+            }
+        }
     }
 
     /// Withdraws chunks whose bytes failed their format's check: a flight whose write has not

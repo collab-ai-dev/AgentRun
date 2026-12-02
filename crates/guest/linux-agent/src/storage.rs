@@ -1,7 +1,11 @@
-//! The guest's storage mounts the node asks for after readiness: scratch disks (`mount_block`,
-//! `unmount_block`), live mounts over NFSv3 (`mount_nfs`, `unmount_nfs`), the toolkit mounts
-//! (`mount_toolkits`) and the tree of exports (`mount_export`).
+//! The guest's storage mounts the node asks for after readiness: live filesystems over virtio-fs
+//! (`mount_filesystems`, `unmount_filesystems`), scratch disks (`mount_block`, `unmount_block`),
+//! live mounts over NFSv3 (`mount_nfs`, `unmount_nfs`), the toolkit mounts (`mount_toolkits`) and
+//! the tree of exports (`mount_export`).
 //!
+//! - A live filesystem is mounted by its tag (`virtiofs`, `nodev`, `nosuid`, read-only where
+//!   asked) once its device has appeared, waiting at most 10 s for it; one found mounted from its
+//!   tag is kept. Its unmount is strict: a busy filesystem refuses, naming its holders.
 //! - A live mount goes over the read-only placeholder at its path: an empty `tmpfs` where none
 //!   is, then the export, `vers=3`, `hard`, `nolock`, `noacl`, `nosharecache`, `nodev`, `nosuid`,
 //!   synchronous, read-only where asked, cached or not as the request says. A mount made at the
@@ -30,9 +34,10 @@ use std::net::IpAddr;
 use agentrun_guest_wire::AgentError;
 use agentrun_guest_wire::operations::{
     BlockFilesystem, MountBlockRequest, MountBlockResponse, MountExportRequest,
-    MountExportResponse, MountNfsRequest, MountNfsResponse, MountToolkitsRequest,
-    MountToolkitsResponse, ToolkitGuestMountMode, UnmountBlockRequest, UnmountBlockResponse,
-    UnmountNfsRequest, UnmountNfsResponse,
+    MountExportResponse, MountFilesystemsRequest, MountFilesystemsResponse, MountNfsRequest,
+    MountNfsResponse, MountToolkitsRequest, MountToolkitsResponse, MountedFilesystem,
+    ToolkitGuestMountMode, UnmountBlockRequest, UnmountBlockResponse, UnmountFilesystemsRequest,
+    UnmountFilesystemsResponse, UnmountNfsRequest, UnmountNfsResponse,
 };
 use parking_lot::Mutex;
 
@@ -49,6 +54,9 @@ pub const TOOLKIT_UPPERS_ON_ROOT: &str = "/var/lib/agentrun/toolkit-uppers";
 pub const PARKED_SOURCE: &str = "agentrun-parked";
 /// The most holders a busy unmount names.
 pub const MAX_HOLDERS: usize = 8;
+
+/// The longest a live filesystem's mount waits for its device to appear.
+pub const FILESYSTEM_TAG_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The cache options of the tree of toolkit mounts.
 pub const TOOLKIT_TREE_CACHE: &str =
@@ -617,6 +625,89 @@ impl Storage {
             name: request.name.clone(),
             guest_path: path,
         })
+    }
+
+    /// Answers `mount_filesystems`: each virtio-fs tag mounted at its path, once its device
+    /// appeared.
+    pub fn mount_filesystems(
+        &self,
+        sys: &dyn MountSys,
+        request: &MountFilesystemsRequest,
+    ) -> Result<MountFilesystemsResponse, AgentError> {
+        let mut mounted = Vec::with_capacity(request.mounts.len());
+        for mount in &request.mounts {
+            let path = path_of(&mount.mount_point)?;
+            if mount.tag.is_empty()
+                || !mount
+                    .tag
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Err(invalid(format!("the tag {:?} is not a tag", mount.tag)));
+            }
+            let mounts = self.mounts(sys)?;
+            let found = top(&mounts, &path)
+                .is_some_and(|line| line.filesystem == "virtiofs" && line.source == mount.tag);
+            if !found {
+                sys.make_dir(&path)
+                    .map_err(|error| failed(&format!("cannot make {path}"), error))?;
+                let flags = Flags {
+                    read_only: mount.read_only,
+                    nodev: true,
+                    nosuid: true,
+                    noexec: false,
+                    synchronous: false,
+                };
+                let deadline = std::time::Instant::now() + FILESYSTEM_TAG_WAIT;
+                loop {
+                    match sys.mount(&mount.tag, &path, "virtiofs", flags, "") {
+                        Ok(()) => break,
+                        // The device has not appeared yet: virtio-fs knows no such tag.
+                        Err(error)
+                            if matches!(error.raw_os_error(), Some(2 | 19 | 22))
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                        Err(error) => {
+                            return Err(failed(
+                                &format!("cannot mount the filesystem {} at {path}", mount.tag),
+                                error,
+                            ));
+                        }
+                    }
+                }
+            }
+            mounted.push(MountedFilesystem {
+                mount_point: path,
+                read_only: mount.read_only,
+                tag: mount.tag.clone(),
+            });
+        }
+        Ok(MountFilesystemsResponse { mounts: mounted })
+    }
+
+    /// Answers `unmount_filesystems`: each filesystem unmounted strictly, a busy one refusing
+    /// with its holders; one not mounted is unmounted already.
+    pub fn unmount_filesystems(
+        &self,
+        sys: &dyn MountSys,
+        request: &UnmountFilesystemsRequest,
+    ) -> Result<UnmountFilesystemsResponse, AgentError> {
+        let mut tags = Vec::with_capacity(request.mounts.len());
+        for mount in &request.mounts {
+            let path = path_of(&mount.mount_point)?;
+            let mounts = self.mounts(sys)?;
+            if top(&mounts, &path)
+                .is_some_and(|line| line.filesystem == "virtiofs" && line.source == mount.tag)
+            {
+                sys.unmount(&path, false).map_err(|error| {
+                    busy_or_failed(sys, &path, &format!("the filesystem {}", mount.tag), error)
+                })?;
+            }
+            tags.push(mount.tag.clone());
+        }
+        Ok(UnmountFilesystemsResponse { tags })
     }
 
     /// Answers `unmount_block`.

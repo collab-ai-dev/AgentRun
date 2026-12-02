@@ -119,22 +119,33 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
     ));
     let unmount = scopeguard(&mnt);
     assert_eq!(ok(&format!("cat {mnt}/seed/hello.txt")), "from the store");
-    ok(&format!("mkdir -p {mnt}/work/deep && echo one > {mnt}/work/a.txt"));
+    ok(&format!(
+        "mkdir -p {mnt}/work/deep && echo one > {mnt}/work/a.txt"
+    ));
     ok(&format!("echo two >> {mnt}/work/a.txt"));
     ok(&format!(
         "dd if=/dev/urandom of={mnt}/work/deep/big.bin bs=1M count=12 status=none"
     ));
-    let big = ok(&format!("sha256sum {mnt}/work/deep/big.bin | cut -d' ' -f1"));
-    ok(&format!("echo gone > {mnt}/work/gone.txt && rm {mnt}/work/gone.txt"));
+    let big = ok(&format!(
+        "sha256sum {mnt}/work/deep/big.bin | cut -d' ' -f1"
+    ));
+    ok(&format!(
+        "echo gone > {mnt}/work/gone.txt && rm {mnt}/work/gone.txt"
+    ));
     ok(&format!("mv {mnt}/seed {mnt}/moved"));
-    ok(&format!("printf 0123456789 > {mnt}/t.txt && truncate -s 4 {mnt}/t.txt"));
+    ok(&format!(
+        "printf 0123456789 > {mnt}/t.txt && truncate -s 4 {mnt}/t.txt"
+    ));
     ok(&format!("mkdir {mnt}/empty"));
     ok(&format!("chmod 0700 {mnt}/work/a.txt"));
     assert_eq!(ok(&format!("stat -c %a {mnt}/work/a.txt")), "700");
     // What the store cannot keep is refused.
     assert!(!sh(&format!("ln -s a.txt {mnt}/work/link")).0);
     assert!(!sh(&format!("ln {mnt}/work/a.txt {mnt}/work/hard")).0);
-    assert!(!sh(&format!("rmdir {mnt}/work")).0, "a directory with entries stays");
+    assert!(
+        !sh(&format!("rmdir {mnt}/work")).0,
+        "a directory with entries stays"
+    );
     let listing = ok(&format!("cd {mnt} && find . | sort"));
     assert_eq!(
         listing,
@@ -165,7 +176,9 @@ fn the_kernel_client_writes_through_a_session_to_the_store_and_reads_it_back() {
     ));
     let unmount = scopeguard(&mnt);
     assert_eq!(
-        ok(&format!("sha256sum {mnt}/work/deep/big.bin | cut -d' ' -f1")),
+        ok(&format!(
+            "sha256sum {mnt}/work/deep/big.bin | cut -d' ' -f1"
+        )),
         big
     );
     assert_eq!(ok(&format!("cat {mnt}/work/a.txt")), "one\ntwo");

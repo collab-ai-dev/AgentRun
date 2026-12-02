@@ -52,6 +52,8 @@ pub enum VmState {
 pub(crate) struct ProcState {
     pub vm: VmState,
     pub manifest: OwnerManifest,
+    /// A capture of the VM was written: an image of every page is refused from then on.
+    pub captured: bool,
 }
 
 /// One simulated VMM process.
@@ -411,6 +413,7 @@ impl SimHost {
             state: Mutex::new(ProcState {
                 vm: VmState::Unconfigured,
                 manifest: manifest(pid, start_ticks),
+                captured: false,
             }),
             exit,
             servers: Mutex::new(servers),

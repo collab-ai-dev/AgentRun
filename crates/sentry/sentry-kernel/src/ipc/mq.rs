@@ -15,7 +15,7 @@ use crate::fs::types::FileId;
 use crate::lock::Lock;
 use crate::platform::{CLOCK_REALTIME, Errno, Host, HostFd, SysResult, monotonic_ns};
 use crate::signals::{self, SI_MESGQ, SigInfo};
-use crate::task::cred::{CAP_DAC_OVERRIDE, CAP_FOWNER, CAP_SYS_RESOURCE};
+use crate::task::cred::{CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER, CAP_SYS_RESOURCE};
 use crate::task::rlimit::RLIMIT_MSGQUEUE;
 use crate::task::{Credentials, Process, Thread};
 use crate::wait::{Deadline, WaitEnd, Watch};
@@ -565,6 +565,10 @@ fn may_access(creds: &Credentials, uid: u32, gid: u32, mode: u16, want: u16) -> 
     if creds.has(CAP_DAC_OVERRIDE) {
         return true;
     }
+    // `CAP_DAC_READ_SEARCH` grants a read, as the kernel's check of a file grants it.
+    if want & !4 == 0 && creds.has(CAP_DAC_READ_SEARCH) {
+        return true;
+    }
     let granted = if creds.fsuid == uid {
         mode >> 6
     } else if creds.fsgid == gid || creds.groups.binary_search(&gid).is_ok() {
@@ -731,6 +735,59 @@ pub fn mq_open(ctx: &mut ThreadContext) -> SysResult<u64> {
     });
     let fd = fds::install(ctx, file, 0, true)?;
     Ok(fd as u64)
+}
+
+/// The names of the caller's IPC namespace's queues: an mqueue mount's directory.
+pub fn tree_names(ctx: &ThreadContext) -> Vec<Vec<u8>> {
+    namespace(ctx).mq.lock().names()
+}
+
+/// A queue of the caller's IPC namespace by its name in an mqueue mount.
+pub fn tree_queue(ctx: &ThreadContext, name: &[u8]) -> Option<Arc<MqQueue>> {
+    namespace(ctx).mq.lock().get(name)
+}
+
+/// An `open` of a queue's file in an mqueue mount: the queue as `mq_open` opens an existing one
+/// (the access check `EACCES`), its file holding the mount's path.
+pub fn open_in_tree(
+    ctx: &mut ThreadContext,
+    name: &[u8],
+    flags: u32,
+    path: Arc<[u8]>,
+) -> SysResult<Arc<OpenFile>> {
+    let ns = namespace(ctx);
+    let creds = ctx.thread.creds.get();
+    let host = Arc::clone(ctx.host());
+    let oflag = (flags as i32) & (O_ACCMODE | O_NONBLOCK);
+    let queue = open(
+        &ns,
+        &host,
+        &creds,
+        OpenRequest {
+            name,
+            oflag,
+            mode: 0,
+            umask: 0,
+            attr: None,
+            limit: 0,
+        },
+    )?;
+    Ok(OpenFile::new(OpenFileInit {
+        kind: FileKind::MessageQueue,
+        status: (oflag & (O_ACCMODE | O_NONBLOCK)) as u32,
+        real: None,
+        path: Some(path),
+        mount: 0,
+        id: FileId::default(),
+        object: Some(Arc::new(MqFile { queue })),
+    }))
+}
+
+/// An `unlink` of a name in an mqueue mount: the queue's `mq_unlink`.
+pub fn unlink_in_tree(ctx: &ThreadContext, name: &[u8]) -> SysResult<()> {
+    let ns = namespace(ctx);
+    let creds = ctx.thread.creds.get();
+    unlink(&ns, &creds, name)
 }
 
 /// `mq_unlink`.

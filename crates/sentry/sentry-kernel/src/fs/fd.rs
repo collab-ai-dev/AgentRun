@@ -49,8 +49,11 @@ pub struct Attached {
     pub kind: AttachedKind,
 }
 
-/// The largest descriptor number a table takes (`fs.nr_open`, 2^20).
+/// `fs.nr_open` at the start, 2^20.
 pub const NR_OPEN: i32 = 1 << 20;
+/// The most `fs.nr_open` may become, and so the bound of every table's numbers; below it the soft
+/// `RLIMIT_NOFILE`, which `fs.nr_open` bounds when it is set, decides.
+pub const NR_OPEN_MAX: i32 = 2_147_483_584;
 /// Numbers below this live in the dense array.
 pub const DENSE: i32 = 4096;
 /// The change counts of a table.
@@ -213,6 +216,19 @@ impl OpenFile {
             lock_end: std::sync::OnceLock::new(),
             detached: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The file with the view path and mount its open went through, in place of the path its
+    /// maker gave it; a file another holder shares already stays as it is.
+    pub fn at_view_path(self: Arc<Self>, path: Arc<[u8]>, mount: u64) -> Arc<OpenFile> {
+        match Arc::try_unwrap(self) {
+            Ok(mut f) => {
+                f.path = Some(path);
+                f.mount = mount;
+                Arc::new(f)
+            }
+            Err(shared) => shared,
+        }
     }
 
     /// The view path of the file now: its detached path once a detaching unmount moved it.
@@ -462,11 +478,11 @@ impl FdTable {
     }
 
     /// A table whose numbers hold the attached descriptors. A target below 0 or past
-    /// [`NR_OPEN`], or a number named twice, answers `EINVAL`.
+    /// [`NR_OPEN_MAX`], or a number named twice, answers `EINVAL`.
     pub fn from_attached(attached: Vec<Attached>) -> SysResult<FdTable> {
         let mut e = Entries::default();
         for a in attached {
-            if a.target < 0 || a.target >= NR_OPEN || e.get(a.target).is_some() {
+            if a.target < 0 || a.target >= NR_OPEN_MAX || e.get(a.target).is_some() {
                 return Err(Errno::EINVAL);
             }
             let kind = match a.kind {
@@ -537,7 +553,7 @@ impl FdTable {
     }
 
     /// Installs `file` at the first free number from `min`; at or above `limit` (the soft
-    /// `RLIMIT_NOFILE`) or [`NR_OPEN`] it answers `EMFILE`. Answers the number and its stripe
+    /// `RLIMIT_NOFILE`) or [`NR_OPEN_MAX`] it answers `EMFILE`. Answers the number and its stripe
     /// count.
     #[track_caller]
     pub fn insert(
@@ -550,7 +566,7 @@ impl FdTable {
         let mut e = self.entries.lock();
         let at_mark = min <= e.taken_below;
         let n = e.first_free(min.max(e.taken_below));
-        if u64::try_from(n).map_or(true, |n| n >= limit) || n >= NR_OPEN {
+        if u64::try_from(n).map_or(true, |n| n >= limit) || n >= NR_OPEN_MAX {
             return Err(Errno::EMFILE);
         }
         e.put(n, Entry { file, cloexec });
@@ -560,13 +576,13 @@ impl FdTable {
         Ok((n, self.stripe(n)))
     }
 
-    /// Whether a number from `min` below `limit` (and [`NR_OPEN`]) is free now: a call that must
+    /// Whether a number from `min` below `limit` (and [`NR_OPEN_MAX`]) is free now: a call that must
     /// not make an object it could not install asks first.
     #[track_caller]
     pub fn has_free(&self, min: i32, limit: u64) -> bool {
         let e = self.entries.lock();
         let n = e.first_free(min.max(e.taken_below));
-        u64::try_from(n).is_ok_and(|n| n < limit) && n < NR_OPEN
+        u64::try_from(n).is_ok_and(|n| n < limit) && n < NR_OPEN_MAX
     }
 
     /// Puts `file` at `fd` (`dup2`, `dup3`); answers the entry it replaced, to end with the lock

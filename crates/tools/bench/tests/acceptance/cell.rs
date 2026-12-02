@@ -279,6 +279,14 @@ fn replica_text(
     let api_server = &setup.api_server;
     let tenant = &setup.tenant;
     let r = root.display();
+    // Over a real backend the cell's default guest is the nodes' own (its memory as the kit
+    // names it), the size a guest of the test host boots within a create's budget.
+    let machine = match crate::real::kit() {
+        Ok(kit) if crate::real::is_real() => {
+            format!("\ndefault_vcpus = 1\ndefault_mem_mib = {}\n", kit.mem_mib)
+        }
+        _ => String::new(),
+    };
     let mut text = format!(
         r#"[api]
 listen = "127.0.0.1:{port}"
@@ -295,7 +303,7 @@ public_endpoint = "http://127.0.0.1:{port}"
 ingress_endpoint = "http://127.0.0.1:{port}"
 boot_snapshot_file = "{r}/api-{index}-boot.json"
 boot_store_deadline_ms = 2000
-{api_server}
+{api_server}{machine}
 
 [placement]
 domain = "default"

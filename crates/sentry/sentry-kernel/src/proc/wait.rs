@@ -106,6 +106,11 @@ fn look(ctx: &ThreadContext, sel: Select, options: u32) -> Option<SysResult<Opti
             if cs.zombie.is_some() && cs.claimed {
                 continue;
             }
+            // A zombie is nothing to wait for without `WEXITED`: it will neither stop nor
+            // continue.
+            if cs.zombie.is_some() && options & WEXITED == 0 {
+                continue;
+            }
             any = true;
             let keep = options & WNOWAIT != 0;
             match (cs.zombie, cs.signals.report) {
@@ -191,7 +196,8 @@ fn look(ctx: &ThreadContext, sel: Select, options: u32) -> Option<SysResult<Opti
                 uid: 0,
                 status: r.status,
                 code: r.code,
-                si_status: if r.code == CLD_TRAPPED {
+                // A stop and an exit show the code above the low byte; a kill its signal.
+                si_status: if r.code == CLD_TRAPPED || r.code == crate::signals::CLD_EXITED {
                     (r.status >> 8) & 0xff
                 } else {
                     r.status & 0x7f
@@ -362,9 +368,11 @@ pub fn waitid(ctx: &mut ThreadContext) -> SysResult<u64> {
         P_PIDFD if id < 0 => return Err(Errno::EINVAL),
         P_PIDFD => {
             let (sel, nonblock) = pidfd_select(ctx, id)?;
+            // A non-blocking pidfd waits with `WNOHANG`; nothing found answers `EAGAIN` unless
+            // the caller asked `WNOHANG` itself.
             if nonblock {
+                pidfd_nonblock = options & WNOHANG == 0;
                 options |= WNOHANG;
-                pidfd_nonblock = true;
             }
             sel
         }

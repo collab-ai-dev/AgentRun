@@ -44,8 +44,8 @@ use agentrun_vmm_driver::{
     SnapshotDescription, StartRequest, VmShape, VmUsage,
 };
 use agentrun_vmm_ir::{
-    CapabilityMatrix, HostPath, MemoryState, OwnerManifest, RestoreFormatKey, VmDescription,
-    WrittenPages,
+    CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerManifest, RestoreFormatKey,
+    VmDescription, WrittenPages,
 };
 use parking_lot::Mutex;
 
@@ -88,6 +88,8 @@ pub struct FirecrackerDriver {
     unanswered: AtomicU32,
     background: Arc<Background>,
     slow: SlowSteps,
+    /// The proofs the node gave: the start's capabilities, then what its start-up proofs found.
+    proofs: RwLock<HostProofs>,
 }
 
 /// The driver's background work: the CPU shares claims are owed and the read advice of restore
@@ -164,7 +166,7 @@ pub(crate) fn host_error(
 
 /// The chain directory of a VM's writable disks: the directory of the first writable drive
 /// whose file is a delta writer.
-fn chain_dir(description: &VmDescription) -> Option<PathBuf> {
+pub(crate) fn chain_dir(description: &VmDescription) -> Option<PathBuf> {
     description
         .layout()
         .drives()
@@ -199,6 +201,7 @@ impl FirecrackerDriver {
             data_runs: DataRunCache::new(),
             unanswered: AtomicU32::new(0),
             slow: SlowSteps::new(),
+            proofs: RwLock::new(config.features.proofs),
             background: Arc::new(Background {
                 host: Arc::clone(&host),
                 control: config.timeouts.control,
@@ -215,6 +218,21 @@ impl FirecrackerDriver {
     /// The settings.
     pub fn config(&self) -> &FirecrackerConfig {
         &self.config
+    }
+
+    /// The proofs each VM is checked against.
+    pub fn proofs(&self) -> HostProofs {
+        self.proofs
+            .read()
+            .map_or(self.config.features.proofs, |proofs| *proofs)
+    }
+
+    /// Records what the start-up vCPU cgroup proof found: a resizable VM starts only where it
+    /// proved.
+    pub fn set_vcpu_cgroup_proved(&self, proved: bool) {
+        if let Ok(mut proofs) = self.proofs.write() {
+            proofs.vcpu_cgroup = proved;
+        }
     }
 
     /// The restores whose guest has not answered yet.
@@ -247,7 +265,7 @@ impl FirecrackerDriver {
 
     fn preflight(&self, start: &StartRequest<'_>) -> Result<()> {
         let description = start.description;
-        check_description(description, &self.matrix, &self.config.features.proofs)?;
+        check_description(description, &self.matrix, &self.proofs())?;
         start.network.check(description)?;
         if description
             .spec()
@@ -763,7 +781,7 @@ impl FirecrackerDriver {
             &request.memory,
             request.mode,
             &self.matrix,
-            &self.config.features.proofs,
+            &self.proofs(),
         )?;
         let saved = CheckpointManifest::read(request.checkpoint)
             .map_err(|error| DriverError::unsupported("restore", error.to_string()))?
@@ -906,11 +924,21 @@ impl FirecrackerDriver {
             self.host
                 .share(&state_link)
                 .map_err(|error| FirecrackerError::host("share the restore's state", error))?;
-            if let LoadPath::Link(path) = &load_path {
-                link_into(path, &memory_link)?;
-                self.host
-                    .share(&memory_link)
-                    .map_err(|error| FirecrackerError::host("share the restore's memory", error))?;
+            match &load_path {
+                LoadPath::Link(path) => {
+                    link_into(path, &memory_link)?;
+                    self.host.share(&memory_link).map_err(|error| {
+                        FirecrackerError::host("share the restore's memory", error)
+                    })?;
+                }
+                // A base the VMM maps where it lies: the run's link of a file, which the VMMs'
+                // group reads; a device's node is the device's own.
+                LoadPath::Absolute(path) if !is_block_device(path) => {
+                    self.host.share(path).map_err(|error| {
+                        FirecrackerError::host("share the restore's memory base", error)
+                    })?;
+                }
+                LoadPath::Absolute(_) => {}
             }
             Ok::<_, FirecrackerError>(())
         })();

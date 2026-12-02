@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 type Uploads = BTreeMap<String, BTreeMap<u32, Vec<u8>>>;
 
 /// The fake store.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct FakeS3 {
     pub port: u16,
     pub bucket: String,
@@ -136,14 +136,22 @@ impl FakeS3 {
         body: Vec<u8>,
     ) -> (u16, String, Vec<u8>) {
         if self.down.load(Ordering::SeqCst) {
-            return (503, String::new(), b"<Error><Code>SlowDown</Code></Error>".to_vec());
+            return (
+                503,
+                String::new(),
+                b"<Error><Code>SlowDown</Code></Error>".to_vec(),
+            );
         }
         let signed = headers
             .get("authorization")
             .is_some_and(|auth| auth.contains(&format!("Credential={}/", self.access_key)));
         if !signed {
             self.refused.fetch_add(1, Ordering::SeqCst);
-            return (403, String::new(), b"<Error><Code>AccessDenied</Code></Error>".to_vec());
+            return (
+                403,
+                String::new(),
+                b"<Error><Code>AccessDenied</Code></Error>".to_vec(),
+            );
         }
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let query: BTreeMap<String, String> = query
@@ -156,7 +164,11 @@ impl FakeS3 {
             .collect();
         let path = decode(path);
         let Some(rest) = path.strip_prefix(&format!("/{}", self.bucket)) else {
-            return (404, String::new(), b"<Error><Code>NoSuchBucket</Code></Error>".to_vec());
+            return (
+                404,
+                String::new(),
+                b"<Error><Code>NoSuchBucket</Code></Error>".to_vec(),
+            );
         };
         let key = rest.strip_prefix('/').unwrap_or(rest).to_owned();
         match method {
@@ -177,7 +189,11 @@ impl FakeS3 {
             }
             "GET" | "HEAD" => {
                 let Some(bytes) = self.get(&key) else {
-                    return (404, String::new(), b"<Error><Code>NoSuchKey</Code></Error>".to_vec());
+                    return (
+                        404,
+                        String::new(),
+                        b"<Error><Code>NoSuchKey</Code></Error>".to_vec(),
+                    );
                 };
                 match headers.get("range").and_then(|r| r.strip_prefix("bytes=")) {
                     Some(range) => {
@@ -221,7 +237,11 @@ impl FakeS3 {
                     .get("uploadId")
                     .and_then(|upload| self.uploads.lock().remove(upload))
                 else {
-                    return (404, String::new(), b"<Error><Code>NoSuchUpload</Code></Error>".to_vec());
+                    return (
+                        404,
+                        String::new(),
+                        b"<Error><Code>NoSuchUpload</Code></Error>".to_vec(),
+                    );
                 };
                 let whole: Vec<u8> = parts.into_values().flatten().collect();
                 self.objects.lock().insert(key, whole);
@@ -264,5 +284,7 @@ fn decode(text: &str) -> String {
 }
 
 fn escape(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }

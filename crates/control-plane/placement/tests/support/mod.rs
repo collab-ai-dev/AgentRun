@@ -45,6 +45,8 @@ pub enum OnCreate {
     Ready,
     /// `creating`, then a `create_settled` push of ready after the delay.
     CreatingThenReady(Duration),
+    /// `creating`, then a `create_settled` push of a failure of the class after the delay.
+    CreatingThenFail(Duration, wire::FailureClass),
     /// A typed refusal.
     Reject(wire::RejectionCode),
     /// A failure after admission.
@@ -176,9 +178,20 @@ impl FakeNode {
 }
 
 pub fn accepted(operation: &str, ready: bool, sandbox: &SandboxId) -> wire::CreateReply {
+    accepted_at(operation, ready, sandbox, 2)
+}
+
+/// An acceptance at capacity revision `revision`: one the node's state report (revision 1)
+/// already reaches when `revision` is 1.
+pub fn accepted_at(
+    operation: &str,
+    ready: bool,
+    sandbox: &SandboxId,
+    revision: u64,
+) -> wire::CreateReply {
     let accepted = wire::CreateAccepted {
         node_operation_id: format!("node-{operation}"),
-        capacity_revision: 2,
+        capacity_revision: revision,
         served_from: wire::ServedFrom::Template as i32,
         sandbox_id: sandbox.to_string(),
         record: br#"{"state":"running"}"#.to_vec(),
@@ -463,6 +476,27 @@ impl NodePlacement for FakeNode {
                         .await;
                 });
                 accepted(&operation, false, &self.sandbox())
+            }
+            OnCreate::CreatingThenFail(delay, class) => {
+                let node = self.clone();
+                let settled = operation.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let reply = wire::CreateReply {
+                        operation_id: settled.clone(),
+                        outcome: Some(wire::create_reply::Outcome::Failed(wire::CreateFailed {
+                            class: class as i32,
+                            code: wire::NodeErrorCode::BudgetExhausted as i32,
+                            phase: wire::RejectionPhase::DirectCreate as i32,
+                            detail: "scripted".to_owned(),
+                        })),
+                    };
+                    node.record(OperationId::parse(&settled).unwrap(), reply.clone());
+                    node.push(wire::node_frame::Payload::CreateSettled(reply))
+                        .await;
+                });
+                // The node's report already shows the create when it fails.
+                accepted_at(&operation, false, &self.sandbox(), 1)
             }
             OnCreate::Reject(code) => wire::CreateReply {
                 operation_id: operation.clone(),

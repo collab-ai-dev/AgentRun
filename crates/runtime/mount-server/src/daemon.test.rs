@@ -109,7 +109,10 @@ fn a_refused_credential_is_never_echoed() {
         !error.contains("AKWRONGWRONG") && !error.contains("very-secret-value"),
         "{error}"
     );
-    assert!(s3.refused.load(Ordering::SeqCst) > 0, "the store saw the wrong key");
+    assert!(
+        s3.refused.load(Ordering::SeqCst) > 0,
+        "the store saw the wrong key"
+    );
     assert_eq!(
         daemon.client.status(&session("prov-b")).unwrap(),
         SessionState::Absent
@@ -210,9 +213,15 @@ fn a_daemon_that_died_leaves_its_sessions_for_the_next_one_to_adopt() {
     let mut nfs = Nfs::connect(again);
     let root = nfs.mount_root();
     let file = nfs.lookup(&root, "survivor.txt").unwrap();
-    assert_eq!(nfs.read(&file, 0, 100).unwrap(), b"held when the daemon died");
+    assert_eq!(
+        nfs.read(&file, 0, 100).unwrap(),
+        b"held when the daemon died"
+    );
     assert_eq!(second.client.stop(&session("prov-e")).unwrap(), 1);
-    assert_eq!(s3.get("p/survivor.txt").unwrap(), b"held when the daemon died");
+    assert_eq!(
+        s3.get("p/survivor.txt").unwrap(),
+        b"held when the daemon died"
+    );
     second.shutdown.cancel();
 }
 
@@ -225,7 +234,10 @@ fn a_second_daemon_of_a_directory_refuses_to_start() {
     // Another test's spawn may hold a copy of the lock's descriptor between its fork and exec.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while Daemon::open(dir.path()).is_err() {
-        assert!(std::time::Instant::now() < deadline, "the lock was never given back");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lock was never given back"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -236,5 +248,8 @@ fn a_client_with_no_daemon_and_no_binary_fails_and_reports_nothing_running() {
     let client = Client::new(dir.path().join("ms"), "/nonexistent/agentrund");
     assert!(client.hello().is_err());
     assert!(client.ensure().is_err());
-    assert_eq!(client.status(&session("prov-x")).unwrap(), SessionState::Absent);
+    assert_eq!(
+        client.status(&session("prov-x")).unwrap(),
+        SessionState::Absent
+    );
 }

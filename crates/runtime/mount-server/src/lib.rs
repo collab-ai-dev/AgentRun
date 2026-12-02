@@ -29,10 +29,12 @@ pub mod volume;
 
 pub use error::{MountServerError, Result};
 
-#[cfg(test)]
+/// A fake S3-compatible store, for the tests of this crate and of the node's provider.
+#[cfg(any(test, feature = "test-support"))]
 #[path = "../tests/support/s3.rs"]
-mod fake_s3;
+pub mod fake_s3;
 
-#[cfg(test)]
+/// A small blocking NFSv3 client, for the tests of this crate and of the node's provider.
+#[cfg(any(test, feature = "test-support"))]
 #[path = "../tests/support/nfs.rs"]
-mod test_nfs;
+pub mod test_nfs;

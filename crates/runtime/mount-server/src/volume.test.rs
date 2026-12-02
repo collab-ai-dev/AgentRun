@@ -75,24 +75,24 @@ fn path(volume: &Volume, key: &str) -> Answer<u64> {
 async fn the_namespace_is_the_listing_of_the_prefix() {
     let f = Fixture::new();
     f.s3.put("team/a.txt", b"alpha");
-    f.s3.put("team/docs/b.txt", b"bravo");
+    f.s3.put("team/notes/b.txt", b"bravo");
     f.s3.put("team/empty/", b"");
     f.s3.put("other/c.txt", b"not ours");
     let volume = f.open().await;
     let a = path(&volume, "a.txt").unwrap();
     assert_eq!(volume.attributes(a).unwrap().size, 5);
     assert_eq!(volume.attributes(a).unwrap().mode, FILE_MODE);
-    let docs = path(&volume, "docs").unwrap();
-    assert_eq!(volume.attributes(docs).unwrap().kind, Kind::Dir);
+    let notes = path(&volume, "notes").unwrap();
+    assert_eq!(volume.attributes(notes).unwrap().kind, Kind::Dir);
     assert!(path(&volume, "empty").is_ok());
     assert_eq!(volume.lookup(ROOT, "c.txt"), Err(Status::NoEnt));
     let (entries, eof) = volume.read_dir(ROOT, 0, 100).unwrap();
     assert!(eof);
     let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, [".", "..", "a.txt", "docs", "empty"]);
+    assert_eq!(names, [".", "..", "a.txt", "empty", "notes"]);
     // A listing goes on from a cookie.
     let (rest, _) = volume.read_dir(ROOT, entries[2].cookie, 100).unwrap();
-    assert_eq!(rest[0].name, "docs");
+    assert_eq!(rest[0].name, "empty");
     assert_eq!(read_all(&volume, a).await, b"alpha");
     assert_eq!(volume.owed(), 0);
 }
@@ -102,7 +102,15 @@ async fn a_write_is_held_then_uploaded_after_a_quiet_spell_or_at_the_stop() {
     let f = Fixture::new();
     let volume = f.open().await;
     let id = volume
-        .create(ROOT, "new.txt", CreateHow::Guarded(set()), Caller { uid: 1000, gid: 1000 })
+        .create(
+            ROOT,
+            "new.txt",
+            CreateHow::Guarded(set()),
+            Caller {
+                uid: 1000,
+                gid: 1000,
+            },
+        )
         .await
         .unwrap();
     volume.write(id, 0, b"hello ").await.unwrap();
@@ -160,12 +168,21 @@ async fn a_truncate_and_attributes_change_the_file() {
         )
         .await
         .unwrap();
-    assert_eq!((attributes.size, attributes.mode, attributes.uid), (4, 0o640, 5));
+    assert_eq!(
+        (attributes.size, attributes.mode, attributes.uid),
+        (4, 0o640, 5)
+    );
     volume.flush(true).await;
     assert_eq!(f.s3.get("team/t.txt").unwrap(), b"0123");
     // To nothing, without fetching.
     volume
-        .set_attributes(id, SetAttributes { size: Some(0), ..set() })
+        .set_attributes(
+            id,
+            SetAttributes {
+                size: Some(0),
+                ..set()
+            },
+        )
         .await
         .unwrap();
     volume.flush(true).await;
@@ -212,7 +229,10 @@ async fn a_rename_uploads_each_file_under_its_new_key_and_deletes_the_old() {
     f.s3.put("team/over.txt", b"old");
     let volume = f.open().await;
     volume.rename(ROOT, "src", ROOT, "dst").await.unwrap();
-    volume.rename(ROOT, "f.txt", ROOT, "over.txt").await.unwrap();
+    volume
+        .rename(ROOT, "f.txt", ROOT, "over.txt")
+        .await
+        .unwrap();
     assert_eq!(volume.lookup(ROOT, "src"), Err(Status::NoEnt));
     let b = path(&volume, "dst/sub/b.txt").unwrap();
     assert_eq!(read_all(&volume, b).await, b"bbb");
@@ -224,7 +244,10 @@ async fn a_rename_uploads_each_file_under_its_new_key_and_deletes_the_old() {
     assert_eq!(f.s3.get("team/over.txt").unwrap(), b"file");
     // Into itself, and over a directory with entries, is refused.
     let dst = path(&volume, "dst").unwrap();
-    assert_eq!(volume.rename(ROOT, "dst", dst, "x").await, Err(Status::Inval));
+    assert_eq!(
+        volume.rename(ROOT, "dst", dst, "x").await,
+        Err(Status::Inval)
+    );
     volume.mkdir(ROOT, "full", set(), ROOT_CALLER).unwrap();
     let full = path(&volume, "full").unwrap();
     volume
@@ -259,6 +282,12 @@ async fn the_cache_keeps_its_bound_and_never_drops_an_owed_file() {
     let flushed = volume.flush(false).await;
     assert_eq!(flushed.owed, 0);
     assert_eq!(f.s3.get("team/w").unwrap().len(), 3_000);
+    drop(volume);
+    // A file larger than the bound is served from the cache past it.
+    f.s3.put("team/huge", &[3u8; 6_000]);
+    let fresh = f.open_with(2, Some(2_500), false).await.0;
+    let huge = path(&fresh, "huge").unwrap();
+    assert_eq!(read_all(&fresh, huge).await, vec![3u8; 6_000]);
 }
 
 #[tokio::test]
@@ -271,7 +300,10 @@ async fn a_restarted_daemon_adopts_what_the_cache_owes_the_store() {
             .create(ROOT, "kept.txt", CreateHow::Guarded(set()), ROOT_CALLER)
             .await
             .unwrap();
-        volume.write(id, 0, b"written before the crash").await.unwrap();
+        volume
+            .write(id, 0, b"written before the crash")
+            .await
+            .unwrap();
         volume.mkdir(ROOT, "made", set(), ROOT_CALLER).unwrap();
         volume.remove(ROOT, "doomed.txt").unwrap();
         // The daemon dies here: nothing was sent.
@@ -321,7 +353,10 @@ async fn a_read_only_volume_refuses_every_write() {
             .await,
         Err(Status::Rofs)
     );
-    assert_eq!(volume.mkdir(ROOT, "d", set(), ROOT_CALLER), Err(Status::Rofs));
+    assert_eq!(
+        volume.mkdir(ROOT, "d", set(), ROOT_CALLER),
+        Err(Status::Rofs)
+    );
     assert_eq!(volume.remove(ROOT, "r.txt"), Err(Status::Rofs));
     assert_eq!(volume.access(id, ROOT_CALLER, 0x3f).unwrap() & 0x1c, 0);
     assert_eq!(read_all(&volume, id).await, b"r");
@@ -370,11 +405,46 @@ async fn handles_of_another_server_are_stale_and_creates_are_checked() {
     }
     assert_eq!(
         volume
-            .create(ROOT, &"n".repeat(256), CreateHow::Unchecked(set()), ROOT_CALLER)
+            .create(
+                ROOT,
+                &"n".repeat(256),
+                CreateHow::Unchecked(set()),
+                ROOT_CALLER
+            )
             .await,
         Err(Status::NameTooLong)
     );
     let removed = volume.handle(id);
     volume.remove(ROOT, "e").unwrap();
     assert_eq!(volume.node_of(&removed), Err(Status::Stale));
+}
+
+#[tokio::test]
+async fn a_refresh_takes_in_what_another_writer_changed_and_keeps_what_is_owed() {
+    let f = Fixture::new();
+    f.s3.put("team/changed.txt", b"v1");
+    f.s3.put("team/removed.txt", b"x");
+    f.s3.put("team/dir/inner.txt", b"x");
+    let volume = f.open().await;
+    let changed = path(&volume, "changed.txt").unwrap();
+    assert_eq!(read_all(&volume, changed).await, b"v1");
+    let mine = volume
+        .create(ROOT, "mine.txt", CreateHow::Unchecked(set()), ROOT_CALLER)
+        .await
+        .unwrap();
+    volume.write(mine, 0, b"owed").await.unwrap();
+    // Another node's writer.
+    f.s3.put("team/changed.txt", b"version two");
+    f.s3.put("team/new/added.txt", b"added");
+    f.s3.objects.lock().remove("team/removed.txt");
+    f.s3.objects.lock().remove("team/dir/inner.txt");
+    assert!(volume.refresh().await.unwrap() >= 4);
+    assert_eq!(read_all(&volume, changed).await, b"version two");
+    let added = path(&volume, "new/added.txt").unwrap();
+    assert_eq!(read_all(&volume, added).await, b"added");
+    assert_eq!(volume.lookup(ROOT, "removed.txt"), Err(Status::NoEnt));
+    assert_eq!(volume.lookup(ROOT, "dir"), Err(Status::NoEnt));
+    // What this server owes the store stays.
+    assert_eq!(read_all(&volume, mine).await, b"owed");
+    assert_eq!(volume.owed(), 1);
 }

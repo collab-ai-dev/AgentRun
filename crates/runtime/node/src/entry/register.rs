@@ -137,6 +137,11 @@ pub struct GuestBase {
     pub network_adapter_profile_version: u32,
 }
 
+/// The base command line of a guest whose node file names none: no console (a serial console's
+/// every byte is a VM exit), a reboot that ends the VMM, no keyboard probe, no timer check, no
+/// RAID autodetection, no audit, and a quiet boot.
+pub const DEFAULT_BOOT_ARGS: &str = "console=off reboot=k panic=1 i8042.dumbkbd no_timer_check noreplace-smp raid=noautodetect audit=0 quiet";
+
 impl GuestBase {
     /// The base the node file gives a node of `backend` whose guests are of `architecture`:
     /// the backend's runtime, kernel and base command line, the machine's default size and
@@ -179,7 +184,7 @@ impl GuestBase {
                 boot: agentrun_vmm_ir::GuestBoot::LinuxKernel,
             },
             kernel: kernel.map(|path| host_path(path)).transpose()?,
-            boot_args: boot_args.unwrap_or_default(),
+            boot_args: boot_args.unwrap_or_else(|| DEFAULT_BOOT_ARGS.to_owned()),
             default_size,
             disk_atime,
             free_page_hinting: machine.balloon_free_page_reporting,

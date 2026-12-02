@@ -288,7 +288,9 @@ fn a_boot_creates_boots_and_moves_its_sockets() {
     assert_eq!(disks[1]["readonly"], false);
     assert_eq!(disks[1]["direct"], false);
     assert_eq!(disks[1]["backing_files"], true);
-    assert_eq!(disks[1]["num_queues"], 4);
+    // A writable disk's queues: `disk_queues` (4), at most one per boot vCPU.
+    let vcpus = config["cpus"]["boot_vcpus"].as_u64().unwrap();
+    assert_eq!(disks[1]["num_queues"], 4.min(vcpus));
     assert_eq!(disks[1]["guest_block_size"], 4096);
     assert_eq!(disks[1]["guest_optimal_io_size"], 512 * 1024);
     let link = PathBuf::from(disks[1]["path"].as_str().unwrap());

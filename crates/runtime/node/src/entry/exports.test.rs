@@ -50,6 +50,7 @@ fn toolkit_start(node: &FakeNode) -> ToolkitStart {
             },
         ],
         export_path: Some("/exports".to_owned()),
+        exports: Vec::new(),
     }
 }
 
@@ -363,4 +364,92 @@ fn a_take_of_warm_stock_serves_toolkit_mounts_and_an_export_path() {
         .export(id, export(&node, "tk-data", "data"))
         .unwrap();
     assert_eq!(view.exports[0].index, 2);
+}
+
+/// A restore elsewhere (an archived resume, a move) takes the checkpoint's toolkit mounts and
+/// exports from the restore's specification: it holds every image, admits the whole table at
+/// the same indexes, keeps the exports in its row and has the restored guest mount its toolkits.
+#[test]
+fn a_restore_serves_the_toolkit_mounts_and_exports_its_specification_names() {
+    let node = FakeNode::new();
+    let source = node.create();
+    let artifact = node
+        .engine()
+        .snapshot(
+            source,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+    let mut start = toolkit_start(&node);
+    let (digest, size_bytes) = publish(&node, b"an exported dataset");
+    start.exports = vec![crate::entry::reads::ExportEntry {
+        toolkit: "tk-data".to_owned(),
+        name: "data".to_owned(),
+        digest: digest.clone(),
+        size_bytes,
+        index: 2,
+    }];
+    let id = SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v9-n9x8y7w6").unwrap();
+    let mut request = node.boot_request(id);
+    request.source = crate::StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    let mut options = networked(DIGEST);
+    options.toolkits = start.clone();
+    node.engine().create_with_options(request, options).unwrap();
+    // Every image, the export's too, is held before the admission.
+    for image in start.images() {
+        assert!(
+            crate::entry::toolkits::toolkit_path(&node.engine().toolkits_dir(), &image.digest)
+                .unwrap()
+                .exists()
+        );
+    }
+    let (_, admission) = standing(&node.engine().core, &id).unwrap().unwrap();
+    let table = admission.exports.unwrap();
+    assert_eq!(table.len(), 3);
+    assert_eq!(table[2].tree, ExportTree::Exports);
+    assert_eq!((table[2].index, table[2].name.as_str()), (2, "data"));
+    let entry = node.engine().get(id).unwrap();
+    let exports = crate::entry::toolkits::exports_of(entry.entry());
+    assert_eq!(exports.exports.len(), 1);
+    assert_eq!(exports.exports[0].digest, digest);
+    assert!(
+        node.guest
+            .script
+            .lock()
+            .toolkits
+            .iter()
+            .any(|(sandbox, ..)| *sandbox == id)
+    );
+}
+
+#[test]
+fn a_start_s_exports_are_checked_against_their_indexes_and_path() {
+    let node = FakeNode::new();
+    let mut start = toolkit_start(&node);
+    let export = crate::entry::reads::ExportEntry {
+        toolkit: "tk-data".to_owned(),
+        name: "data".to_owned(),
+        digest: DIGEST.to_owned(),
+        size_bytes: 1,
+        index: 2,
+    };
+    start.exports = vec![export.clone()];
+    assert!(start.check(std::iter::empty()).is_ok());
+    start.exports[0].index = 3;
+    assert!(
+        start.check(std::iter::empty()).is_err(),
+        "an export takes the count before it"
+    );
+    start.exports = vec![export.clone(), export];
+    start.exports[1].index = 3;
+    assert!(start.check(std::iter::empty()).is_err(), "a name twice");
+    start.exports.truncate(1);
+    start.export_path = None;
+    assert!(start.check(std::iter::empty()).is_err(), "no export path");
 }

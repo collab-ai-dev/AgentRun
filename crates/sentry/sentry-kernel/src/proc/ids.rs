@@ -109,11 +109,14 @@ pub fn setsid(ctx: &mut ThreadContext) -> SysResult<u64> {
     if processes.iter().any(|p| p.state.lock().pgid == pid) {
         return Err(Errno::EPERM);
     }
-    {
+    // A new session has no controlling terminal.
+    let old_tty = {
         let mut s = ctx.process.state.lock();
         s.sid = pid;
         s.pgid = pid;
-    }
+        s.pseudo.tty.take()
+    };
+    drop(old_tty);
     Ok(answer(local(ctx, pid)))
 }
 

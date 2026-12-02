@@ -419,6 +419,60 @@ fn a_snapshot_runs_on_and_cuts_each_writable_disk() {
 }
 
 #[test]
+fn an_image_is_refused_past_a_booted_guests_first_capture_as_firecracker_refuses_it() {
+    let node = node();
+    let description = node.description(linux_spec("/srv/x").unwrap());
+    let vm = create(&node, &node.backend, &description).unwrap();
+    let first = node.capture_dir("i1");
+    node.backend.snapshot(op(), &vm, capture(&first)).unwrap();
+    // The image is the guest's size: a base a later layer lies over.
+    assert_eq!(
+        std::fs::metadata(first.join(MEMORY_FILE)).unwrap().len(),
+        2048 << 20
+    );
+    let error = node
+        .backend
+        .snapshot(op(), &vm, capture(&node.capture_dir("i2")))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    assert!(error.to_string().contains("first capture"), "{error}");
+    // A later capture is a layer over the first image.
+    let layered = CaptureRequest {
+        dir: &node.capture_dir("l2"),
+        memory: MemoryForm::Layered,
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    let layer = node.backend.snapshot(op(), &vm, layered).unwrap();
+    assert_eq!(layer.memory, MemoryForm::Layered);
+    node.backend.kill(op(), vm).unwrap();
+
+    // A booted guest has no memory a layer lies over.
+    let vm = create(&node, &node.backend, &description).unwrap();
+    let layered = CaptureRequest {
+        dir: &node.capture_dir("l1"),
+        memory: MemoryForm::Layered,
+        deadline: Instant::now() + Duration::from_secs(30),
+    };
+    let error = node.backend.snapshot(op(), &vm, layered).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    node.backend.kill(op(), vm).unwrap();
+
+    // A restored guest never captures an image.
+    let vm = create(&node, &node.backend, &description).unwrap();
+    let dir = node.capture_dir("r1");
+    node.backend.checkpoint(op(), vm, capture(&dir)).unwrap();
+    let restored = restore(&node, &description, &dir).unwrap();
+    node.backend.reconnect_io(op(), &restored).unwrap();
+    node.backend.resume_restored(op(), &restored).unwrap();
+    let error = node
+        .backend
+        .snapshot(op(), &restored, capture(&node.capture_dir("r2")))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied, "{error:?}");
+    node.backend.kill(op(), restored).unwrap();
+}
+
+#[test]
 fn a_checkpoint_ends_the_vm_and_a_restore_brings_it_back_with_its_seed() {
     let node = node();
     let description = node.description(linux_spec("/srv/x").unwrap());

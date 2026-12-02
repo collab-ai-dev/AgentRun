@@ -92,7 +92,7 @@ pub struct UsageView {
 }
 
 /// One export as the row keeps it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExportEntry {
     /// The toolkit exported.
     pub toolkit: String,

@@ -307,6 +307,131 @@ impl GuestAgent for LinkedGuest {
         }
     }
 
+    fn mount_filesystems(
+        &self,
+        target: &GuestTarget,
+        generation: u64,
+        filesystems: &[agentrun_mounts::plane::GuestFilesystem],
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        use agentrun_guest_wire::operations::{
+            FilesystemMountMode, MountFilesystemsRequest, VirtioFsMount,
+        };
+        if filesystems.is_empty() {
+            return Ok(());
+        }
+        let request = MountFilesystemsRequest {
+            generation,
+            mode: FilesystemMountMode::Coldplug,
+            mounts: filesystems
+                .iter()
+                .map(|fs| VirtioFsMount {
+                    tag: fs.tag.clone(),
+                    mount_point: fs.guest_path.as_str().to_owned(),
+                    read_only: fs.read_only,
+                })
+                .collect(),
+        };
+        let key = mount_key(target, &format!("mount-filesystems:{generation}"));
+        let bound = deadline.saturating_duration_since(Instant::now());
+        match self.ask(target, &key, AgentRequest::MountFilesystems(request), bound)? {
+            AgentResponse::FilesystemsMounted(_) => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn unmount_live(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        generation: u64,
+        names: &[String],
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        use agentrun_guest_wire::operations::UnmountNfsRequest;
+        if names.is_empty() {
+            return Ok(());
+        }
+        let key = mount_key(target, &format!("unmount-nfs:{key}"));
+        let bound = deadline.saturating_duration_since(Instant::now());
+        let request = UnmountNfsRequest {
+            generation,
+            names: names.to_vec(),
+        };
+        match self.ask(target, &key, AgentRequest::UnmountNfs(request), bound)? {
+            AgentResponse::NfsUnmounted(_) => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn unmount_block(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        request: &agentrun_guest_wire::operations::UnmountBlockRequest,
+        deadline: Instant,
+    ) -> Result<Option<String>, GuestError> {
+        let key = mount_key(target, &format!("unmount-block:{}:{key}", request.name));
+        let bound = deadline.saturating_duration_since(Instant::now());
+        match self.ask(
+            target,
+            &key,
+            AgentRequest::UnmountBlock(request.clone()),
+            bound,
+        )? {
+            AgentResponse::BlockUnmounted(answer) => Ok(answer.device),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn mount_again(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        live: &[agentrun_mounts::live::GuestLiveMount],
+        blocks: &[agentrun_guest_wire::operations::MountBlockRequest],
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        use agentrun_guest_wire::operations::{MountNfsRequest, NfsMount};
+        for block in blocks {
+            let block_key = mount_key(target, &format!("mount-block-again:{}:{key}", block.name));
+            let bound = deadline.saturating_duration_since(Instant::now());
+            match self.ask(
+                target,
+                &block_key,
+                AgentRequest::MountBlock(block.clone()),
+                bound,
+            )? {
+                AgentResponse::BlockMounted(_) => {}
+                other => return Err(unexpected(&other)),
+            }
+        }
+        let Some(first) = live.first() else {
+            return Ok(());
+        };
+        let server = gateway_of(target)?.to_string();
+        let request = MountNfsRequest {
+            generation: first.generation.wire(),
+            mounts: live
+                .iter()
+                .map(|mount| NfsMount {
+                    name: mount.name.to_string(),
+                    guest_path: mount.guest_path.as_str().to_owned(),
+                    server: server.clone(),
+                    port: u32::from(mount.gateway_port),
+                    read_only: mount.read_only,
+                    cache: mount.cached,
+                })
+                .collect(),
+        };
+        let live_key = mount_key(target, &format!("mount-nfs-again:{key}"));
+        let bound = deadline.saturating_duration_since(Instant::now());
+        match self.ask(target, &live_key, AgentRequest::MountNfs(request), bound)? {
+            AgentResponse::NfsMounted(_) => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     fn wait_ready(
         &self,
         target: &GuestTarget,

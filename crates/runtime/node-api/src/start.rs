@@ -160,7 +160,33 @@ pub(crate) fn toolkit_start(
             })
             .unwrap_or_default(),
         export_path: export_path.cloned(),
+        exports: Vec::new(),
     }
+}
+
+/// [`toolkit_start`] with the exports a restored guest already holds: a restore elsewhere
+/// serves the checkpoint's toolkit mounts and exports at their indexes.
+pub(crate) fn restored_toolkits(
+    mounts: Option<&Vec<internal::NodeToolkitMount>>,
+    export_path: Option<&String>,
+    exports: Option<&Vec<internal::NodeExport>>,
+) -> agentrun_node::ToolkitStart {
+    let mut start = toolkit_start(mounts, export_path);
+    start.exports = exports
+        .map(|exports| {
+            exports
+                .iter()
+                .map(|export| agentrun_node::ExportEntry {
+                    toolkit: export.toolkit.clone(),
+                    name: export.name.clone(),
+                    digest: export.digest.clone(),
+                    size_bytes: export.size_bytes,
+                    index: export.index,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    start
 }
 
 /// The lifecycle policy of the wire's effective lifecycle.

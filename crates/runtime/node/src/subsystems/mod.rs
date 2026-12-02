@@ -48,10 +48,10 @@ pub use net::{
     SlotFacts, TABLET, digest_bytes, export_entry, route_of,
 };
 pub use planes::{
-    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, EgressAdmission, ExportTableEntry, ExportTree,
-    LentNetwork, LiveMounts, MountPlane, MountRefusal, MountedLive, NetworkPlane, NoArchives,
-    NoMounts, NoNetwork, NoPublication, NoSessions, PolicyEvidence, PolicyStep, PolicyTransfer,
-    Publication, ReplicaAnswer, ReplicaRound, SessionActivity,
+    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, CaptureUnmounts, EgressAdmission,
+    ExportTableEntry, ExportTree, LentNetwork, LiveMounts, MountPlane, MountRefusal, MountedLive,
+    NetworkPlane, NoArchives, NoMounts, NoNetwork, NoPublication, NoSessions, PolicyEvidence,
+    PolicyStep, PolicyTransfer, Publication, ReplicaAnswer, ReplicaRound, SessionActivity,
 };
 pub use published::{
     KEPT_ROOT_BYTES, PublicationReads, PublishedCheckpoint, PublishedReader, SEED_LIFE_SECS,

@@ -1,5 +1,5 @@
-//! A simulated checkpoint: small placeholder files and a manifest. A restore rebuilds the VM
-//! from the manifest rather than mapping an image.
+//! A simulated checkpoint: placeholder files (the memory a sparse file of the guest's size) and
+//! a manifest. A restore rebuilds the VM from the manifest rather than mapping an image.
 
 use std::fs;
 use std::io::{self, Write};
@@ -41,13 +41,27 @@ pub struct SimCheckpoint {
 pub fn write(dir: &Path, checkpoint: &SimCheckpoint) -> io::Result<Vec<CapturedFile>> {
     fs::create_dir_all(dir)?;
     fs::write(dir.join(MEMORY_FILE), MEMORY_PLACEHOLDER)?;
+    // The memory is the guest's size, holes past the placeholder: the base a layer of a later
+    // capture lies over.
+    let memory_len = checkpoint
+        .memory_bytes
+        .div_ceil(4096)
+        .saturating_mul(4096)
+        .max(MEMORY_PLACEHOLDER.len() as u64);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(MEMORY_FILE))?
+        .set_len(memory_len)?;
     fs::write(dir.join(STATE_FILE), STATE_PLACEHOLDER)?;
     let json = serde_json::to_vec(checkpoint).map_err(io::Error::other)?;
     let temporary = dir.join(format!("{CHECKPOINT_FILE}.tmp"));
     fs::File::create(&temporary)?.write_all(&json)?;
     fs::rename(&temporary, dir.join(CHECKPOINT_FILE))?;
     Ok(vec![
-        file(MEMORY_FILE, MEMORY_PLACEHOLDER.len()),
+        CapturedFile {
+            name: MEMORY_FILE.to_string(),
+            size_bytes: memory_len,
+        },
         file(STATE_FILE, STATE_PLACEHOLDER.len()),
         file(CHECKPOINT_FILE, json.len()),
     ])

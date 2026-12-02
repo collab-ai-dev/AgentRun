@@ -155,10 +155,13 @@ impl Store {
         .context(StoreSnafu {
             what: "a client of the store",
         })?;
-        let origin = Origin::open(&agentrun_origin::OriginConfig::S3(Box::new(config)), &client)
-            .context(StoreSnafu {
-                what: "the store's settings",
-            })?;
+        let origin = Origin::open(
+            &agentrun_origin::OriginConfig::S3(Box::new(config)),
+            &client,
+        )
+        .context(StoreSnafu {
+            what: "the store's settings",
+        })?;
         Ok(Store { origin })
     }
 

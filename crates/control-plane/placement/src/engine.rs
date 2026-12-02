@@ -937,8 +937,24 @@ impl PlacementEngine {
             self.drop_charge(operation, false);
             return;
         }
+        let create = QueuedCreate {
+            operation,
+            tenant: op.request.tenant,
+            arrival: op.request.arrival,
+            not_after: op.request.not_after,
+            domain: self.domain.clone(),
+            request: op.request.request.clone(),
+        };
+        let last = op.grant.clone();
         self.commits.remove(&operation);
-        if self.fair.requeue(operation).is_err() {
+        let requeued = if self.fair.charge_phase(operation).is_some() {
+            self.fair.requeue(operation)
+        } else {
+            // The charge left when the node's report showed the create: the operation enters the
+            // queue again with the grant its attempt held.
+            self.fair.requeue_reported(create, last)
+        };
+        if requeued.is_err() {
             self.fail(operation, Reason::Unplaced(Unplaced::Internal), true, now);
             return;
         }

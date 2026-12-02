@@ -29,7 +29,7 @@ use snafu::ResultExt;
 
 use crate::engine::{Core, Engine};
 use crate::error::{HaltedSnafu, StoreSnafu};
-use crate::subsystems::{LiveMounts, MountPlane, MountRefusal, MountedLive};
+use crate::subsystems::{CaptureUnmounts, LiveMounts, MountPlane, MountRefusal, MountedLive};
 
 /// The capture policy of live filesystems a start that names none takes, and the policy of a
 /// sandbox whose mounts were read back from the ledger.
@@ -71,6 +71,9 @@ struct Mounted {
 pub struct PlaneMounts {
     plane: Arc<agentrun_mounts::MountPlane>,
     mounted: Mutex<AHashMap<SandboxId, Mounted>>,
+    /// The scratch disks a capture's unmount parked, which the guest mounts again where it runs
+    /// on: held in memory alone, as the guest's own record of them is.
+    remounts: Mutex<AHashMap<SandboxId, Vec<agentrun_guest_wire::operations::MountBlockRequest>>>,
 }
 
 impl std::fmt::Debug for PlaneMounts {
@@ -87,6 +90,7 @@ impl PlaneMounts {
         PlaneMounts {
             plane,
             mounted: Mutex::new(AHashMap::new()),
+            remounts: Mutex::new(AHashMap::new()),
         }
     }
 
@@ -154,17 +158,16 @@ impl PlaneMounts {
         set.live().cloned().collect()
     }
 
-    /// The mounts the engine cannot hand a VM of this backend yet: the devices of live
-    /// filesystems join no VM specification, and a scratch disk joins a boot's alone (a restore
-    /// keeps its checkpoint's drives). A backend whose guests mount none (the simulated one)
-    /// takes them.
+    /// The mounts the engine cannot hand a VM of this backend at this start: a live
+    /// filesystem's device and a scratch disk join a boot's specification alone (a restore keeps
+    /// its checkpoint's devices and drives). A backend whose guests mount none (the simulated
+    /// one) takes them.
     fn unjoined<'a>(&self, mounts: &'a LiveMounts, start: StartKind) -> Option<&'a Declaration> {
-        if self.plane.matrix().backend == Backend::Simulated {
+        if self.plane.matrix().backend == Backend::Simulated || start == StartKind::Boot {
             return None;
         }
         mounts.mounts.iter().find(|declaration| {
-            declaration.is_filesystem()
-                || (declaration.kind() == SourceKind::Ephemeral && start != StartKind::Boot)
+            declaration.is_filesystem() || declaration.kind() == SourceKind::Ephemeral
         })
     }
 }
@@ -174,6 +177,16 @@ impl MountPlane for PlaneMounts {
         let Some(mounted) = self.mounted(&sandbox) else {
             return Ok(());
         };
+        // A checkpoint detaches each live filesystem's device and attaches it again after,
+        // which this node does not drive yet: such a sandbox is not captured.
+        if self.plane.matrix().backend != Backend::Simulated
+            && let Some(filesystem) = mounted.set.filesystems().next()
+        {
+            return Err(format!(
+                "live_fs_checkpoint: the live filesystem `{}` is not detached around a checkpoint here",
+                filesystem.name()
+            ));
+        }
         match self
             .plane
             .check_capture(&mounted.set, mounted.policy, CaptureKind::UserPause)
@@ -208,6 +221,7 @@ impl MountPlane for PlaneMounts {
     }
 
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {
+        self.remounts.lock().remove(&sandbox);
         if self.mounted.lock().remove(&sandbox).is_none() {
             return Ok(());
         }
@@ -229,7 +243,7 @@ impl MountPlane for PlaneMounts {
         if let Some(declaration) = self.unjoined(mounts, start) {
             return Err(MountRefusal::Infeasible {
                 reason: format!(
-                    "{} mount `{}`: this node hands this start no live filesystem, and a scratch disk to a boot alone",
+                    "{} mount `{}`: a live filesystem and a scratch disk join a boot alone",
                     declaration.kind(),
                     declaration.name()
                 ),
@@ -290,12 +304,74 @@ impl MountPlane for PlaneMounts {
                 data_disks: armed.data_disks,
                 scratch: armed.guest.scratch,
                 blocks: Vec::new(),
+                filesystems: armed.filesystems,
+                guest_filesystems: armed.guest.filesystems,
             })
             .map_err(BoxError::new)
     }
 
     fn holders(&self) -> Vec<SandboxId> {
         self.mounted.lock().keys().copied().collect()
+    }
+
+    fn hold_remounts(
+        &self,
+        sandbox: SandboxId,
+        blocks: Vec<agentrun_guest_wire::operations::MountBlockRequest>,
+    ) {
+        if blocks.is_empty() {
+            self.remounts.lock().remove(&sandbox);
+        } else {
+            self.remounts.lock().insert(sandbox, blocks);
+        }
+    }
+
+    fn take_remounts(
+        &self,
+        sandbox: SandboxId,
+    ) -> Vec<agentrun_guest_wire::operations::MountBlockRequest> {
+        self.remounts.lock().remove(&sandbox).unwrap_or_default()
+    }
+
+    fn capture_unmounts(&self, sandbox: SandboxId, drops_scratch: bool) -> CaptureUnmounts {
+        let Some(mounted) = self.mounted(&sandbox) else {
+            return CaptureUnmounts::default();
+        };
+        // A backend whose guests mount nothing (the simulated one) has nothing unmounted.
+        if self.plane.matrix().backend == Backend::Simulated {
+            return CaptureUnmounts::default();
+        }
+        let live = if mounted.policy == LiveFsCapture::DetachOnPause {
+            mounted
+                .set
+                .live()
+                .filter(|declaration| declaration.kind() == SourceKind::Provider)
+                .map(|declaration| declaration.name().to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let scratch = if drops_scratch {
+            mounted
+                .set
+                .scratch()
+                .enumerate()
+                .filter_map(|(data_disk, declaration)| {
+                    let spec = declaration.scratch()?;
+                    Some(agentrun_mounts::GuestScratch {
+                        name: declaration.name().clone(),
+                        guest_path: declaration.guest_path().clone(),
+                        data_disk,
+                        fs: spec.fs,
+                        owner: spec.owner.clone(),
+                        mode: spec.mode,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        CaptureUnmounts { live, scratch }
     }
 
     fn restore(&self, sandbox: SandboxId, mounts: &LiveMounts) {

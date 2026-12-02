@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# The fake S3 store and the NFS client the tests of the node's provider use.
+test-support = []
+
 [dependencies]
 agentrun-error.workspace = true
 agentrun-origin.workspace = true

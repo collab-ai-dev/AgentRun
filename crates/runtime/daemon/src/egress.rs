@@ -40,6 +40,23 @@ pub const START_ORDER: &[Step] = &[
     step("stop"),
 ];
 
+/// The exit status of a worker whose version files are gone: the node that installed it was
+/// removed, so its unit must not start it again (`RestartPreventExitStatus`).
+pub const ORPHANED_EXIT: u8 = 78;
+
+/// The exits a worker's unit never restarts: an orphaned worker's, and the service manager's
+/// own when the unit's executable (203, `EXEC`) or the paths its sandbox binds (226,
+/// `NAMESPACE`) are gone, as they are once the node's system directory was removed. Every other
+/// exit restarts after 200 ms.
+pub const FINAL_EXITS: [u8; 3] = [ORPHANED_EXIT, 203, 226];
+
+/// Whether the worker of `settings_path` is an orphan: its version's settings file is gone, as
+/// it is once its node's system directory was removed. A file that cannot be read for another
+/// reason is no orphan: the unit restarts it.
+pub fn orphaned(settings_path: &Path) -> bool {
+    matches!(settings_path.try_exists(), Ok(false))
+}
+
 /// The control process's account, the one peer the management socket accepts.
 pub const CONTROL_UID: u32 = 0;
 
@@ -353,6 +370,10 @@ impl WorkerUnit {
             format!("User={}", self.user),
             "Restart=always".to_owned(),
             "RestartSec=200ms".to_owned(),
+            format!(
+                "RestartPreventExitStatus={}",
+                FINAL_EXITS.map(|status| status.to_string()).join(" ")
+            ),
             "WatchdogSec=20s".to_owned(),
             "TimeoutStartSec=20s".to_owned(),
             "TimeoutStopSec=10s".to_owned(),

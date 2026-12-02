@@ -33,7 +33,7 @@ use agentrun_error::Disposition;
 use agentrun_identity::{OperationId, SandboxId, SemanticDigest, Uuid};
 use agentrun_launch::{ChargedState, Refusal, RefusalCode, SandboxDemand};
 use agentrun_node_store::{NodeState, OperationDraft, SandboxEntry, WriterUse};
-use agentrun_vmm_driver::{Capture, CaptureRequest, Driver, MemoryForm};
+use agentrun_vmm_driver::{Capture, CaptureRequest, Driver};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 use snafu::ResultExt;
@@ -135,7 +135,7 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
         &live.vm,
         CaptureRequest {
             dir: &run.staging,
-            memory: MemoryForm::Image,
+            memory: core.assembly.memory_form(sandbox, live.generation),
             deadline: Instant::now() + core.settings.hook_bound,
         },
     );
@@ -414,12 +414,16 @@ impl<D: Driver + 'static> Engine<D> {
         let backend = held.live.backend_id;
         let generation = held.live.generation;
         let _ = core.network.open_egress(sandbox);
-        let _ = core.mounts.reattach(sandbox);
-        if let Err(error) =
-            crate::entry::admit::reopen_admission(core, &operation, &current, generation.0)
-        {
-            tracing::warn!(%sandbox, %error, "a run that goes on was not admitted again");
-        }
+        // The run goes on: another admission forwarding its live mounts' servers, which the
+        // guest mounts again with the scratch disks it parked.
+        let target = core.target(&current, backend, generation);
+        crate::entry::capture_mounts::mount_again(
+            core,
+            &current,
+            target.as_ref(),
+            &operation,
+            true,
+        );
         let artifact = current.record.snapshot.as_ref().map(|s| s.artifact_id);
         let mut running = current.to_draft();
         running.state = NodeState::Running;

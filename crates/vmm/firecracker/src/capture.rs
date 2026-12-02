@@ -261,15 +261,23 @@ impl FirecrackerDriver {
             }
             MemoryForm::Diff => Ok(own(ManifestForm::Diff)),
             MemoryForm::Layered => {
-                let MemoryState::Layered { base, .. } = &state.manifest.memory else {
-                    return Err(DriverError::unsupported(
-                        operation,
-                        "the guest's memory is not layered",
-                    ));
+                // A restored guest stands on its base; a booted guest that runs on after its
+                // first capture stands on the image that capture wrote. The writer of its next
+                // layer is in the VM's chain directory.
+                let base = match &state.manifest.memory {
+                    MemoryState::Layered { base, .. }
+                    | MemoryState::Booted {
+                        base: Some(base), ..
+                    } => base,
+                    _ => {
+                        return Err(DriverError::unsupported(
+                            operation,
+                            "the guest's memory stands on no base a layer can lie over",
+                        ));
+                    }
                 };
-                let writer = base
-                    .as_path()
-                    .parent()
+                let writer = crate::driver::chain_dir(&state.manifest.spec)
+                    .or_else(|| base.as_path().parent().map(Path::to_path_buf))
                     .map(|dir| dir.join(MEMORY_WRITER))
                     .ok_or_else(|| {
                         DriverError::unsupported(operation, "the base has no directory")
@@ -370,10 +378,12 @@ impl FirecrackerDriver {
             if target.own {
                 create_empty(&target.file, image)
                     .map_err(|e| FirecrackerError::host("make the memory file", e))?;
-                self.host
-                    .give(&target.file, inner.account.as_ref())
-                    .map_err(|e| FirecrackerError::host("give the memory file", e))?;
             }
+            // The VMM opens the memory file to write it: its own file, or the writer of the
+            // layer, each given to the VMM's account for the request.
+            self.host
+                .give(&target.file, inner.account.as_ref())
+                .map_err(|e| FirecrackerError::host("give the memory file", e))?;
             fs::create_dir(&run_capture_dir)
                 .map_err(|e| FirecrackerError::host("make the capture directory", e))?;
             link(&state_file, &run_capture_dir.join(STATE_FILE))?;
@@ -384,6 +394,9 @@ impl FirecrackerDriver {
         })();
         let cleanup = |dir: &Path| {
             let _ = fs::remove_dir_all(dir);
+            if !target.own {
+                let _ = self.host.give(&target.file, None);
+            }
         };
         if let Err(error) = prepared {
             cleanup(&run_capture_dir);
@@ -479,9 +492,7 @@ impl FirecrackerDriver {
         }
         cleanup(&run_capture_dir);
         let _ = self.host.give(&state_file, None);
-        if target.own {
-            let _ = self.host.give(&target.file, None);
-        }
+        let _ = self.host.give(&target.file, None);
         let discarded = self.given_back(inner, &state, &target, image);
         // The disks, inside the same pause.
         let drives = delta_drives(inner, &description);

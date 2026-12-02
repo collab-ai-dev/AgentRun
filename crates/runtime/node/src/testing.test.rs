@@ -129,12 +129,20 @@ struct Proc {
     oom_kills: u64,
     unowned: bool,
     exit: Arc<ExitSignal>,
+    /// The VM was booted and never captured: the one VM an image of every page may capture.
+    fresh: bool,
+    /// The VM's memory stands on a base a layer lies over: a restore's, or its first image.
+    stands_on_memory: bool,
 }
 
 #[derive(Debug, Default)]
 struct HostState {
     procs: BTreeMap<BackendId, Proc>,
     faults: Vec<FakeFault>,
+    /// Captures refuse the memory forms Firecracker refuses.
+    firecracker_memory: bool,
+    /// The memory form of each capture asked, in order.
+    forms: Vec<agentrun_vmm_driver::MemoryForm>,
     calls: Vec<&'static str>,
     /// The CPU time every VMM reads, in microseconds past its 1 ms start.
     cpu_usec: u64,
@@ -152,6 +160,18 @@ impl FakeHost {
     pub fn burn_cpu(&self, usec: u64) {
         let mut state = self.state.lock();
         state.cpu_usec = state.cpu_usec.saturating_add(usec);
+    }
+
+    /// Captures refuse the memory forms Firecracker refuses: an image of every page only at a
+    /// booted VM's first capture, a layer only over memory the VM stands on with its writer in
+    /// the chain directory.
+    pub fn firecracker_memory(&self) {
+        self.state.lock().firecracker_memory = true;
+    }
+
+    /// The memory form of each capture asked so far.
+    pub fn memory_forms(&self) -> Vec<agentrun_vmm_driver::MemoryForm> {
+        self.state.lock().forms.clone()
     }
 
     /// Arms a fault for the next call of its kind.
@@ -408,9 +428,74 @@ impl FakeDriver {
                 oom_kills: 0,
                 unowned: false,
                 exit: Arc::new(exit),
+                fresh: state == ProcState::Running,
+                stands_on_memory: false,
             },
         );
         FakeVm { backend_id, pid }
+    }
+
+    /// Refuses a capture's memory form where Firecracker does and records the form asked.
+    fn check_form(
+        &self,
+        vm: &FakeVm,
+        operation: &'static str,
+        memory: agentrun_vmm_driver::MemoryForm,
+    ) -> Result<(), DriverError> {
+        use agentrun_vmm_driver::MemoryForm;
+        let mut state = self.host.state.lock();
+        state.forms.push(memory);
+        if !state.firecracker_memory {
+            return Ok(());
+        }
+        let Some(proc) = state.procs.get(&vm.backend_id) else {
+            return Ok(());
+        };
+        match memory {
+            MemoryForm::Image if !proc.fresh => Err(DriverError::unsupported(
+                operation,
+                "an image holds every page only at a booted guest's first capture",
+            )),
+            MemoryForm::Layered if !proc.stands_on_memory => Err(DriverError::unsupported(
+                operation,
+                "the guest's memory stands on no base",
+            )),
+            MemoryForm::Layered => {
+                let writer = proc
+                    .description
+                    .layout()
+                    .drives()
+                    .iter()
+                    .filter(|slot| !slot.read_only)
+                    .find_map(|slot| {
+                        fs::canonicalize(slot.path.as_path())
+                            .ok()?
+                            .parent()
+                            .map(|dir| dir.join("memory.cow"))
+                    });
+                if writer.is_some_and(|writer| writer.is_file()) {
+                    Ok(())
+                } else {
+                    Err(DriverError::failed(
+                        operation,
+                        Disposition::NotApplied,
+                        "no memory writer stands",
+                    ))
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A capture of `memory` stood: the VM is no longer fresh; a first image the VM runs on
+    /// over is the memory it stands on.
+    fn captured(&self, vm: &FakeVm, memory: agentrun_vmm_driver::MemoryForm, runs_on: bool) {
+        if let Some(proc) = self.host.state.lock().procs.get_mut(&vm.backend_id) {
+            if proc.fresh && runs_on && memory == agentrun_vmm_driver::MemoryForm::Image {
+                proc.stands_on_memory = true;
+            }
+            proc.fresh = false;
+        }
     }
 
     fn write_checkpoint(&self, vm: &FakeVm, dir: &Path) -> (Capture, VmDescription) {
@@ -421,6 +506,15 @@ impl FakeDriver {
         };
         fs::create_dir_all(dir).unwrap();
         fs::write(dir.join(MEMORY_FILE), b"memory").unwrap();
+        if self.host.state.lock().firecracker_memory {
+            // The guest's memory, holes past the bytes written: a base a layer lies over.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join(MEMORY_FILE))
+                .unwrap()
+                .set_len(description.memory_bytes().div_ceil(4096) * 4096)
+                .unwrap();
+        }
         let bytes = serde_json::to_vec(&FakeCheckpoint {
             template,
             description: description.clone(),
@@ -573,6 +667,12 @@ impl Driver for FakeDriver {
             description,
             ProcState::Restored,
         );
+        if let Some(proc) = self.host.state.lock().procs.get_mut(&vm.backend_id) {
+            proc.stands_on_memory = matches!(
+                request.memory,
+                agentrun_vmm_driver::MemorySource::Layers { .. }
+            );
+        }
         if let Some(FakeFault::RestoreFails(disposition)) = self
             .host
             .take(|fault| matches!(fault, FakeFault::RestoreFails(_)))
@@ -692,6 +792,7 @@ impl Driver for FakeDriver {
     ) -> agentrun_vmm_driver::Result<Capture> {
         self.call("snapshot");
         self.live(vm, "snapshot")?;
+        self.check_form(vm, "snapshot", request.memory)?;
         if let Some(FakeFault::CaptureFails(disposition)) = self
             .host
             .take(|fault| matches!(fault, FakeFault::CaptureFails(_)))
@@ -707,6 +808,8 @@ impl Driver for FakeDriver {
         }
         let (mut capture, _) = self.write_checkpoint(vm, request.dir);
         capture.form = CaptureForm::Resumes;
+        capture.memory = request.memory;
+        self.captured(vm, request.memory, true);
         Ok(capture)
     }
 
@@ -719,6 +822,9 @@ impl Driver for FakeDriver {
         self.call("checkpoint");
         if let Err(error) = self.live(&vm, "checkpoint") {
             return Err(HandleBack::lost(error));
+        }
+        if let Err(error) = self.check_form(&vm, "checkpoint", request.memory) {
+            return Err(HandleBack::keep(vm, error));
         }
         if let Some(FakeFault::CaptureFails(disposition)) = self
             .host
@@ -736,7 +842,9 @@ impl Driver for FakeDriver {
                 _ => Err(HandleBack::keep(vm, failed("checkpoint", disposition))),
             };
         }
-        let (capture, _) = self.write_checkpoint(&vm, request.dir);
+        let (mut capture, _) = self.write_checkpoint(&vm, request.dir);
+        capture.memory = request.memory;
+        self.captured(&vm, request.memory, false);
         let exit = self.when_ended(&vm);
         self.host.exit(vm.backend_id);
         Ok(Checkpointed { capture, exit })
@@ -775,6 +883,7 @@ impl Driver for FakeDriver {
     ) -> agentrun_vmm_driver::Result<Capture> {
         self.call("checkpoint_held");
         self.live(vm, "checkpoint_held")?;
+        self.check_form(vm, "checkpoint_held", request.memory)?;
         if let Some(FakeFault::CaptureFails(disposition)) = self
             .host
             .take(|fault| matches!(fault, FakeFault::CaptureFails(_)))
@@ -786,6 +895,8 @@ impl Driver for FakeDriver {
         }
         let (mut capture, _) = self.write_checkpoint(vm, request.dir);
         capture.form = CaptureForm::Held;
+        capture.memory = request.memory;
+        self.captured(vm, request.memory, false);
         Ok(capture)
     }
 
@@ -984,6 +1095,19 @@ pub struct Script {
     pub disqualify: Vec<SandboxId>,
     /// Every live mount a guest mounted: the sandbox and the mount's gateway port.
     pub mounted: Vec<(SandboxId, u16)>,
+    /// Every strict unmount a guest was asked before a capture: the sandbox and the names.
+    pub unmounted: Vec<(SandboxId, Vec<String>)>,
+    /// Guests whose live mounts a process holds: their strict unmount refuses.
+    pub busy: Vec<SandboxId>,
+    /// Every scratch disk a guest mounted, and every one it unmounted strictly: the sandbox
+    /// and the disk's name.
+    pub blocks: Vec<(SandboxId, String)>,
+    pub unmounted_blocks: Vec<(SandboxId, String)>,
+    /// Every live filesystem a guest mounted: the sandbox and the tag.
+    pub filesystems: Vec<(SandboxId, String)>,
+    /// Every mount again after a capture the guest ran on from: the sandbox, its live mounts
+    /// and its scratch disks.
+    pub mounted_again: Vec<(SandboxId, usize, usize)>,
     /// Every application restart: the sandbox, its key and its environment.
     pub restarts: Vec<(SandboxId, String, BTreeMap<String, String>)>,
     /// Guests whose application does not restart.
@@ -1182,6 +1306,89 @@ impl GuestAgent for FakeGuest {
         for mount in mounts {
             script.mounted.push((target.sandbox_id, mount.gateway_port));
         }
+        Ok(())
+    }
+
+    fn unmount_live(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        _generation: u64,
+        names: &[String],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        let mut script = self.script.lock();
+        if script.busy.contains(&target.sandbox_id) {
+            return Err(GuestError::Failed {
+                error: BoxError::new(crate::error::EngineError::invalid(
+                    "the live mount data is held by pid 7 (sh)",
+                )),
+            });
+        }
+        script.unmounted.push((target.sandbox_id, names.to_vec()));
+        Ok(())
+    }
+
+    fn mount_filesystems(
+        &self,
+        target: &GuestTarget,
+        _generation: u64,
+        filesystems: &[agentrun_mounts::plane::GuestFilesystem],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        let mut script = self.script.lock();
+        for fs in filesystems {
+            script.filesystems.push((target.sandbox_id, fs.tag.clone()));
+        }
+        Ok(())
+    }
+
+    fn mount_block(
+        &self,
+        target: &GuestTarget,
+        request: &agentrun_guest_wire::operations::MountBlockRequest,
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        self.script
+            .lock()
+            .blocks
+            .push((target.sandbox_id, request.name.clone()));
+        Ok(())
+    }
+
+    fn unmount_block(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        request: &agentrun_guest_wire::operations::UnmountBlockRequest,
+        _deadline: Instant,
+    ) -> Result<Option<String>, GuestError> {
+        let mut script = self.script.lock();
+        if script.busy.contains(&target.sandbox_id) {
+            return Err(GuestError::Failed {
+                error: BoxError::new(crate::error::EngineError::invalid(
+                    "the scratch disk is held by pid 9 (make)",
+                )),
+            });
+        }
+        script
+            .unmounted_blocks
+            .push((target.sandbox_id, request.name.clone()));
+        Ok(Some(format!("/dev/vd-{}", request.name)))
+    }
+
+    fn mount_again(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        live: &[agentrun_mounts::live::GuestLiveMount],
+        blocks: &[agentrun_guest_wire::operations::MountBlockRequest],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        self.script
+            .lock()
+            .mounted_again
+            .push((target.sandbox_id, live.len(), blocks.len()));
         Ok(())
     }
 
@@ -2207,7 +2414,14 @@ impl FakeNode {
     /// [`FakeNode::local`] whose assembly serves published closures from the fake remote
     /// process's backings ([`FakeNode::backings`]).
     pub fn served() -> FakeNode {
-        FakeNode::build_with(TemplateHooks::default(), |_| {}, true, None, true)
+        FakeNode::build_with(TemplateHooks::default(), |_| {}, true, None, true, false)
+    }
+
+    /// [`FakeNode::local`] over a backend that captures memory as Firecracker does: an image
+    /// only at a booted guest's first capture, layers after; the assembly stands each guest's
+    /// memory writer.
+    pub fn layered() -> FakeNode {
+        FakeNode::build_with(TemplateHooks::default(), |_| {}, true, None, false, true)
     }
 
     /// [`FakeNode::local`] whose template's guest holds `hooks`.
@@ -2239,7 +2453,7 @@ impl FakeNode {
         local: bool,
         mounts: Option<Arc<dyn crate::subsystems::MountPlane>>,
     ) -> FakeNode {
-        FakeNode::build_with(hooks, tune, local, mounts, false)
+        FakeNode::build_with(hooks, tune, local, mounts, false, false)
     }
 
     fn build_with(
@@ -2248,6 +2462,7 @@ impl FakeNode {
         local: bool,
         mounts: Option<Arc<dyn crate::subsystems::MountPlane>>,
         served: bool,
+        layered: bool,
     ) -> FakeNode {
         // A local assembly reads a payload's written allocation by its extents.
         let dir = if local {
@@ -2272,14 +2487,17 @@ impl FakeNode {
         settings.max_network_slots = 64;
         tune(&mut settings);
         let host = FakeHost::default();
+        if layered {
+            host.firecracker_memory();
+        }
         let local = local.then(|| {
-            let assembly =
-                crate::subsystems::LocalAssembly::open(crate::subsystems::LocalSettings::new(
-                    dir.path(),
-                    dir.path().join("templates"),
-                    MEMORY_FILE,
-                ))
-                .unwrap();
+            let mut local_settings = crate::subsystems::LocalSettings::new(
+                dir.path(),
+                dir.path().join("templates"),
+                MEMORY_FILE,
+            );
+            local_settings.layered_memory = layered;
+            let assembly = crate::subsystems::LocalAssembly::open(local_settings).unwrap();
             assembly
                 .install_template(crate::subsystems::TemplateRecord {
                     reference: TEMPLATE.to_owned(),

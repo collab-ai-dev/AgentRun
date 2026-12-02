@@ -291,6 +291,26 @@ pub struct MountedLive {
     pub scratch: Vec<agentrun_mounts::GuestScratch>,
     /// The guest's mount of each scratch disk, once the VM's drives are laid out.
     pub blocks: Vec<agentrun_guest_wire::operations::MountBlockRequest>,
+    /// The live filesystems' virtio-fs devices, which join a boot's specification.
+    pub filesystems: Vec<agentrun_vmm_ir::FsAttachment>,
+    /// The live filesystems as the readiness barrier mounts them.
+    pub guest_filesystems: Vec<agentrun_mounts::plane::GuestFilesystem>,
+}
+
+/// What a capture has the guest unmount before it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureUnmounts {
+    /// The live mounts the guest unmounts strictly; the capture's release stops their servers.
+    pub live: Vec<String>,
+    /// The scratch disks the guest unmounts strictly, in name order: the capture drops them.
+    pub scratch: Vec<agentrun_mounts::GuestScratch>,
+}
+
+impl CaptureUnmounts {
+    /// Whether the guest unmounts nothing.
+    pub fn is_empty(&self) -> bool {
+        self.live.is_empty() && self.scratch.is_empty()
+    }
 }
 
 /// Why a start's or a take's live mounts were refused.
@@ -364,6 +384,30 @@ pub trait MountPlane: Send + Sync {
         _generation: agentrun_identity::ExecutionGeneration,
     ) -> Result<MountedLive, BoxError> {
         Ok(MountedLive::default())
+    }
+
+    /// What a capture has the guest unmount before it, while the network still reaches the
+    /// live mounts' servers: each live mount under `detach_on_pause`, and, where the capture
+    /// drops them, each scratch disk.
+    fn capture_unmounts(&self, _sandbox: SandboxId, _drops_scratch: bool) -> CaptureUnmounts {
+        CaptureUnmounts::default()
+    }
+
+    /// Holds the guest's mounts of the scratch disks a capture's unmount parked, for the guest
+    /// to mount again where it runs on from the capture.
+    fn hold_remounts(
+        &self,
+        _sandbox: SandboxId,
+        _blocks: Vec<agentrun_guest_wire::operations::MountBlockRequest>,
+    ) {
+    }
+
+    /// Takes what [`MountPlane::hold_remounts`] held.
+    fn take_remounts(
+        &self,
+        _sandbox: SandboxId,
+    ) -> Vec<agentrun_guest_wire::operations::MountBlockRequest> {
+        Vec::new()
     }
 
     /// The guest mounted its live mounts: they are active.

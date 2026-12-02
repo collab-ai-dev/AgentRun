@@ -399,6 +399,7 @@ impl CreateBoundary {
             self.quota.release(charge).await;
         }
         let attempts = self.attempt_ids(caller.tenant, operation, &why.attempts);
+        tracing::info!(%operation, reason = ?why.reason, attempts = why.attempts.len(), "a create was not placed");
         Err(refusal(&why.reason).with_sandbox_ids(attempts))
     }
 

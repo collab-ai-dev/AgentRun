@@ -56,8 +56,14 @@ pub enum ReadError {
         location: Location,
     },
 
-    #[snafu(display("a blocking read was asked on an async runtime thread"))]
+    #[snafu(display("a blocking read was asked on a current-thread runtime's thread"))]
     OnRuntimeThread {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the broker's runtime ended before a blocking read was answered"))]
+    RuntimeGone {
         #[snafu(implicit)]
         location: Location,
     },
@@ -87,6 +93,7 @@ impl ErrorExt for ReadError {
             ReadError::Local { .. } => StatusCode::Internal(InternalCode::BackingFailed),
             ReadError::Source { source, .. } => source.status_code(),
             ReadError::OnRuntimeThread { .. }
+            | ReadError::RuntimeGone { .. }
             | ReadError::Config { .. }
             | ReadError::Discovery { .. } => StatusCode::Public(PublicCode::Internal.answer()),
         }

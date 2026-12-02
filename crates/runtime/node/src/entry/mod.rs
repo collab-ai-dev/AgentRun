@@ -5,6 +5,7 @@ pub(crate) mod admit;
 pub(crate) mod archive;
 mod cancel;
 pub(crate) mod capture;
+pub(crate) mod capture_mounts;
 pub(crate) mod condemn;
 pub(crate) mod create;
 mod death;
