@@ -26,7 +26,8 @@ use agentrun_vmm_ir::{
     RestoreMode, VmDescription, VmSpec,
 };
 use agentrun_vmm_simulated::{
-    AGENT_PORT, CHECKPOINT_FILE, Fault, MEMORY_FILE, SimBackend, SimConfig, SimHost, SimVm, VmState,
+    AGENT_PORT, CHECKPOINT_FILE, Edge, Fault, MEMORY_FILE, SimBackend, SimConfig, SimHost, SimVm,
+    VmState,
 };
 
 const GENERATION: u64 = 3;
@@ -919,4 +920,78 @@ fn many_vms_run_at_once() {
         node.backend.kill(op(), vm).unwrap();
     }
     assert!(node.host.live().is_empty());
+}
+
+#[test]
+fn a_breakpoint_holds_a_call_at_its_edge_until_released() {
+    let node = node();
+    let description = node.description(linux_spec(&node.dir.path().display().to_string()).unwrap());
+    let entry = node.host.break_at("create", Edge::Entry, None);
+    let started = std::thread::scope(|scope| {
+        let creating = scope.spawn(|| create(&node, &node.backend, &description));
+        assert!(
+            entry.wait_held(Duration::from_secs(5)),
+            "the create stops at its entry"
+        );
+        assert!(
+            node.host.live().is_empty(),
+            "nothing started before the entry"
+        );
+        entry.release();
+        creating.join().unwrap().unwrap()
+    });
+    assert_eq!(node.host.live(), vec![started.backend_id()]);
+
+    // At its return the effect stands: the VMM runs while the caller has no answer.
+    let ret = node
+        .host
+        .break_at("kill", Edge::Return, Some(started.backend_id()));
+    std::thread::scope(|scope| {
+        let killing = scope.spawn(|| node.backend.kill(op(), started));
+        assert!(ret.wait_held(Duration::from_secs(5)));
+        assert!(
+            node.host.live().is_empty(),
+            "the VMM ended before the answer"
+        );
+        ret.release();
+        assert!(killing.join().unwrap().is_ok());
+    });
+}
+
+#[test]
+fn the_shared_host_of_a_system_directory_is_one_host() {
+    let dir = tempfile::Builder::new().prefix("s").tempdir().unwrap();
+    let key = OwnerKey::from_bytes([5; 32]);
+    let first = SimBackend::new(config(dir.path(), &key), SimHost::shared(dir.path())).unwrap();
+    let description = {
+        let mut spec = linux_spec(&dir.path().display().to_string()).unwrap();
+        spec.cpu_template = first.cpu_template();
+        VmDescription::new(spec).unwrap()
+    };
+    let claim = OwnerClaim::sign(
+        &key,
+        sandbox(),
+        Some(sandbox().tenant()),
+        GENERATION,
+        [8; 32],
+    );
+    let vm = first
+        .create(
+            op(),
+            CreateRequest {
+                start: start(&description, &claim),
+                kernel: None,
+                boot_args: "console=off",
+            },
+        )
+        .unwrap();
+    drop(first);
+    let again = SimHost::shared(dir.path());
+    assert_eq!(
+        again.live(),
+        vec![vm.backend_id()],
+        "the VM outlives its backend"
+    );
+    let other = tempfile::Builder::new().prefix("s").tempdir().unwrap();
+    assert!(SimHost::shared(other.path()).live().is_empty());
 }

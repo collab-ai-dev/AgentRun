@@ -12,7 +12,8 @@ use std::time::Duration;
 use agentrun_desktop_protocol::{
     CertificatePin, CleanPathAnswer, CleanPathError, CleanPathPdu, CleanPathRequest,
     CleanPathResponse, DesktopProxyAccess, GatewayClose, NEGOTIATION_ERROR, RDCLEANPATH_VERSION_1,
-    RDP_DESTINATION, Secret, TLS_ALERT_BAD_CERTIFICATE,
+    RDP_DESTINATION, Secret, TARGET_UNREACHABLE_ERROR, TLS_ALERT_BAD_CERTIFICATE,
+    TLS_HANDSHAKE_FAILED_ERROR,
 };
 use agentrun_dp_desktop_gateway::{
     Assets, FileSettings, GUEST_ADDRESS, Gateway, SdkPortConnector, Settings,
@@ -364,20 +365,30 @@ impl Harness {
         send(&mut browser, first.encode()).await;
         match answer(&mut browser).await {
             CleanPathAnswer::Response(response) => (browser, response),
-            CleanPathAnswer::Error(error) => panic!("refused: {error:?}"),
+            refused => panic!("refused: {refused:?}"),
         }
+    }
+
+    /// Sends `frame` as the first frame and answers the gateway's RDCleanPath refusal.
+    async fn refused_with(&self, frame: Vec<u8>) -> CleanPathAnswer {
+        let mut browser = self.browser(Some(ORIGIN)).await.unwrap();
+        send(&mut browser, frame).await;
+        let answer = answer(&mut browser).await;
+        assert!(
+            !matches!(answer, CleanPathAnswer::Response(_)),
+            "not refused"
+        );
+        let close = closed(&mut browser).await;
+        assert_eq!(close, Some(GatewayClose::Refused.code()));
+        answer
     }
 
     /// Sends `frame` as the first frame and answers the gateway's RDCleanPath error.
     async fn refused(&self, frame: Vec<u8>) -> CleanPathError {
-        let mut browser = self.browser(Some(ORIGIN)).await.unwrap();
-        send(&mut browser, frame).await;
-        let CleanPathAnswer::Error(error) = answer(&mut browser).await else {
-            panic!("not refused");
-        };
-        let close = closed(&mut browser).await;
-        assert_eq!(close, Some(GatewayClose::Refused.code()));
-        error
+        match self.refused_with(frame).await {
+            CleanPathAnswer::Error(error) => error,
+            other => panic!("not a plain error: {other:?}"),
+        }
     }
 
     async fn idle(&self) {
@@ -511,6 +522,7 @@ async fn after_a_close_or_fork_the_old_access_fails_the_pin() {
     let first = CleanPathRequest::new(&old, X224_REQUEST.to_vec()).unwrap();
     let error = harness.refused(first.encode()).await;
     assert_eq!(error.tls_alert_code, Some(TLS_ALERT_BAD_CERTIFICATE));
+    assert_eq!(error.error_code, TLS_HANDSHAKE_FAILED_ERROR);
     // A child grant's descriptor carries the new pin, which connects.
     let (mut browser, response) = harness.session().await;
     assert!(response.matches(&harness.guest.pin().await));
@@ -661,7 +673,7 @@ async fn an_unreachable_owner_is_a_gateway_error() {
     let first = CleanPathRequest::new(&access, X224_REQUEST.to_vec()).unwrap();
     assert_eq!(
         harness.refused(first.encode()).await,
-        CleanPathError::http(502)
+        CleanPathError::http(502).with_code(TARGET_UNREACHABLE_ERROR)
     );
 }
 
@@ -671,14 +683,29 @@ async fn the_guest_must_select_nla_within_the_handshake_bound() {
     let first = CleanPathRequest::new(&harness.access().await, X224_REQUEST.to_vec())
         .unwrap()
         .encode();
+    // A confirm that refuses reaches the browser beside a negotiation error, for its RDP client
+    // to read why.
     for (negotiation, expected) in [
-        (Negotiation::TlsOnly, CleanPathError::negotiation()),
-        (Negotiation::Failure, CleanPathError::negotiation()),
-        (Negotiation::Oversized, CleanPathError::http(502)),
+        (
+            Negotiation::TlsOnly,
+            CleanPathAnswer::NegotiationRefused {
+                x224_connection_response: confirm(0x02, 0x1),
+            },
+        ),
+        (
+            Negotiation::Failure,
+            CleanPathAnswer::NegotiationRefused {
+                x224_connection_response: confirm(0x03, 0x5),
+            },
+        ),
+        (
+            Negotiation::Oversized,
+            CleanPathAnswer::Error(CleanPathError::http(502)),
+        ),
     ] {
         *harness.guest.negotiation.lock().await = negotiation;
-        let error = harness.refused(first.clone()).await;
-        assert_eq!(error, expected, "{negotiation:?}");
+        let answer = harness.refused_with(first.clone()).await;
+        assert_eq!(answer, expected, "{negotiation:?}");
     }
     assert_eq!(CleanPathError::negotiation().error_code, NEGOTIATION_ERROR);
     assert_eq!(harness.guest.live.load(Ordering::SeqCst), 0);

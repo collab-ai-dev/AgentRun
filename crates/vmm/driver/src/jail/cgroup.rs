@@ -358,10 +358,41 @@ mod linux {
     use std::io;
     use std::os::unix::fs::FileExt;
 
-    use super::{CgroupLeaf, CpuShare, START_CPU_WEIGHT, cpu_max};
+    use super::{CgroupLeaf, CgroupTree, CpuShare, START_CPU_WEIGHT, cpu_max};
 
     fn write(path: &std::path::Path, text: &str) -> io::Result<()> {
         fs::write(path, text)
+    }
+
+    fn make_dir(path: &std::path::Path) -> io::Result<()> {
+        match fs::create_dir(path) {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// The controllers every leaf needs, delegated from the group above the node's.
+    const DELEGATED: &str = "+cpu +memory";
+
+    impl CgroupTree {
+        /// Makes the node's group and `vms/` where they are missing, with `cpu` and `memory`
+        /// enabled down to the leaves: the parent's `subtree_control` (the root group, which
+        /// keeps what it had), the node's group's and `vms/`'s. Without it no leaf takes a
+        /// weight or a memory limit, and a spawn into a leaf under a missing `vms/` fails.
+        pub fn make(&self) -> io::Result<()> {
+            if let Some(parent) = self.root().parent() {
+                write(&parent.join("cgroup.subtree_control"), DELEGATED)?;
+            }
+            make_dir(self.root())?;
+            write(&self.root().join("cgroup.subtree_control"), DELEGATED)?;
+            make_dir(&self.vms())?;
+            write(&self.vms().join("cgroup.subtree_control"), DELEGATED)
+        }
+
+        /// Writes `vms/`'s `memory.max`: every VMM together.
+        pub fn write_vms_memory_max(&self, bytes: u64) -> io::Result<()> {
+            write(&self.vms().join("memory.max"), &bytes.to_string())
+        }
     }
 
     impl CgroupLeaf {

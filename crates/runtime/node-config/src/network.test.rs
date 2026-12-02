@@ -28,7 +28,8 @@ fn the_defaults_are_the_documented_ones_and_valid() {
     assert_eq!(n.native.guest_ipv6_cidr, "fd42:7362:6e62:ffff::/126");
     assert_eq!(n.native.dns_resolver.to_string(), "1.1.1.1:53");
     assert_eq!(n.native.mtu, 1_500);
-    let w = n.native.workers;
+    let w = &n.native.workers;
+    assert_eq!(w.binary, None);
     assert_eq!(
         (
             w.max_executions,

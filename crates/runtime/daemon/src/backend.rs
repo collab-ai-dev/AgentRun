@@ -404,6 +404,33 @@ impl BackendInputs<'_> {
         CgroupTree::new(Path::new(CGROUP_MOUNT), &node.node_id, &node.system_dir)
     }
 
+    /// Makes the node's cgroup tree (its group and `vms/`, `cpu` and `memory` delegated to the
+    /// leaves) before a real backend starts any VMM, and holds every VMM together to the node's
+    /// schedulable memory (`vms/` `memory.max`).
+    fn make_cgroups(&self, kind: BackendKind) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let tree = self.cgroups();
+            tree.make().map_err(|error| {
+                DaemonError::io("make the node's cgroup tree", tree.root(), error)
+            })?;
+            let node = &self.configuration.node;
+            let data_dir = node
+                .data_dirs()
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| node.system_dir.clone());
+            let mib = crate::control::schedulable_memory_mib(self.configuration, kind, &data_dir)?;
+            tree.write_vms_memory_max(mib.saturating_mul(1 << 20))
+                .map_err(|error| {
+                    DaemonError::io("hold the VMMs to the node's schedulable memory", tree.root(), error)
+                })?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = kind;
+        Ok(())
+    }
+
     fn pool(&self) -> PoolConfig {
         let pool = &self.configuration.pool;
         PoolConfig {
@@ -452,12 +479,14 @@ impl Backend for SimBackend {
     const MEMORY_FILE: &'static str = agentrun_vmm_simulated::MEMORY_FILE;
 
     fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
+        // The VMs outlive the control process: one that starts again in this process adopts
+        // what its predecessor left running.
         SimBackend::new(
             SimConfig::new(
                 &inputs.configuration.node.system_dir,
                 inputs.owner_key.clone(),
             ),
-            SimHost::new(),
+            SimHost::shared(&inputs.configuration.node.system_dir),
         )
         .map_err(boxed("compose the simulated backend"))
     }
@@ -538,6 +567,7 @@ impl Backend for FirecrackerDriver {
 
     fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
         let (config, host_config) = firecracker_config(inputs)?;
+        inputs.make_cgroups(Self::KIND)?;
         let host = NodeHost::new(host_config, inputs.runtime.clone())
             .map_err(boxed("prepare the Firecracker host"))?;
         FirecrackerDriver::new(config, host).map_err(boxed("compose the Firecracker driver"))
@@ -594,6 +624,7 @@ impl Backend for CloudHypervisorDriver {
 
     fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
         let config = cloud_hypervisor_config(inputs)?;
+        inputs.make_cgroups(Self::KIND)?;
         let host = cloud_hypervisor_host(&inputs.netns)?;
         CloudHypervisorDriver::new(config, host)
             .map_err(boxed("compose the Cloud Hypervisor driver"))

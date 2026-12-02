@@ -1,5 +1,6 @@
 use agentrun_desktop_protocol::{
-    CertificatePin, CleanPathResponse, DesktopProxyAccess, Secret, TLS_ALERT_BAD_CERTIFICATE,
+    CertificatePin, CleanPathResponse, DesktopProxyAccess, Secret, TARGET_UNREACHABLE_ERROR,
+    TLS_ALERT_BAD_CERTIFICATE, TLS_HANDSHAKE_FAILED_ERROR,
 };
 
 use super::*;
@@ -185,6 +186,19 @@ fn each_gateway_error_says_why() {
         ),
         (CleanPathError::negotiation(), Refusal::Negotiation),
         (CleanPathError::general(), Refusal::General),
+        // Standard reasons come with their detail; an unknown code is a general refusal.
+        (
+            CleanPathError::http(502).with_code(TARGET_UNREACHABLE_ERROR),
+            Refusal::Http(502),
+        ),
+        (
+            CleanPathError::tls(TLS_ALERT_BAD_CERTIFICATE).with_code(TLS_HANDSHAKE_FAILED_ERROR),
+            Refusal::Tls(42),
+        ),
+        (
+            CleanPathError::general().with_code(16_384),
+            Refusal::General,
+        ),
     ] {
         let mut client = negotiating();
         let event = client
@@ -199,6 +213,21 @@ fn each_gateway_error_says_why() {
         );
         assert_eq!(client.phase(), Phase::Closed);
     }
+    // The guest's refusing confirm beside a negotiation error.
+    let mut client = negotiating();
+    let refused = CleanPathAnswer::NegotiationRefused {
+        x224_connection_response: vec![
+            0x03, 0x00, 0x00, 0x13, 0x0e, 0xd0, 0x00, 0x00, 0x12, 0x34, 0x00, 0x03, 0x00, 0x08,
+            0x00, 0x05, 0x00, 0x00, 0x00,
+        ],
+    };
+    assert_eq!(
+        client.socket_message(&refused.encode()).unwrap(),
+        Event::Refused {
+            refusal: Refusal::Negotiation,
+            close: REFUSED_CLOSE
+        }
+    );
     let mut client = negotiating();
     assert_eq!(
         client.socket_message(b"not a pdu").unwrap(),

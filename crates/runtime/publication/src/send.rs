@@ -2,13 +2,15 @@
 //!
 //! 1. The laid-out manifest must be the one `encode` answered.
 //! 2. The plan: the cell answers which names have a `present` copy (4,096 names a call); each
-//!    other name gets a copy minted now. The plan is kept before any upload, so a send resumed
+//!    other name gets a copy minted now, and so does each name of a lookup the cell did not
+//!    answer (a new copy is always correct). The plan is kept before any upload, so a send resumed
 //!    after a lost reply or a crash stores each object under the copy it chose first: a stat
 //!    finds what an earlier attempt stored, and no second copy is made. A resumed send asks again
 //!    for the copies it reuses, and replaces one the cell no longer holds `present`.
 //! 3. Each new copy is stored, four objects at a time; a stopped multipart upload is kept in the
 //!    outcome's `open` map for the next attempt to resume.
 //! 4. The root, the commit, is stored last: a reader that finds it finds every object it names.
+//!    The store keeps it where the node's range provider finds roots, for the node's peers.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -26,8 +28,8 @@ use tokio::task::JoinSet;
 
 use crate::encode::{EncodedChain, EncodedPublication};
 use crate::error::{
-    FormatSnafu, GoneSnafu, IoSnafu, OriginSnafu, PublicationError, RefusedSnafu, RegistrySnafu,
-    Result, TaskSnafu, TooLargeSnafu, refused,
+    FormatSnafu, GoneSnafu, IoSnafu, OriginSnafu, PublicationError, RefusedSnafu, Result,
+    TaskSnafu, TooLargeSnafu,
 };
 use crate::journal::{SendPlan, StepJournal};
 use crate::metrics::METRICS;
@@ -132,13 +134,18 @@ pub async fn send<O: PublicationOrigin, R: CopyRegistry>(
         copy: plan.root_copy,
     };
     let length = root.len() as u64;
+    let root = Bytes::from(root);
     let outcome = ctx
         .origin
-        .store_root(root_copy, Bytes::from(root))
+        .store_root(root_copy, root.clone())
         .await
         .context(OriginSnafu {
             what: root_copy.key(),
         })?;
+    // The node's peers read the root from it; one it could not keep they read from the origin.
+    if let Err(error) = ctx.store.keep_root(&artifact, &root) {
+        tracing::warn!(%error, %artifact, "the root is not kept for the node's peers");
+    }
     let (sent_bytes, present_bytes) = match outcome {
         UploadOutcome::Stored => (sent_bytes + length, present_bytes),
         UploadOutcome::AlreadyPresent => (sent_bytes, present_bytes + length),
@@ -225,7 +232,10 @@ async fn plan<O: PublicationOrigin, R: CopyRegistry>(
     Ok(plan)
 }
 
-/// The present copy of each of `names`, asked 4,096 names a call.
+/// The present copy of each of `names`, asked 4,096 names a call. A lookup that fails, or that
+/// answers another number of names than it was asked, counts each of its names as having none:
+/// a new copy is always correct, so a lookup never fails the publication and only its
+/// deduplication is given up.
 async fn present<O: PublicationOrigin, R: CopyRegistry>(
     ctx: &SendContext<'_, O, R>,
     names: &[ObjectName],
@@ -233,18 +243,27 @@ async fn present<O: PublicationOrigin, R: CopyRegistry>(
     let mut out = BTreeMap::new();
     for batch in names.chunks(PRESENT_BATCH) {
         ctx.stop.check()?;
-        let answers = ctx
-            .registry
-            .present(ctx.origin.id(), batch)
-            .await
-            .context(RegistrySnafu)?;
-        if answers.len() != batch.len() {
-            return refused(format!(
-                "{} answers for {} names of present copies",
-                answers.len(),
-                batch.len()
-            ));
-        }
+        let answers = match ctx.registry.present(ctx.origin.id(), batch).await {
+            Ok(answers) if answers.len() == batch.len() => answers,
+            Ok(answers) => {
+                METRICS.present_lookups_failed_total.inc();
+                tracing::warn!(
+                    answered = answers.len(),
+                    asked = batch.len(),
+                    "the cell answered another number of names: each is stored as a new copy"
+                );
+                vec![None; batch.len()]
+            }
+            Err(error) => {
+                METRICS.present_lookups_failed_total.inc();
+                tracing::warn!(
+                    %error,
+                    names = batch.len(),
+                    "the cell could not say which copies are present: each is stored as a new copy"
+                );
+                vec![None; batch.len()]
+            }
+        };
         out.extend(batch.iter().copied().zip(answers));
     }
     Ok(out)

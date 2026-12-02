@@ -864,10 +864,20 @@ pub struct FakeAssembly {
     pub dir: PathBuf,
     pub hooks: TemplateHooks,
     pub released: Mutex<Vec<(SandboxId, BackendId)>>,
+    /// The templates held beside the test template (registered or pulled), with their base.
+    pub held: Mutex<Vec<(ResolvedTemplate, Option<PathBuf>)>>,
 }
 
 impl StartAssembly for FakeAssembly {
     fn resolve_template(&self, reference: &str) -> Result<ResolvedTemplate, BoxError> {
+        if let Some((held, _)) = self
+            .held
+            .lock()
+            .iter()
+            .find(|(template, _)| template.reference == reference)
+        {
+            return Ok(held.clone());
+        }
         if reference != TEMPLATE {
             return Err(BoxError::new(
                 SandboxId::parse("no such template").expect_err("not a sandbox ID"),
@@ -923,6 +933,17 @@ impl StartAssembly for FakeAssembly {
 
     fn release(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
         self.released.lock().push((sandbox, backend_id));
+        Ok(())
+    }
+
+    fn install_pulled(
+        &self,
+        template: &ResolvedTemplate,
+        disk_base: Option<&Path>,
+    ) -> Result<(), BoxError> {
+        let mut held = self.held.lock();
+        held.retain(|(kept, _)| kept.reference != template.reference);
+        held.push((template.clone(), disk_base.map(Path::to_path_buf)));
         Ok(())
     }
 }
@@ -993,6 +1014,7 @@ impl TestNode {
             dir: dir.path().to_path_buf(),
             hooks: TemplateHooks::default(),
             released: Mutex::new(Vec::new()),
+            held: Mutex::new(Vec::new()),
         });
         let identity = StoreIdentity {
             instance: InstanceId::from_uuid(Uuid::now_v7()),

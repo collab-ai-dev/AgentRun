@@ -1,7 +1,11 @@
 //! What the node's interfaces run with beside the engine: the facts the node file and the host
 //! give, and the bounds of the fact and placement streams.
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use agentrun_internal_api::models as internal;
+use agentrun_node::policies::PolicyCatalog;
 
 /// What the host probe found, as `GET /v1/info` reports it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -52,6 +56,42 @@ impl PlacementBounds {
     }
 }
 
+/// Where the remote process's peer endpoint key is read: the first key read is kept, and none is
+/// read again until one is found.
+#[derive(Clone, Default)]
+pub struct PeerKey {
+    read: Option<Arc<dyn Fn() -> Option<[u8; 32]> + Send + Sync>>,
+    found: Arc<OnceLock<[u8; 32]>>,
+}
+
+impl PeerKey {
+    /// The key `read` reads.
+    pub fn new(read: impl Fn() -> Option<[u8; 32]> + Send + Sync + 'static) -> Self {
+        PeerKey {
+            read: Some(Arc::new(read)),
+            found: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// The key, where one is read; none on a node with no remote process.
+    pub fn get(&self) -> Option<[u8; 32]> {
+        if let Some(key) = self.found.get() {
+            return Some(*key);
+        }
+        let key = (self.read.as_ref()?)()?;
+        Some(*self.found.get_or_init(|| key))
+    }
+}
+
+impl std::fmt::Debug for PeerKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PeerKey")
+            .field("source", &self.read.is_some())
+            .field("found", &self.found.get().is_some())
+            .finish()
+    }
+}
+
 /// The interfaces' settings.
 #[derive(Clone, Debug)]
 pub struct NodeApiSettings {
@@ -83,6 +123,24 @@ pub struct NodeApiSettings {
     /// What resolves a registered template or a published checkpoint the node may not hold
     /// into what the engine fetches; none serves only what the node holds.
     pub resolver: Option<std::sync::Arc<dyn crate::resolve::ArtifactResolver>>,
+    /// The durable origins the node reads and writes, by ID: a start that reads an origin is
+    /// placed only on a node that names it.
+    pub origins: Vec<String>,
+    /// The remote memory backends the node's starts serve now.
+    pub memory_backends: Vec<internal::RemoteMemoryBackend>,
+    /// The root realizations the node's starts serve now.
+    pub root_realizations: Vec<internal::RootfsRealization>,
+    /// The mount plane, whose live mount providers, their limits and the mounts they hold the
+    /// facts state; none states no provider.
+    pub mount_plane: Option<Arc<agentrun_mounts::MountPlane>>,
+    /// The template holdings the facts state; none states no holdings section, so a placement
+    /// does not require the node to hold a template.
+    pub templates: Option<Arc<crate::facts::TemplateHoldings>>,
+    /// The remote process's peer endpoint key.
+    pub peer_key: PeerKey,
+    /// The node's network policy catalog, where a source of the cell fills it; with none, a
+    /// preparation hint is refused `network_unavailable`.
+    pub policies: Option<PolicyCatalog>,
 }
 
 impl Default for NodeApiSettings {
@@ -101,6 +159,13 @@ impl Default for NodeApiSettings {
             opening_wait: Duration::from_secs(10),
             native_network: false,
             resolver: None,
+            origins: Vec::new(),
+            memory_backends: Vec::new(),
+            root_realizations: vec![internal::RootfsRealization::Assembled],
+            mount_plane: None,
+            templates: None,
+            peer_key: PeerKey::default(),
+            policies: None,
         }
     }
 }

@@ -261,6 +261,20 @@ pub(crate) fn open_admission<D: Driver + 'static>(
         policy_digest: binding.policy_digest.clone(),
         forwards: forwards.to_vec(),
     };
+    // A place in an egress worker group before anything records the admission open: with
+    // none prepared the start is refused, retryably, and the mark taken is never used.
+    if let Err(reason) = core
+        .network
+        .assign(&grant(sandbox, generation, mark, &record))
+    {
+        return Err(EngineError::Recorded {
+            operation: *operation,
+            code: agentrun_error::InternalCode::NetworkUnavailable,
+            message: format!("no egress worker place for {sandbox}: {reason}"),
+            retryable: true,
+            location: snafu::location!(),
+        });
+    }
     write_admission(
         core,
         operation,
@@ -278,6 +292,41 @@ pub(crate) fn open_admission<D: Driver + 'static>(
         tracing::warn!(%sandbox, mark, %error, "an admission was not queued");
     }
     Ok(mark)
+}
+
+/// The network a VM about to start for run `generation` of `sandbox` is lent, where its
+/// description has a NIC: one TAP queue copy for each queue pair. A VM with no NIC is lent
+/// none.
+pub(crate) fn lend_network<D: Driver + 'static>(
+    core: &Core<D>,
+    operation: &OperationId,
+    sandbox: SandboxId,
+    generation: u64,
+    description: &agentrun_vmm_ir::VmDescription,
+) -> Result<Option<crate::subsystems::LentNetwork>> {
+    let queues: usize = description
+        .spec()
+        .nics
+        .iter()
+        .map(|nic| usize::from(nic.queue_pairs))
+        .sum();
+    if queues == 0 {
+        return Ok(None);
+    }
+    match core.network.lend(sandbox, generation, queues) {
+        Ok(Some(lent)) => Ok(Some(lent)),
+        Ok(None) => Err(EngineError::Unsupported {
+            what: "a VM with a NIC on a node with no native network".to_owned(),
+            location: snafu::location!(),
+        }),
+        Err(error) => Err(EngineError::Recorded {
+            operation: *operation,
+            code: agentrun_error::InternalCode::NetworkUnavailable,
+            message: format!("no network slot for {sandbox}: {error}"),
+            retryable: true,
+            location: snafu::location!(),
+        }),
+    }
 }
 
 /// Opens another admission of a run that goes on, or starts again, under the binding its row

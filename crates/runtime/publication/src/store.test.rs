@@ -213,3 +213,24 @@ fn a_release_takes_the_closure_and_leaves_the_objects() {
     assert!(store.holds(&name, 8192));
     store.release(&checkpoint.artifact).unwrap();
 }
+
+#[test]
+fn a_kept_root_replaces_the_one_kept_before_and_goes_with_the_release() {
+    let root = tempfile::tempdir().unwrap();
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let artifact = crate::testkit::artifact();
+    assert_eq!(store.kept_root(&artifact), None);
+    let first = store.keep_root(&artifact, b"first root").unwrap();
+    assert_eq!(first, ObjectDigest::of_bytes(b"first root"));
+    assert_eq!(fs::read(store.root_path(&first)).unwrap(), b"first root");
+    let second = store.keep_root(&artifact, b"second root").unwrap();
+    assert!(
+        !store.root_path(&first).exists(),
+        "the root kept before goes"
+    );
+    assert_eq!(store.kept_root(&artifact), Some(second));
+    store.release(&artifact).unwrap();
+    assert!(!store.root_path(&second).exists());
+    assert_eq!(store.kept_root(&artifact), None);
+    assert_eq!(fs::read_dir(store.roots()).unwrap().count(), 0);
+}

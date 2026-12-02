@@ -914,3 +914,33 @@ fn a_failed_seal_is_refused_and_the_next_seal_writes_again() {
     assert_eq!(map.get(0), Some(Ownership::Data));
     assert_eq!(map.get(1), Some(Ownership::Data));
 }
+
+#[test]
+fn the_writer_file_follows_a_switch() {
+    let fixture = Fixture::new(SIZE, |_| {});
+    let mut engine = fixture.open();
+    let first = engine.writer_file().metadata().unwrap();
+    assert_eq!(first.ino(), fs::metadata(fixture.path("drive-0.cow")).unwrap().ino());
+    let child = fixture.child("drive-0.cow", "drive-0.0.cow", "drive-0.1.cow", false);
+    engine.switch_to(&child).unwrap();
+    let second = engine.writer_file().metadata().unwrap();
+    assert_eq!(second.ino(), fs::metadata(&child).unwrap().ino());
+    assert_ne!(first.ino(), second.ino());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_direct_open_takes_the_alignment_it_inherits() {
+    // A switch opens its child with the writer's alignment and asks the filesystem nothing.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("writer.cow");
+    std::fs::File::create(&path).unwrap().set_len(1 << 20).unwrap();
+    let inherited = Align {
+        memory: 512,
+        offset: 512,
+    };
+    // A filesystem without direct I/O (tmpfs on older kernels) answers none either way.
+    if let Some((_, align)) = super::direct::open(&path, Some(inherited)).unwrap() {
+        assert_eq!((align.memory, align.offset), (512, 512));
+    }
+}

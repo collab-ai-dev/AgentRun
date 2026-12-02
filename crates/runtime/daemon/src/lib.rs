@@ -7,11 +7,15 @@
 //!   start inherits, written by hand over `$NOTIFY_SOCKET`.
 //! - [`start`]: each process's start order as data.
 //! - [`control`]: the control process over the backend the node file names ([`backend`]).
+//! - [`mounts`]: the control process's mount plane and its reconciliation at start.
 //! - [`remote`]: the remote process.
 //! - [`net`]: the network process.
 //! - [`egress`]: an egress worker, and the transient unit the supervisor starts it as.
 //! - [`cell`]: the node-to-cell calls of a managed node, and the engine's archive authority.
 //! - [`topology`]: what the network topology tells the network plane of a bound slot.
+//! - [`native`]: the control process's native network: the hub, the slot stock, the policy
+//!   table, the gates, the egress workers' feeds, the sweep and the link to the network
+//!   process.
 //! - [`setup`]: `--setup-host`, the one-time root setup of a host, as a plan and its executor.
 //! - [`units`]: the shipped systemd units, read back.
 //! - [`dev`]: the control process's engine on the simulated backend, as the node's end-to-end
@@ -26,6 +30,8 @@ pub mod control;
 pub mod dev;
 pub mod egress;
 pub mod error;
+pub mod mounts;
+pub mod native;
 pub mod net;
 pub mod remote;
 pub mod setup;

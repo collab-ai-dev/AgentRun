@@ -428,6 +428,16 @@ impl Database {
         }
     }
 
+    /// The backend's own checks of the database's storage: SQLite's integrity and foreign-key
+    /// checks. PostgreSQL holds every foreign key as a constraint and owns its storage's recovery,
+    /// so it answers none.
+    pub fn storage_problems(&self) -> Result<Vec<String>> {
+        match self {
+            Database::Sqlite(db) => db.integrity(),
+            Database::Postgres(_) => Ok(Vec::new()),
+        }
+    }
+
     /// The backend's name.
     pub fn backend(&self) -> &'static str {
         match self {

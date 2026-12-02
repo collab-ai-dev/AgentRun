@@ -33,7 +33,7 @@ use crate::engine::{
     Access, AttemptGuard, CheckpointRecord, Core, Engine, Entered, LiveVm, RestorePlace,
     RootfsSection, StartGuard, TimingSection, decode, section,
 };
-use crate::entry::admit::{close_admission, network_section, open_admission};
+use crate::entry::admit::{close_admission, lend_network, network_section, open_admission};
 use crate::entry::warm::WarmSpec;
 use crate::entry::{
     CreateOutcome, CreateRequest, StartOptions, StartSource, ended_draft, running_deadline,
@@ -97,6 +97,17 @@ impl<D: Driver + 'static> Engine<D> {
         offer: OperationId,
     ) -> Result<CreateOutcome> {
         self.create_with(&request, None, Some(offer), &StartOptions::default())
+    }
+
+    /// A create that binds `options` beside its request and, where `offer` names a ready offer
+    /// of the placement actor, redeems it: a placed create.
+    pub fn create_placed(
+        &self,
+        request: CreateRequest,
+        offer: Option<OperationId>,
+        options: StartOptions,
+    ) -> Result<CreateOutcome> {
+        self.create_with(&request, None, offer, &options)
     }
 
     /// A create, a build of warm stock where `warm` names its key, or a create that redeems the
@@ -194,15 +205,16 @@ impl<D: Driver + 'static> Engine<D> {
         }
     }
 
-    /// Step 6, for live mounts: each provider is registered and has room.
+    /// Step 6, for mounts: what `start` may carry, each provider registered and with room.
     fn admit_mounts(
         &self,
         sandbox: agentrun_identity::SandboxId,
+        start: agentrun_mounts::StartKind,
         options: &StartOptions,
     ) -> Result<()> {
         self.core
             .mounts
-            .admit_live(sandbox, &options.mounts)
+            .admit_live(sandbox, start, &options.mounts)
             .map_err(|refusal| mount_refusal(&options.mounts, refusal))
     }
 
@@ -357,7 +369,11 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             },
         )?;
-        self.admit_mounts(sandbox, options)?;
+        let start = match warm {
+            Some(_) => agentrun_mounts::StartKind::WarmStockBuild,
+            None => agentrun_mounts::StartKind::Boot,
+        };
+        self.admit_mounts(sandbox, start, options)?;
 
         let now = core.now_ms();
         let record = new_record(
@@ -379,7 +395,7 @@ impl<D: Driver + 'static> Engine<D> {
         let _building = self.reserve_warm(request, &record, warm)?;
         let mut guard = StartGuard::new(core);
         guard.hold_lease(
-            core.plan_launch(PlanStart::Boot, size.mem_mib())
+            core.plan_launch_of(PlanStart::Boot, size.mem_mib(), options.network.is_some())
                 .map_err(EngineError::refused)?,
         );
         guard.hold_reservation(
@@ -429,6 +445,29 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(error);
             }
         };
+        // A NIC takes its slot's TAP queue and the hub, lent for the start.
+        let lent = match lend_network(core, &operation, sandbox, generation.0, &laid) {
+            Ok(lent) => lent,
+            Err(error) => {
+                self.unwind_unborn(&admitted)?;
+                return Err(error);
+            }
+        };
+        let network = match lent
+            .as_ref()
+            .map(|lent| lent.attachment(core.identity.process_epoch()))
+        {
+            None => NetworkAttachment::None,
+            Some(Ok(network)) => network,
+            Some(Err(error)) => {
+                self.unwind_unborn(&admitted)?;
+                return Err(EngineError::Driver {
+                    operation: "lend the network",
+                    source: error,
+                    location: snafu::location!(),
+                });
+            }
+        };
         let vmm_at = Instant::now();
         let created = core.driver.create(
             operation,
@@ -438,7 +477,7 @@ impl<D: Driver + 'static> Engine<D> {
                     owner: &claim,
                     template: &template.reference,
                     network_adapter_profile_version: template.network_adapter_profile_version,
-                    network: NetworkAttachment::None,
+                    network,
                     devices: Vec::new(),
                     deadline: attempt.deadline(),
                 },
@@ -522,8 +561,12 @@ impl<D: Driver + 'static> Engine<D> {
         let operation = request
             .placement_operation_id
             .unwrap_or_else(OperationId::new_create);
-        let _place = RestorePlace::enter(&core.restore_gate, GateEntry::Restore)
-            .map_err(EngineError::refused)?;
+        let _place = if options.fork_child {
+            RestorePlace::enter_child(&core.restore_gate, received + request.budget)
+        } else {
+            RestorePlace::enter(&core.restore_gate, GateEntry::Restore)
+        }
+        .map_err(EngineError::refused)?;
         let checkpoint = load_checkpoint(core, &artifact_id)?;
         let directory = std::path::PathBuf::from(&checkpoint.directory);
         if crate::restore::describe(core, &directory).is_none() {
@@ -534,7 +577,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let disk_mib = SandboxDemand::root_disk_mib(checkpoint.disk_mib, request.disk_mib)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
-        self.admit_mounts(sandbox, options)?;
+        self.admit_mounts(sandbox, agentrun_mounts::StartKind::Restore, options)?;
         let now = core.now_ms();
         let facts = TemplateFacts {
             identity: None,
@@ -567,8 +610,12 @@ impl<D: Driver + 'static> Engine<D> {
         let _building = self.reserve_warm(request, &record, warm)?;
         let mut guard = StartGuard::new(core);
         guard.hold_lease(
-            core.plan_launch(PlanStart::Restore, checkpoint.size.mem_mib())
-                .map_err(EngineError::refused)?,
+            core.plan_launch_of(
+                PlanStart::Restore,
+                checkpoint.size.mem_mib(),
+                options.network.is_some(),
+            )
+            .map_err(EngineError::refused)?,
         );
         guard.hold_reservation(
             core.reserve_memory(request.class, checkpoint.size.mem_mib())

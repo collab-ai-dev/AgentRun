@@ -15,7 +15,9 @@ pub mod plan;
 pub mod watch;
 pub mod watchdog;
 
-#[cfg(target_os = "linux")]
+// The sentry's Linux half is x86_64's: its own filter, the switcher and the signal frames it
+// reads are that architecture's. Every other host builds the refusal below.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod linux;
 pub mod pause;
 
@@ -39,7 +41,7 @@ pub fn main_with(args: &[std::ffi::OsString]) -> i32 {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn run(command: cli::Command) -> i32 {
     match command {
         cli::Command::Broker { channel, userns } => linux::broker::run(channel, userns),
@@ -48,10 +50,10 @@ fn run(command: cli::Command) -> i32 {
     }
 }
 
-/// The sentry runs on a Linux guest with the switcher only.
-#[cfg(not(target_os = "linux"))]
+/// The sentry runs on an x86_64 Linux guest with the switcher only.
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 fn run(_command: cli::Command) -> i32 {
-    eprintln!("agentrun-sentry: unsupported: the sentry runs on Linux only");
+    eprintln!("agentrun-sentry: unsupported: the sentry runs on x86_64 Linux only");
     1
 }
 

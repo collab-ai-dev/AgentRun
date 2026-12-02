@@ -34,6 +34,7 @@ mod control;
 mod error;
 mod facts;
 mod placement;
+mod profiles;
 mod public;
 mod record;
 mod resolve;
@@ -46,9 +47,11 @@ pub use answer::{IDEMPOTENCY_REPLAYED, WireAnswer, node_answer, public_answer};
 pub use auth::Credentials;
 pub use control::ControlVerbs;
 pub use error::{NodeApiError, Result};
-pub use facts::{FactStreamServer, RosterFeed, StateSnapshot};
+pub use facts::{
+    FactStreamServer, Holding, Holdings, RosterFeed, StateSnapshot, TemplateHoldings, WarmCount,
+};
 pub use placement::PlacementServer;
 pub use public::PublicRoutes;
-pub use resolve::ArtifactResolver;
+pub use resolve::{ArtifactResolver, PublishedResolver};
 pub use server::NodeApi;
-pub use settings::{HostFacts, NodeApiSettings, PlacementBounds};
+pub use settings::{HostFacts, NodeApiSettings, PeerKey, PlacementBounds};

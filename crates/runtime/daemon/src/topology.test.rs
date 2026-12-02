@@ -70,14 +70,15 @@ fn a_bound_slot_completes_the_admit_with_its_hub_tap_listeners_and_gateway() {
         transit_v4: None,
         transit_v6: None,
     };
-    assert!(topology.slot_bound(sandbox(), 3, &slot));
+    let tap = topology.names().sandbox_tap(&sandbox(), 3);
+    assert!(topology.slot_bound(sandbox(), &tap, &slot));
     let sent = link.0.lock().clone();
     let Some(wire::to_net::Message::Admit(admit)) = sent.last().and_then(|m| m.message.clone())
     else {
         panic!("the admission is sent again: {sent:?}");
     };
     assert_eq!(admit.jail, namespace_identity(&hub));
-    assert!(admit.interface.starts_with("at"), "{}", admit.interface);
+    assert_eq!(admit.interface, tap.as_str());
     assert_eq!(admit.listeners.len(), 2, "dual stack");
     assert!(
         admit
@@ -99,5 +100,5 @@ fn a_bound_slot_completes_the_admit_with_its_hub_tap_listeners_and_gateway() {
         net,
     )
     .with_hub_path(dir.path().join("absent"));
-    assert!(!absent.slot_bound(sandbox(), 3, &slot));
+    assert!(!absent.slot_bound(sandbox(), &tap, &slot));
 }

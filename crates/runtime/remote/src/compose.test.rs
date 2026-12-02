@@ -7,7 +7,7 @@ use agentrun_origin::{FilesystemConfig, OriginConfig};
 use agentrun_ublk::{BlockBacking, DeviceShape};
 use parking_lot::Mutex;
 
-use super::{Composition, NoPresentCopies, compose, load_or_mint_identity};
+use super::{Composition, compose, load_or_mint_identity};
 use crate::channel::PeerCheck;
 use crate::driver::{DevicePlane, PlaneDevice};
 use crate::error::Result;
@@ -112,6 +112,7 @@ fn composition(root: &Path, origin: bool) -> Composition {
         node_instance: "node1/1".into(),
         producer: "node1".into(),
         channel: PeerCheck::any(),
+        cell: None,
     }
 }
 
@@ -254,10 +255,146 @@ fn the_range_identity_is_minted_once_and_loaded_after() {
     );
 }
 
-#[tokio::test]
-async fn no_copy_is_present_to_a_node_that_asks_none() {
-    use agentrun_publication::target::CopyRegistry;
-    let names = [content(b"a"), content(b"b")];
-    let present = NoPresentCopies.present("drill", &names).await.unwrap();
-    assert_eq!(present, vec![None, None]);
+/// The provider of a composed process, serving; and a consumer it admits.
+struct Serving {
+    client: Arc<crate::peer::PeerClient>,
+    peer: agentrun_remote_reads::PeerEndpoint,
+    stop: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+async fn serving(root: &Path) -> Serving {
+    use crate::peer::{ClientSettings, PeerClient, RangeIdentity};
+    let consumer = RangeIdentity::from_secret(&[7; 32]).unwrap();
+    let mut settings = settings(root);
+    settings.allowed_endpoints = vec![consumer.endpoint_id()];
+    let mut composed = compose::<FilePlane>(&settings, composition(root, true), None)
+        .await
+        .unwrap();
+    let (server, listener) = composed.parts.provider.take().unwrap();
+    let address = listener.local_addr().unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    tokio::spawn(server.serve(listener, stop.clone()));
+    let peer =
+        agentrun_remote_reads::PeerEndpoint::parse(&composed.endpoint, "node1/1", vec![address])
+            .unwrap();
+    Serving {
+        client: PeerClient::new(consumer, "node2/1".into(), ClientSettings::default()),
+        peer,
+        stop,
+    }
+}
+
+fn soon() -> tokio::time::Instant {
+    tokio::time::Instant::now() + std::time::Duration::from_secs(10)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_provider_serves_the_chain_documents_the_publication_store_holds() {
+    use crate::peer::PeerFailure;
+    use crate::peer::wire::{DocumentRead, version};
+    let dir = tempfile::tempdir().unwrap();
+    let serving = serving(dir.path()).await;
+    let store = agentrun_publication::store::PublicationStore::open(
+        &dir.path().join("data/artifacts").join(super::PUBLISHED_DIR),
+    )
+    .unwrap();
+    let document = br#"{"chain":"a document"}"#;
+    let name = content(document);
+    std::fs::write(store.object_path(&name), document).unwrap();
+    let read = |name: agentrun_artifact_format::ObjectName| {
+        let agentrun_artifact_format::ObjectName::Content(digest) = name else {
+            unreachable!()
+        };
+        DocumentRead {
+            version: version(),
+            request_id: crate::peer::PeerClient::request_id(),
+            digest: digest.as_bytes().to_vec(),
+            ends: Some(serving.client.ends(&serving.peer)),
+            maximum_bytes: 1 << 20,
+        }
+    };
+    let served = serving
+        .client
+        .document(&serving.peer, read(name), soon())
+        .await
+        .unwrap();
+    assert_eq!(served.as_ref(), document);
+    let absent = serving
+        .client
+        .document(
+            &serving.peer,
+            read(content(b"a document no store holds")),
+            soon(),
+        )
+        .await;
+    assert!(
+        matches!(
+            absent,
+            Err(PeerFailure::Refused {
+                retryable: false,
+                ..
+            })
+        ),
+        "{absent:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_provider_serves_the_roots_the_publication_store_keeps() {
+    use crate::peer::PeerFailure;
+    use crate::peer::wire::{RootRead, version};
+    use agentrun_artifact_format::{PublicationRoot, root_name};
+    let dir = tempfile::tempdir().unwrap();
+    let serving = serving(dir.path()).await;
+    let bytes = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fixtures/vectors/artifacts/root.valid.bin"),
+    )
+    .unwrap();
+    let decoded = PublicationRoot::decode(&bytes).unwrap();
+    let artifact = decoded.root().artifact_id;
+    let manifest = agentrun_identity::ContentDigest::of_bytes(decoded.root().manifest.bytes());
+    let store = agentrun_publication::store::PublicationStore::open(
+        &dir.path().join("data/artifacts").join(super::PUBLISHED_DIR),
+    )
+    .unwrap();
+    let read = |root: agentrun_identity::ObjectDigest| RootRead {
+        version: version(),
+        request_id: crate::peer::PeerClient::request_id(),
+        artifact_id: artifact.to_string(),
+        manifest_digest: manifest.as_bytes().to_vec(),
+        root_digest: root.as_bytes().to_vec(),
+        tenant_id: artifact.tenant().to_string(),
+        ends: Some(serving.client.ends(&serving.peer)),
+        operation_id: Vec::new(),
+        maximum_bytes: 4 << 20,
+    };
+    let digest = root_name(&bytes);
+    let before = serving
+        .client
+        .root(&serving.peer, read(digest), soon())
+        .await;
+    assert!(
+        matches!(
+            before,
+            Err(PeerFailure::Refused {
+                retryable: false,
+                ..
+            })
+        ),
+        "a root the node does not keep is absent: {before:?}"
+    );
+    assert_eq!(store.keep_root(&artifact, &bytes).unwrap(), digest);
+    let served = serving
+        .client
+        .root(&serving.peer, read(digest), soon())
+        .await
+        .unwrap();
+    assert_eq!(served.as_ref(), bytes.as_slice());
 }

@@ -283,6 +283,22 @@ impl EgressSupervisor {
         }
     }
 
+    /// The group that holds `execution`'s place, where one does.
+    pub fn group_of(&self, execution: &ExecutionKey) -> Option<Uuid> {
+        self.state.lock().assigned.get(execution).copied()
+    }
+
+    /// The executions placed in `group`, in the order they were placed: what a new feed to its
+    /// worker replays.
+    pub fn executions_of(&self, group: &Uuid) -> Vec<ExecutionKey> {
+        self.state
+            .lock()
+            .groups
+            .get(group)
+            .map(|group| group.executions.clone())
+            .unwrap_or_default()
+    }
+
     /// `group` is unhealthy: it takes no new execution.
     pub fn mark_unhealthy(&self, group: &Uuid) {
         if let Some(group) = self.state.lock().groups.get_mut(group) {

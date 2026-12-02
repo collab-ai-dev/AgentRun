@@ -173,3 +173,16 @@ fn tokens_are_deterministic() {
     assert_eq!(a.token().matches('.').count(), 2);
     assert_eq!(a.token().rsplit('.').next().map(str::len), Some(86));
 }
+
+#[test]
+fn a_seed_s_text_reads_back_as_the_same_issuer() {
+    let seed = [9u8; 32];
+    let text = TicketIssuer::seed_text(&seed);
+    assert_eq!(text.len(), 43);
+    let read = TicketIssuer::from_seed_text(kid("k1"), &format!("{text}\n")).unwrap();
+    let made = TicketIssuer::new(kid("k1"), &seed);
+    assert_eq!(
+        read.issuer_key().public_key(),
+        made.issuer_key().public_key()
+    );
+}

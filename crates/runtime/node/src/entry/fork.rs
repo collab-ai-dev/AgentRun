@@ -16,7 +16,9 @@ use agentrun_vmm_driver::Driver;
 use snafu::ResultExt;
 
 use crate::engine::{Access, Engine};
-use crate::entry::{CreateRequest, Mutation, SandboxView, SnapshotRequest, StartSource};
+use crate::entry::{
+    CreateRequest, Mutation, SandboxView, SnapshotRequest, StartOptions, StartSource,
+};
 use crate::error::{EngineError, Result, StoreSnafu};
 
 /// A fork on a standalone node.
@@ -99,7 +101,12 @@ impl<D: Driver + 'static> Engine<D> {
             create.placement_operation_id = None;
             create.target_instance = None;
             create.digest = SemanticDigest::of_bytes(format!("{operation}:{slot}").as_bytes());
-            match self.create(create) {
+            // A child waits at the restore gate for a place, rather than ending the fork.
+            let options = StartOptions {
+                fork_child: true,
+                ..StartOptions::default()
+            };
+            match self.create_with(&create, None, None, &options) {
                 Ok(created) => children.push(created.sandbox),
                 Err(error) => {
                     failure = Some(error);

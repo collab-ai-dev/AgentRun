@@ -230,6 +230,25 @@ pub enum StoreError {
         #[snafu(implicit)]
         location: Location,
     },
+
+    /// A file the maintenance tool writes cannot be written.
+    #[snafu(display("cannot write {}", path.display()))]
+    WriteFile {
+        path: PathBuf,
+        #[snafu(source)]
+        error: std::io::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    /// A file does not read as a store backup.
+    #[snafu(display("{} is not a whole store backup: {detail}", path.display()))]
+    BadBackup {
+        path: PathBuf,
+        detail: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
 }
 
 /// The result of a store call.

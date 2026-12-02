@@ -175,13 +175,6 @@ pub enum PublicationError {
         location: Location,
     },
 
-    #[snafu(display("the cell could not say which copies are present"))]
-    Registry {
-        source: BoxError,
-        #[snafu(implicit)]
-        location: Location,
-    },
-
     #[snafu(display("a store of the pending encode failed"))]
     EncodeStore {
         source: BoxError,
@@ -239,8 +232,7 @@ impl PublicationError {
                 }
                 Fault::NotHere | Fault::Permanent => FailureClass::Blocked,
             },
-            PublicationError::Registry { source, .. }
-            | PublicationError::Readiness { source, .. }
+            PublicationError::Readiness { source, .. }
             | PublicationError::EncodeStore { source, .. } => {
                 if source.is_retryable() {
                     FailureClass::Retryable
@@ -279,8 +271,7 @@ impl ErrorExt for PublicationError {
     fn status_code(&self) -> StatusCode {
         match self {
             PublicationError::Origin { source, .. } => source.status_code(),
-            PublicationError::Registry { source, .. }
-            | PublicationError::Readiness { source, .. }
+            PublicationError::Readiness { source, .. }
             | PublicationError::EncodeStore { source, .. } => source.status_code(),
             PublicationError::Chain { source, .. } => source.status_code(),
             PublicationError::Fenced { .. } => StatusCode::Internal(InternalCode::Conflict),

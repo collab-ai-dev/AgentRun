@@ -21,6 +21,8 @@ pub struct PublicationMetrics {
     pub sent_bytes_total: Counter,
     /// Bytes a send found already present.
     pub present_bytes_total: Counter,
+    /// Lookups of present copies the cell did not answer: their names went to new copies.
+    pub present_lookups_failed_total: Counter,
     /// Roots stored.
     pub roots_total: Counter,
     /// Steps that failed.

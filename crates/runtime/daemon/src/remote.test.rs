@@ -72,3 +72,95 @@ fn the_remote_process_is_ready_once_its_socket_is_bound_and_stops_when_asked() {
     wait_for(&socket, "STOPPING=1");
     running.join().unwrap().unwrap();
 }
+
+#[test]
+fn a_standalone_node_s_remote_process_asks_no_cell() {
+    let root = Path::new("/srv/n");
+    let configuration = configuration(root);
+    assert!(super::RemoteCell::of(&configuration).unwrap().is_none());
+    let mut managed = configuration.clone();
+    managed.node.managed = true;
+    managed.node.control_plane_url = None;
+    assert!(
+        super::RemoteCell::of(&managed).is_err(),
+        "a managed node names its cell"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_remote_process_asks_its_cell_with_the_node_token_and_reads_a_rotated_one() {
+    use agentrun_remote::copies::{CellCalls, present_path};
+    use axum::Json;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::post;
+    use parking_lot::Mutex;
+    use std::sync::Arc;
+
+    // A short root: the node file's socket paths must fit `sun_path`.
+    let dir = short_dir("rc");
+    let token_file = dir.path().join("node.token");
+    let write_token = |token: &str| {
+        std::fs::write(&token_file, token).unwrap();
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    write_token("old-node-token");
+    let seen: Arc<Mutex<Vec<(String, String, serde_json::Value)>>> = Arc::default();
+    let router = axum::Router::new().route(
+        "/internal/v1/origins/{origin}/copies:present",
+        post({
+            let seen = Arc::clone(&seen);
+            move |axum::extract::Path(origin): axum::extract::Path<String>,
+                  headers: HeaderMap,
+                  Json(body): Json<serde_json::Value>| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let token = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    seen.lock().push((origin, token.clone(), body));
+                    if token == "Bearer new-node-token" {
+                        (StatusCode::OK, Json(serde_json::json!({"copies": []})))
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(serde_json::json!({})))
+                    }
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+
+    let mut configuration = configuration(dir.path());
+    configuration.node.managed = true;
+    configuration.node.control_plane_url = Some(format!("http://{address}"));
+    configuration.node.node_token_file = Some(token_file.clone());
+    let cell = super::RemoteCell::of(&configuration).unwrap().unwrap();
+    let path = present_path("drill");
+    let body = serde_json::json!({"names": ["sha256:00"]});
+    // The cell refuses the token the process started with, and the file holds no other.
+    let (status, _) = cell.post(&path, &body).await.unwrap();
+    assert_eq!(status, 401);
+    // The node's token rotates: the next call the cell refuses reads it again and is sent again.
+    write_token("new-node-token");
+    let (status, answer) = cell.post(&path, &body).await.unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(&answer[..], br#"{"copies":[]}"#);
+    let seen = seen.lock();
+    assert!(
+        seen.iter()
+            .all(|(origin, _, sent)| origin == "drill" && *sent == body)
+    );
+    assert_eq!(
+        seen.iter()
+            .map(|(_, token, _)| token.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "Bearer old-node-token",
+            "Bearer old-node-token",
+            "Bearer new-node-token"
+        ]
+    );
+}

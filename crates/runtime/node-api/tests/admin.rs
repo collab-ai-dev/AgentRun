@@ -88,20 +88,31 @@ async fn livez_fails_once_the_engine_stopped() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_template_routes_answer_unsupported() {
+async fn a_registration_checks_its_body_and_the_startup_route_answers_unsupported() {
     let node = TestNode::new();
     let router = node.router();
-    let register = call(
-        &router,
-        "PUT",
-        "/v1/templates/base",
-        Some(ADMIN),
-        &[],
-        Some(json!({"backend": "simulated", "rootfs": {"path": "/x"}, "mounts": []})),
-    )
-    .await;
-    assert_eq!(register.status, StatusCode::BAD_REQUEST);
-    assert_eq!(register.code(), "unsupported_combination");
+    for body in [
+        json!({"backend": "simulated", "rootfs": {"path": "/x"}, "unknown": 1}),
+        json!({"backend": "simulated", "rootfs": {"path": "relative"}}),
+        json!({"backend": "elsewhere", "rootfs": {"path": "/x"}}),
+    ] {
+        let register = call(
+            &router,
+            "PUT",
+            "/v1/templates/base",
+            Some(ADMIN),
+            &[],
+            Some(body),
+        )
+        .await;
+        assert_eq!(
+            register.status,
+            StatusCode::BAD_REQUEST,
+            "{:#}",
+            register.body
+        );
+        assert_eq!(register.code(), "invalid_request");
+    }
     let startup = call(
         &router,
         "POST",

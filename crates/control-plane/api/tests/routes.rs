@@ -953,3 +953,95 @@ async fn the_e2b_facade_is_mounted_under_its_prefix() {
         .await;
     assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn a_node_asks_which_names_have_a_present_copy_on_its_origin() {
+    use agentrun_cp_store::backend::{Access, Row, Value};
+    use agentrun_cp_store::logic::copies;
+    use agentrun_cp_store::schema::Table;
+    use agentrun_identity::{CopyId, ObjectDigest, Uuid};
+
+    let (router, store) = store_router_and_store();
+    let cell = Cell::with(router, "").await;
+    let a = &cell.nodes[0];
+    let name = |seed: u8| ObjectDigest::from_bytes([seed; 32]).to_string();
+    let copy = |seed: u8| {
+        let mut bytes = [seed; 16];
+        bytes[6] = 0x70;
+        bytes[8] = 0x80;
+        CopyId::from_uuid(Uuid::from_bytes(bytes))
+    };
+    let (absent, condemned, present) = (name(1), name(2), name(3));
+    let held = copy(4);
+    let (doomed_name, doomed_key) = (condemned.clone(), copies::copy_key(&condemned, &copy(5)));
+    let held_name = present.clone();
+    store
+        .call_blocking(Access::Write, &|tx| {
+            copies::record_present(tx, "o1", &held_name, &held, "art")?;
+            tx.insert(&Row::new(
+                Table::ArtifactCopies,
+                vec![
+                    Value::text("o1"),
+                    Value::text(&doomed_key),
+                    Value::text(&doomed_name),
+                    Value::Null,
+                    Value::text("condemned"),
+                ],
+            )?)
+        })
+        .unwrap();
+    let path = "/internal/v1/origins/o1/copies:present";
+    let body = json!({"names": [absent, condemned, present]});
+    let answer = cell
+        .call(
+            Method::POST,
+            path,
+            Some(&a.identity_token),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
+    assert_eq!(
+        answer.body,
+        json!({"copies": [
+            {"name": absent, "copy": null},
+            {"name": condemned, "copy": null},
+            {"name": present, "copy": held.to_string()},
+        ]}),
+        "absent and condemned answer none; a present copy answers its key suffix"
+    );
+
+    let anonymous = cell
+        .call(Method::POST, path, None, Some(body.clone()))
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+    let tenant = cell
+        .call(Method::POST, path, Some(TENANT_TOKEN), Some(body.clone()))
+        .await;
+    assert_eq!(tenant.status, StatusCode::FORBIDDEN);
+
+    let too_many: Vec<String> = (0..4_097u32)
+        .map(|i| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&i.to_be_bytes());
+            ObjectDigest::from_bytes(bytes).to_string()
+        })
+        .collect();
+    for (path, body) in [
+        (path, json!({"names": []})),
+        (path, json!({"names": too_many})),
+        (path, json!({"names": ["sha256:not-hex"]})),
+        (path, json!({"names": ["blobs/x"]})),
+        (path, json!({"names": [absent, absent]})),
+        (
+            "/internal/v1/origins/Not_An_Origin/copies:present",
+            body.clone(),
+        ),
+    ] {
+        let refused = cell
+            .call(Method::POST, path, Some(&a.identity_token), Some(body))
+            .await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+        assert_eq!(refused.body["code"], "invalid_request");
+    }
+}

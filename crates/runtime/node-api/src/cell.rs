@@ -1,7 +1,15 @@
-//! The bodies of the node-to-cell calls of an archive (`archives:commit`, `archives:abandon`,
-//! `archives:fail`), built from what the node holds: the paused row, the checkpoint's record as
-//! its seal wrote it, and its publication's status. The transport and the node's credential
-//! are the composing binary's.
+//! The bodies of the node-to-cell calls, built from what the node holds, and the node's reading
+//! of their answers. The transport and the node's credential are the composing binary's.
+//!
+//! - Registration (`nodes/register`): the node's identity, addresses, tag, catalog, what it
+//!   sells and its capabilities, nothing that changes per beat ([`NodeApi::registration`]). An
+//!   accepted answer is adopted in order: the node marks its tag accepted, clears a tag
+//!   conflict, then records every decided condemnation the answer carries, so an incarnation
+//!   admitted after a decision still honors it ([`NodeApi::adopt_registration`]). A tag bound
+//!   to another node is drawn again before acceptance ([`NodeApi::redraw_tag`]); a node ID
+//!   bound to another tag closes the admission fence ([`NodeApi::tag_conflict`]).
+//! - Archives (`archives:commit`, `archives:abandon`, `archives:fail`): from the paused row, the
+//!   checkpoint's record as its seal wrote it, and its publication's status.
 //!
 //! The node records no compatibility or boot fingerprint of a checkpoint: each is the canonical
 //! digest of what the node does record (the backend, the CPU template and the agent wire; the
@@ -9,13 +17,15 @@
 
 use std::collections::HashMap;
 
-use agentrun_identity::Uuid;
+use agentrun_identity::{NodeTag, Uuid};
 use agentrun_internal_api::models as internal;
+use agentrun_node::policies::PolicyCatalog;
 use agentrun_node::subsystems::ArchiveAttempt;
-use agentrun_node::{Engine, PublicationStatus};
+use agentrun_node::{CondemnationMode, Engine, FenceReason, LaneKind, PublicationStatus};
 use agentrun_vmm_driver::Driver;
+use snafu::ResultExt;
 
-use crate::error::{NodeApiError, Result};
+use crate::error::{LaunchSnafu, NodeApiError, Result};
 use crate::record::{Owner, disk_mib, node_record};
 use crate::server::NodeApi;
 use crate::start::digest_of;
@@ -100,11 +110,9 @@ fn archive_artifact<D: Driver + 'static>(
         manifest_digest: content.manifest_digest.to_string(),
         compatibility_fingerprint: digest_of("a compatibility", &compatibility)?.to_string(),
         cpu_template: checkpoint.cpu_template.clone(),
-        restore_format: internal::RestoreFormat {
-            family: backend.to_owned(),
-            revision: 1,
-            virt: None,
-        },
+        // The format the node's inventory states, so a restore of the archive is placed on a
+        // node that reads it.
+        restore_format: crate::facts::inventory::restore_format(engine),
         agent_wire,
         memory_base: None,
         boot_fingerprint: digest_of("a boot shape", &checkpoint.boot_shape)?.to_string(),
@@ -129,7 +137,163 @@ fn archive_artifact<D: Driver + 'static>(
     })
 }
 
+/// Where the node is reached, as its registration states it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeAddresses {
+    /// The control listener, as a URL (`https://host:port`).
+    pub control: String,
+    /// The data-plane listener, as a URL.
+    pub data_plane: String,
+    /// The fact and placement listener, as `host:port`; none where the node serves no facts.
+    pub fact: Option<String>,
+}
+
+/// The longest beat a registration states, in seconds.
+const MAX_BEAT_SECS: u64 = 300;
+
+/// The CPU template a registration names where neither the node file nor the driver names one.
+const HOST_TEMPLATE: &str = "host";
+
+fn condemnation_mode(mode: internal::CondemnationMode) -> CondemnationMode {
+    match mode {
+        internal::CondemnationMode::DryRun => CondemnationMode::DryRun,
+        internal::CondemnationMode::Observe => CondemnationMode::Observe,
+        internal::CondemnationMode::Enforce => CondemnationMode::Enforce,
+    }
+}
+
 impl<D: Driver + 'static> NodeApi<D> {
+    /// The node's registration: its incarnation, tag and `addresses`, its catalog, what it sells
+    /// and its capabilities, its restore format, memory backends and root realizations, its
+    /// network as `network` states it and its CPU as `cpu` names it (the node fills the
+    /// templates), sent at `sent_at_ms`.
+    pub fn registration(
+        &self,
+        addresses: &NodeAddresses,
+        network: internal::NetworkCapability,
+        cpu: internal::NodeCpuLabel,
+        sent_at_ms: i64,
+    ) -> Result<internal::NodeRegistrationRequest> {
+        let shared = self.shared();
+        let engine = &shared.engine;
+        let settings = &shared.settings;
+        let identity = engine.identity();
+        let allocatable = engine
+            .settings()
+            .ceiling
+            .to_resource_vector()
+            .context(LaunchSnafu)?
+            .iter()
+            .map(|(name, quantity)| (name.as_str().to_owned(), quantity))
+            .collect();
+        let wire = shared.catalog.wire();
+        let (current_template, qualified_templates) =
+            crate::facts::inventory::cpu_templates(engine, settings)
+                .unwrap_or_else(|| (HOST_TEMPLATE.to_owned(), Vec::new()));
+        let mut remote_memory = settings.memory_backends.clone();
+        remote_memory.sort();
+        remote_memory.dedup();
+        let mut rootfs = settings.root_realizations.clone();
+        rootfs.sort();
+        rootfs.dedup();
+        Ok(internal::NodeRegistrationRequest {
+            instance: internal::NodeInstanceKey {
+                node_id: identity.node_id().to_string(),
+                instance_uid: identity.instance().uuid(),
+            },
+            node_tag: identity.node_tag().to_string(),
+            control_address: addresses.control.clone(),
+            data_plane_address: addresses.data_plane.clone(),
+            fact_address: addresses.fact.clone(),
+            beat_interval_secs: settings.beat_interval.as_secs().clamp(1, MAX_BEAT_SECS),
+            sent_at: sent_at_ms,
+            catalog: internal::NodeResourceCatalog {
+                revision: wire.revision.max(1),
+                descriptors: wire
+                    .descriptors
+                    .iter()
+                    .map(|descriptor| descriptor.name.clone())
+                    .collect(),
+            },
+            capabilities: crate::facts::inventory::capabilities(engine, settings),
+            allocatable,
+            network,
+            cpu: internal::NodeCpuLabel {
+                current_template: if current_template.is_empty() {
+                    HOST_TEMPLATE.to_owned()
+                } else {
+                    current_template
+                },
+                qualified_templates: qualified_templates.into_iter().take(32).collect(),
+                ..cpu
+            },
+            restore_format: Some(crate::facts::inventory::restore_format(engine)),
+            remote_memory,
+            rootfs,
+        })
+    }
+
+    /// Adopts an accepted registration, in order: the tag is accepted (never drawn again), a tag
+    /// conflict clears, then every condemnation the answer carries that is not purged is held,
+    /// a decided one by the copies it dooms. Answers the condemnations held. A failure leaves
+    /// the node unregistered, and the registration is sent again.
+    pub async fn adopt_registration(
+        &self,
+        answer: &internal::NodeRegistrationAccepted,
+    ) -> Result<usize> {
+        let condemnations: Vec<(String, u64, CondemnationMode, Vec<String>)> = answer
+            .condemnations
+            .iter()
+            .filter(|held| {
+                held.state != internal::CondemnationState::Purged && held.purged_at.is_none()
+            })
+            .map(|held| {
+                let candidates = if held.state == internal::CondemnationState::Decided {
+                    held.doomed.clone()
+                } else {
+                    held.candidates.clone()
+                };
+                (
+                    held.origin_id.clone(),
+                    held.condemnation_id,
+                    condemnation_mode(held.mode),
+                    candidates,
+                )
+            })
+            .collect();
+        self.shared()
+            .run(LaneKind::Mutations, move |engine| {
+                engine.identity().accept_tag(engine.store())?;
+                engine.fence().clear(FenceReason::TagConflict);
+                for (origin, id, mode, candidates) in &condemnations {
+                    engine.hold_condemnation(origin, *id, *mode, candidates.clone())?;
+                }
+                Ok(condemnations.len())
+            })
+            .await
+    }
+
+    /// Draws the node's tag again, as a registration that found it bound to another node does
+    /// before the cell accepted it; refused once accepted.
+    pub async fn redraw_tag(&self) -> Result<NodeTag> {
+        self.shared()
+            .run(LaneKind::Mutations, |engine| {
+                Ok(engine.identity().redraw_tag(engine.store())?)
+            })
+            .await
+    }
+
+    /// The cell found the node ID bound to another tag: the admission fence closes until a later
+    /// registration is accepted.
+    pub fn tag_conflict(&self) {
+        self.shared().engine.fence().close(FenceReason::TagConflict);
+    }
+
+    /// The node's network policy catalog, where a source of the cell fills it.
+    pub fn policy_catalog(&self) -> Option<PolicyCatalog> {
+        self.shared().settings.policies.clone()
+    }
+
     /// `archives:commit` of `attempt`, whose attempt the node names `attempt_id`.
     pub fn archive_commit(
         &self,

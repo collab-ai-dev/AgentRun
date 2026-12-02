@@ -272,18 +272,89 @@ fn stock_restored_from_a_checkpoint_owes_its_hook_to_the_take() {
 fn a_profile_refills_its_stock() {
     let node = FakeNode::new();
     let engine = node.engine();
-    engine.set_warm_profiles(vec![crate::WarmProfile {
-        key: KEY.to_owned(),
-        count: 2,
-        create: node.boot_request(sandbox()),
-        network_open: false,
-    }]);
+    engine.set_warm_profiles(vec![profile(&node, 2, 0)]);
     let built = engine.refill_warm();
     assert_eq!(built.len(), 2);
     assert!(built.iter().all(Result::is_ok));
     assert!(engine.refill_warm().is_empty(), "the profile is full");
     engine.take(take(KEY)).unwrap();
     assert_eq!(engine.refill_warm().len(), 1, "a take is replaced");
+}
+
+fn profile(node: &FakeNode, count: usize, frozen_count: usize) -> crate::WarmProfile {
+    crate::WarmProfile {
+        key: KEY.to_owned(),
+        count,
+        frozen_key: FROZEN.to_owned(),
+        frozen_count,
+        create: node.boot_request(sandbox()),
+        network_open: false,
+        options: crate::StartOptions::default(),
+        last_failure: None,
+    }
+}
+
+#[test]
+fn a_profile_keeps_its_frozen_stock_beside_its_running_stock() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    engine.set_warm_profiles(vec![profile(&node, 1, 1)]);
+    let built = engine.refill_warm();
+    assert_eq!(built.len(), 2);
+    assert!(built.iter().all(Result::is_ok));
+    node.engine().run_chores();
+    let stock = engine.warm_index().list();
+    assert_eq!(stock.iter().filter(|s| s.frozen).count(), 1);
+    assert_eq!(stock.iter().filter(|s| !s.frozen).count(), 1);
+    assert!(engine.refill_warm().is_empty(), "both tiers are full");
+    engine.take(take(FROZEN)).unwrap();
+    assert_eq!(engine.refill_warm().len(), 1, "a frozen take is replaced");
+}
+
+#[test]
+fn a_profile_whose_build_fails_keeps_the_failure() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let mut failing = profile(&node, 1, 0);
+    failing.create.source = crate::StartSource::Template {
+        reference: "missing".to_owned(),
+    };
+    engine.set_warm_profiles(vec![failing]);
+    let built = engine.refill_warm();
+    assert_eq!(built.len(), 1);
+    assert!(built[0].is_err());
+    let failure = engine.warm_profiles()[0].last_failure.clone().unwrap();
+    assert!(!failure.code.is_empty());
+    assert!(failure.message.contains("not held"), "{}", failure.message);
+    // A profile set again under the same key keeps it.
+    engine.set_warm_profiles(vec![profile(&node, 1, 0)]);
+    assert!(engine.warm_profiles()[0].last_failure.is_some());
+}
+
+#[test]
+fn stock_is_built_with_no_mount_and_is_never_resizable() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let mut create = node.boot_request(sandbox());
+    create.vcpus_resize = Some(agentrun_domain::VcpusResize::new(4).unwrap());
+    let build = super::StockBuild {
+        key: KEY.to_owned(),
+        network_open: false,
+        frozen: false,
+    };
+    assert!(matches!(
+        engine.build_stock(create, build.clone(), None, crate::StartOptions::default()),
+        Err(EngineError::InvalidRequest { .. })
+    ));
+    let built = engine
+        .build_stock(
+            node.boot_request(sandbox()),
+            build,
+            None,
+            crate::StartOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(built.sandbox.state(), NodeState::Warm);
 }
 
 // ---------------------------------------------------------------- frozen stock and restarts

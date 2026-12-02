@@ -72,9 +72,14 @@ impl<D: Driver + 'static> Shared<D> {
     /// The node's state now, published.
     pub(crate) async fn published(&self) -> Result<Published> {
         let catalog = Arc::clone(&self.catalog);
+        let sources = crate::facts::ReportSources {
+            actor: Some(Arc::clone(&self.actor)),
+            mount_plane: self.settings.mount_plane.clone(),
+            holdings: self.settings.templates.clone(),
+        };
         let snapshot = self
             .run(LaneKind::Reads, move |engine| {
-                StateSnapshot::read(engine, &catalog)
+                StateSnapshot::read_with(engine, &catalog, &sources)
             })
             .await?;
         Ok(self.publisher.publish(snapshot))
@@ -149,6 +154,9 @@ impl<D: Driver + 'static> NodeApi<D> {
                 u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
             })
             .max(1);
+        if !engine.settings().managed {
+            crate::profiles::restore(&engine, settings.native_network);
+        }
         let catalog = Arc::new(CatalogIndex::standard(1)?);
         let roster = RosterFeed::attach(engine.store());
         let placement = PlacementState::new(settings.placement);

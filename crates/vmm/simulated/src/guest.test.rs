@@ -71,7 +71,7 @@ fn served(behavior: AgentBehavior) -> (tempfile::TempDir, PathBuf, Arc<Simulated
     let dir = tempfile::Builder::new().prefix("g").tempdir().unwrap();
     let path = dir.path().join("v.sock");
     let guest = SimulatedGuest::new(behavior, None);
-    let server = Server::vsock(&path, Arc::clone(&guest)).unwrap();
+    let server = Server::vsock(&path, Arc::clone(&guest), None).unwrap();
     (dir, path, guest, server)
 }
 
@@ -303,4 +303,66 @@ fn a_prelude_is_one_short_line() {
     );
     let mut cut = Cursor::new(b"CONNECT".to_vec());
     assert_eq!(read_line(&mut cut, 32).unwrap(), None);
+}
+
+/// A workload that echoes every byte back, uppercased, so the test sees it ran.
+#[derive(Debug)]
+struct Echo;
+
+impl GuestWorkload for Echo {
+    fn serve_agent(&self, _vm: BackendId, stream: UnixStream) {
+        std::thread::spawn(move || {
+            let mut reader = stream.try_clone().unwrap();
+            let mut writer = stream;
+            let mut chunk = [0u8; 256];
+            while let Ok(read) = reader.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                let upper: Vec<u8> = chunk[..read].to_ascii_uppercase();
+                if writer.write_all(&upper).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn a_workload_serves_the_agent_port_only_while_the_vcpus_run() {
+    let dir = tempfile::Builder::new().prefix("g").tempdir().unwrap();
+    let path = dir.path().join("v.sock");
+    let guest = SimulatedGuest::new(AgentBehavior::Answers, None);
+    let vm = BackendId::new(agentrun_identity::BackendKind::Firecracker, 1, 1).unwrap();
+    let workload: Arc<dyn GuestWorkload> = Arc::new(Echo);
+    let server = Server::vsock(&path, Arc::clone(&guest), Some((workload, vm))).unwrap();
+    guest.set_running(true);
+    let (mut reader, mut writer) = connect(&path, AGENT_PORT);
+    writer.write_all(b"hello\n").unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(line, "HELLO\n");
+
+    // A stopped guest answers nothing until its vCPUs run again.
+    guest.set_running(false);
+    writer.write_all(b"again\n").unwrap();
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut held = String::new();
+    assert!(reader.read_line(&mut held).is_err(), "{held:?}");
+    guest.set_running(true);
+    reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut late = String::new();
+    reader.read_line(&mut late).unwrap();
+    assert_eq!(format!("{held}{late}"), "AGAIN\n");
+
+    // The VM's end ends the connection.
+    server.stop();
+    let mut rest = String::new();
+    assert_eq!(reader.read_line(&mut rest).unwrap_or(0), 0);
 }

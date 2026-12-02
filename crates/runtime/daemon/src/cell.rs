@@ -1,24 +1,35 @@
 //! The node-to-cell calls of a managed node: a client of the API servers at
 //! `node.control_plane_url` with the node's `nodeIdentity` token (mutual TLS where the URL is
-//! https, cleartext otherwise), and the engine's [`ArchiveAuthority`] over it (`archives:commit`,
-//! `archives:abandon`, `archives:fail`).
+//! https, cleartext otherwise), and over it:
+//!
+//! - the engine's [`ArchiveAuthority`] (`archives:commit`, `archives:abandon`, `archives:fail`);
+//! - the control-plane link ([`start_link`]): the registration loop, which registers until the
+//!   cell accepts and adopts what the answer carries, and registers again only when a call is
+//!   answered `node_registration_required` (a transport failure never drops a registered node
+//!   back); and the network policy maintenance loop over the node's policy catalog.
 //!
 //! Each attempt of an archive is named by an [`ArchiveAttemptId`] minted once and kept under
 //! `<system_dir>/archive-attempts/`, so a call sent again after a lost answer or a restart names
 //! the same attempt; a decided answer forgets it. A transport error or an answer that does not
 //! decode is never an answer: the engine sends the call again.
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use agentrun_error::BoxError;
-use agentrun_identity::{ArchiveAttemptId, Uuid};
+use agentrun_identity::{ArchiveAttemptId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
+use agentrun_node::policies::{self, PolicyCatalog};
 use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt, ArchiveAuthority};
-use agentrun_node_api::NodeApi;
-use agentrun_node_api::cell::{abandon_answer, archive_abandon, archive_fail, commit_answer};
-use agentrun_tls::{ConnectorSettings, HopIdentity, PooledConnector};
+use agentrun_node_api::cell::{
+    NodeAddresses, abandon_answer, archive_abandon, archive_fail, commit_answer,
+};
+use agentrun_node_api::{NodeApi, NodeApiSettings, PeerKey, TemplateHoldings};
+use agentrun_node_config::{GuestProfile, NodeConfiguration, Origin, Transport as Listened};
+use agentrun_tls::{ConnectorSettings, HopIdentity, IdentityFiles, PooledConnector};
 use bytes::Bytes;
 use http::{Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
@@ -26,11 +37,16 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use tokio::runtime::Handle;
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{DaemonError, Result};
 
 /// The most bytes of an answer a node-to-cell call reads.
 pub const MAX_ANSWER_BYTES: usize = 4 << 20;
+
+/// The most bytes of a policy catalog sync's answer.
+pub const MAX_POLICY_SYNC_BYTES: usize = 18 << 20;
 
 /// The directory of the archive attempts' names under the system directory.
 pub const ATTEMPTS_DIR: &str = "archive-attempts";
@@ -107,6 +123,16 @@ impl CellClient {
         path: &str,
         body: &T,
     ) -> std::result::Result<(StatusCode, Bytes), BoxError> {
+        self.post_bounded(path, body, MAX_ANSWER_BYTES).await
+    }
+
+    /// POSTs `body` as JSON to `path`; answers the status and the body, at most `limit` bytes.
+    pub async fn post_bounded<T: serde::Serialize>(
+        &self,
+        path: &str,
+        body: &T,
+        limit: usize,
+    ) -> std::result::Result<(StatusCode, Bytes), BoxError> {
         let bytes = serde_json::to_vec(body).map_err(|error| unanswered(error.to_string()))?;
         let uri: Uri = format!("{}{path}", self.base)
             .parse()
@@ -128,7 +154,7 @@ impl CellClient {
             }
             .map_err(|error| unanswered(error.to_string()))?;
             let status = response.status();
-            let limited = http_body_util::Limited::new(response.into_body(), MAX_ANSWER_BYTES);
+            let limited = http_body_util::Limited::new(response.into_body(), limit);
             let body = limited
                 .collect()
                 .await
@@ -286,6 +312,636 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
             )))
         }
     }
+}
+
+// ---------------------------------------------------------------- the control-plane link
+
+/// Where the node's registration stands, shared by every call of the link.
+#[derive(Debug, Default)]
+pub struct Registration {
+    registered: AtomicBool,
+    accepted: AtomicU64,
+    required: Notify,
+}
+
+impl Registration {
+    /// Whether the cell accepted this process's registration and the node adopted its answer.
+    pub fn is_registered(&self) -> bool {
+        self.registered.load(Ordering::SeqCst)
+    }
+
+    /// The registrations this process sent that the cell accepted.
+    pub fn accepted(&self) -> u64 {
+        self.accepted.load(Ordering::SeqCst)
+    }
+
+    /// A call was answered `node_registration_required`: the node registers again.
+    pub fn require(&self) {
+        self.registered.store(false, Ordering::SeqCst);
+        self.required.notify_one();
+    }
+
+    fn accept(&self) {
+        self.accepted.fetch_add(1, Ordering::SeqCst);
+        self.registered.store(true, Ordering::SeqCst);
+    }
+}
+
+/// The internal code of a refusal's body, where it is one.
+fn refusal_code(body: &[u8]) -> Option<internal::InternalErrorCode> {
+    serde_json::from_slice::<internal::InternalError>(body)
+        .ok()
+        .map(|error| error.code)
+}
+
+/// Whether an answer is the typed `node_registration_required`: the only answer that drops a
+/// registered node back to registering.
+pub fn registration_required(status: StatusCode, body: &[u8]) -> bool {
+    !status.is_success()
+        && refusal_code(body) == Some(internal::InternalErrorCode::NodeRegistrationRequired)
+}
+
+/// What one registration came to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Registered {
+    /// The cell accepted it and the node adopted its answer, holding these condemnations.
+    Accepted {
+        /// The condemnations the answer carried that the node now holds.
+        condemnations: usize,
+    },
+    /// The tag names another node: the node drew another before the next registration.
+    TagTaken,
+    /// The node ID is bound to another tag: the admission fence is closed until a later
+    /// registration is accepted.
+    TagConflict,
+    /// The cell refused it, or its answer could not be adopted.
+    Refused(String),
+    /// No answer the node can act on.
+    Unanswered(String),
+}
+
+fn scheme_of(transport: Listened) -> &'static str {
+    match transport {
+        Listened::LoopbackCleartext | Listened::TrustedProxy => "http",
+        Listened::Permissive | Listened::Tls => "https",
+    }
+}
+
+/// Where the cell reaches the node: the control listener as a URL (its advertised address, else
+/// the bound one), the data plane as the network process serves it, and the fact listener as
+/// `host:port` (its advertised address, else the bound one), which the cell dials over TLS.
+pub fn node_addresses(
+    configuration: &NodeConfiguration,
+    control: SocketAddr,
+    facts: Option<SocketAddr>,
+) -> NodeAddresses {
+    let authority = configuration
+        .api
+        .advertise
+        .clone()
+        .unwrap_or_else(|| control.to_string());
+    NodeAddresses {
+        control: format!("{}://{authority}", scheme_of(configuration.api.transport)),
+        data_plane: crate::control::data_plane_address(configuration),
+        fact: configuration
+            .node
+            .fact_advertise
+            .clone()
+            .or_else(|| facts.map(|address| address.to_string())),
+    }
+}
+
+/// The smallest MTU a registration states.
+const MIN_MTU: u32 = 576;
+
+/// The node's network as its registration states it: what the node file configures for native
+/// networking. The control process runs no network probe of its own, so the probe's generation
+/// is the first and its observation is the registration's.
+pub fn network_capability(
+    configuration: &NodeConfiguration,
+    now_ms: i64,
+) -> internal::NetworkCapability {
+    let native = &configuration.network.native;
+    let mut families = std::collections::HashSet::new();
+    if native.enabled {
+        if native.guest_profile.ipv4() {
+            families.insert(internal::network_capability::NativeGuestFamilies::Ipv4);
+        }
+        if native.guest_profile.ipv6() {
+            families.insert(internal::network_capability::NativeGuestFamilies::Ipv6);
+        }
+    }
+    let beats = i64::try_from(
+        configuration
+            .node
+            .heartbeat_interval_secs
+            .saturating_mul(3_000),
+    )
+    .unwrap_or(i64::MAX);
+    internal::NetworkCapability {
+        egress_connect_v4: native.enabled && native.guest_profile != GuestProfile::Ipv6Only,
+        egress_connect_v6: native.enabled && native.guest_profile != GuestProfile::Ipv4Only,
+        nat64: false,
+        native_guest_families: families,
+        dns: native.enabled,
+        mtu: native.mtu.max(MIN_MTU),
+        probe_generation: 1,
+        observed_at: now_ms,
+        valid_until: now_ms.saturating_add(beats),
+    }
+}
+
+/// The host's CPU as `/proc/cpuinfo` names it; `unknown` where it does not.
+pub fn cpu_label() -> internal::NodeCpuLabel {
+    let text = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let field = |names: &[&str]| {
+        text.lines()
+            .find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                names.contains(&key.trim()).then(|| value.trim().to_owned())
+            })
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "unknown".to_owned())
+    };
+    internal::NodeCpuLabel {
+        vendor: field(&["vendor_id", "CPU implementer"]),
+        family: field(&["cpu family", "CPU architecture"]),
+        model: field(&["model", "CPU part"]),
+        meltdown: None,
+        current_template: String::new(),
+        qualified_templates: Vec::new(),
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// The client of a managed node's cell, with its `nodeIdentity` token and, for an https URL, the
+/// node's `[tls]` identity; none on a standalone node.
+pub fn cell_client(configuration: &NodeConfiguration) -> Result<Option<CellClient>> {
+    let node = &configuration.node;
+    if !node.managed {
+        return Ok(None);
+    }
+    let (Some(url), Some(token_file)) = (&node.control_plane_url, &node.node_token_file) else {
+        return Err(DaemonError::refused(
+            "a managed node names node.control_plane_url and node.node_token_file",
+        ));
+    };
+    let token = agentrun_tls::read_secret_file(token_file)
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
+        .map_err(crate::error::boxed("read node.node_token_file"))?;
+    let identity = configuration
+        .tls
+        .as_ref()
+        .map(|tls| {
+            HopIdentity::load(&IdentityFiles {
+                certificate: tls.cert_file.clone(),
+                key: tls.key_file.clone(),
+                ca: tls.ca_file.clone(),
+            })
+        })
+        .transpose()
+        .map_err(crate::error::boxed("load the node's TLS identity"))?;
+    CellClient::new(
+        url,
+        token,
+        identity,
+        Duration::from_secs(node.control_request_timeout_secs.max(1)),
+    )
+    .map(Some)
+}
+
+/// The directory of the node's policy catalog: `network.native.policy_directory`, else
+/// `<system_dir>/network-policies`.
+pub fn policy_directory(configuration: &NodeConfiguration) -> PathBuf {
+    configuration
+        .network
+        .native
+        .policy_directory
+        .clone()
+        .unwrap_or_else(|| configuration.node.system_dir.join("network-policies"))
+}
+
+/// The fact streams a node serves at once: two for each consumer replica that can be up during
+/// a rolling update at a 25 % surge, counting the replicas it replaces, and four besides.
+pub fn fact_streams(consumer_replicas: u64) -> usize {
+    let surge = consumer_replicas.div_ceil(4);
+    usize::try_from(2 * (consumer_replicas + 2 * surge) + 4).unwrap_or(usize::MAX)
+}
+
+/// Fills what the node's interfaces state of the node beside the engine: the durable origin the
+/// node file names, the root realizations its starts serve, the mount plane's live providers,
+/// the template holdings under the system directory, the remote process's peer key (read where
+/// its range identity is), the fact stream bound, and on a managed node with native networking
+/// the network policy catalog its cell fills.
+pub fn fill_settings(
+    settings: &mut NodeApiSettings,
+    configuration: &NodeConfiguration,
+    mounts: &crate::mounts::NodeMounts,
+) {
+    let node = &configuration.node;
+    settings.origins = match &configuration.artifact_storage.origin {
+        Some(Origin::S3(s3)) => vec![s3.id.clone()],
+        Some(Origin::Filesystem { id, .. }) => vec![id.clone()],
+        None => Vec::new(),
+    };
+    // The node's starts assemble their roots locally; a served root or remote memory is stated
+    // once a start serves one.
+    settings.root_realizations = vec![internal::RootfsRealization::Assembled];
+    settings.memory_backends = Vec::new();
+    settings.mount_plane = Some(Arc::clone(mounts.plane()));
+    settings.templates = Some(Arc::new(TemplateHoldings::new(
+        node.system_dir.join("templates"),
+    )));
+    let identity = configuration
+        .remote_block
+        .range_identity_path
+        .clone()
+        .unwrap_or_else(|| node.system_dir.join("range-identity.key"));
+    settings.peer_key = PeerKey::new(move || {
+        agentrun_remote::peer::identity::RangeIdentity::load(&identity)
+            .ok()
+            .map(|identity| identity.public_key())
+    });
+    settings.fact_streams = fact_streams(node.consumer_replicas);
+    if node.managed && configuration.network.native.enabled {
+        let dir = policy_directory(configuration);
+        settings.policies = Some(match PolicyCatalog::open(&dir) {
+            Ok((catalog, skipped)) => {
+                if skipped > 0 {
+                    tracing::warn!(
+                        skipped,
+                        "kept policy objects that do not read are fetched again"
+                    );
+                }
+                catalog
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the policy directory does not open: the catalog keeps nothing");
+                PolicyCatalog::in_memory()
+            }
+        });
+    }
+}
+
+/// The wait after `failures` failed registrations in a row: a beat, doubling to 30 s (or the
+/// beat where it is longer), less up to a fifth so a fleet does not register in step.
+pub fn backoff(beat: Duration, failures: u32, spread: u8) -> Duration {
+    let cap = beat.max(Duration::from_secs(30));
+    let wait = beat
+        .saturating_mul(1u32 << failures.saturating_sub(1).min(5))
+        .min(cap);
+    wait.saturating_sub(wait * u32::from(spread % 20) / 100)
+}
+
+/// Sends one registration and adopts its answer.
+pub async fn register_once<D: agentrun_vmm_driver::Driver + 'static>(
+    api: &NodeApi<D>,
+    client: &CellClient,
+    addresses: &NodeAddresses,
+    network: internal::NetworkCapability,
+    cpu: internal::NodeCpuLabel,
+) -> Registered {
+    let request = match api.registration(addresses, network, cpu, now_ms()) {
+        Ok(request) => request,
+        Err(error) => {
+            return Registered::Refused(format!("the registration does not build: {error}"));
+        }
+    };
+    let (status, body) = match client.post("/internal/v1/nodes/register", &request).await {
+        Ok(answer) => answer,
+        Err(error) => return Registered::Unanswered(error.to_string()),
+    };
+    if !status.is_success() {
+        return match refusal_code(&body) {
+            Some(internal::InternalErrorCode::NodeTagTaken) => match api.redraw_tag().await {
+                Ok(tag) => {
+                    tracing::warn!(%tag, "the node tag names another node: drawn again");
+                    Registered::TagTaken
+                }
+                Err(error) => Registered::Refused(format!("the tag is not drawn again: {error}")),
+            },
+            Some(internal::InternalErrorCode::NodeTagConflict) => {
+                api.tag_conflict();
+                Registered::TagConflict
+            }
+            _ => Registered::Refused(format!(
+                "the cell answered {status}: {}",
+                String::from_utf8_lossy(&body)
+            )),
+        };
+    }
+    let answer: internal::NodeRegistrationAccepted = match serde_json::from_slice(&body) {
+        Ok(answer) => answer,
+        Err(error) => return Registered::Unanswered(format!("an undecodable answer: {error}")),
+    };
+    match api.adopt_registration(&answer).await {
+        Ok(condemnations) => Registered::Accepted { condemnations },
+        Err(error) => Registered::Refused(format!("the answer was not adopted: {error}")),
+    }
+}
+
+/// Registers until the cell accepts, then waits until a call is answered
+/// `node_registration_required` and registers again; ends at `stop`.
+async fn register_loop<D: agentrun_vmm_driver::Driver + 'static>(
+    api: NodeApi<D>,
+    client: CellClient,
+    addresses: NodeAddresses,
+    configuration: Arc<NodeConfiguration>,
+    registration: Arc<Registration>,
+    stop: CancellationToken,
+) {
+    let beat = Duration::from_secs(configuration.node.heartbeat_interval_secs.max(1));
+    let spread = api.engine().identity().instance().uuid().as_bytes()[15];
+    let cpu = cpu_label();
+    let mut failures = 0u32;
+    let mut taken = 0u32;
+    loop {
+        if registration.is_registered() {
+            tokio::select! {
+                () = registration.required.notified() => continue,
+                () = stop.cancelled() => return,
+            }
+        }
+        let network = network_capability(&configuration, now_ms());
+        let outcome = register_once(&api, &client, &addresses, network, cpu.clone()).await;
+        taken = if outcome == Registered::TagTaken {
+            taken + 1
+        } else {
+            0
+        };
+        let wait = match &outcome {
+            Registered::Accepted { condemnations } => {
+                failures = 0;
+                registration.accept();
+                tracing::info!(condemnations, tag = %api.engine().identity().node_tag(), "the cell accepted the node's registration");
+                continue;
+            }
+            // A tag drawn again is sent at once; one taken again waits, so a cell that refuses
+            // every tag is not asked in a loop.
+            Registered::TagTaken if taken == 1 => Duration::ZERO,
+            Registered::TagTaken => {
+                failures = failures.saturating_add(1);
+                backoff(beat, failures, spread)
+            }
+            Registered::TagConflict => {
+                failures = failures.saturating_add(1);
+                tracing::error!("the cell binds the node ID to another tag: admissions are fenced");
+                backoff(beat, failures, spread)
+            }
+            Registered::Refused(why) | Registered::Unanswered(why) => {
+                failures = failures.saturating_add(1);
+                tracing::warn!(reason = %why, "the registration was not accepted");
+                backoff(beat, failures, spread)
+            }
+        };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = stop.cancelled() => return,
+        }
+    }
+}
+
+/// The path of the node's policy catalog sync.
+const POLICY_SYNC: &str = "/internal/v1/nodes/network-policy-catalog:sync";
+
+/// The path of the node's policy content read.
+const POLICY_CONTENT: &str = "/internal/v1/nodes/network-policy-content:read";
+
+/// The most pages one tenant's sync reads in one visit.
+const SYNC_PAGES: usize = 64;
+
+/// A sync answer: the node's, or the bare catalog an API server may answer, which states no
+/// mandatory epoch, revocation or ceiling.
+fn sync_answer(
+    body: &[u8],
+) -> std::result::Result<internal::NodeNetworkPolicySyncResponse, String> {
+    match serde_json::from_slice::<internal::NodeNetworkPolicySyncResponse>(body) {
+        Ok(answer) => Ok(answer),
+        Err(error) => serde_json::from_slice::<internal::NetworkPolicySyncResponse>(body)
+            .map(|catalog| internal::NodeNetworkPolicySyncResponse {
+                catalog,
+                mandatory_epoch: 0,
+                revoked: false,
+                ceiling: None,
+            })
+            .map_err(|_| format!("an undecodable sync answer: {error}")),
+    }
+}
+
+/// Synchronizes one tenant within [`policies::SYNC_DEADLINE`]: its catalog from where the node
+/// stands (asking for `required`), page after page, then up to
+/// [`policies::CONTENTS_PER_VISIT`] contents it lacks. Refused where the sync gate has no place
+/// for it.
+pub async fn sync_tenant(
+    catalog: &PolicyCatalog,
+    client: &CellClient,
+    registration: &Registration,
+    tenant: TenantId,
+    required: &[internal::NetworkPolicyReference],
+) -> std::result::Result<(), String> {
+    let Some(_place) = catalog.begin_sync(tenant) else {
+        return Err(format!(
+            "tenant {tenant} synchronizes already, or the gate is full"
+        ));
+    };
+    let visit = async {
+        let mut asked = required;
+        for _ in 0..SYNC_PAGES {
+            let request = catalog.sync_request(&tenant, asked);
+            asked = &[];
+            let (status, body) = client
+                .post_bounded(POLICY_SYNC, &request, MAX_POLICY_SYNC_BYTES)
+                .await
+                .map_err(|error| error.to_string())?;
+            if registration_required(status, &body) {
+                registration.require();
+            }
+            if !status.is_success() {
+                return Err(format!(
+                    "the sync of {tenant} answered {status}: {}",
+                    String::from_utf8_lossy(&body)
+                ));
+            }
+            let answer = sync_answer(&body)?;
+            let applied = catalog
+                .apply_sync(&tenant, &answer)
+                .map_err(|error| error.to_string())?;
+            if !applied.has_more {
+                break;
+            }
+        }
+        for digest in catalog.missing_contents(&tenant, policies::CONTENTS_PER_VISIT) {
+            let request = internal::NetworkPolicyContentRequest {
+                tenant_id: tenant.to_string(),
+                digest: digest.clone(),
+            };
+            let (status, body) = client
+                .post(POLICY_CONTENT, &request)
+                .await
+                .map_err(|error| error.to_string())?;
+            if status == StatusCode::NOT_FOUND {
+                continue;
+            }
+            if registration_required(status, &body) {
+                registration.require();
+            }
+            if !status.is_success() {
+                return Err(format!("the content {digest} answered {status}"));
+            }
+            let document: internal::NetworkPolicyDocument = serde_json::from_slice(&body)
+                .map_err(|error| format!("an undecodable content {digest}: {error}"))?;
+            if let Err(error) = catalog.insert_document(&digest, &document) {
+                tracing::warn!(%tenant, %digest, %error, "a policy content refused");
+            }
+        }
+        Ok(())
+    };
+    tokio::time::timeout(policies::SYNC_DEADLINE, visit)
+        .await
+        .map_err(|_| format!("the sync of {tenant} took longer than its deadline"))?
+}
+
+/// What one maintenance pass did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassReport {
+    /// Objects kept on disk.
+    pub persisted: usize,
+    /// Hints synchronized.
+    pub hinted: usize,
+    /// Hints that failed and wait again.
+    pub requeued: usize,
+    /// Tenants visited.
+    pub visited: usize,
+    /// Visits that failed.
+    pub failed: usize,
+}
+
+/// One maintenance pass: keeps what waits to be kept (on a blocking thread), synchronizes up to
+/// [`policies::HINTS_PER_PASS`] hints (a failed one waits again unless a newer came), then visits
+/// up to [`policies::TENANTS_PER_PASS`] tenants round-robin, all at once.
+pub async fn policy_pass(
+    catalog: &PolicyCatalog,
+    client: &CellClient,
+    registration: &Arc<Registration>,
+) -> PassReport {
+    let mut report = PassReport::default();
+    let keeper = catalog.clone();
+    report.persisted =
+        tokio::task::spawn_blocking(move || keeper.persist(policies::PERSIST_PER_PASS))
+            .await
+            .unwrap_or(0);
+    let hints = catalog.take_hints(policies::HINTS_PER_PASS);
+    let hinted: std::collections::HashSet<TenantId> =
+        hints.iter().map(|hint| hint.tenant).collect();
+    let visits: Vec<TenantId> = catalog
+        .next_visits(policies::TENANTS_PER_PASS)
+        .into_iter()
+        .filter(|tenant| !hinted.contains(tenant))
+        .collect();
+    let mut work = tokio::task::JoinSet::new();
+    for hint in hints {
+        let (catalog, client, registration) =
+            (catalog.clone(), client.clone(), Arc::clone(registration));
+        work.spawn(async move {
+            let done = sync_tenant(
+                &catalog,
+                &client,
+                &registration,
+                hint.tenant,
+                &hint.required,
+            )
+            .await;
+            if let Err(why) = &done {
+                tracing::debug!(reason = %why, "a preparation hint waits again");
+                catalog.requeue(hint);
+            }
+            (true, done.is_ok())
+        });
+    }
+    for tenant in visits {
+        let (catalog, client, registration) =
+            (catalog.clone(), client.clone(), Arc::clone(registration));
+        work.spawn(async move {
+            let done = sync_tenant(&catalog, &client, &registration, tenant, &[]).await;
+            if let Err(why) = &done {
+                tracing::debug!(reason = %why, "a tenant's policy sync failed");
+            }
+            (false, done.is_ok())
+        });
+    }
+    while let Some(joined) = work.join_next().await {
+        match joined {
+            Ok((true, true)) => report.hinted += 1,
+            Ok((true, false)) => report.requeued += 1,
+            Ok((false, true)) => report.visited += 1,
+            Ok((false, false)) | Err(_) => report.failed += 1,
+        }
+    }
+    report
+}
+
+/// The network policy maintenance loop: a pass every [`policies::PASS_PERIOD`], missed ticks
+/// skipped, until `stop`; then what waits to be kept is kept.
+async fn policy_loop(
+    catalog: PolicyCatalog,
+    client: CellClient,
+    registration: Arc<Registration>,
+    stop: CancellationToken,
+) {
+    let mut tick = tokio::time::interval(policies::PASS_PERIOD);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            () = stop.cancelled() => break,
+        }
+        policy_pass(&catalog, &client, &registration).await;
+    }
+    let _ = tokio::task::spawn_blocking(move || {
+        while !catalog.is_persisted() && catalog.persist(policies::PERSIST_PER_PASS) > 0 {}
+    })
+    .await;
+}
+
+/// Starts a managed node's control-plane link: the registration loop, with the node's addresses
+/// (`control` and `facts` as bound), and the network policy maintenance loop where the node
+/// holds a policy catalog. Both end at `stop`. None on a standalone node.
+pub fn start_link<D: agentrun_vmm_driver::Driver + 'static>(
+    configuration: &NodeConfiguration,
+    api: &NodeApi<D>,
+    control: SocketAddr,
+    facts: Option<SocketAddr>,
+    stop: &CancellationToken,
+) -> Result<Option<Arc<Registration>>> {
+    let Some(client) = cell_client(configuration)? else {
+        return Ok(None);
+    };
+    let registration = Arc::new(Registration::default());
+    let addresses = node_addresses(configuration, control, facts);
+    tokio::spawn(register_loop(
+        api.clone(),
+        client.clone(),
+        addresses,
+        Arc::new(configuration.clone()),
+        Arc::clone(&registration),
+        stop.clone(),
+    ));
+    if let Some(catalog) = api.policy_catalog() {
+        tokio::spawn(policy_loop(
+            catalog,
+            client,
+            Arc::clone(&registration),
+            stop.clone(),
+        ));
+    }
+    Ok(Some(registration))
 }
 
 #[cfg(test)]

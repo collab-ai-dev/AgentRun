@@ -25,11 +25,20 @@ use agentrun_guest_wire::{
     ForwardRefusal, ForwardReply, GuestFrame, GuestWireVersion, HelloAck, HostFrame, Ready,
     Response, RestoreSeed, decode_control, encode_control, read_frame,
 };
+use agentrun_identity::BackendId;
 use parking_lot::{Condvar, Mutex};
 
 pub use agentrun_guest_wire::transport::{AGENT_PORT, FORWARD_PORT};
 /// The agent build the simulated guest reports.
 pub const SIMULATED_AGENT: &str = concat!("agentrun-simulated/", env!("CARGO_PKG_VERSION"));
+
+/// A workload a simulated guest runs behind its agent port, in place of the built-in agent: an
+/// agent that serves the guest wire over a stream, from the host's hello on.
+pub trait GuestWorkload: Send + Sync + std::fmt::Debug + 'static {
+    /// Serves one connection the host opened to the agent port of the VM `vm`, its `CONNECT`
+    /// line already answered. The stream ends when the host's connection or the VM ends.
+    fn serve_agent(&self, vm: BackendId, stream: UnixStream);
+}
 
 /// What the guest's agent does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,13 +203,18 @@ impl Server {
     }
 
     /// Serves the VMM's vsock socket: each connection on its own thread.
-    pub(crate) fn vsock(path: &Path, guest: Arc<SimulatedGuest>) -> io::Result<Server> {
+    pub(crate) fn vsock(
+        path: &Path,
+        guest: Arc<SimulatedGuest>,
+        workload: Option<(Arc<dyn GuestWorkload>, BackendId)>,
+    ) -> io::Result<Server> {
         let ports = Arc::new(AtomicU32::new(1 << 30));
         Server::spawn(path, move |stream, held| {
             let guest = Arc::clone(&guest);
             let ports = Arc::clone(&ports);
+            let workload = workload.clone();
             std::thread::spawn(move || {
-                let _ = connection(stream, &guest, &ports);
+                let _ = connection(stream, &guest, &ports, workload);
                 drop(held);
             });
         })
@@ -256,7 +270,12 @@ impl Server {
 }
 
 /// One connection to the vsock socket: the `CONNECT` line, then the port's protocol.
-fn connection(stream: UnixStream, guest: &SimulatedGuest, ports: &AtomicU32) -> io::Result<()> {
+fn connection(
+    stream: UnixStream,
+    guest: &Arc<SimulatedGuest>,
+    ports: &AtomicU32,
+    workload: Option<(Arc<dyn GuestWorkload>, BackendId)>,
+) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
     let Some(line) = read_line(&mut reader, MAX_CONNECT_LINE_BYTES)? else {
@@ -269,7 +288,10 @@ fn connection(stream: UnixStream, guest: &SimulatedGuest, ports: &AtomicU32) -> 
         AGENT_PORT => {
             let local = ports.fetch_add(1, Ordering::SeqCst);
             writer.write_all(connect_reply(local).as_bytes())?;
-            agent(&mut reader, &mut writer, guest)
+            match workload {
+                Some((workload, vm)) => relay(reader, writer, guest, &*workload, vm),
+                None => agent(&mut reader, &mut writer, guest),
+            }
         }
         FORWARD_PORT => {
             let local = ports.fetch_add(1, Ordering::SeqCst);
@@ -286,6 +308,58 @@ fn connection(stream: UnixStream, guest: &SimulatedGuest, ports: &AtomicU32) -> 
         // No listener on any other port: the connection closes.
         _ => Ok(()),
     }
+}
+
+/// Hands an agent-port connection to `workload` through a stream pair, carrying each chunk only
+/// while the guest's vCPUs run, so a stopped guest answers nothing; the end of either side, or
+/// of the guest, ends both.
+fn relay(
+    reader: BufReader<UnixStream>,
+    mut writer: UnixStream,
+    guest: &Arc<SimulatedGuest>,
+    workload: &dyn GuestWorkload,
+    vm: BackendId,
+) -> io::Result<()> {
+    let (ours, theirs) = UnixStream::pair()?;
+    workload.serve_agent(vm, theirs);
+    let mut to_guest = ours.try_clone()?;
+    let mut from_guest = ours;
+    let host_side = writer.try_clone()?;
+    let outbound = {
+        let guest = Arc::clone(guest);
+        let to_host_end = host_side.try_clone()?;
+        std::thread::spawn(move || {
+            let mut chunk = vec![0u8; 64 * 1024];
+            while let Ok(read) = from_guest.read(&mut chunk) {
+                if read == 0 || !guest.wait_running() {
+                    break;
+                }
+                if writer.write_all(&chunk[..read]).is_err() {
+                    break;
+                }
+            }
+            let _ = to_host_end.shutdown(std::net::Shutdown::Both);
+            let _ = from_guest.shutdown(std::net::Shutdown::Both);
+        })
+    };
+    let buffered = reader.buffer().to_vec();
+    if !buffered.is_empty() && to_guest.write_all(&buffered).is_err() {
+        let _ = to_guest.shutdown(std::net::Shutdown::Both);
+    }
+    let mut inbound = reader.into_inner();
+    let mut chunk = vec![0u8; 64 * 1024];
+    while let Ok(read) = inbound.read(&mut chunk) {
+        if read == 0 || !guest.wait_running() {
+            break;
+        }
+        if to_guest.write_all(&chunk[..read]).is_err() {
+            break;
+        }
+    }
+    let _ = to_guest.shutdown(std::net::Shutdown::Both);
+    let _ = host_side.shutdown(std::net::Shutdown::Both);
+    let _ = outbound.join();
+    Ok(())
 }
 
 /// Reads one line of at most `max` bytes, its newline included; `None` for a longer or cut one.

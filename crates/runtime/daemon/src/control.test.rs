@@ -138,10 +138,11 @@ fn the_development_profile_starts_is_ready_serves_health_and_stops() {
             root: dir.path().to_path_buf(),
             listen: "127.0.0.1:0".parse().unwrap(),
         };
-        let mut process =
-            ControlProcess::<SimBackend>::start(profile.configuration(), Arc::clone(&manager))
-                .await
-                .unwrap();
+        let configuration = profile.configuration();
+        super::mint_dev_ticket_key(&configuration).unwrap();
+        let mut process = ControlProcess::<SimBackend>::start(configuration, Arc::clone(&manager))
+            .await
+            .unwrap();
         process.recovered().await;
         let until = Instant::now() + Duration::from_secs(10);
         while process.engine().phase() != Phase::Serving && Instant::now() < until {
@@ -236,4 +237,77 @@ async fn a_fresh_control_listener_goes_to_the_descriptor_store_and_a_kept_one_is
     )
     .unwrap();
     assert_eq!(bound.local_addr(), wanted_address);
+}
+
+#[test]
+fn a_standalone_node_signs_with_the_seed_its_keys_list() {
+    let dir = short_dir("ticket");
+    let profile = DevProfile {
+        root: dir.path().to_path_buf(),
+        listen: "127.0.0.1:0".parse().unwrap(),
+    };
+    let configuration = profile.configuration();
+    // Nothing named yet: the node refuses to start.
+    assert!(super::ticket_issuer(&configuration).is_err());
+    super::mint_dev_ticket_key(&configuration).unwrap();
+    let seed = configuration.auth.ticket_seed_file.clone().unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&seed).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600);
+    let issuer = super::ticket_issuer(&configuration).unwrap().unwrap();
+    assert_eq!(issuer.kid().as_str(), "dev");
+    // Minting again keeps the seed.
+    let before = std::fs::read(&seed).unwrap();
+    super::mint_dev_ticket_key(&configuration).unwrap();
+    assert_eq!(std::fs::read(&seed).unwrap(), before);
+
+    // A listed key that is not the seed's public half refuses the start.
+    let other = agentrun_ticket::TicketIssuer::new(
+        agentrun_ticket::KeyId::parse("dev").unwrap(),
+        &[3; 32],
+    );
+    std::fs::write(
+        &configuration.auth.ticket_keys[0].public_key_file,
+        other.issuer_key().public_key_text(),
+    )
+    .unwrap();
+    assert!(super::ticket_issuer(&configuration).is_err());
+}
+
+#[test]
+fn the_data_plane_address_names_the_advertised_listener_and_its_scheme() {
+    let mut configuration = agentrun_node_config::NodeConfiguration::default();
+    configuration.network.ingress.listen =
+        agentrun_node_config::Listen::Tcp("127.0.0.1:8443".parse().unwrap());
+    assert_eq!(super::data_plane_address(&configuration), "http://127.0.0.1:8443");
+    configuration.network.ingress.advertise = Some("node1.example:7443".to_owned());
+    configuration.network.ingress.transport = agentrun_node_config::Transport::Tls;
+    assert_eq!(super::data_plane_address(&configuration), "https://node1.example:7443");
+    configuration.network.ingress.advertise = None;
+    configuration.network.ingress.listen =
+        agentrun_node_config::Listen::Unix("/run/agentrun/ingress.sock".into());
+    assert_eq!(super::data_plane_address(&configuration), "");
+}
+
+#[test]
+fn an_egress_worker_runs_the_configured_binary_else_an_absolute_argv0() {
+    let mut configuration = agentrun_node_config::NodeConfiguration::default();
+    let absolute = std::path::PathBuf::from("/usr/bin/agentrund");
+    assert_eq!(
+        super::worker_executable(&configuration, Some(absolute.clone())).unwrap(),
+        absolute
+    );
+    let error =
+        super::worker_executable(&configuration, Some("agentrund".into())).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("network.native.workers.binary is required when agentrund is not launched by absolute path"),
+        "{error}"
+    );
+    assert!(super::worker_executable(&configuration, None).is_err());
+    configuration.network.native.workers.binary = Some("/opt/agentrun/agentrund".into());
+    assert_eq!(
+        super::worker_executable(&configuration, Some("agentrund".into())).unwrap(),
+        std::path::PathBuf::from("/opt/agentrun/agentrund")
+    );
 }

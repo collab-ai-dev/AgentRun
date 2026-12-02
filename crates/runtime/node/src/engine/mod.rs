@@ -42,7 +42,7 @@ pub use attempts::{AttemptGuard, AttemptJoin, Attempts, Entered};
 pub use book::{EngineBook, Intent};
 pub use chores::{Chores, Exit};
 pub use fence::{AdmissionFence, DrainProgress, FenceReason};
-pub use guards::{RestorePlace, StartGuard};
+pub use guards::{RestoreGates, RestorePlace, StartGuard};
 pub use identity::{NodeIdentity, OWNER_KEY_FILE, load_or_create_owner_key, random_bytes};
 pub use journal::{
     ArchiveOwner, ArchivePlan, CHECKPOINT_KIND, CheckpointRecord, ErrorRecord, OperationRequest,
@@ -215,7 +215,7 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) launch_ledger: Mutex<LaunchLedger>,
     pub(crate) host_memory: HostMemoryAdmission,
     pub(crate) pressure: Mutex<HostPressure>,
-    pub(crate) restore_gate: Mutex<RestoreGate>,
+    pub(crate) restore_gate: RestoreGates,
     pub(crate) chores: Chores,
     pub(crate) unrecorded: UnrecordedKills,
     pub(crate) unrecorded_at_start: Mutex<Vec<UnrecordedKill>>,
@@ -310,7 +310,7 @@ impl<D: Driver + 'static> Engine<D> {
         let facts = NodeFacts {
             epoch: identity.process_epoch(),
             max_sandboxes: settings.max_sandboxes,
-            max_network_slots: 0,
+            max_network_slots: settings.max_network_slots,
             mounts_per_sandbox: 0,
             planes: Planes::default(),
             profile: settings.launch_profile,
@@ -350,7 +350,7 @@ impl<D: Driver + 'static> Engine<D> {
             launch_ledger: Mutex::new(LaunchLedger::new(facts)),
             host_memory,
             pressure: Mutex::new(pressure),
-            restore_gate: Mutex::new(restore_gate),
+            restore_gate: RestoreGates::new(restore_gate),
             chores: Chores::new(),
             unrecorded,
             unrecorded_at_start: Mutex::new(entries),
@@ -467,7 +467,7 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// The restores the restore gate holds.
     pub fn restores_held(&self) -> u64 {
-        self.core.restore_gate.lock().held()
+        self.core.restore_gate.held()
     }
 
     /// The probe record of a sandbox's agent.
@@ -803,11 +803,23 @@ impl<D: Driver + 'static> Core<D> {
         })
     }
 
-    /// Plans a start of `guest_mib` and admits its top candidate on the launch ledger.
+    /// Plans a start of `guest_mib` that takes no network slot and admits its top candidate
+    /// on the launch ledger.
     pub(crate) fn plan_launch(
         &self,
         start: PlanStart,
         guest_mib: u64,
+    ) -> std::result::Result<LaunchLease, Refusal> {
+        self.plan_launch_of(start, guest_mib, false)
+    }
+
+    /// Plans a start of `guest_mib`, which takes a network slot where `native_network` (a
+    /// start with a network binding), and admits its top candidate on the launch ledger.
+    pub(crate) fn plan_launch_of(
+        &self,
+        start: PlanStart,
+        guest_mib: u64,
+        native_network: bool,
     ) -> std::result::Result<LaunchLease, Refusal> {
         let resolution = Resolution {
             start,
@@ -824,7 +836,7 @@ impl<D: Driver + 'static> Core<D> {
             accepted_roots: vec![RootRealization::Assembled],
             accepted_memory: Vec::new(),
             backend: BackendFit::Qualified,
-            native_network: false,
+            native_network,
             mounts: 0,
             guest_memory_mib: guest_mib,
         };

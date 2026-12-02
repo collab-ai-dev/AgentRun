@@ -290,6 +290,8 @@ pub struct Registry {
     pub present: Mutex<BTreeMap<ObjectName, CopyId>>,
     /// The calls answered.
     pub calls: AtomicUsize,
+    /// Whether the cell answers no lookup.
+    pub unreachable: std::sync::atomic::AtomicBool,
 }
 
 impl Registry {
@@ -311,6 +313,13 @@ impl CopyRegistry for Registry {
         names: &[ObjectName],
     ) -> Result<Vec<Option<CopyId>>, BoxError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.unreachable.load(Ordering::SeqCst) {
+            return Err(BoxError::new(agentrun_origin::OriginError::Timeout {
+                what: "a lookup of present copies",
+                after: std::time::Duration::from_secs(5),
+                location: snafu::location!(),
+            }));
+        }
         let present = self.present.lock();
         Ok(names
             .iter()

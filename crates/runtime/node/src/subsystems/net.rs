@@ -118,7 +118,16 @@ pub trait NetLink: Send + Sync {
     fn send(&self, message: wire::ToNet);
 }
 
-/// A link that keeps what it is sent, for a node with no network process (and tests).
+/// A link that drops what it is sent: the plane before its first connection, which states
+/// everything when it comes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoLink;
+
+impl NetLink for NoLink {
+    fn send(&self, _message: wire::ToNet) {}
+}
+
+/// A link that keeps what it is sent, for tests.
 #[derive(Debug, Default)]
 pub struct KeptLink {
     sent: Mutex<Vec<wire::ToNet>>,
@@ -254,6 +263,9 @@ impl PlaneState {
 pub struct NetPlane {
     system_dir: PathBuf,
     link: Mutex<Arc<dyn NetLink>>,
+    /// Where admissions go where they are not the network process's: the egress workers'
+    /// feeds.
+    admissions_to: Mutex<Option<Arc<dyn NetLink>>>,
     state: Mutex<PlaneState>,
 }
 
@@ -272,20 +284,46 @@ impl NetPlane {
         NetPlane {
             system_dir: system_dir.into(),
             link: Mutex::new(link),
+            admissions_to: Mutex::new(None),
             state: Mutex::new(PlaneState::default()),
         }
     }
 
     /// Sends on `link` from now on; a new connection states everything first, then each
-    /// admission it permits.
+    /// admission it permits, where admissions are its own.
     pub fn relink(&self, link: Arc<dyn NetLink>) {
         let state = self.state();
-        let admits = self.state.lock().admits();
+        let admits = if self.admissions_to.lock().is_some() {
+            Vec::new()
+        } else {
+            self.state.lock().admits()
+        };
         link.send(state);
         for admit in admits {
             link.send(admit);
         }
         *self.link.lock() = link;
+    }
+
+    /// Sends every `Admit` and `Retire` on `link` from now on (the egress workers' feeds),
+    /// never to the network process; each admission the plane permits is sent there now.
+    pub fn route_admissions(&self, link: Arc<dyn NetLink>) {
+        let admits = self.state.lock().admits();
+        for admit in admits {
+            link.send(admit);
+        }
+        *self.admissions_to.lock() = Some(link);
+    }
+
+    /// The `Admit` of the admission keyed `(epoch, mark)` as the plane would send it now, with
+    /// its slot's facts; none where the plane does not permit it.
+    pub fn admit_of(&self, epoch: u64, mark: u32) -> Option<wire::Admit> {
+        let state = self.state.lock();
+        let admission = state.admissions.get(&(epoch, mark))?;
+        Some(admit_message(
+            admission,
+            state.slots.get(&admission.sandbox),
+        ))
     }
 
     /// The admissions the node permits now, by epoch and mark.
@@ -357,7 +395,14 @@ impl NetPlane {
     }
 
     fn send(&self, message: wire::to_net::Message) {
-        let link = Arc::clone(&*self.link.lock());
+        let admission = matches!(
+            message,
+            wire::to_net::Message::Admit(_) | wire::to_net::Message::Retire(_)
+        );
+        let link = match &*self.admissions_to.lock() {
+            Some(link) if admission => Arc::clone(link),
+            _ => Arc::clone(&*self.link.lock()),
+        };
         link.send(to_net(message));
     }
 
@@ -502,6 +547,7 @@ pub type ResumeAnswer = Box<dyn Fn(&wire::Resume) -> wire::resumed::Outcome + Se
 /// The management connection to the network process.
 pub struct NetConnection {
     frames: mpsc::Sender<Vec<u8>>,
+    ended: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for NetConnection {
@@ -525,8 +571,15 @@ impl NetLink for NetConnection {
 }
 
 impl NetConnection {
+    /// Whether the connection ended: its peer went, or it refused the connection. The plane
+    /// then waits for the next connection, which states everything again.
+    pub fn ended(&self) -> bool {
+        self.ended.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Dials the network process at `socket`, states `plane`'s routes first and links the plane
-    /// to the connection; beats go to the plane and resume asks to `resume`.
+    /// to the connection; beats go to the plane and resume asks to `resume`, each answered from
+    /// a thread of its own so a resume never holds the beats behind it.
     pub fn connect(
         socket: &Path,
         plane: &Arc<NetPlane>,
@@ -536,22 +589,32 @@ impl NetConnection {
         let mut writer = stream.try_clone()?;
         let mut reader = stream;
         let (frames, queued) = mpsc::channel::<Vec<u8>>();
-        let connection = Arc::new(NetConnection { frames });
+        let ended = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let connection = Arc::new(NetConnection {
+            frames,
+            ended: Arc::clone(&ended),
+        });
         plane.relink(Arc::clone(&connection) as Arc<dyn NetLink>);
+        let writer_ended = Arc::clone(&ended);
         std::thread::Builder::new()
             .name("net-writer".to_owned())
             .spawn(move || {
                 while let Ok(frame) = queued.recv() {
                     if writer.write_all(&frame).is_err() {
-                        return;
+                        break;
                     }
                 }
+                writer_ended.store(true, std::sync::atomic::Ordering::Release);
+                let _ = writer.shutdown(std::net::Shutdown::Both);
             })?;
         let weak_plane = Arc::downgrade(plane);
         let answers = Arc::downgrade(&connection);
+        let resume: Arc<dyn Fn(&wire::Resume) -> wire::resumed::Outcome + Send + Sync> =
+            Arc::from(resume);
         std::thread::Builder::new()
             .name("net-reader".to_owned())
             .spawn(move || {
+                let _ended = EndOnDrop(ended);
                 loop {
                     let mut header = [0u8; FRAME_HEADER_BYTES];
                     if reader.read_exact(&mut header).is_err() {
@@ -574,14 +637,23 @@ impl NetConnection {
                             }
                         }
                         Some(wire::from_net::Message::Resume(ask)) => {
-                            let outcome = resume(&ask);
-                            if let Some(connection) = answers.upgrade() {
-                                connection.send(to_net(wire::to_net::Message::Resumed(
-                                    wire::Resumed {
-                                        ask: ask.ask,
-                                        outcome: Some(outcome),
-                                    },
-                                )));
+                            let resume = Arc::clone(&resume);
+                            let answers = answers.clone();
+                            let spawned = std::thread::Builder::new()
+                                .name("net-resume".to_owned())
+                                .spawn(move || {
+                                    let outcome = resume(&ask);
+                                    if let Some(connection) = answers.upgrade() {
+                                        connection.send(to_net(wire::to_net::Message::Resumed(
+                                            wire::Resumed {
+                                                ask: ask.ask,
+                                                outcome: Some(outcome),
+                                            },
+                                        )));
+                                    }
+                                });
+                            if let Err(error) = spawned {
+                                tracing::warn!(%error, "a resume ask was not answered");
                             }
                         }
                         Some(wire::from_net::Message::Retired(retired)) => {
@@ -598,6 +670,15 @@ impl NetConnection {
                 }
             })?;
         Ok(connection)
+    }
+}
+
+/// Marks a connection ended when its reader goes, whatever way it goes.
+struct EndOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
     }
 }
 

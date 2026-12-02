@@ -16,11 +16,13 @@ agentrun-domain.workspace = true
 agentrun-error.workspace = true
 agentrun-guest-wire.workspace = true
 agentrun-identity.workspace = true
+agentrun-internal-api.workspace = true
 agentrun-launch.workspace = true
 agentrun-layer-codec.workspace = true
 agentrun-metrics.workspace = true
 agentrun-mounts.workspace = true
 agentrun-net.workspace = true
+agentrun-network-policy.workspace = true
 agentrun-node-channel.workspace = true
 agentrun-node-config.workspace = true
 agentrun-node-store.workspace = true
@@ -37,6 +39,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+agentrun-image-builder.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 

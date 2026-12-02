@@ -1,0 +1,181 @@
+//! The kernel as the native network drives it: the slots' TAPs in the hub, the hub's and the
+//! root namespace's nf_tables transactions, the sweep's dumps and deletes, and the hub's
+//! namespace descriptor each `Admit` carries.
+//!
+//! [`HubKernel`] is the seam every decision is tested through; the host's is built at start over
+//! the hub the node makes or finds (Linux only). Every kernel change is a netlink request the
+//! node sends itself: no slot's build, recycle, release or sweep starts a program.
+
+use std::fmt::Debug;
+use std::os::fd::OwnedFd;
+
+use agentrun_error::BoxError;
+use agentrun_net::nft::model::Transaction;
+use agentrun_net::{IfName, SweepPass};
+
+/// A slot's TAP queue: the descriptor that made the TAP, held for the slot's whole life.
+pub trait SlotQueue: Send + Sync + Debug {
+    /// The TAP's index in the hub.
+    fn index(&self) -> u32;
+    /// A copy of the queue to lend one VMM.
+    fn lend(&self) -> Result<OwnedFd, BoxError>;
+    /// A recycle: drops what waits on the queue and sets its header size and offloads again.
+    fn reset(&self) -> Result<(), BoxError>;
+    /// Removes the TAP, then closes the queue.
+    fn destroy(self: Box<Self>) -> Result<(), BoxError>;
+}
+
+/// The kernel of the hub and the root namespace.
+pub trait HubKernel: Send + Sync + Debug {
+    /// Makes a slot's TAP in the hub with `mtu`, keeping the queue that made it.
+    fn make_tap(&self, name: &IfName, mtu: u32) -> Result<Box<dyn SlotQueue>, BoxError>;
+    /// Attaches to the TAP of a slot taken over at a restart.
+    fn attach_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError>;
+    /// Applies one transaction to the hub's tables.
+    fn hub(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError>;
+    /// Applies one transaction to the root namespace's tables (the policy and claim tables).
+    fn root(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError>;
+    /// Deletes what a sweep pass's generations left: the hub's sockets and conntrack entries,
+    /// then the root's conntrack entries from their transit addresses.
+    fn sweep(&self, pass: &SweepPass) -> Result<(), BoxError>;
+    /// A copy of the hub's namespace descriptor.
+    fn hub_namespace(&self) -> Result<OwnedFd, BoxError>;
+}
+
+#[cfg(target_os = "linux")]
+pub use linux::LinuxHub;
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::os::fd::OwnedFd;
+    use std::sync::Arc;
+
+    use agentrun_error::BoxError;
+    use agentrun_net::nft::model::Transaction;
+    use agentrun_net::sys::{HubThreads, NetNamespace, NfSocket, TapQueue, apply_alone};
+    use agentrun_net::{HubPlan, HubTables, IfName, SweepPass};
+    use parking_lot::Mutex;
+
+    use super::{HubKernel, SlotQueue};
+
+    fn boxed(error: agentrun_net::NetError) -> BoxError {
+        BoxError::new(error)
+    }
+
+    /// The host's hub: its namespace, the kept threads that work in it, and a netfilter socket
+    /// for each of the hub and the root namespace.
+    pub struct LinuxHub {
+        hub: Arc<NetNamespace>,
+        threads: Arc<HubThreads>,
+        hub_tables: Mutex<NfSocket>,
+        root_tables: Mutex<NfSocket>,
+    }
+
+    impl std::fmt::Debug for LinuxHub {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("LinuxHub")
+                .field("hub", &self.hub.identity())
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl LinuxHub {
+        /// Makes the hub at the first start, and ensures it over what is there at every later
+        /// one: its settings, links, routes and base tables, every slot's elements kept.
+        pub fn ensure(plan: &HubPlan, tables: &HubTables) -> Result<LinuxHub, BoxError> {
+            let hub = Arc::new(agentrun_net::sys::ensure_hub(plan, tables).map_err(boxed)?);
+            let path = format!("{}/{}", crate::topology::NETNS_DIR, plan.names.hub());
+            Ok(LinuxHub {
+                threads: Arc::new(HubThreads::new(Arc::clone(&hub))),
+                hub_tables: Mutex::new(NfSocket::hub(path, hub.identity())),
+                root_tables: Mutex::new(NfSocket::root()),
+                hub,
+            })
+        }
+    }
+
+    /// A TAP queue whose removal runs in the hub.
+    #[derive(Debug)]
+    struct HubTap {
+        queue: TapQueue,
+        threads: Arc<HubThreads>,
+    }
+
+    impl SlotQueue for HubTap {
+        fn index(&self) -> u32 {
+            self.queue.index()
+        }
+
+        fn lend(&self) -> Result<OwnedFd, BoxError> {
+            self.queue.lend().map_err(boxed)
+        }
+
+        fn reset(&self) -> Result<(), BoxError> {
+            self.queue.drain().map_err(boxed)?;
+            self.queue.reset().map_err(boxed)
+        }
+
+        fn destroy(self: Box<Self>) -> Result<(), BoxError> {
+            let HubTap { queue, threads } = *self;
+            threads
+                .run(move || queue.destroy())
+                .map_err(boxed)?
+                .map_err(boxed)
+        }
+    }
+
+    impl HubKernel for LinuxHub {
+        fn make_tap(&self, name: &IfName, mtu: u32) -> Result<Box<dyn SlotQueue>, BoxError> {
+            let name = name.clone();
+            let queue = self
+                .threads
+                .run(move || TapQueue::create(&name, mtu))
+                .map_err(boxed)?
+                .map_err(boxed)?;
+            Ok(Box::new(HubTap {
+                queue,
+                threads: Arc::clone(&self.threads),
+            }))
+        }
+
+        fn attach_tap(&self, name: &IfName) -> Result<Box<dyn SlotQueue>, BoxError> {
+            let name = name.clone();
+            let queue = self
+                .threads
+                .run(move || TapQueue::attach(&name))
+                .map_err(boxed)?
+                .map_err(boxed)?;
+            Ok(Box::new(HubTap {
+                queue,
+                threads: Arc::clone(&self.threads),
+            }))
+        }
+
+        fn hub(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
+            apply_alone(&mut self.hub_tables.lock(), transaction, what).map_err(boxed)
+        }
+
+        fn root(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
+            apply_alone(&mut self.root_tables.lock(), transaction, what).map_err(boxed)
+        }
+
+        fn sweep(&self, pass: &SweepPass) -> Result<(), BoxError> {
+            let owned = pass.clone();
+            self.threads
+                .run(move || agentrun_net::sys::sweep_hub(&owned))
+                .map_err(boxed)?
+                .map_err(boxed)?;
+            agentrun_net::sys::sweep_root(pass).map_err(boxed)
+        }
+
+        fn hub_namespace(&self) -> Result<OwnedFd, BoxError> {
+            rustix::io::fcntl_dupfd_cloexec(self.hub.fd(), 0).map_err(|errno| {
+                BoxError::new(crate::DaemonError::io(
+                    "copy the hub's namespace descriptor",
+                    crate::topology::NETNS_DIR,
+                    std::io::Error::from(errno),
+                ))
+            })
+        }
+    }
+}

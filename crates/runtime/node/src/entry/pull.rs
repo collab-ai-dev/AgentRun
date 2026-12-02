@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use agentrun_artifact_format::DiskChainDocument;
+use agentrun_identity::OperationId;
 use agentrun_launch::{Refusal, RefusalCode, RefusalSubject};
 use agentrun_layer_codec::{ChainReader, ReadScratch};
 use agentrun_publication::store::FileSource;
@@ -26,7 +27,8 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::engine::Engine;
 use crate::entry::capture::prepare_staging;
-use crate::entry::{CreateOutcome, CreateRequest, StartSource};
+use crate::entry::warm::WarmSpec;
+use crate::entry::{CreateOutcome, CreateRequest, StartOptions, StartSource};
 use crate::error::{EngineError, Result, StaleInstanceSnafu};
 use crate::subsystems::{RemoteFile, ResolvedTemplate};
 
@@ -127,7 +129,11 @@ fn fault(origin: &str, detail: impl Into<String>) -> EngineError {
 
 /// Decodes the chain `document` (each layer a local file in `layers`) into a sparse flat file at
 /// `into`, written whole under a staged name and renamed.
-fn decode_chain(document: &DiskChainDocument, layers: &[PathBuf], into: &Path) -> Result<()> {
+pub(super) fn decode_chain(
+    document: &DiskChainDocument,
+    layers: &[PathBuf],
+    into: &Path,
+) -> Result<()> {
     let open = |what: &'static str| {
         move |error: agentrun_error::BoxError| EngineError::Subsystem {
             subsystem: "template decode",
@@ -192,8 +198,32 @@ impl<D: Driver + 'static> Engine<D> {
     /// starts no pull.
     pub fn create_pulling(
         &self,
+        request: CreateRequest,
+        pull: TemplatePull,
+    ) -> Result<CreateOutcome> {
+        self.create_pulling_with(request, pull, None, StartOptions::default())
+    }
+
+    /// [`Engine::create_pulling`] that binds `options` beside its request and, where `offer`
+    /// names a ready offer of the placement actor, redeems it.
+    pub fn create_pulling_with(
+        &self,
+        request: CreateRequest,
+        pull: TemplatePull,
+        offer: Option<OperationId>,
+        options: StartOptions,
+    ) -> Result<CreateOutcome> {
+        self.create_pulling_as(request, pull, None, offer, options)
+    }
+
+    /// [`Engine::create_pulling_with`] that builds warm stock where `warm` names its key.
+    pub(crate) fn create_pulling_as(
+        &self,
         mut request: CreateRequest,
         pull: TemplatePull,
+        warm: Option<&WarmSpec>,
+        offer: Option<OperationId>,
+        options: StartOptions,
     ) -> Result<CreateOutcome> {
         let core = &self.core;
         core.check_alive()?;
@@ -214,7 +244,7 @@ impl<D: Driver + 'static> Engine<D> {
             return StaleInstanceSnafu.fail();
         }
         if core.assembly.resolve_template(reference).is_ok() {
-            return self.create(request);
+            return self.create_with(&request, warm, offer, &options);
         }
         if let Some(origin) = &core.settings.durable_origin
             && *origin != pull.origin
@@ -239,7 +269,7 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             });
         }
-        self.create(request)
+        self.create_with(&request, warm, offer, &options)
     }
 
     /// Pulls the template, or joins its pull in flight, until `deadline`.

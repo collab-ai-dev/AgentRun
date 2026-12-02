@@ -602,6 +602,11 @@ pub async fn stage_tools(store: &Router) {
 }
 
 pub fn store_router() -> Router {
+    store_router_and_store().0
+}
+
+/// The store's router, and the store under it for a test to write rows no route writes.
+pub fn store_router_and_store() -> (Router, Store) {
     let db =
         SqliteDatabase::open_in_memory(Arc::new(agentrun_cp_store::backend::SystemClock)).unwrap();
     let store = Store::new(Database::Sqlite(db), CallBounds::default());
@@ -612,11 +617,12 @@ pub fn store_router() -> Router {
         "store-scraper-token-0123456789".to_owned(),
     )
     .unwrap();
-    agentrun_cp_store::http::router(AppState {
-        store,
+    let router = agentrun_cp_store::http::router(AppState {
+        store: store.clone(),
         tokens: Arc::new(tokens),
         registry: &REGISTRY,
-    })
+    });
+    (router, store)
 }
 
 impl Cell {

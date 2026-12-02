@@ -959,3 +959,180 @@ async fn every_answer_carries_its_request_id() {
     assert_eq!(answer.headers["x-agentrun-request-id"], id.as_str());
     assert_eq!(answer.body["request_id"], id.as_str());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_condemnation_is_recorded_answered_with_its_claims_and_forgotten() {
+    let node = TestNode::new();
+    let router = node.router();
+    let path = "/internal/v1/condemnations/drill/7";
+    let body = json!({
+        "mode": "enforce",
+        "candidates": [format!("blobs/sha256:{}", "ab".repeat(32)), "roots/sha256:00"],
+    });
+    let held = call(&router, "PUT", path, Some(CONTROL), &[], Some(body.clone())).await;
+    assert_eq!(held.status, StatusCode::OK, "{:?}", held.body);
+    // The node holds none of them: it claims nothing, and names its incarnation.
+    assert_eq!(held.body["claimed"], json!([]));
+    assert_eq!(
+        held.body["instance"]["node_id"],
+        json!(node.engine().identity().node_id().to_string())
+    );
+    assert_eq!(node.engine().condemnations().unwrap().len(), 1);
+    let again = call(&router, "PUT", path, Some(CONTROL), &[], Some(body)).await;
+    assert_eq!(again.status, StatusCode::OK);
+    let forgotten = call(&router, "DELETE", path, Some(CONTROL), &[], None).await;
+    assert_eq!(forgotten.status, StatusCode::NO_CONTENT);
+    assert!(node.engine().condemnations().unwrap().is_empty());
+    let bad = call(
+        &router,
+        "PUT",
+        "/internal/v1/condemnations/drill/x",
+        Some(CONTROL),
+        &[],
+        Some(json!({"mode": "enforce", "candidates": []})),
+    )
+    .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+}
+
+/// A resolver that records each checkpoint it is asked for and answers that its origin holds
+/// none of it.
+#[derive(Debug, Default)]
+struct Recording {
+    asked: parking_lot::Mutex<Vec<(String, agentrun_identity::SandboxId)>>,
+}
+
+impl agentrun_node_api::ArtifactResolver for Recording {
+    fn checkpoint(
+        &self,
+        descriptor: &internal::AuthorizedArtifactDescriptor,
+        sandbox: agentrun_identity::SandboxId,
+        deadline_unix_ms: u64,
+    ) -> Result<
+        (
+            agentrun_node::RemoteCheckpoint,
+            Vec<agentrun_node::RemoteDisk>,
+        ),
+        agentrun_error::BoxError,
+    > {
+        assert!(deadline_unix_ms > 0);
+        let artifact = descriptor
+            .ready
+            .as_ref()
+            .map(|ready| ready.artifact_id.clone())
+            .unwrap_or_default();
+        self.asked.lock().push((artifact, sandbox));
+        Err(agentrun_error::BoxError::new(
+            agentrun_node::EngineError::RemoteRefused {
+                what: "a root's read".to_owned(),
+                reason: "the origin holds no root".to_owned(),
+                retryable: false,
+                location: snafu::location!(),
+            },
+        ))
+    }
+
+    fn template(
+        &self,
+        _registered: &internal::RegisteredTemplateRef,
+        _reference: &str,
+        _deadline_unix_ms: u64,
+    ) -> Result<agentrun_node::TemplatePull, agentrun_error::BoxError> {
+        unreachable!("no template is pulled here")
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_of_a_published_snapshot_the_node_does_not_hold_asks_its_resolver() {
+    let resolver = std::sync::Arc::new(Recording::default());
+    let shared = std::sync::Arc::clone(&resolver);
+    let node = TestNode::build(
+        move |_, api| {
+            api.resolver = Some(shared as std::sync::Arc<dyn agentrun_node_api::ArtifactResolver>)
+        },
+        true,
+    );
+    let router = node.router();
+    let artifact = "art1-t0a1b2c3-0123456789abcdef0123456789abcdef";
+    let mut body = create_body(&node, Uuid::now_v7());
+    body["workload"]["tenant_id"] = json!(tenant().as_str());
+    body["workload"]["start"] = json!({
+        "kind": "restore_snapshot_registered",
+        "registered": {
+            "runtime": {},
+            "artifact_id": "art1-t0a1b2c3-fedcba9876543210fedcba9876543210",
+            "manifest_digest": format!("sha256:{}", "c".repeat(64)),
+            "origin": "o",
+            "backend": "simulated",
+            "startups": [],
+            "level": "head",
+            "flat_disk": false,
+            "flat_memory": false,
+        },
+        "source": {
+            "kind": "ready",
+            "ready": {
+                "artifact_id": artifact,
+                "kind": "snapshot",
+                "manifest_digest": format!("sha256:{}", "a".repeat(64)),
+                "tenant_id": tenant().as_str(),
+                "compatibility_fingerprint": "f",
+                "cpu_template": "t2",
+                "restore_format": {"family": "firecracker", "revision": 1},
+                "agent_wire": "1.0",
+                "boot_fingerprint": format!("sha256:{}", "b".repeat(64)),
+                "ready_revision": 1,
+                "object_url": "origin://o/roots/sha256:00.01",
+                "object_access_expires_at": 0,
+            },
+        },
+    });
+    let answer = call(
+        &router,
+        "POST",
+        "/internal/v1/sandboxes",
+        Some(CONTROL),
+        &[],
+        Some(body),
+    )
+    .await;
+    // The start reached the resolver: the answer is its refusal, not `unsupported_combination`.
+    assert_eq!(answer.code(), "artifact_unavailable", "{:?}", answer.body);
+    let asked = resolver.asked.lock();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, artifact);
+    assert_eq!(asked[0].1.tenant(), tenant());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preparation_hint_waits_in_the_node_s_policy_catalog() {
+    let catalog = agentrun_node::policies::PolicyCatalog::in_memory();
+    let held = catalog.clone();
+    let node = TestNode::build(move |_, api| api.policies = Some(held), true);
+    let router = node.router();
+    let required = json!([{"policy_id": "egress", "version": "v1"}]);
+    let prepare = call(
+        &router,
+        "POST",
+        "/internal/v1/network-policies:prepare",
+        Some(CONTROL),
+        &[],
+        Some(json!({"tenant_id": tenant().as_str(), "required": required})),
+    )
+    .await;
+    assert_eq!(prepare.status, StatusCode::ACCEPTED);
+    let newer = call(
+        &router,
+        "POST",
+        "/internal/v1/network-policies:prepare",
+        Some(CONTROL),
+        &[],
+        Some(json!({"tenant_id": tenant().as_str(), "required": [{"policy_id": "egress", "version": "v2"}]})),
+    )
+    .await;
+    assert_eq!(newer.status, StatusCode::ACCEPTED);
+    let hints = catalog.take_hints(agentrun_node::policies::HINTS_PER_PASS);
+    assert_eq!(hints.len(), 1, "a newer hint replaces an older one");
+    assert_eq!(hints[0].tenant, tenant());
+    assert_eq!(hints[0].required[0].version, "v2");
+}

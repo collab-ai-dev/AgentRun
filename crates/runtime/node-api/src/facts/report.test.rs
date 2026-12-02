@@ -29,16 +29,19 @@ fn snapshot(catalog: &CatalogIndex, tenants: &[(TenantId, Charge)]) -> StateSnap
         running: tenants.len() as u64,
         paused: 0,
         inflight: 0,
+        ..StateSnapshot::default()
     }
 }
 
-const ALL: [facts::StateSection; 6] = [
+const ALL: [facts::StateSection; 8] = [
     facts::StateSection::Totals,
     facts::StateSection::Tenants,
     facts::StateSection::Host,
     facts::StateSection::Counts,
     facts::StateSection::Holdings,
     facts::StateSection::Warm,
+    facts::StateSection::Images,
+    facts::StateSection::Mounts,
 ];
 
 struct Reader {
@@ -132,7 +135,11 @@ fn full_and_change_reports_apply_with_matching_digests() {
     let full = encoder.report(&published, false, &mut ordinals).unwrap();
     assert_eq!(full.base_seq, 0, "the first report is full");
     assert_eq!(full.tenant_dict.len(), 2);
-    assert!(full.holdings.is_some() && full.warm.is_some() && full.warm_keys_reset);
+    assert!(
+        full.holdings.is_none(),
+        "a node with no holdings source states none"
+    );
+    assert!(full.warm.is_some() && full.warm_keys_reset);
     reader.apply(&full);
     assert_eq!(reader.held(tenant(1)).unwrap().get("vcpu"), 2_000);
 
@@ -225,4 +232,135 @@ fn a_stream_s_dictionary_holds_1024_tenants() {
     assert_eq!(ordinals.take_additions().len(), 1_024);
     ordinals.clear();
     assert_eq!(ordinals.ordinal(tenant(5_000)).unwrap(), 0);
+}
+
+fn holdings(revision: u64, templates: &[(&str, u8)]) -> Option<Arc<Holdings>> {
+    Some(Arc::new(Holdings {
+        revision,
+        templates: templates
+            .iter()
+            .map(|(template, readiness)| {
+                (
+                    (*template).to_owned(),
+                    crate::facts::Holding {
+                        identity_digest: format!("sha256:{}", "a".repeat(64)),
+                        readiness: *readiness,
+                    },
+                )
+            })
+            .collect(),
+    }))
+}
+
+fn warm(entries: &[(TenantId, &str, u64, u64)]) -> BTreeMap<(TenantId, String), WarmCount> {
+    entries
+        .iter()
+        .map(|(tenant, key, ready, creating)| {
+            (
+                (*tenant, (*key).to_owned()),
+                WarmCount {
+                    ready: *ready,
+                    creating: *creating,
+                    oldest_ready_age_secs: (*ready > 0).then_some(7),
+                },
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn holdings_warm_stock_images_mounts_and_offers_travel_and_apply() {
+    let catalog = catalog();
+    let publisher = StatePublisher::default();
+    let mut encoder = StateEncoder::new(
+        ALL.iter().map(|section| *section as i32),
+        Arc::clone(&catalog),
+    );
+    let mut ordinals = TenantOrdinals::default();
+    let mut reader = Reader::new(&catalog);
+    let one = Charge::new(1, 1_000, 256, 1_024, 0);
+    let mut first = snapshot(&catalog, &[(tenant(0), one)]);
+    first.offered = catalog.occupancy(&Charge::new(1, 500, 128, 0, 0)).unwrap();
+    first.queued_tickets = 2;
+    first.live_offers = 1;
+    first.queue_revision = 4;
+    first.holdings = holdings(0, &[("t0a1b2c3/base@1", 0), ("t0a1b2c3/py@2", 3)]);
+    first.warm = warm(&[(tenant(0), "base", 2, 1), (tenant(1), "py", 0, 1)]);
+    first.images = vec![(
+        "art1-t0a1b2c3-0123456789abcdef0123456789abcdef".to_owned(),
+        false,
+    )];
+    first.mounts = vec![1, 0];
+    let full = encoder
+        .report(&publisher.publish(first.clone()), false, &mut ordinals)
+        .unwrap();
+    let totals = full.totals.as_ref().unwrap();
+    assert_eq!(
+        (
+            totals.queued_tickets,
+            totals.live_offers,
+            totals.queue_revision
+        ),
+        (2, 1, 5)
+    );
+    assert!(!totals.offered.as_ref().unwrap().entries.is_empty());
+    assert_eq!(full.holdings.as_ref().unwrap().upserts.len(), 2);
+    assert_eq!(full.warm.as_ref().unwrap().upserts.len(), 2);
+    assert_eq!(full.warm_keys.len(), 2);
+    assert_eq!(full.images.as_ref().unwrap().images.len(), 1);
+    assert_eq!(full.mounts.as_ref().unwrap().counts, vec![1, 0]);
+    reader.apply(&full);
+    assert_eq!(reader.state.holdings().unwrap().templates.len(), 2);
+    assert_eq!(reader.state.warm().count(), 2);
+    assert_eq!(reader.state.mounts(), Some(&[1, 0][..]));
+
+    // A template is forgotten, one key's stock moves, another key appears and one leaves.
+    let mut second = first.clone();
+    second.holdings = holdings(1, &[("t0a1b2c3/py@2", 3)]);
+    second.warm = warm(&[(tenant(0), "base", 1, 0), (tenant(2), "go", 1, 0)]);
+    second.mounts = vec![0, 0];
+    let change = encoder
+        .report(&publisher.publish(second.clone()), false, &mut ordinals)
+        .unwrap();
+    assert_ne!(change.base_seq, 0);
+    assert!(change.totals.is_none() && change.images.is_none());
+    let held = change.holdings.as_ref().unwrap();
+    assert_eq!(
+        (held.upserts.len(), held.removed.len(), held.revision),
+        (0, 1, 1)
+    );
+    let stock = change.warm.as_ref().unwrap();
+    assert_eq!((stock.upserts.len(), stock.removed.len()), (2, 1));
+    assert_eq!(change.warm_keys.len(), 1, "only the new key is introduced");
+    reader.apply(&change);
+    assert_eq!(reader.state.holdings().unwrap().templates.len(), 1);
+    assert_eq!(reader.state.warm().count(), 2);
+    assert_eq!(reader.state.mounts(), Some(&[0, 0][..]));
+
+    // Nothing changed: no section travels.
+    let beat = encoder
+        .report(&publisher.publish(second), false, &mut ordinals)
+        .unwrap();
+    assert!(beat.holdings.is_none() && beat.warm.is_none() && beat.mounts.is_none());
+    reader.apply(&beat);
+}
+
+#[test]
+fn a_stream_s_warm_keys_start_again_with_each_full_report() {
+    let catalog = catalog();
+    let publisher = StatePublisher::default();
+    let mut encoder = StateEncoder::new([facts::StateSection::Warm as i32], Arc::clone(&catalog));
+    let mut ordinals = TenantOrdinals::default();
+    let mut state = snapshot(&catalog, &[]);
+    state.warm = warm(&[(tenant(0), "base", 1, 0)]);
+    let published = publisher.publish(state);
+    let full = encoder.report(&published, false, &mut ordinals).unwrap();
+    assert_eq!(full.warm_keys[0].ordinal, 0);
+    let again = encoder.report(&published, true, &mut ordinals).unwrap();
+    assert!(again.warm_keys_reset);
+    assert_eq!(
+        again.warm_keys.len(),
+        1,
+        "a full report introduces its keys again"
+    );
 }

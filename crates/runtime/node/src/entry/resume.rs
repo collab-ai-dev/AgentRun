@@ -85,7 +85,11 @@ impl<D: Driver + 'static> Engine<D> {
         let size = entry.record.size;
         let mut guard = StartGuard::new(core);
         let planned = core
-            .plan_launch(PlanStart::Restore, size.mem_mib())
+            .plan_launch_of(
+                PlanStart::Restore,
+                size.mem_mib(),
+                entry.record.network.is_some(),
+            )
             .and_then(|lease| {
                 guard.hold_lease(lease);
                 core.reserve_memory(saved.spec().priority, size.mem_mib())

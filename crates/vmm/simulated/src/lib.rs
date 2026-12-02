@@ -24,5 +24,7 @@ mod host;
 pub use backend::{SIM_OWNER_MANIFEST_VERSION, SimBackend, SimConfig, SimVm};
 pub use checkpoint::{CHECKPOINT_FILE, MEMORY_FILE, STATE_FILE, SimCheckpoint};
 pub use fault::Fault;
-pub use guest::{AGENT_PORT, AgentBehavior, FORWARD_PORT, SIMULATED_AGENT, SimulatedGuest};
-pub use host::{SimEvent, SimHost, VmState};
+pub use guest::{
+    AGENT_PORT, AgentBehavior, FORWARD_PORT, GuestWorkload, SIMULATED_AGENT, SimulatedGuest,
+};
+pub use host::{Breakpoint, Edge, SimEvent, SimHost, VmState};

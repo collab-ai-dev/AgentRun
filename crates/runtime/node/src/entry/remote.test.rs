@@ -267,3 +267,24 @@ fn a_layer_the_origin_lacks_removes_the_placed_closure() {
     assert!(!closure.exists(), "the placed closure is removed");
     assert!(node.engine().get(id).is_err());
 }
+
+#[test]
+fn a_published_manifest_names_the_placed_directory_again() {
+    let mut value = serde_json::json!({
+        "state_path": "vm.state",
+        "spec": {"root": "$ARTIFACT/drive-0.img", "dir": "$ARTIFACT", "other": "$ARTIFACTS/x"},
+        "list": ["$ARTIFACT/a", 3, null],
+    });
+    assert!(super::localize(&mut value, "/data/snapshots/remote-x"));
+    assert_eq!(
+        value["spec"]["root"],
+        "/data/snapshots/remote-x/drive-0.img"
+    );
+    assert_eq!(value["spec"]["dir"], "/data/snapshots/remote-x");
+    // A name that only starts like the placeholder is not one.
+    assert_eq!(value["spec"]["other"], "$ARTIFACTS/x");
+    assert_eq!(value["list"][0], "/data/snapshots/remote-x/a");
+    assert_eq!(value["state_path"], "vm.state");
+    let mut plain = serde_json::json!({"a": "b"});
+    assert!(!super::localize(&mut plain, "/d"));
+}

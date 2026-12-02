@@ -1,8 +1,9 @@
-//! The gateway's frames: the RDCleanPath PDU, a DER sequence of explicitly tagged fields.
+//! The gateway's frames: the RDCleanPath PDU, a DER sequence of explicitly tagged fields, byte for
+//! byte as IronRDP's `ironrdp-rdcleanpath` crate writes and reads it.
 //!
 //! ```text
 //! RDCleanPathPdu ::= SEQUENCE {
-//!     version           [0] INTEGER,                    -- 3390: version 1 (3389 + 1)
+//!     version           [0] INTEGER (0..2^64-1),        -- 3390: version 1 (3389 + 1)
 //!     error             [1] RDCleanPathErr OPTIONAL,
 //!     destination       [2] UTF8String OPTIONAL,
 //!     proxyAuth         [3] UTF8String OPTIONAL,
@@ -10,20 +11,27 @@
 //!     preconnectionBlob [5] UTF8String OPTIONAL,
 //!     x224ConnectionPdu [6] OCTET STRING OPTIONAL,
 //!     serverCertChain   [7] SEQUENCE OF OCTET STRING OPTIONAL,
+//!     -- [8] is reserved (an OCSP response no peer writes)
 //!     serverAddr        [9] UTF8String OPTIONAL }
 //! RDCleanPathErr ::= SEQUENCE {
-//!     errorCode         [0] INTEGER,
-//!     httpStatusCode    [1] INTEGER OPTIONAL,
-//!     wsaLastError      [2] INTEGER OPTIONAL,
-//!     tlsAlertCode      [3] INTEGER OPTIONAL }
+//!     errorCode         [0] INTEGER (0..65535),
+//!     httpStatusCode    [1] INTEGER (0..65535) OPTIONAL,
+//!     wsaLastError      [2] INTEGER (0..65535) OPTIONAL,
+//!     tlsAlertCode      [3] INTEGER (0..255) OPTIONAL }
 //! ```
+//!
+//! Every tag is explicit and constructed (`0xA0 | n`), and fields come in tag order. A peer reads
+//! these two structures with a derived decoder that refuses any field it does not know, so neither
+//! ever gains a field: new meaning travels as an error code.
 //!
 //! A browser's first frame is a request: its destination, its proxy authorization (the JSON of a
 //! [`DesktopProxyAccess`]) and the X.224 connection request, and nothing else. The gateway answers
-//! with a response (the X.224 connection confirm, the guest's certificate chain and an address) or
-//! an error. The X.224 bytes are opaque here.
+//! with a response (the X.224 connection confirm, the guest's certificate chain and an address),
+//! a negotiation error carrying the guest's X.224 connection confirm, or another error. The X.224
+//! bytes are opaque here.
 
 use std::fmt;
+use std::ops::RangeInclusive;
 
 use snafu::ensure;
 
@@ -42,14 +50,44 @@ use crate::error::{
 use crate::grant::CertificatePin;
 use crate::secret::Secret;
 
-/// RDCleanPath version 1, as the wire writes it (3389 + 1).
-pub const RDCLEANPATH_VERSION_1: u64 = 3390;
+/// The base every RDCleanPath version counts from: the RDP port.
+pub const RDCLEANPATH_BASE_VERSION: u64 = 3389;
+
+/// RDCleanPath version 1, as the wire writes it (3389 + 1): the only version.
+pub const RDCLEANPATH_VERSION_1: u64 = RDCLEANPATH_BASE_VERSION + 1;
 
 /// The error code of a general refusal.
 pub const GENERAL_ERROR: u16 = 1;
 
-/// The error code of a refused RDP negotiation.
+/// The error code of a refused RDP negotiation; its PDU carries the server's X.224 connection
+/// confirm when there is one.
 pub const NEGOTIATION_ERROR: u16 = 2;
+
+// The standard reasons, from 100: a refusal any client can explain without knowing the proxy.
+// Deployed peers rely on these numbers; a sender still fills in the detail fields, which a peer
+// that predates a code reads.
+
+/// The proxy credential has expired.
+pub const EXPIRED_ERROR: u16 = 100;
+
+/// The proxy credential is not valid yet.
+pub const NOT_YET_VALID_ERROR: u16 = 101;
+
+/// The proxy credential has been revoked.
+pub const REVOKED_ERROR: u16 = 102;
+
+/// The proxy could not connect to the target.
+pub const TARGET_UNREACHABLE_ERROR: u16 = 103;
+
+/// The proxy could not resolve the target's host name.
+pub const DNS_RESOLUTION_FAILED_ERROR: u16 = 104;
+
+/// The TLS handshake between the proxy and the target failed.
+pub const TLS_HANDSHAKE_FAILED_ERROR: u16 = 105;
+
+/// The codes each proxy defines for itself; a client that does not know the proxy reads one as a
+/// general refusal.
+pub const IMPLEMENTATION_SPECIFIC_ERRORS: RangeInclusive<u16> = 0x4000..=0x7fff;
 
 /// TLS alert `bad_certificate`: the guest's certificate is not the pinned one.
 pub const TLS_ALERT_BAD_CERTIFICATE: u8 = 42;
@@ -73,7 +111,9 @@ const RESPONSE: &str = "an RDCleanPath response";
 /// An RDCleanPath error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CleanPathError {
-    /// [`GENERAL_ERROR`] or [`NEGOTIATION_ERROR`].
+    /// [`GENERAL_ERROR`], [`NEGOTIATION_ERROR`] or a standard reason such as
+    /// [`TARGET_UNREACHABLE_ERROR`]. An open value: a code a reader does not know is a general
+    /// refusal.
     pub error_code: u16,
     /// The HTTP status of the refusal, where one stands for it.
     pub http_status_code: Option<u16>,
@@ -116,6 +156,11 @@ impl CleanPathError {
             error_code: NEGOTIATION_ERROR,
             ..CleanPathError::general()
         }
+    }
+
+    /// The same refusal under another code, such as a standard reason; the detail fields stay.
+    pub const fn with_code(self, error_code: u16) -> Self {
+        CleanPathError { error_code, ..self }
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -300,7 +345,8 @@ impl CleanPathPdu {
     }
 
     /// Decodes a PDU of at most `limit` bytes: one DER sequence and nothing after it, its fields
-    /// known and in order, its version 1.
+    /// known and in order, its version 1 (IronRDP's readers detect a PDU by its version 1 and
+    /// refuse any other).
     pub fn decode(bytes: &[u8], limit: usize) -> Result<Self> {
         ensure!(
             bytes.len() <= limit,
@@ -546,6 +592,13 @@ impl CleanPathResponse {
 pub enum CleanPathAnswer {
     /// The guest's TLS is up; the relay follows.
     Response(CleanPathResponse),
+    /// The guest's X.224 connection confirm refused the negotiation (an RDP negotiation failure,
+    /// or a protocol without network-level authentication): a [`NEGOTIATION_ERROR`] carrying the
+    /// confirm, so the RDP client can say why.
+    NegotiationRefused {
+        /// The guest's X.224 connection confirm.
+        x224_connection_response: Vec<u8>,
+    },
     /// The gateway refused before the negotiation completed.
     Error(CleanPathError),
 }
@@ -553,31 +606,47 @@ pub enum CleanPathAnswer {
 impl CleanPathAnswer {
     /// The answer's DER bytes.
     pub fn encode(&self) -> Vec<u8> {
-        match self {
+        let pdu = match self {
             CleanPathAnswer::Response(response) => CleanPathPdu {
                 version: RDCLEANPATH_VERSION_1,
                 x224_connection_pdu: Some(response.x224_connection_response.clone()),
                 server_cert_chain: Some(response.server_cert_chain.clone()),
                 server_addr: Some(response.server_addr.clone()),
                 ..CleanPathPdu::default()
-            }
-            .encode(),
+            },
+            CleanPathAnswer::NegotiationRefused {
+                x224_connection_response,
+            } => CleanPathPdu {
+                version: RDCLEANPATH_VERSION_1,
+                error: Some(CleanPathError::negotiation()),
+                x224_connection_pdu: Some(x224_connection_response.clone()),
+                ..CleanPathPdu::default()
+            },
             CleanPathAnswer::Error(error) => CleanPathPdu {
                 version: RDCLEANPATH_VERSION_1,
                 error: Some(*error),
                 ..CleanPathPdu::default()
-            }
-            .encode(),
-        }
+            },
+        };
+        pdu.encode()
     }
 
-    /// Decodes the gateway's answer: at most one WebSocket message, version 1; an error wins
-    /// over any other field; a response has its X.224 confirm, a chain of at least one
-    /// certificate and an address, and none of a request's fields.
+    /// Decodes the gateway's answer: at most one WebSocket message, version 1. An error wins over
+    /// any other field: a [`NEGOTIATION_ERROR`] with an X.224 confirm is a refused negotiation,
+    /// and any other error is read as is, an X.224 field beside it ignored. A response has its
+    /// X.224 confirm, a chain of at least one certificate and an address, and none of a request's
+    /// fields.
     pub fn decode(frame: &[u8]) -> Result<Self> {
         let pdu = CleanPathPdu::decode(frame, MAX_SOCKET_MESSAGE_BYTES)?;
         if let Some(error) = pdu.error {
-            return Ok(CleanPathAnswer::Error(error));
+            return Ok(match pdu.x224_connection_pdu {
+                Some(x224_connection_response) if error.error_code == NEGOTIATION_ERROR => {
+                    CleanPathAnswer::NegotiationRefused {
+                        x224_connection_response,
+                    }
+                }
+                _ => CleanPathAnswer::Error(error),
+            });
         }
         let forbidden = [
             ("a destination", pdu.destination.is_some()),

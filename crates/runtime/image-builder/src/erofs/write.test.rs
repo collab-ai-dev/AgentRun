@@ -395,3 +395,28 @@ fn an_empty_tree_is_a_root_alone() {
     assert_eq!(image.read_dir(&root).unwrap().len(), 2);
     assert_eq!(root.layout, LAYOUT_FLAT_INLINE);
 }
+
+/// Needs Linux: `fsck.erofs` from erofs-utils checks the image, and as root the kernel mounts it
+/// (a file-backed EROFS mount) and shows every entry as it was staged.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kernel_and_fsck_read_the_image_as_it_was_staged() {
+    let mut kit = Kit::new();
+    let t = rich_tree(&mut kit);
+    let (bytes, _) = write(&kit, &t, &options());
+    let path = kit.path("rich.erofs");
+    std::fs::write(&path, &bytes).unwrap();
+    crate::testkit::kernel::check(&path, &[], &describe_tree(&t, &kit.store));
+}
+
+/// Needs Linux: the empty tree's image (a root alone) passes `fsck.erofs` and mounts.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kernel_and_fsck_read_an_empty_image() {
+    let kit = Kit::new();
+    let t = tree();
+    let (bytes, _) = write(&kit, &t, &options());
+    let path = kit.path("empty.erofs");
+    std::fs::write(&path, &bytes).unwrap();
+    crate::testkit::kernel::check(&path, &[], &describe_tree(&t, &kit.store));
+}

@@ -194,6 +194,8 @@ impl NodeView<'_> {
         mount_sessions() -> Vec<MountSessionRow> = node_sql::sessions;
         /// A mount attachment.
         mount_attachment(sandbox: &SandboxId, mount: &str) -> Option<MountAttachmentRow> = node_sql::get_attachment;
+        /// Every mount attachment, by sandbox and mount.
+        mount_attachments() -> Vec<MountAttachmentRow> = node_sql::attachments;
         /// The mount attachments of a sandbox.
         mount_attachments_of(sandbox: &SandboxId) -> Vec<MountAttachmentRow> = node_sql::attachments_of_sandbox;
         /// The mount attachments of a session.

@@ -1,5 +1,6 @@
 //! `agentrun-store`: the control store's replica. It opens the database, holds its layout, and
-//! serves the store API until it is told to stop.
+//! serves the store API until it is told to stop. `--check` checks the flags and the files they
+//! name (the connection string and the role tokens) and exits without opening the database.
 
 #![forbid(unsafe_code)]
 
@@ -11,26 +12,12 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use agentrun_cp_store::backend::SystemClock;
-use agentrun_cp_store::backend::postgres::{PostgresSettings, Transport};
-use agentrun_cp_store::config::{self, BackendSettings};
+use agentrun_cp_store::config::{self, BackendSettings, DatabaseFlags};
 use agentrun_cp_store::http::{self, AppState, Tokens};
 use agentrun_cp_store::metrics::METRICS;
 use agentrun_cp_store::{CallBounds, Store};
 use agentrun_metrics::Registry;
-use clap::{Parser, ValueEnum};
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum BackendKind {
-    Sqlite,
-    Postgres,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum TransportKind {
-    Tls,
-    LoopbackCleartext,
-    TrustedProxy,
-}
+use clap::Parser;
 
 /// The control store.
 #[derive(Debug, Parser)]
@@ -39,24 +26,9 @@ struct Flags {
     /// Where the store API listens.
     #[arg(long, default_value = "127.0.0.1:2671")]
     listen: SocketAddr,
-    /// The database backend.
-    #[arg(long, value_enum)]
-    backend: BackendKind,
-    /// The SQLite database file.
-    #[arg(long)]
-    sqlite_path: Option<PathBuf>,
-    /// A file, readable only by its owner, that holds the PostgreSQL connection string.
-    #[arg(long)]
-    postgres_url_file: Option<PathBuf>,
-    /// How the store reaches PostgreSQL.
-    #[arg(long, value_enum, default_value = "tls")]
-    postgres_transport: TransportKind,
-    /// The CA file a `tls` transport checks the server against.
-    #[arg(long)]
-    postgres_ca_file: Option<PathBuf>,
-    /// The schema the store's tables live in.
-    #[arg(long, default_value = "agentrun")]
-    postgres_schema: String,
+    /// The database.
+    #[command(flatten)]
+    database: DatabaseFlags,
     /// The replicas that serve the database.
     #[arg(long, default_value_t = 1)]
     replicas: usize,
@@ -81,44 +53,18 @@ struct Flags {
     /// Logs as JSON lines.
     #[arg(long)]
     log_json: bool,
+    /// Checks the flags and the files they name, then exits without opening the database.
+    #[arg(long)]
+    check: bool,
 }
 
 static REGISTRY: Registry = Registry::new();
 
 fn settings(flags: &Flags) -> Result<BackendSettings, String> {
-    match flags.backend {
-        BackendKind::Sqlite => {
-            let path = flags
-                .sqlite_path
-                .clone()
-                .ok_or("--sqlite-path is required with --backend sqlite")?;
-            Ok(BackendSettings::Sqlite { path })
-        }
-        BackendKind::Postgres => {
-            let url_file = flags
-                .postgres_url_file
-                .as_ref()
-                .ok_or("--postgres-url-file is required with --backend postgres")?;
-            let url = config::read_secret(url_file).map_err(|e| e.to_string())?;
-            let transport = match flags.postgres_transport {
-                TransportKind::Tls => Transport::Tls {
-                    ca_file: flags
-                        .postgres_ca_file
-                        .clone()
-                        .ok_or("--postgres-ca-file is required with the tls transport")?,
-                },
-                TransportKind::LoopbackCleartext => Transport::LoopbackCleartext,
-                TransportKind::TrustedProxy => Transport::TrustedProxy,
-            };
-            Ok(BackendSettings::Postgres(PostgresSettings {
-                url,
-                transport,
-                schema: flags.postgres_schema.clone(),
-                call_threads: flags.call_threads,
-                replicas: flags.replicas,
-            }))
-        }
-    }
+    flags
+        .database
+        .settings(flags.call_threads, flags.replicas)
+        .map_err(|e| e.to_string())
 }
 
 fn tokens(flags: &Flags) -> Result<Tokens, String> {
@@ -157,6 +103,18 @@ async fn shutdown() {
 
 fn main() -> ExitCode {
     let flags = Flags::parse();
+    if flags.check {
+        return match settings(&flags).and_then(|_| tokens(&flags)) {
+            Ok(_) => {
+                println!("agentrun-store: valid");
+                ExitCode::SUCCESS
+            }
+            Err(message) => {
+                eprintln!("agentrun-store: {message}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     if flags.log_json {

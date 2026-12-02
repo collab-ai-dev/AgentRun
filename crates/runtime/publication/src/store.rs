@@ -10,6 +10,9 @@
 //!   moved aside as torn and published again; a name that appears at another size while this
 //!   node links refuses the step. The store holds an object where a regular file of its size
 //!   stands under its name.
+//! - The canonical root a publication stored is kept under `published/roots/<digest>`, where the
+//!   node's range provider finds roots, and `published/<artifact>.root` names its digest; the
+//!   artifact's release takes both.
 //! - Nothing here syncs: a retried step redoes what a crash lost.
 
 use std::collections::BTreeSet;
@@ -18,9 +21,9 @@ use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-use agentrun_artifact_format::{ChainObject, ObjectName, SizedObject};
+use agentrun_artifact_format::{ChainObject, ObjectName, SizedObject, root_name};
 use agentrun_block_sys::ExtentCopy;
-use agentrun_identity::{ArtifactId, OperationId, Uuid};
+use agentrun_identity::{ArtifactId, ObjectDigest, OperationId, Uuid};
 use agentrun_layer_codec::ByteSource;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -35,6 +38,8 @@ use crate::record::LayoutEntry;
 
 /// The directory of a store's objects.
 pub const OBJECTS_DIR: &str = "objects";
+/// The directory of the canonical roots the node keeps for its peers.
+pub const ROOTS_DIR: &str = "roots";
 /// The directory of objects in the making and of torn names moved aside.
 const STAGING_DIR: &str = ".staging";
 
@@ -104,7 +109,12 @@ impl PublicationStore {
         let store = PublicationStore {
             root: root.to_path_buf(),
         };
-        for dir in [store.root.clone(), store.objects(), store.staging()] {
+        for dir in [
+            store.root.clone(),
+            store.objects(),
+            store.staging(),
+            store.roots(),
+        ] {
             fs::create_dir_all(&dir).context(IoSnafu {
                 op: "make the directory",
                 path: &dir,
@@ -125,6 +135,42 @@ impl PublicationStore {
 
     fn staging(&self) -> PathBuf {
         self.objects().join(STAGING_DIR)
+    }
+
+    /// The directory of kept roots, each named by its digest.
+    pub fn roots(&self) -> PathBuf {
+        self.root.join(ROOTS_DIR)
+    }
+
+    /// Where the store keeps the root `digest`.
+    pub fn root_path(&self, digest: &ObjectDigest) -> PathBuf {
+        self.roots().join(digest.to_string())
+    }
+
+    fn root_record(&self, artifact: &ArtifactId) -> PathBuf {
+        self.root.join(format!("{artifact}.root"))
+    }
+
+    /// Keeps `bytes`, the canonical root of `artifact`, where the node's range provider finds
+    /// roots, and answers its digest. A root kept for the artifact before under another digest
+    /// goes.
+    pub fn keep_root(&self, artifact: &ArtifactId, bytes: &[u8]) -> Result<ObjectDigest> {
+        let digest = root_name(bytes);
+        let before = self.kept_root(artifact);
+        write_whole(&self.root_path(&digest), bytes)?;
+        write_whole(&self.root_record(artifact), digest.to_string().as_bytes())?;
+        if let Some(before) = before
+            && before != digest
+        {
+            remove_if_present(&self.root_path(&before))?;
+        }
+        Ok(digest)
+    }
+
+    /// The digest of the root kept for `artifact`, if one is.
+    pub fn kept_root(&self, artifact: &ArtifactId) -> Option<ObjectDigest> {
+        let text = fs::read_to_string(self.root_record(artifact)).ok()?;
+        ObjectDigest::parse(text.trim()).ok()
     }
 
     /// Where the store holds `name`.
@@ -443,9 +489,13 @@ impl PublicationStore {
         write_whole(path, &bytes)
     }
 
-    /// Removes the laid-out closure of `artifact` and its record; the objects stay while
-    /// anything names them.
+    /// Removes the laid-out closure of `artifact`, its record and its kept root; the objects
+    /// stay while anything names them.
     pub fn release(&self, artifact: &ArtifactId) -> Result<()> {
+        if let Some(root) = self.kept_root(artifact) {
+            remove_if_present(&self.root_path(&root))?;
+        }
+        remove_if_present(&self.root_record(artifact))?;
         let dir = self.closure_dir(artifact);
         match fs::remove_dir_all(&dir) {
             Ok(()) => {}

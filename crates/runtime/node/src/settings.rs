@@ -134,6 +134,9 @@ pub struct EngineSettings {
     pub durable_origin: Option<String>,
     /// `network.native.marks`: the admission marks' `(prefix, mask)`.
     pub native_marks: (u32, u32),
+    /// `admission.max_network_slots` on a node with native networking, else 0: the launch
+    /// ledger's bound of starts that take a network slot.
+    pub max_network_slots: u64,
     /// `lifecycle.publication_deadline_secs`: an archive attempt's `commit_not_after`.
     pub publication_deadline: Duration,
     /// `lifecycle.kept_copy_max_age_secs`: how long a committed archive's checkpoint is kept.
@@ -144,6 +147,9 @@ pub struct EngineSettings {
     pub archive_retry_max: Duration,
     /// The most children a standalone fork restores.
     pub fork_max: u32,
+    /// The guest kit a node-configured template's VM is built from; none refuses a template
+    /// registration.
+    pub guest: Option<crate::entry::GuestKit>,
 }
 
 impl EngineSettings {
@@ -205,11 +211,13 @@ impl EngineSettings {
             template_pulls: 8,
             durable_origin: None,
             native_marks: (0x8000_0000, 0x8000_0000),
+            max_network_slots: 0,
             publication_deadline: Duration::from_secs(1_800),
             kept_copy_max_age: Duration::from_secs(300),
             archive_retry_first: Duration::from_secs(2),
             archive_retry_max: Duration::from_secs(300),
             fork_max: 16,
+            guest: None,
         }
     }
 
@@ -228,6 +236,9 @@ impl EngineSettings {
         settings.managed = node.managed;
         settings.max_sandboxes = node.max_sandboxes.min(MAX_SANDBOXES_LIMIT);
         settings.max_concurrent_restores = node.max_concurrent_restores.max(1);
+        if control.network.native.enabled {
+            settings.max_network_slots = control.admission.max_network_slots;
+        }
         settings.lanes = LaneBounds {
             reads: count(node.lanes.reads),
             mutations: count(node.lanes.mutations),

@@ -1,0 +1,330 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use agentrun_domain::MountAccess;
+use agentrun_identity::OperationId;
+use agentrun_vmm_ir::HostPath;
+
+use super::{Exporter, ExporterManifest, virtiofsd_args};
+use crate::declaration::CachePreset;
+use crate::domain::MountDomain;
+use crate::provider::{AcquireDisposition, AcquireRequest, Health, Provider};
+#[cfg(target_os = "linux")]
+use crate::session::Endpoint;
+use crate::session::{SessionIdentity, SessionRecord};
+
+fn host(path: &Path) -> HostPath {
+    HostPath::from_path(path).unwrap()
+}
+
+fn session(shared: &Path, access: MountAccess, cache: CachePreset) -> SessionRecord {
+    let tenant = agentrun_identity::TenantId::from_value(7).unwrap();
+    let sandbox = agentrun_identity::SandboxId::from_uuid(
+        tenant,
+        agentrun_identity::Uuid::now_v7(),
+        agentrun_identity::NodeTag::from_value(1).unwrap(),
+    );
+    let inner = SessionIdentity::Directory {
+        path: host(shared),
+        access,
+        domain: MountDomain::of_sandbox(&sandbox),
+    };
+    SessionRecord::acquiring(
+        SessionIdentity::Exporter {
+            inner: inner.id(),
+            access,
+            cache,
+        },
+        OperationId::new_create(),
+        1,
+    )
+}
+
+#[test]
+fn the_daemon_s_arguments_name_its_socket_its_directory_its_cache_and_a_read_only_export() {
+    let socket = HostPath::new("/run/agentrun/virtiofsd/exp-1.sock").unwrap();
+    let shared = HostPath::new("/srv/data").unwrap();
+    assert_eq!(
+        virtiofsd_args(
+            &socket,
+            &shared,
+            MountAccess::ReadOnly,
+            CachePreset::ImmutableLongTtl
+        ),
+        [
+            "--socket-path=/run/agentrun/virtiofsd/exp-1.sock",
+            "--shared-dir=/srv/data",
+            "--cache=always",
+            "--readonly",
+        ]
+    );
+    assert_eq!(
+        virtiofsd_args(
+            &socket,
+            &shared,
+            MountAccess::Exclusive,
+            CachePreset::ExclusiveWriteback
+        )[2..],
+        ["--cache=auto", "--writeback"]
+    );
+    assert_eq!(
+        virtiofsd_args(
+            &socket,
+            &shared,
+            MountAccess::SharedWrite,
+            CachePreset::SharedConservative
+        )[2..],
+        ["--cache=auto"]
+    );
+}
+
+#[test]
+fn a_session_without_a_daemon_is_missing_not_applied_and_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let exporter = Exporter::new("/nonexistent/virtiofsd".into(), dir.path().join("exp"));
+    let record = session(
+        dir.path(),
+        MountAccess::ReadOnly,
+        CachePreset::SharedConservative,
+    );
+    assert_eq!(exporter.probe(&record).unwrap(), Health::Missing);
+    assert_eq!(
+        exporter.disposition(&record).unwrap(),
+        AcquireDisposition::NotApplied
+    );
+    exporter.release(&record).unwrap();
+    assert!(exporter.manifest(&record.id).is_none());
+}
+
+#[test]
+fn a_manifest_of_another_session_is_not_the_session_s() {
+    let dir = tempfile::tempdir().unwrap();
+    let exporter = Exporter::new("/nonexistent/virtiofsd".into(), dir.path().to_path_buf());
+    let mine = session(
+        dir.path(),
+        MountAccess::ReadOnly,
+        CachePreset::SharedConservative,
+    );
+    let other = session(
+        dir.path(),
+        MountAccess::Exclusive,
+        CachePreset::ExclusiveWriteback,
+    );
+    let manifest = ExporterManifest {
+        session: other.id.clone(),
+        pid: 1,
+        start_ticks: 1,
+        socket: exporter.socket(&other.id).unwrap(),
+        shared_dir: host(dir.path()),
+    };
+    std::fs::write(
+        dir.path().join(format!("{}.json", mine.id)),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(exporter.manifest(&mine.id).is_none());
+}
+
+#[test]
+fn an_acquire_needs_the_directory_session_s_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let exporter = Exporter::new("/nonexistent/virtiofsd".into(), dir.path().to_path_buf());
+    let record = session(
+        dir.path(),
+        MountAccess::ReadOnly,
+        CachePreset::SharedConservative,
+    );
+    let refused = exporter
+        .acquire(&AcquireRequest {
+            session: &record,
+            operation: record.operation,
+            credential: None,
+            inner: None,
+            deadline: Instant::now() + Duration::from_secs(1),
+        })
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("directory session"),
+        "{refused}"
+    );
+}
+
+/// A stand-in daemon: it binds the socket its `--socket-path` names and waits.
+#[cfg(target_os = "linux")]
+fn fake_daemon(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("fake-virtiofsd");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\n\
+         for arg; do case \"$arg\" in --socket-path=*) sock=\"${arg#--socket-path=}\";; esac; done\n\
+         exec python3 -c 'import socket, sys, time\n\
+s = socket.socket(socket.AF_UNIX)\n\
+s.bind(sys.argv[1])\n\
+s.listen(1)\n\
+time.sleep(600)' \"$sock\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+// Linux alone: the exporter identifies its daemon by `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_daemon_is_started_adopted_by_its_manifest_probed_and_stopped() {
+    let dir = tempfile::Builder::new()
+        .prefix("ex")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let exporter = Exporter::new(fake_daemon(dir.path()), dir.path().join("exp"));
+    let mut record = session(
+        &shared,
+        MountAccess::ReadOnly,
+        CachePreset::ImmutableLongTtl,
+    );
+    let inner = Endpoint::Directory {
+        path: host(&shared),
+    };
+    let request = |record: &SessionRecord| {
+        exporter.acquire(&AcquireRequest {
+            session: record,
+            operation: record.operation,
+            credential: None,
+            inner: Some(&inner),
+            deadline: Instant::now() + Duration::from_secs(10),
+        })
+    };
+    let endpoint = request(&record).unwrap();
+    assert_eq!(
+        endpoint,
+        Endpoint::Socket {
+            path: exporter.socket(&record.id).unwrap()
+        }
+    );
+    let manifest = exporter.manifest(&record.id).unwrap();
+    assert_eq!(manifest.shared_dir, host(&shared));
+
+    // A replay, or a restarted node, adopts the daemon that runs: no second one starts.
+    assert_eq!(request(&record).unwrap(), endpoint);
+    assert_eq!(exporter.manifest(&record.id).unwrap().pid, manifest.pid);
+    assert_eq!(
+        exporter.disposition(&record).unwrap(),
+        AcquireDisposition::Applied(endpoint.clone())
+    );
+    record = record.ready(endpoint.clone());
+    assert_eq!(exporter.probe(&record).unwrap(), Health::Healthy);
+
+    // The release stops it and removes its files.
+    exporter.release(&record).unwrap();
+    assert!(!super::runs(manifest.pid, manifest.start_ticks));
+    assert!(exporter.manifest(&record.id).is_none());
+    assert!(!manifest.socket.as_path().exists());
+    assert_eq!(exporter.probe(&record).unwrap(), Health::Missing);
+}
+
+// Linux alone: the exporter identifies its daemon by `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_daemon_that_dies_is_missing_and_one_that_never_binds_fails_the_acquire() {
+    let dir = tempfile::Builder::new()
+        .prefix("ex")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let exporter = Exporter::new(fake_daemon(dir.path()), dir.path().join("exp"));
+    let record = session(
+        &shared,
+        MountAccess::Exclusive,
+        CachePreset::ExclusiveWriteback,
+    );
+    let inner = Endpoint::Directory {
+        path: host(&shared),
+    };
+    let endpoint = exporter
+        .acquire(&AcquireRequest {
+            session: &record,
+            operation: record.operation,
+            credential: None,
+            inner: Some(&inner),
+            deadline: Instant::now() + Duration::from_secs(10),
+        })
+        .unwrap();
+    let manifest = exporter.manifest(&record.id).unwrap();
+    super::signal(manifest.pid, rustix::process::Signal::KILL);
+    let until = Instant::now() + Duration::from_secs(5);
+    while super::runs(manifest.pid, manifest.start_ticks) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let ready = record.ready(endpoint);
+    assert_eq!(exporter.probe(&ready).unwrap(), Health::Missing);
+    assert_eq!(
+        exporter.disposition(&record).unwrap(),
+        AcquireDisposition::NotApplied
+    );
+
+    let silent = Exporter::new("/bin/true".into(), dir.path().join("silent"));
+    let failed = silent
+        .acquire(&AcquireRequest {
+            session: &record,
+            operation: record.operation,
+            credential: None,
+            inner: Some(&inner),
+            deadline: Instant::now() + Duration::from_secs(10),
+        })
+        .unwrap_err();
+    assert!(
+        failed.to_string().contains("binding its socket"),
+        "{failed}"
+    );
+    assert!(
+        silent.manifest(&record.id).is_none(),
+        "its files are removed"
+    );
+}
+
+// Linux alone, and root alone: the shipped virtiofsd sandboxes itself in namespaces.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_shipped_virtiofsd_serves_a_directory_where_the_host_has_it() {
+    let binary = Path::new("/usr/libexec/virtiofsd");
+    if !binary.exists() || !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: no /usr/libexec/virtiofsd, or not root");
+        return;
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("ex")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let exporter = Exporter::new(binary.to_path_buf(), dir.path().join("exp"));
+    let record = session(
+        &shared,
+        MountAccess::ReadOnly,
+        CachePreset::SharedConservative,
+    );
+    let inner = Endpoint::Directory {
+        path: host(&shared),
+    };
+    let endpoint = exporter
+        .acquire(&AcquireRequest {
+            session: &record,
+            operation: record.operation,
+            credential: None,
+            inner: Some(&inner),
+            deadline: Instant::now() + Duration::from_secs(10),
+        })
+        .unwrap();
+    assert_eq!(
+        exporter.probe(&record.ready(endpoint)).unwrap(),
+        Health::Healthy
+    );
+    exporter.release(&record).unwrap();
+    assert!(exporter.manifest(&record.id).is_none());
+}

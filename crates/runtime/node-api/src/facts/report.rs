@@ -3,19 +3,21 @@
 //! against what it sent last ([`StateEncoder`]), with the stream's tenant ordinals
 //! ([`TenantOrdinals`]).
 //!
-//! The engine holds no warm stock, template holdings, memory images or live mounts yet: those
-//! sections are stated empty in a full report and never change; disk and network are not
-//! measured and are never sent.
+//! A snapshot reads the ledger and the live rows, the placement actor's queue and the ledger's
+//! offers, the warm index, the template holdings, the checkpoints the node holds decoded and the
+//! mount plane's live mounts. Disk and network are not measured and are never sent; the range
+//! provider's inventory is the remote process's, so the section is stated absent (the node
+//! hints nothing) in a full report.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use agentrun_fact_wire::TENANT_ORDINALS;
-use agentrun_fact_wire::digest::tenant_entry_hash;
+use agentrun_fact_wire::digest::{holding_entry_hash, tenant_entry_hash, warm_entry_hash};
 use agentrun_fact_wire::node::v1 as facts;
+use agentrun_fact_wire::{TENANT_ORDINALS, WARM_KEY_ORDINALS};
 use agentrun_identity::TenantId;
 use agentrun_launch::{Charge, PressureLevel};
-use agentrun_node::{DrainProgress, Engine, FenceReason};
+use agentrun_node::{CHECKPOINT_KIND, DrainProgress, Engine, FenceReason, SNAPSHOT_KIND};
 use agentrun_node_store::NodeState;
 use agentrun_scheduling::standard_catalog;
 use agentrun_vmm_driver::Driver;
@@ -23,7 +25,8 @@ use ahash::AHashMap;
 use parking_lot::Mutex;
 use snafu::ResultExt;
 
-use crate::error::{LaunchSnafu, NodeApiError, Result};
+use crate::error::{LaunchSnafu, NodeApiError, Result, StoreSnafu};
+use crate::facts::holdings::{Holdings, TemplateHoldings};
 
 /// The node's resource catalog: the standard descriptors, in their order.
 #[derive(Clone, Debug)]
@@ -157,6 +160,111 @@ pub struct StateSnapshot {
     pub paused: u64,
     /// Sandboxes in a transition.
     pub inflight: u32,
+    /// What live offers hold, by catalog ordinal.
+    pub offered: Vec<(u32, u64)>,
+    /// Wait tickets the placement actor holds.
+    pub queued_tickets: u32,
+    /// Live offers.
+    pub live_offers: u32,
+    /// The placement actor's queue revision.
+    pub queue_revision: u64,
+    /// The template holdings; none where the node states none.
+    pub holdings: Option<Arc<Holdings>>,
+    /// The checkpoints whose memory the node holds decoded, by artifact ID, and whether a guest
+    /// maps it now.
+    pub images: Vec<(String, bool)>,
+    /// Warm stock by tenant and key.
+    pub warm: BTreeMap<(TenantId, String), WarmCount>,
+    /// The live mounts each provider holds, in the inventory's provider order.
+    pub mounts: Vec<u32>,
+}
+
+/// The warm stock of one tenant and key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WarmCount {
+    /// Idle stock a take may move.
+    pub ready: u64,
+    /// Stock being built.
+    pub creating: u64,
+    /// How long the oldest idle stock has been ready, in seconds.
+    pub oldest_ready_age_secs: Option<u64>,
+}
+
+/// What a snapshot reads beside the engine.
+pub(crate) struct ReportSources<D: Driver + 'static> {
+    pub(crate) actor: Option<Arc<agentrun_node::PlacementActor<D>>>,
+    pub(crate) mount_plane: Option<Arc<agentrun_mounts::MountPlane>>,
+    pub(crate) holdings: Option<Arc<TemplateHoldings>>,
+}
+
+impl<D: Driver + 'static> ReportSources<D> {
+    /// No source: the engine's own state only.
+    pub(crate) fn none() -> Self {
+        ReportSources {
+            actor: None,
+            mount_plane: None,
+            holdings: None,
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// The warm stock of `engine` by tenant and key.
+fn warm_counts<D: Driver + 'static>(engine: &Engine<D>) -> BTreeMap<(TenantId, String), WarmCount> {
+    let stock = engine.warm_index();
+    let now = now_ms();
+    let mut oldest: BTreeMap<(TenantId, String), i64> = BTreeMap::new();
+    for view in stock.list() {
+        if view.claim.is_none() && view.held_for_offer.is_none() {
+            let at = oldest
+                .entry((view.tenant, view.key.clone()))
+                .or_insert(view.ready_at_ms);
+            *at = (*at).min(view.ready_at_ms);
+        }
+    }
+    stock
+        .counts()
+        .into_iter()
+        .filter(|(_, count)| count.ready + count.building > 0)
+        .map(|(key, count)| {
+            let age = oldest
+                .get(&key)
+                .map(|ready_at| u64::try_from(now.saturating_sub(*ready_at) / 1_000).unwrap_or(0));
+            (
+                key,
+                WarmCount {
+                    ready: count.ready as u64,
+                    creating: count.building as u64,
+                    oldest_ready_age_secs: age,
+                },
+            )
+        })
+        .collect()
+}
+
+/// The checkpoints whose memory the node holds decoded: those it sealed, each under its own
+/// directory.
+fn held_images<D: Driver + 'static>(engine: &Engine<D>) -> Result<Vec<(String, bool)>> {
+    let rows = engine
+        .store()
+        .node()
+        .read(|view| view.artifacts())
+        .context(StoreSnafu)?;
+    let mut images: Vec<(String, bool)> = rows
+        .into_iter()
+        .filter(|row| row.kind == CHECKPOINT_KIND || row.kind == SNAPSHOT_KIND)
+        .map(|row| (row.artifact_id.to_string(), false))
+        .collect();
+    images.sort();
+    images.dedup();
+    Ok(images)
 }
 
 fn pressure(level: PressureLevel) -> facts::Pressure {
@@ -178,6 +286,15 @@ impl StateSnapshot {
     pub(crate) fn read<D: Driver + 'static>(
         engine: &Engine<D>,
         catalog: &CatalogIndex,
+    ) -> Result<Self> {
+        Self::read_with(engine, catalog, &ReportSources::none())
+    }
+
+    /// The state of `engine` and of what `sources` read now.
+    pub(crate) fn read_with<D: Driver + 'static>(
+        engine: &Engine<D>,
+        catalog: &CatalogIndex,
+        sources: &ReportSources<D>,
     ) -> Result<Self> {
         let rows = engine.store().live_rows();
         let mut by_tenant: BTreeMap<TenantId, Charge> = BTreeMap::new();
@@ -210,6 +327,15 @@ impl StateSnapshot {
                 tenants.insert(tenant, held);
             }
         }
+        let ledger = engine.ledger_view();
+        let (queued_tickets, queue_revision) = sources.actor.as_ref().map_or((0, 0), |actor| {
+            let (tickets, _) = actor.held();
+            (tickets, actor.queue_revision())
+        });
+        let mounts = crate::facts::inventory::mount_providers(sources.mount_plane.as_deref())
+            .into_iter()
+            .map(|(_, _, held)| held)
+            .collect();
         let fence = engine.fence();
         let progress = match engine.drain_progress() {
             DrainProgress::Open => facts::DrainProgress::Open,
@@ -225,6 +351,14 @@ impl StateSnapshot {
             running,
             paused,
             inflight,
+            offered: catalog.occupancy(&ledger.offered)?,
+            queued_tickets: u32::try_from(queued_tickets).unwrap_or(u32::MAX),
+            live_offers: u32::try_from(ledger.offers).unwrap_or(u32::MAX),
+            queue_revision,
+            holdings: sources.holdings.as_ref().map(|holdings| holdings.read()),
+            images: held_images(engine)?,
+            warm: warm_counts(engine),
+            mounts,
         })
     }
 }
@@ -337,12 +471,49 @@ struct Sent {
     snapshot: Arc<StateSnapshot>,
 }
 
+/// A stream's warm key ordinals: bound on first use, introduced by the report that first uses
+/// them, cleared by a full report.
+#[derive(Debug, Default)]
+struct WarmKeyOrdinals {
+    bound: AHashMap<String, u32>,
+    next: u32,
+    additions: Vec<facts::WarmKeyDictEntry>,
+}
+
+impl WarmKeyOrdinals {
+    fn ordinal(&mut self, key: &str) -> Result<u32> {
+        if let Some(ordinal) = self.bound.get(key) {
+            return Ok(*ordinal);
+        }
+        if self.next >= WARM_KEY_ORDINALS {
+            return Err(NodeApiError::unsupported(
+                "more warm keys than one stream's dictionary holds",
+            ));
+        }
+        let ordinal = self.next;
+        self.next += 1;
+        self.bound.insert(key.to_owned(), ordinal);
+        self.additions.push(facts::WarmKeyDictEntry {
+            ordinal,
+            key: key.to_owned(),
+        });
+        Ok(ordinal)
+    }
+
+    fn clear(&mut self) {
+        self.bound.clear();
+        self.next = 0;
+        self.additions.clear();
+    }
+}
+
 /// One stream's encoder of state reports.
 #[derive(Debug)]
 pub(crate) struct StateEncoder {
     sections: BTreeSet<i32>,
     catalog: Arc<CatalogIndex>,
     last: Option<Sent>,
+    warm_keys: WarmKeyOrdinals,
 }
 
 impl StateEncoder {
@@ -352,6 +523,7 @@ impl StateEncoder {
             sections: sections.into_iter().collect(),
             catalog,
             last: None,
+            warm_keys: WarmKeyOrdinals::default(),
         }
     }
 
@@ -379,18 +551,23 @@ impl StateEncoder {
             base.as_ref().is_some_and(|sent| pick(&sent.snapshot))
         };
         if self.reads(facts::StateSection::Totals)
-            && !(unchanged(&|old| old.committed == snapshot.committed)
-                && base
-                    .as_ref()
-                    .is_some_and(|sent| sent.capacity_revision == published.capacity_revision))
+            && !(unchanged(&|old| {
+                old.committed == snapshot.committed
+                    && old.offered == snapshot.offered
+                    && old.queued_tickets == snapshot.queued_tickets
+                    && old.live_offers == snapshot.live_offers
+                    && old.queue_revision == snapshot.queue_revision
+            }) && base
+                .as_ref()
+                .is_some_and(|sent| sent.capacity_revision == published.capacity_revision))
         {
             report.totals = Some(facts::StateTotals {
                 capacity_revision: published.capacity_revision,
-                queue_revision: 1,
+                queue_revision: snapshot.queue_revision.saturating_add(1),
                 committed: Some(wire_occupancy(&snapshot.committed)),
-                offered: Some(facts::OccupancyVector::default()),
-                queued_tickets: 0,
-                live_offers: 0,
+                offered: Some(wire_occupancy(&snapshot.offered)),
+                queued_tickets: snapshot.queued_tickets,
+                live_offers: snapshot.live_offers,
             });
         }
         if self.reads(facts::StateSection::Tenants) {
@@ -424,23 +601,40 @@ impl StateEncoder {
                 inflight: snapshot.inflight,
             });
         }
-        if base.is_none() {
-            if self.reads(facts::StateSection::Holdings) {
-                report.holdings = Some(facts::HoldingsSection::default());
-            }
-            if self.reads(facts::StateSection::Images) {
-                report.images = Some(facts::MemoryImages::default());
-            }
-            if self.reads(facts::StateSection::Warm) {
-                report.warm = Some(facts::WarmSection::default());
+        if self.reads(facts::StateSection::Holdings) {
+            report.holdings = holdings_section(base.as_ref(), snapshot);
+        }
+        if self.reads(facts::StateSection::Images)
+            && !unchanged(&|old| old.images == snapshot.images)
+        {
+            report.images = Some(facts::MemoryImages {
+                images: snapshot
+                    .images
+                    .iter()
+                    .map(|(checkpoint, mapped)| facts::MemoryImage {
+                        checkpoint: checkpoint.clone(),
+                        mapped: *mapped,
+                    })
+                    .collect(),
+            });
+        }
+        if self.reads(facts::StateSection::Warm) {
+            if base.is_none() {
+                self.warm_keys.clear();
                 report.warm_keys_reset = true;
             }
-            if self.reads(facts::StateSection::RangeProvider) {
-                report.range_provider = Some(facts::RangeProviderSection::default());
-            }
-            if self.reads(facts::StateSection::Mounts) {
-                report.mounts = Some(facts::MountsSection::default());
-            }
+            report.warm = self.warm(base.as_ref(), snapshot, ordinals)?;
+            report.warm_keys = std::mem::take(&mut self.warm_keys.additions);
+        }
+        if base.is_none() && self.reads(facts::StateSection::RangeProvider) {
+            report.range_provider = Some(facts::RangeProviderSection::default());
+        }
+        if self.reads(facts::StateSection::Mounts)
+            && !unchanged(&|old| old.mounts == snapshot.mounts)
+        {
+            report.mounts = Some(facts::MountsSection {
+                counts: snapshot.mounts.clone(),
+            });
         }
         report.tenant_dict = ordinals.take_additions();
         self.last = Some(Sent {
@@ -449,6 +643,53 @@ impl StateEncoder {
             snapshot: Arc::clone(snapshot),
         });
         Ok(report)
+    }
+
+    fn warm(
+        &mut self,
+        base: Option<&Sent>,
+        snapshot: &StateSnapshot,
+        ordinals: &mut TenantOrdinals,
+    ) -> Result<Option<facts::WarmSection>> {
+        let empty = BTreeMap::new();
+        let before = base.map_or(&empty, |sent| &sent.snapshot.warm);
+        if base.is_some() && *before == snapshot.warm {
+            return Ok(None);
+        }
+        let mut section = facts::WarmSection::default();
+        for ((tenant, key), count) in &snapshot.warm {
+            if base.is_some() && before.get(&(*tenant, key.clone())) == Some(count) {
+                continue;
+            }
+            section.upserts.push(facts::WarmStockEntry {
+                tenant_ordinal: ordinals.ordinal(*tenant)?,
+                key_ordinal: self.warm_keys.ordinal(key)?,
+                ready: count.ready,
+                creating: count.creating,
+                oldest_ready_age_secs: count.oldest_ready_age_secs,
+            });
+        }
+        for (tenant, key) in before.keys() {
+            if !snapshot.warm.contains_key(&(*tenant, key.clone())) {
+                section.removed.push(facts::WarmStockRef {
+                    tenant_ordinal: ordinals.ordinal(*tenant)?,
+                    key_ordinal: self.warm_keys.ordinal(key)?,
+                });
+            }
+        }
+        section.digest = snapshot
+            .warm
+            .iter()
+            .fold(0u64, |digest, ((tenant, key), count)| {
+                digest.wrapping_add(warm_entry_hash(
+                    tenant.as_str(),
+                    key,
+                    count.ready,
+                    count.creating,
+                    count.oldest_ready_age_secs,
+                ))
+            });
+        Ok(Some(section))
     }
 
     fn tenants(
@@ -485,6 +726,61 @@ impl StateEncoder {
             });
         Ok(Some(section))
     }
+}
+
+/// The holdings section against what the stream sent last: none where it did not change; in a
+/// full report every holding the node states.
+fn holdings_section(
+    base: Option<&Sent>,
+    snapshot: &StateSnapshot,
+) -> Option<facts::HoldingsSection> {
+    let now = snapshot.holdings.as_deref()?;
+    let empty = Holdings::default();
+    let before = base.and_then(|sent| sent.snapshot.holdings.as_deref());
+    if before == Some(now) {
+        return None;
+    }
+    let before = before.unwrap_or(&empty);
+    let full = base.is_none();
+    let mut section = facts::HoldingsSection {
+        revision: now.revision,
+        ..facts::HoldingsSection::default()
+    };
+    for (template, holding) in &now.templates {
+        if !full && before.templates.get(template) == Some(holding) {
+            continue;
+        }
+        let flag = |bit: u8| holding.readiness & bit != 0;
+        section.upserts.push(facts::TemplateHolding {
+            template: template.clone(),
+            identity_digest: holding.identity_digest.clone(),
+            head: flag(1),
+            encoded: flag(2),
+            realized: flag(4),
+            hot: flag(8),
+            flat_disk: flag(16),
+            flat_memory: flag(32),
+        });
+    }
+    if !full {
+        section.removed = before
+            .templates
+            .keys()
+            .filter(|template| !now.templates.contains_key(*template))
+            .cloned()
+            .collect();
+    }
+    section.digest = now
+        .templates
+        .iter()
+        .fold(0u64, |digest, (template, holding)| {
+            digest.wrapping_add(holding_entry_hash(
+                template,
+                &holding.identity_digest,
+                holding.readiness,
+            ))
+        });
+    Some(section)
 }
 
 #[cfg(test)]

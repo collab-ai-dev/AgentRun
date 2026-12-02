@@ -3,7 +3,8 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use agentrun_identity::{ArtifactId, SandboxId, TenantId};
+use agentrun_identity::{ArtifactId, SandboxId, TenantId, Uuid};
+use agentrun_internal_api::models as internal;
 use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt, ArchiveAuthority};
 use agentrun_vmm_simulated::SimBackend;
 use axum::Json;
@@ -123,4 +124,260 @@ fn an_abandon_reaches_the_cell_with_the_node_s_token_and_names_its_attempt() {
     assert!(archives.commit(&attempt()).is_err());
     // The node's own archive has no operation to tell why it failed.
     assert!(archives.fail(&attempt(), "lost").is_ok());
+}
+
+#[test]
+fn a_registration_waits_a_beat_doubling_to_its_cap_less_a_spread() {
+    use super::backoff;
+    let beat = Duration::from_secs(5);
+    assert_eq!(backoff(beat, 1, 0), Duration::from_secs(5));
+    assert_eq!(backoff(beat, 2, 0), Duration::from_secs(10));
+    assert_eq!(backoff(beat, 3, 0), Duration::from_secs(20));
+    assert_eq!(backoff(beat, 9, 0), Duration::from_secs(30));
+    assert_eq!(
+        backoff(Duration::from_secs(60), 9, 0),
+        Duration::from_secs(60)
+    );
+    assert_eq!(backoff(beat, 1, 19), Duration::from_millis(4_050));
+}
+
+#[test]
+fn the_fact_streams_cover_a_rolling_update_of_the_consumers() {
+    assert_eq!(super::fact_streams(3), 14);
+    assert_eq!(super::fact_streams(1), 10);
+    assert_eq!(super::fact_streams(8), 28);
+}
+
+#[test]
+fn the_cell_reaches_the_node_at_its_advertised_addresses() {
+    let mut configuration = agentrun_node_config::NodeConfiguration::default();
+    let control: std::net::SocketAddr = "127.0.0.1:7001".parse().unwrap();
+    let facts: std::net::SocketAddr = "127.0.0.1:7003".parse().unwrap();
+    let bound = super::node_addresses(&configuration, control, Some(facts));
+    assert_eq!(bound.control, "http://127.0.0.1:7001");
+    assert_eq!(bound.fact.as_deref(), Some("127.0.0.1:7003"));
+    assert_eq!(bound.data_plane, "http://127.0.0.1:8443");
+    configuration.api.advertise = Some("node-a.cell:7001".into());
+    configuration.api.transport = agentrun_node_config::Transport::Tls;
+    configuration.node.fact_advertise = Some("node-a.cell:7003".into());
+    let advertised = super::node_addresses(&configuration, control, Some(facts));
+    assert_eq!(advertised.control, "https://node-a.cell:7001");
+    assert_eq!(advertised.fact.as_deref(), Some("node-a.cell:7003"));
+}
+
+#[test]
+fn only_the_typed_answer_asks_for_a_registration_again() {
+    let body = serde_json::to_vec(&internal::InternalError {
+        code: internal::InternalErrorCode::NodeRegistrationRequired,
+        message: "register".into(),
+        retryable: true,
+        request_id: Uuid::now_v7(),
+    })
+    .unwrap();
+    assert!(super::registration_required(
+        http::StatusCode::CONFLICT,
+        &body
+    ));
+    assert!(!super::registration_required(http::StatusCode::OK, &body));
+    assert!(!super::registration_required(
+        http::StatusCode::BAD_GATEWAY,
+        b"gateway"
+    ));
+}
+
+fn policy_document(cidr: &str) -> internal::NetworkPolicyDocument {
+    serde_json::from_value(serde_json::json!({
+        "allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": [cidr]}]},
+        "deny": []
+    }))
+    .unwrap()
+}
+
+/// A cell that answers policy syncs and content reads of one tenant: its sync answers the
+/// bare catalog first, then the node's form; every call is counted.
+fn policy_cell(
+    tenant: TenantId,
+) -> (
+    tokio::runtime::Runtime,
+    std::net::SocketAddr,
+    Arc<Mutex<Vec<String>>>,
+    String,
+) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+    let document = policy_document("10.0.0.0/8");
+    let digest = agentrun_node::policies::canonical(&document)
+        .unwrap()
+        .digest()
+        .to_string();
+    let metadata = internal::NetworkPolicyMetadata {
+        tenant_id: tenant.to_string(),
+        reference: internal::NetworkPolicyReference {
+            policy_id: "egress".into(),
+            version: "v1".into(),
+        },
+        content_digest: digest.clone(),
+        state: internal::NetworkPolicyVersionState::Active,
+        revision: 1,
+        catalog_epoch: Uuid::default(),
+    };
+    let address = runtime.block_on(async {
+        let sync_calls = Arc::clone(&calls);
+        let content_calls = Arc::clone(&calls);
+        let document = document.clone();
+        let router = axum::Router::new()
+            .route(
+                "/internal/v1/nodes/network-policy-catalog:sync",
+                post(
+                    move |Json(request): Json<internal::NetworkPolicySyncRequest>| {
+                        let calls = Arc::clone(&sync_calls);
+                        let metadata = metadata.clone();
+                        async move {
+                            let first = {
+                                let mut calls = calls.lock();
+                                calls.push(format!("sync {}", request.cursor.is_some()));
+                                calls.iter().filter(|call| call.starts_with("sync")).count() == 1
+                            };
+                            let catalog = internal::NetworkPolicySyncResponse {
+                                cursor: internal::NetworkPolicyCursor {
+                                    tenant_id: request.tenant_id.clone(),
+                                    epoch: Uuid::default(),
+                                    mode: internal::NetworkPolicySyncMode::Changes,
+                                    after: 1,
+                                    watermark: 1,
+                                },
+                                has_more: false,
+                                reset: request.cursor.is_none(),
+                                changes: vec![metadata],
+                                required: Vec::new(),
+                            };
+                            let value = if first {
+                                serde_json::to_value(catalog).unwrap()
+                            } else {
+                                serde_json::to_value(internal::NodeNetworkPolicySyncResponse {
+                                    catalog,
+                                    mandatory_epoch: 4,
+                                    revoked: false,
+                                    ceiling: None,
+                                })
+                                .unwrap()
+                            };
+                            Json(value)
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/internal/v1/nodes/network-policy-content:read",
+                post(
+                    move |Json(request): Json<internal::NetworkPolicyContentRequest>| {
+                        let calls = Arc::clone(&content_calls);
+                        let document = document.clone();
+                        async move {
+                            calls.lock().push(format!("content {}", request.digest));
+                            Json(document)
+                        }
+                    },
+                ),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        address
+    });
+    (runtime, address, calls, digest)
+}
+
+#[test]
+fn a_hint_synchronizes_its_tenant_and_fetches_the_content_it_lacks() {
+    let tenant = TenantId::parse("t0a1b2c3").unwrap();
+    let (runtime, address, calls, digest) = policy_cell(tenant);
+    let client = CellClient::new(
+        &format!("http://{address}"),
+        "node-token".into(),
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (catalog, _) = agentrun_node::policies::PolicyCatalog::open(dir.path()).unwrap();
+    let registration = Arc::new(super::Registration::default());
+    let reference = internal::NetworkPolicyReference {
+        policy_id: "egress".into(),
+        version: "v1".into(),
+    };
+    catalog.hint(tenant, vec![reference.clone()]).unwrap();
+    let report = runtime.block_on(super::policy_pass(&catalog, &client, &registration));
+    assert_eq!(report.hinted, 1, "{report:?}");
+    assert!(catalog.pinned(&tenant, &reference).is_some());
+    assert_eq!(
+        catalog.content_of(&digest).unwrap().digest().to_string(),
+        digest
+    );
+    // The next pass visits the tenant from its cursor, keeps what the first fetched, and reads
+    // the node's form of the answer.
+    let report = runtime.block_on(super::policy_pass(&catalog, &client, &registration));
+    assert_eq!(report.visited, 1, "{report:?}");
+    assert!(report.persisted >= 2, "{report:?}");
+    assert_eq!(catalog.scope(&tenant).unwrap().mandatory_epoch, 4);
+    let calls = calls.lock().clone();
+    assert_eq!(
+        calls,
+        vec![
+            "sync false".to_owned(),
+            format!("content {digest}"),
+            "sync true".to_owned()
+        ]
+    );
+    let (reopened, _) = agentrun_node::policies::PolicyCatalog::open(dir.path()).unwrap();
+    assert!(reopened.pinned(&tenant, &reference).is_some());
+}
+
+#[test]
+fn a_failed_hint_waits_again_and_a_registration_required_answer_is_heard() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let address = runtime.block_on(async {
+        let router = axum::Router::new().route(
+            "/internal/v1/nodes/network-policy-catalog:sync",
+            post(|| async {
+                (
+                    http::StatusCode::CONFLICT,
+                    Json(internal::InternalError {
+                        code: internal::InternalErrorCode::NodeRegistrationRequired,
+                        message: "register first".into(),
+                        retryable: true,
+                        request_id: Uuid::now_v7(),
+                    }),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        address
+    });
+    let client = CellClient::new(
+        &format!("http://{address}"),
+        String::new(),
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let catalog = agentrun_node::policies::PolicyCatalog::in_memory();
+    let registration = Arc::new(super::Registration::default());
+    registration.accept();
+    let tenant = TenantId::parse("t0a1b2c3").unwrap();
+    catalog.hint(tenant, Vec::new()).unwrap();
+    let report = runtime.block_on(super::policy_pass(&catalog, &client, &registration));
+    assert_eq!(report.requeued, 1, "{report:?}");
+    assert_eq!(catalog.queued_hints(), 1);
+    assert!(!registration.is_registered());
 }

@@ -81,7 +81,9 @@ fn run(command: Command) -> Result<ExitCode, DaemonError> {
         }
         Command::Dev { root, listen } => {
             let profile = DevProfile { root, listen };
-            serve_control(profile.configuration(), true)
+            let configuration = profile.configuration();
+            control::mint_dev_ticket_key(&configuration)?;
+            serve_control(configuration, true)
         }
         Command::Run { config } => serve_control(control::load(&config)?, false),
         Command::Remote { config } => {

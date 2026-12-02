@@ -5,9 +5,11 @@
 //! derived from the tenant, the sandbox and the key, its digest from the route and the body, and
 //! a repeat under the same digest replays the first answer (`Idempotency-Replayed: true`). A
 //! create mints a fresh sandbox ID. A fork runs on this node, each child a restore of the
-//! parent's checkpoint. What a standalone node cannot do (a published fork, archive, migration,
-//! templates, snapshots' catalog, toolkits, network policies, warm profiles, operations) and
-//! what the engine does not run yet answers `unsupported_combination`; an unknown action `501`.
+//! parent's checkpoint. A create of a boot tries a take of the tenant's warm stock first unless it
+//! refuses warm delivery; the tenant's warm profiles of the node's own templates are served here
+//! and kept by the node. What a standalone node cannot do (a published fork, archive, migration,
+//! registered templates, snapshots' catalog, toolkits, network policies, operations) and what the
+//! engine does not run yet answers `unsupported_combination`; an unknown action `501`.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,8 +19,9 @@ use agentrun_domain::IdempotencyKey;
 use agentrun_error::{InternalCode, OperationKind};
 use agentrun_identity::{DigestRoute, OperationId, SandboxId, TenantId, request_digest};
 use agentrun_node::{
-    CreateRequest, Engine, ForkRequest, KillOutcome, LaneKind, LifecyclePolicy, Mutation,
-    PauseRequest, ResizeRequest, RollbackRequest, SandboxView, SnapshotRequest, StartSource,
+    CreateOutcome, CreateRequest, Engine, ForkRequest, KillOutcome, LaneKind, LifecyclePolicy,
+    Mutation, PauseRequest, ResizeRequest, RollbackRequest, SandboxView, SnapshotRequest,
+    StartSource,
 };
 use agentrun_node_store::NodeState;
 use agentrun_vmm_driver::Driver;
@@ -40,7 +43,7 @@ use crate::error::{
 };
 use crate::record::{Owner, disk_mib, public_sandbox};
 use crate::server::{Shared, journaled};
-use crate::start::{CREATE_WAIT, digest_of, public_create};
+use crate::start::{CREATE_WAIT, digest_of, public_start};
 
 /// The header that names a mutation's idempotency key.
 const IDEMPOTENCY_KEY: &str = "idempotency-key";
@@ -89,8 +92,13 @@ impl PublicRoutes {
                 "/v1/templates/{first}/{second}/{*rest}",
                 any(not_offered::<D>),
             )
-            .route("/v1/warm-profiles", any(not_offered::<D>))
-            .route("/v1/warm-profiles/{*rest}", any(not_offered::<D>))
+            .route("/v1/warm-profiles", get(list_profiles::<D>))
+            .route(
+                "/v1/warm-profiles/{profile}",
+                get(get_profile::<D>)
+                    .put(put_profile::<D>)
+                    .delete(delete_profile::<D>),
+            )
             .route("/v1/network-policies", any(not_offered::<D>))
             .route("/v1/network-policies/{*rest}", any(not_offered::<D>))
             .route("/v1/toolkits", any(not_offered::<D>))
@@ -223,12 +231,29 @@ async fn create_inner<D: Driver + 'static>(
         return Err(NodeApiError::invalid("timeout_secs is at least 1"));
     }
     let sandbox = SandboxId::standalone_create(tenant, shared.engine.identity().node_tag());
-    let create = public_create(&request, sandbox, digest_of("a create", &request)?, wait)?;
+    let mut start = public_start(
+        &request,
+        sandbox,
+        digest_of("a create", &request)?,
+        wait,
+        shared.settings.native_network,
+    )?;
     let owner = shared.owner.clone();
-    let mut record = shared
+    let (mut record, sandbox) = shared
         .run(LaneKind::Starts, move |engine| {
-            let outcome = engine.create(create)?;
-            sandbox_answer(engine, &outcome.sandbox, &owner)
+            let profile = crate::profiles::cover(engine, &mut start);
+            let taken = match &profile {
+                Some(profile) if start.take_first => {
+                    crate::profiles::take_first(engine, &start, profile, wait)
+                }
+                _ => None,
+            };
+            let outcome: CreateOutcome = match taken {
+                Some(outcome) => outcome,
+                None => engine.create_with_options(start.create, start.options)?,
+            };
+            let sandbox = outcome.sandbox.sandbox_id();
+            Ok((sandbox_answer(engine, &outcome.sandbox, &owner)?, sandbox))
         })
         .await?;
     if let Some(tickets) = &shared.tickets {
@@ -787,6 +812,112 @@ async fn ingress<D: Driver + 'static>(
         ))
     })();
     answer(result, OperationKind::Other)
+}
+
+// ---- warm profiles: the tenant's stock of the node's own templates
+
+/// The idempotency key a mutation of a resource that names no sandbox carries: required, and
+/// checked against its route and body; the mutation itself is idempotent by its content.
+fn keyed<T: serde::Serialize>(headers: &HeaderMap, route: DigestRoute, body: &T) -> Result<()> {
+    let key = headers
+        .get(IDEMPOTENCY_KEY)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| NodeApiError::invalid("Idempotency-Key is required"))?;
+    IdempotencyKey::parse(key).context(DomainSnafu)?;
+    let value =
+        serde_json::to_value(body).map_err(|error| NodeApiError::invalid(error.to_string()))?;
+    request_digest(route, &value).context(IdentitySnafu { what: "request" })?;
+    Ok(())
+}
+
+async fn list_profiles<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let result = async {
+        let tenant = shared.credentials.tenant(&headers)?;
+        let params = query_params(raw.as_deref());
+        let limit = match param(&params, "limit") {
+            Some(text) => text
+                .parse::<usize>()
+                .ok()
+                .filter(|limit| (1..=1_000).contains(limit))
+                .ok_or_else(|| NodeApiError::invalid("limit is 1 to 1,000"))?,
+            None => 100,
+        };
+        let after = param(&params, "cursor").map(str::to_owned);
+        let native = shared.settings.native_network;
+        let list = shared
+            .run(LaneKind::Reads, move |engine| {
+                crate::profiles::list(engine, tenant, after.as_deref(), limit, native)
+            })
+            .await?;
+        Ok(replayable(StatusCode::OK, &list, false))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn get_profile<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(profile): Path<String>,
+) -> Response {
+    let result = async {
+        let tenant = shared.credentials.tenant(&headers)?;
+        let native = shared.settings.native_network;
+        let found = shared
+            .run(LaneKind::Reads, move |engine| {
+                crate::profiles::get(engine, tenant, &profile, native)
+            })
+            .await?;
+        Ok(replayable(StatusCode::OK, &found, false))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn put_profile<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(profile): Path<String>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let tenant = shared.credentials.tenant(&headers)?;
+        let request: public::WarmProfileRequest = decode(&body, false)?;
+        keyed(&headers, DigestRoute::WarmProfilesPut, &request)?;
+        let native = shared.settings.native_network;
+        let set = shared
+            .run(LaneKind::Mutations, move |engine| {
+                crate::profiles::put(engine, tenant, &profile, request, native)
+            })
+            .await?;
+        Ok(replayable(StatusCode::OK, &set, false))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn delete_profile<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(profile): Path<String>,
+) -> Response {
+    let result = async {
+        let tenant = shared.credentials.tenant(&headers)?;
+        keyed(
+            &headers,
+            DigestRoute::WarmProfilesDelete,
+            &serde_json::Map::new(),
+        )?;
+        let native = shared.settings.native_network;
+        let last = shared
+            .run(LaneKind::Mutations, move |engine| {
+                crate::profiles::delete(engine, tenant, &profile, native)
+            })
+            .await?;
+        Ok(replayable(StatusCode::OK, &last, false))
+    };
+    answer(result.await, OperationKind::Other)
 }
 
 // ---- what a standalone node does not offer

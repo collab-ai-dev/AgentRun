@@ -70,8 +70,8 @@ pub enum DriveEngine {
 #[serde(deny_unknown_fields)]
 pub struct Topology {
     pub physical_block_exp: u8,
-    pub alignment_offset: u32,
-    pub min_io_size: u32,
+    pub alignment_offset: u8,
+    pub min_io_size: u16,
     pub opt_io_size: u32,
 }
 

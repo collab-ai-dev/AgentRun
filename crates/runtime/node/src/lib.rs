@@ -31,6 +31,7 @@ mod error;
 mod kp;
 mod metrics;
 mod placement;
+pub mod policies;
 mod recovery;
 mod restore;
 mod settings;
@@ -48,13 +49,15 @@ pub use engine::{
     random_bytes,
 };
 pub use entry::{
-    ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage, ArchivedLease, CancelOutcome, Command,
+    ARTIFACT_PLACEHOLDER, ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage, ArchivedLease,
+    CancelOutcome, CarriedFile, Command, CondemnationMode, GuestKit, RegisterOutcome,
+    TemplateIdentity, TemplateRegistration, check_template_name, configured_registrations,
     CreateOutcome, CreateRequest, FenceOutcome, ForkOutcome, ForkRequest, JobPhase, KillOutcome,
     LifecyclePolicy, Mutation, NetworkBinding, PauseRequest, ProbeReport, PublicationKind,
     PublicationOrder, PublicationStatus, RemoteCheckpoint, RemoteDisk, ResizeOutcome,
     ResizeRequest, RestoreStatus, RollbackRequest, SandboxView, SnapshotOutcome, SnapshotRequest,
-    StartOptions, StartSource, SweepReport, TakeRequest, TemplateDisk, TemplatePull,
-    WarmBuildRequest, WarmKillOutcome, WarmProbeReport, WarmProfile, accepts,
+    StartOptions, StartSource, StockBuild, SweepReport, TakeRequest, TemplateDisk, TemplatePull,
+    WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport, WarmProfile, accepts,
 };
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};

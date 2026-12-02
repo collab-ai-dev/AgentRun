@@ -22,8 +22,9 @@ use agentrun_vmm_driver::Driver;
 
 use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND};
 use crate::entry::capture::{place, prepare_staging, record_checkpoint, remove_checkpoint};
+use crate::entry::condemn::{object_name_of, untrusted};
 use crate::entry::create::load_checkpoint;
-use crate::entry::{CreateOutcome, CreateRequest, StartSource};
+use crate::entry::{CreateOutcome, CreateRequest, StartOptions, StartSource};
 use crate::error::{EngineError, Result};
 use crate::kp;
 use crate::restore::describe;
@@ -55,6 +56,87 @@ pub struct RemoteCheckpoint {
     pub agent_wire: u32,
     /// The CPU template the captured run started as.
     pub cpu_template: String,
+    /// The closure's files whose bytes the start already holds (what a publication root
+    /// carries): written in place, never fetched.
+    pub carried: Vec<CarriedFile>,
+    /// The closure's VMM checkpoint manifest, whose paths a publication wrote under the
+    /// artifact's placeholder: each is laid out under the placed directory again.
+    pub manifest_file: Option<String>,
+}
+
+/// A file of a closure whose bytes the start holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CarriedFile {
+    /// Its name in the checkpoint directory.
+    pub name: String,
+    /// Its bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// The placeholder a published checkpoint manifest names the closure's directory by.
+pub const ARTIFACT_PLACEHOLDER: &str = "$ARTIFACT";
+
+/// Rewrites every string of the JSON `value` that names the placeholder or a path under it to
+/// the same path under `directory`. Answers whether anything changed.
+fn localize(value: &mut serde_json::Value, directory: &str) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            let rest = match text.strip_prefix(ARTIFACT_PLACEHOLDER) {
+                Some("") => Some(""),
+                Some(rest) => rest.strip_prefix('/'),
+                None => None,
+            };
+            match rest {
+                Some(rest) => {
+                    *text = if rest.is_empty() {
+                        directory.to_owned()
+                    } else {
+                        format!("{directory}/{rest}")
+                    };
+                    true
+                }
+                None => false,
+            }
+        }
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |changed, item| localize(item, directory) || changed),
+        serde_json::Value::Object(map) => map
+            .values_mut()
+            .fold(false, |changed, item| localize(item, directory) || changed),
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+            false
+        }
+    }
+}
+
+/// Lays the checkpoint manifest `file` of the staged closure `staging` out for `directory`,
+/// where the closure is placed: a manifest that names the placeholder is written again.
+fn localize_manifest(staging: &Path, file: &str, directory: &Path) -> Result<()> {
+    let path = staging.join(file);
+    let io = |what: &'static str, path: &Path| {
+        let path = path.to_path_buf();
+        move |error| EngineError::Io {
+            what,
+            path,
+            error,
+            location: snafu::location!(),
+        }
+    };
+    let bytes = std::fs::read(&path).map_err(io("read a fetched checkpoint manifest", &path))?;
+    // A manifest that is not JSON names no placeholder: the driver judges it.
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(());
+    };
+    if !localize(&mut value, &directory.to_string_lossy()) {
+        return Ok(());
+    }
+    let encoded = serde_json::to_vec(&value).map_err(|error| EngineError::Record {
+        what: "a localized checkpoint manifest",
+        error,
+        location: snafu::location!(),
+    })?;
+    std::fs::write(&path, encoded).map_err(io("write a localized checkpoint manifest", &path))
 }
 
 /// A disk of a remote checkpoint the publication stores as a chain.
@@ -106,6 +188,19 @@ impl<D: Driver + 'static> Engine<D> {
         remote: RemoteCheckpoint,
         disks: Vec<RemoteDisk>,
     ) -> Result<CreateOutcome> {
+        self.create_from_published_with(request, remote, disks, None, StartOptions::default())
+    }
+
+    /// [`Engine::create_from_published`] that binds `options` beside its request and, where
+    /// `offer` names a ready offer of the placement actor, redeems it.
+    pub fn create_from_published_with(
+        &self,
+        request: CreateRequest,
+        remote: RemoteCheckpoint,
+        disks: Vec<RemoteDisk>,
+        offer: Option<OperationId>,
+        options: StartOptions,
+    ) -> Result<CreateOutcome> {
         let core = &self.core;
         core.check_alive()?;
         let StartSource::Checkpoint { artifact_id } = &request.source else {
@@ -119,10 +214,10 @@ impl<D: Driver + 'static> Engine<D> {
             ));
         }
         if self.holds_checkpoint(artifact_id) {
-            return self.create(request);
+            return self.create_with(&request, None, offer, &options);
         }
         let sealing = self.fetch_closure(&request, &remote, &disks)?;
-        let created = self.create(request);
+        let created = self.create_with(&request, None, offer, &options);
         drop(sealing);
         created
     }
@@ -141,8 +236,29 @@ impl<D: Driver + 'static> Engine<D> {
         if core.gate.in_inventory() {
             return Err(EngineError::recovering("its inventory"));
         }
-        if remote.files.is_empty() {
+        if remote.files.is_empty() && remote.carried.is_empty() {
             return Err(EngineError::invalid("a remote checkpoint names its files"));
+        }
+        // A copy an enforced condemnation took is never read: the start asks again and is
+        // handed the artifact's current copies.
+        let keys = remote
+            .files
+            .iter()
+            .map(|file| file.digest.as_str())
+            .chain(disks.iter().filter_map(|disk| {
+                disk.base.as_ref().map(|(_, image)| image.digest.as_str())
+            }))
+            .map(object_name_of);
+        let condemned = untrusted(core, keys)?;
+        if let Some(name) = condemned.first() {
+            return Err(EngineError::RemoteRefused {
+                what: "a fetch".to_owned(),
+                reason: format!(
+                    "the copy of {name} the start names is condemned: ask again for the artifact's current copies"
+                ),
+                retryable: true,
+                location: snafu::location!(),
+            });
         }
         let documents = disks
             .iter()
@@ -168,19 +284,44 @@ impl<D: Driver + 'static> Engine<D> {
         let deadline_ms = core
             .now_ms()
             .saturating_add(i64::try_from(budget_left.as_millis()).unwrap_or(i64::MAX));
-        let fetched = core.remote.fetch(
-            &remote.files,
-            &staging,
-            u64::try_from(deadline_ms).unwrap_or(0),
-            Some(request.sandbox_id.tenant()),
-        );
-        if let Err(error) = fetched {
+        // What the start holds is written in place; the rest is fetched.
+        for file in &remote.carried {
+            let path = staging.join(&file.name);
+            let written = path
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&path, &file.bytes));
+            if let Err(error) = written {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(EngineError::Io {
+                    what: "write a carried file of a closure",
+                    path,
+                    error,
+                    location: snafu::location!(),
+                });
+            }
+        }
+        if !remote.files.is_empty() {
+            let fetched = core.remote.fetch(
+                &remote.files,
+                &staging,
+                u64::try_from(deadline_ms).unwrap_or(0),
+                Some(request.sandbox_id.tenant()),
+            );
+            if let Err(error) = fetched {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(Core::<D>::subsystem(
+                    "remote process",
+                    "fetch a checkpoint's closure",
+                    error,
+                ));
+            }
+        }
+        if let Some(file) = &remote.manifest_file
+            && let Err(error) = localize_manifest(&staging, file, &directory)
+        {
             let _ = std::fs::remove_dir_all(&staging);
-            return Err(Core::<D>::subsystem(
-                "remote process",
-                "fetch a checkpoint's closure",
-                error,
-            ));
+            return Err(error);
         }
         if directory.exists() {
             remove_checkpoint(core, operation, &directory)?;
@@ -199,20 +340,22 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(error);
             }
         }
-        if describe(core, &directory).is_none() {
+        let Some(described) = describe(core, &directory) else {
             let _ = remove_checkpoint(core, operation, &directory);
             return Err(EngineError::ArtifactUnavailable {
                 what: format!("the fetched closure of {artifact_id} does not describe itself"),
                 location: snafu::location!(),
             });
-        }
+        };
+        // The closure's own description is the truth of its shape and size; what the start
+        // named stands only for what the closure does not say.
         let record = CheckpointRecord {
             sandbox_id: remote.source_sandbox,
             operation_id: operation,
             directory: directory.display().to_string(),
             template: remote.template.clone(),
-            boot_shape: remote.boot_shape,
-            size: remote.size,
+            boot_shape: described.spec().boot,
+            size: described.spec().size,
             disk_mib: remote.disk_mib,
             memory_form: "image".to_owned(),
             before_checkpoint: remote.before_checkpoint,

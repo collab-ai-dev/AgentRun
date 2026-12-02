@@ -147,11 +147,18 @@ fn building_the_disk_is_refused_off_linux() {
     assert!(error.to_string().contains("not supported"), "{error}");
 }
 
-// Needs Linux and e2fsprogs: the build drives `mkfs.ext4`.
+// Needs Linux and e2fsprogs: the build drives `mkfs.ext4`; skipped without it.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "needs mkfs.ext4 from e2fsprogs"]
 fn building_the_disk_makes_a_sparse_template_disk() {
+    if std::process::Command::new("mkfs.ext4")
+        .arg("-V")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: mkfs.ext4 is not installed (e2fsprogs)");
+        return;
+    }
     let scratch = tempfile::tempdir().unwrap();
     let (uid, gid) = owner(scratch.path());
     let d = disk(uid, gid);

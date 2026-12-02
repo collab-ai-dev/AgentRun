@@ -49,7 +49,7 @@ pub fn internal_router() -> Router<State> {
         .route("/internal/v1/artifacts/{segment}", post(artifact_verb))
         .route(
             "/internal/v1/origins/{origin_id}/copies:present",
-            post(node_not_offered),
+            post(copies_present),
         )
         .route(
             "/internal/v1/nodes/network-policy-catalog:sync",
@@ -373,6 +373,57 @@ async fn artifact_verb(
             }
             let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap_or_default();
             Answer::json(reply.status, &body)
+        }
+        .await,
+    )
+}
+
+/// Whether `name` is an object name: `sha256:<hex>` or `uuid7:<tenant>-<uuid>`.
+fn is_object_name(name: &str) -> bool {
+    if name.starts_with("uuid7:") {
+        agentrun_identity::AssignedName::parse(name).is_ok()
+    } else {
+        agentrun_identity::ObjectDigest::parse(name).is_ok()
+    }
+}
+
+/// A publishing node asks which of its object names have a `present` copy on its origin: the
+/// store's copy rows answer each name's present copy, or none. Read-only.
+async fn copies_present(
+    Axum(s): Axum<State>,
+    headers: HeaderMap,
+    Path(origin_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    internal_respond(
+        async {
+            s.auth.node(&headers)?;
+            if !matches!(
+                agentrun_internal_api::validate::validate(
+                    "OriginId",
+                    &serde_json::Value::String(origin_id.clone())
+                ),
+                Some(Ok(()))
+            ) {
+                return Err(ApiError::refused(
+                    PublicCode::InvalidRequest,
+                    format!("{origin_id:?} is not an origin ID"),
+                ));
+            }
+            let request: internal::OriginCopiesRequest = decode_internal("copies lookup", &body)?;
+            if let Some(name) = request.names.iter().find(|name| !is_object_name(name)) {
+                return Err(ApiError::refused(
+                    PublicCode::InvalidRequest,
+                    format!("{name:?} is not an object name"),
+                ));
+            }
+            relay::<internal::OriginCopiesAnswer>(
+                &s,
+                Method::POST,
+                &format!("/internal/v1/origins/{origin_id}/present-copies"),
+                Some(encode("copies lookup", &request)?),
+            )
+            .await
         }
         .await,
     )

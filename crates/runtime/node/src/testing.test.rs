@@ -1075,7 +1075,7 @@ pub fn mutation() -> Mutation {
 
 /// The ceiling of a test node.
 pub fn ceiling() -> Charge {
-    Charge::new(64, 1_000_000, 10_000_000, 100_000_000, 0)
+    Charge::new(64, 1_000_000, 10_000_000, 100_000_000, 64)
 }
 
 /// A node over the fake host.
@@ -1321,6 +1321,8 @@ impl FakeNode {
         settings.seal_retry_gap = Duration::from_millis(1);
         settings.agent_probe_check_bound = Duration::from_millis(50);
         settings.orphan_age_guard = Duration::ZERO;
+        // A native start takes a network slot of the launch ledger and of the charge.
+        settings.max_network_slots = 64;
         tune(&mut settings);
         let host = FakeHost::default();
         let local = local.then(|| {
@@ -1518,6 +1520,8 @@ impl FakeNode {
             after_restore: record.after_restore,
             agent_wire: record.agent_wire,
             cpu_template: record.cpu_template,
+            carried: Vec::new(),
+            manifest_file: None,
         }
     }
 

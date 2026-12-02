@@ -18,9 +18,9 @@ fn the_dump_tool_is_refused_in_this_build() {
     assert_eq!(main_with(&words(&["--dump", "1"])), 1);
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 #[test]
-fn a_host_other_than_linux_refuses_to_run() {
+fn a_host_other_than_x86_64_linux_refuses_to_run() {
     assert_eq!(
         main_with(&words(&["--confine", "/r", "--bind-fd", "3", "/"])),
         1

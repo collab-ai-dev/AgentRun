@@ -10,7 +10,7 @@ use snafu::{OptionExt, ensure};
 
 use crate::error::{IngressPortSnafu, InvalidSeedSnafu, IssueError, KeyError, LifetimeSnafu};
 use crate::key::{IssuerKey, KeyId};
-use crate::text::{B64U, decode_32};
+use crate::text::{B64U, decode_32, encode_32};
 use crate::ticket::{TOKEN_PREFIX, Ticket, TicketKind};
 
 /// The lifetime of a `connect` ticket unless configured otherwise, in seconds.
@@ -55,6 +55,11 @@ impl TicketIssuer {
     pub fn from_seed_text(kid: KeyId, text: &str) -> Result<Self, KeyError> {
         let seed = decode_32(text.trim().as_bytes()).context(InvalidSeedSnafu)?;
         Ok(TicketIssuer::new(kid, &seed))
+    }
+
+    /// The text of a seed file holding `seed`: what [`TicketIssuer::from_seed_text`] reads.
+    pub fn seed_text(seed: &[u8; 32]) -> String {
+        String::from_utf8_lossy(&encode_32(seed)).into_owned()
     }
 
     /// The issuer with another `connect` lifetime, 1 to 86,400 seconds.

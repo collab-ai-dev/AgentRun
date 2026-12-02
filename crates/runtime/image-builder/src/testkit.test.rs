@@ -223,3 +223,179 @@ pub(crate) fn describe_image<S: ByteSource, D: ByteSource>(
     }
     out
 }
+
+/// The kernel's and erofs-utils' view of an image (Linux): `fsck.erofs` over it and its
+/// devices, and as root a read-only mount of it, described as [`describe_tree`] describes a
+/// tree. Each part that cannot run here says so and is left out.
+#[cfg(target_os = "linux")]
+pub(crate) mod kernel {
+    use std::collections::{BTreeMap, HashMap};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::{Desc, device_bytes};
+
+    /// Runs `fsck.erofs` over `image` with `devices`; false where it is not installed.
+    pub(crate) fn fsck(image: &Path, devices: &[&Path]) -> bool {
+        let mut command = Command::new("fsck.erofs");
+        for device in devices {
+            command.arg(format!("--device={}", device.display()));
+        }
+        let out = match command.arg(image).output() {
+            Ok(out) => out,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: fsck.erofs is not installed (erofs-utils)");
+                return false;
+            }
+            Err(error) => panic!("fsck.erofs: {error}"),
+        };
+        assert!(
+            out.status.success(),
+            "fsck.erofs refused {}: {}{}",
+            image.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        true
+    }
+
+    /// A read-only EROFS mount, unmounted when dropped.
+    pub(crate) struct Mounted {
+        dir: tempfile::TempDir,
+    }
+
+    impl Mounted {
+        pub(crate) fn path(&self) -> &Path {
+            self.dir.path()
+        }
+    }
+
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            let _ = Command::new("umount").arg(self.dir.path()).status();
+        }
+    }
+
+    /// Mounts `image` (a regular file, which the kernel reads directly) with `devices`; `None`
+    /// where this process is not root.
+    pub(crate) fn mount(image: &Path, devices: &[&Path]) -> Option<Mounted> {
+        let root = std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("Uid:"))
+            .and_then(|ids| ids.split_whitespace().nth(1).map(|id| id == "0"))
+            .unwrap_or(false);
+        if !root {
+            eprintln!("skipped: the kernel mount of an EROFS image needs root");
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = vec!["ro".to_owned()];
+        options.extend(devices.iter().map(|d| format!("device={}", d.display())));
+        let out = Command::new("mount")
+            .args(["-t", "erofs", "-o", &options.join(",")])
+            .arg(image)
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "the kernel refused to mount {}: {}",
+            image.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(Mounted { dir })
+    }
+
+    fn xattrs(path: &Path) -> BTreeMap<Vec<u8>, Vec<u8>> {
+        let mut names = vec![0u8; 64 << 10];
+        let n = rustix::fs::llistxattr(path, &mut names[..]).unwrap();
+        let mut out = BTreeMap::new();
+        for name in names[..n].split(|b| *b == 0).filter(|n| !n.is_empty()) {
+            let key = std::ffi::CString::new(name).unwrap();
+            let mut value = vec![0u8; 64 << 10];
+            let len = rustix::fs::lgetxattr(path, key.as_c_str(), &mut value[..]).unwrap();
+            value.truncate(len);
+            out.insert(name.to_vec(), value);
+        }
+        out
+    }
+
+    /// Describes a mounted tree: depth first in name order, the root as "".
+    pub(crate) fn describe_mounted(root: &Path) -> BTreeMap<String, Desc> {
+        let mut out = BTreeMap::new();
+        let mut groups: HashMap<u64, String> = HashMap::new();
+        let mut pending: Vec<(String, PathBuf)> = vec![(String::new(), root.to_path_buf())];
+        while let Some((path, full)) = pending.pop() {
+            let meta = std::fs::symlink_metadata(&full).unwrap();
+            let kind = meta.file_type();
+            let data = if kind.is_file() {
+                std::fs::read(&full).unwrap()
+            } else if kind.is_symlink() {
+                std::os::unix::ffi::OsStrExt::as_bytes(
+                    std::fs::read_link(&full).unwrap().as_os_str(),
+                )
+                .to_vec()
+            } else if std::os::unix::fs::FileTypeExt::is_char_device(&kind)
+                || std::os::unix::fs::FileTypeExt::is_block_device(&kind)
+            {
+                let rdev = meta.rdev();
+                device_bytes(rustix::fs::major(rdev), rustix::fs::minor(rdev))
+            } else {
+                Vec::new()
+            };
+            if kind.is_dir() {
+                let mut names: Vec<_> = std::fs::read_dir(&full)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .collect();
+                names.sort_by(|a, b| b.cmp(a));
+                for name in names {
+                    let name = name.into_string().unwrap();
+                    let child = if path.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{path}/{name}")
+                    };
+                    pending.push((child, full.join(name)));
+                }
+            }
+            let group = groups
+                .entry(meta.ino())
+                .or_insert_with(|| path.clone())
+                .clone();
+            out.insert(
+                path,
+                Desc {
+                    mode: meta.mode() as u16,
+                    uid: meta.uid(),
+                    gid: meta.gid(),
+                    mtime: meta.mtime(),
+                    mtime_nsec: meta.mtime_nsec() as u32,
+                    xattrs: xattrs(&full),
+                    data,
+                    group,
+                },
+            );
+        }
+        out
+    }
+
+    /// Checks `image` with `fsck.erofs` and, as root, that the kernel's mount of it shows
+    /// `want`, entry by entry.
+    pub(crate) fn check(image: &Path, devices: &[&Path], want: &BTreeMap<String, Desc>) {
+        fsck(image, devices);
+        let Some(mounted) = mount(image, devices) else {
+            return;
+        };
+        let got = describe_mounted(mounted.path());
+        assert_eq!(
+            got.keys().collect::<Vec<_>>(),
+            want.keys().collect::<Vec<_>>()
+        );
+        for (path, desc) in want {
+            assert_eq!(&got[path], desc, "{path}");
+        }
+    }
+}

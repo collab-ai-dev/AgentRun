@@ -19,13 +19,17 @@ use agentrun_launch::{
 };
 use agentrun_node::egress::EgressSupervisor;
 use agentrun_node::subsystems::{
-    ArchiveAuthority, GuestAgent, KeptLink, LinkedGuest, LocalAssembly, LocalSettings, NetPlane,
-    RemoteChannel, RemotePublication, StartAssembly,
+    ArchiveAuthority, GuestAgent, LinkedGuest, LocalAssembly, LocalSettings, NetPlane, NoLink,
+    PublishedReader, RemoteChannel, RemotePublication, StartAssembly,
 };
 use agentrun_node::{Background, Engine, EngineParts, EngineSettings, NodeIdentity};
-use agentrun_node_api::{Credentials, NodeApi, NodeApiSettings};
-use agentrun_node_config::{Listen, MemoryProtection, NodeConfiguration, Transport};
+use agentrun_node_api::{
+    Credentials, NodeApi, NodeApiSettings, PlacementBounds, PublishedResolver,
+};
+use agentrun_metrics::Registry;
+use agentrun_node_config::{Listen, MemoryProtection, NodeConfiguration, TokenSource, Transport};
 use agentrun_node_store::{NodeStore, RowObserver, StoreConfig, StoreIdentity};
+use agentrun_ticket::{IssuerKey, KeyId, TicketIssuer};
 use agentrun_tls::{HopIdentity, HopListener, IdentityFiles, ListenerMode, ListenerSettings};
 use snafu::IntoError as _;
 use tokio::task::JoinHandle;
@@ -53,7 +57,7 @@ pub const START_ORDER: &[Step] = &[
     not_composed("read the routes the native network journal holds"),
     step("probe the host capabilities"),
     step("read the credentials, resolve the instance, load the owner lease key"),
-    not_composed("claim the node's marks and install the native policy table"),
+    step("claim the node's marks and install the native policy table"),
     step("prepare the VMM driver"),
     not_composed("attach the network feed to the store; open the native admissions"),
     not_composed("load the range identity, claim the hydration directory"),
@@ -64,10 +68,10 @@ pub const START_ORDER: &[Step] = &[
     step("take inventory"),
     not_composed("close native admissions no surviving sandbox owns"),
     step("start the link to the network process"),
-    not_composed("reconcile mount sessions"),
+    step("reconcile mount sessions"),
     not_composed("start the pool refill"),
     step("begin the settling phase"),
-    not_composed("start the control-plane client and the placement owners"),
+    step("start the control-plane client and the placement owners"),
     step("start the background loops"),
     step("stop: drain, stop the background loops, halt the engine"),
 ];
@@ -163,6 +167,24 @@ pub fn sellable(
     kind: BackendKind,
     data_dir: &Path,
 ) -> Result<Charge> {
+    derive_sellable(configuration, kind, data_dir).map(|sellable| sellable.ceiling())
+}
+
+/// The memory every VMM of the node may hold together, in MiB: the host's physical memory less
+/// what the node reserves and what its own components request (the cap of the VMMs' cgroup).
+pub fn schedulable_memory_mib(
+    configuration: &NodeConfiguration,
+    kind: BackendKind,
+    data_dir: &Path,
+) -> Result<u64> {
+    derive_sellable(configuration, kind, data_dir).map(|sellable| sellable.schedulable_memory_mib())
+}
+
+fn derive_sellable(
+    configuration: &NodeConfiguration,
+    kind: BackendKind,
+    data_dir: &Path,
+) -> Result<Sellable> {
     let capacity = &configuration.capacity;
     let components = &capacity.components;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -197,7 +219,6 @@ pub fn sellable(
         },
     };
     Sellable::derive(&launch_facts(configuration, kind, data_dir), &settings)
-        .map(|sellable| sellable.ceiling())
         .map_err(boxed("derive what the node sells"))
 }
 
@@ -336,6 +357,142 @@ fn read_token(path: Option<&PathBuf>) -> Result<Option<String>> {
     .transpose()
 }
 
+/// A standalone tenant's bearer, from its file or its environment variable.
+fn tenant_token(source: &TokenSource) -> Result<String> {
+    match source {
+        TokenSource::File(path) => read_token(Some(path)).map(Option::unwrap_or_default),
+        TokenSource::Env(variable) => std::env::var(variable)
+            .map(|token| token.trim().to_owned())
+            .map_err(|error| DaemonError::refused(format!("read ${variable}: {error}"))),
+    }
+}
+
+/// The standalone node's ticket signer: the seed `auth.ticket_seed_file` holds, under
+/// `auth.ticket_kid`; none on a managed node. A node whose `auth.ticket_keys` does not list
+/// the public half of its seed under that kid refuses to start: no verifier would accept its
+/// tickets.
+pub fn ticket_issuer(configuration: &NodeConfiguration) -> Result<Option<TicketIssuer>> {
+    let auth = &configuration.auth;
+    if configuration.node.managed {
+        return Ok(None);
+    }
+    let (Some(seed), Some(kid)) = (&auth.ticket_seed_file, &auth.ticket_kid) else {
+        return Ok(None);
+    };
+    let text = read_token(Some(seed))?.unwrap_or_default();
+    let kid = KeyId::parse(kid).map_err(boxed("read auth.ticket_kid"))?;
+    let issuer =
+        TicketIssuer::from_seed_text(kid, &text).map_err(boxed("read auth.ticket_seed_file"))?;
+    let own = issuer.issuer_key();
+    let listed = auth
+        .ticket_keys
+        .iter()
+        .filter(|key| key.kid == kid.as_str())
+        .any(|key| {
+            std::fs::read_to_string(&key.public_key_file)
+                .ok()
+                .and_then(|text| IssuerKey::from_file_text(&key.kid, &text).ok())
+                .is_some_and(|key| key.public_key() == own.public_key())
+        });
+    if !listed {
+        return Err(DaemonError::refused(format!(
+            "auth.ticket_keys lists no public key of {kid} that is the public half of auth.ticket_seed_file"
+        )));
+    }
+    Ok(Some(issuer))
+}
+
+/// The development profile's ticket key: where the node file names a seed that does not
+/// exist, a fresh seed (mode 0600) and its public half at the file `auth.ticket_keys` names
+/// under the same kid.
+pub fn mint_dev_ticket_key(configuration: &NodeConfiguration) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let auth = &configuration.auth;
+    let (Some(seed_file), Some(kid)) = (&auth.ticket_seed_file, &auth.ticket_kid) else {
+        return Ok(());
+    };
+    if std::fs::symlink_metadata(seed_file).is_ok() {
+        return Ok(());
+    }
+    let seed: [u8; 32] = agentrun_node::random_bytes()
+        .map_err(|error| DaemonError::io("read random bytes for", seed_file, error))?;
+    let kid_id = KeyId::parse(kid).map_err(boxed("read auth.ticket_kid"))?;
+    let public = TicketIssuer::new(kid_id, &seed).issuer_key().public_key_text();
+    if let Some(dir) = seed_file.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(seed_file)
+        .and_then(|mut file| file.write_all(TicketIssuer::seed_text(&seed).as_bytes()))
+        .map_err(|error| DaemonError::io("write", seed_file, error))?;
+    for key in auth.ticket_keys.iter().filter(|key| &key.kid == kid) {
+        if let Some(dir) = key.public_key_file.parent() {
+            std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
+        }
+        std::fs::write(&key.public_key_file, &public)
+            .map_err(|error| DaemonError::io("write", &key.public_key_file, error))?;
+    }
+    Ok(())
+}
+
+/// The address the node's data plane is dialed at, as a record names it: the ingress
+/// listener's advertised address, else the listener; none for a Unix listener.
+pub fn data_plane_address(configuration: &NodeConfiguration) -> String {
+    let ingress = &configuration.network.ingress;
+    let authority = match (&ingress.advertise, &ingress.listen) {
+        (Some(advertise), _) => advertise.clone(),
+        (None, Listen::Tcp(address)) => address.to_string(),
+        (None, Listen::Unix(_)) => return String::new(),
+    };
+    let scheme = match ingress.transport {
+        Transport::LoopbackCleartext | Transport::TrustedProxy => "http",
+        Transport::Permissive | Transport::Tls => "https",
+    };
+    format!("{scheme}://{authority}")
+}
+
+/// What the host probe found, as the node's info reports it.
+fn api_host_facts(real: bool) -> agentrun_node_api::HostFacts {
+    agentrun_node_api::HostFacts {
+        kvm: real && Path::new("/dev/kvm").exists(),
+        page_size: rustix::param::page_size() as u64,
+        soft_dirty: real && Path::new("/proc/self/clear_refs").exists(),
+        vhost_vsock: real && Path::new("/dev/vhost-vsock").exists(),
+    }
+}
+
+/// The control process's metrics: every collection of the crates it runs, served on the
+/// control listener.
+static REGISTRY: Registry = Registry::new();
+
+fn control_metrics() -> &'static Registry {
+    REGISTRY.register_collection(&agentrun_node::METRICS);
+    REGISTRY.register_collection(&agentrun_node_store::METRICS);
+    REGISTRY.register_collection(&agentrun_net::NET_METRICS);
+    REGISTRY.register_collection(&agentrun_mounts::METRICS);
+    &REGISTRY
+}
+
+/// The executable an egress worker runs from: `network.native.workers.binary` where set, else
+/// the control process's `argv[0]` as it was given, which must be absolute. Never the running
+/// image (`/proc/self/exe`) nor a resolved link: replacing the installed file must be seen as a
+/// new version.
+pub fn worker_executable(configuration: &NodeConfiguration, argv0: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(binary) = &configuration.network.native.workers.binary {
+        return Ok(binary.clone());
+    }
+    match argv0 {
+        Some(path) if path.is_absolute() => Ok(path),
+        _ => Err(DaemonError::refused(
+            "network.native.workers.binary is required when agentrund is not launched by absolute path",
+        )),
+    }
+}
+
 /// How often the worker supervisor prepares its spare groups, off the create path.
 pub const WORKER_PREPARE_EVERY: Duration = Duration::from_secs(1);
 
@@ -436,6 +593,7 @@ pub struct ControlProcess<B: Backend> {
     net: Arc<NetPlane>,
     topology: Arc<SlotTopology>,
     egress: Option<Arc<EgressSupervisor>>,
+    native: Option<Arc<crate::native::NativeNetwork>>,
     manager: Arc<Manager>,
     watchdog: CancellationToken,
 }
@@ -537,6 +695,16 @@ impl<B: Backend> ControlProcess<B> {
         configuration
             .validate()
             .map_err(boxed("validate the configuration"))?;
+        // An egress worker's executable is settled before anything starts: a node that cannot
+        // name it refuses to start.
+        let worker_source = if configuration.network.native.enabled {
+            Some(worker_executable(
+                &configuration,
+                std::env::args_os().next().map(PathBuf::from),
+            )?)
+        } else {
+            None
+        };
         let node = &configuration.node;
         let data_dir = node
             .data_dirs()
@@ -634,6 +802,16 @@ impl<B: Backend> ControlProcess<B> {
         if let Some(token) = read_token(auth.admin_token_file.as_ref())? {
             credentials = credentials.with_admin_token(&token);
         }
+        // A standalone node serves its tenants on its public API, each by its bearer.
+        for tenant in configuration.tenants() {
+            let token = tenant_token(&tenant.token)?;
+            credentials = credentials.with_tenant(tenant.id, &token);
+        }
+        let tickets = ticket_issuer(&configuration)?;
+
+        progress.enter("claim the node's marks and install the native policy table");
+        let native_host =
+            crate::native::NativeHost::claim(&configuration, &node_id, settings.native_marks)?;
 
         progress.enter("prepare the VMM driver");
         let driver = B::compose(&BackendInputs {
@@ -660,10 +838,7 @@ impl<B: Backend> ControlProcess<B> {
             ))
             .map_err(|error| DaemonError::component("open the local assembly", error))?,
         );
-        let net = Arc::new(NetPlane::new(
-            &settings.system_dir,
-            Arc::new(KeptLink::default()),
-        ));
+        let net = Arc::new(NetPlane::new(&settings.system_dir, Arc::new(NoLink)));
         net.seed(&store.live_rows());
         store.observe(Arc::clone(&net) as Arc<dyn RowObserver>);
         let remote = RemoteChannel::new(node.run_dir.join("remote.sock"));
@@ -682,6 +857,22 @@ impl<B: Backend> ControlProcess<B> {
             node_identity.node_id().clone(),
             Arc::clone(&net),
         ));
+        let native = native_host
+            .map(|host| {
+                let policies = Arc::new(crate::native::NoPolicies);
+                crate::native::NativeNetwork::compose(
+                    host,
+                    Arc::clone(&net),
+                    Arc::clone(&topology),
+                    policies,
+                    &node.run_dir,
+                )
+            })
+            .transpose()?;
+        if let Some(native) = &native {
+            store.observe(Arc::clone(native) as Arc<dyn RowObserver>);
+            native.start()?;
+        }
         // The archive calls build their bodies through the node's interfaces, which exist once
         // the engine does.
         let interfaces: Arc<OnceLock<NodeApi<B>>> = Arc::new(OnceLock::new());
@@ -691,15 +882,37 @@ impl<B: Backend> ControlProcess<B> {
             hop_identity.clone(),
             Arc::clone(&interfaces),
         )?;
+        let mounts = Arc::new(crate::mounts::NodeMounts::compose(
+            &configuration,
+            &driver,
+            &data_dir,
+            &settings,
+        )?);
         let mut parts = EngineParts::new(settings, store, driver, node_identity, guest, assembly);
-        parts.network = Arc::clone(&net) as _;
+        // The host's memory as it stands now: the first admission reads no placeholder.
+        if let Some(reading) = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .as_deref()
+            .and_then(agentrun_node::parse_meminfo)
+        {
+            parts.memory = reading;
+        }
+        parts.network = match &native {
+            Some(native) => Arc::clone(native) as _,
+            None => Arc::clone(&net) as _,
+        };
+        parts.mounts = mounts.engine_plane();
         parts.sessions = Arc::clone(&net) as _;
         parts.remote = Arc::new(remote.clone());
+        // A start of a published checkpoint the node does not hold reads its root through the
+        // remote process.
+        let published = Arc::new(PublishedReader::new(Arc::new(remote.clone())));
         parts.publication = Arc::new(RemotePublication::new(remote));
         if let Some(archives) = archives {
             parts.archives = archives;
         }
         let engine = Engine::new(parts).map_err(boxed("build the engine"))?;
+        mounts.bind(&engine)?;
 
         verdict
             .set(Box::new({
@@ -709,13 +922,28 @@ impl<B: Backend> ControlProcess<B> {
             .map_err(|_| DaemonError::refused("the watchdog's verdict was set twice"))?;
 
         progress.enter("bind the control listener and send READY=1");
-        let api_settings = NodeApiSettings {
+        let mut api_settings = NodeApiSettings {
             version: env!("CARGO_PKG_VERSION").to_owned(),
+            data_plane_address: data_plane_address(&configuration),
             domain_id: node.placement_domain.clone(),
+            host: api_host_facts(real),
+            beat_interval: Duration::from_secs(node.heartbeat_interval_secs.max(1)),
+            placement: PlacementBounds {
+                workers: usize::try_from(node.placement_workers(cpus)).unwrap_or(usize::MAX),
+                worker_queue_capacity: usize::try_from(node.placement.worker_queue_capacity)
+                    .unwrap_or(usize::MAX),
+                event_capacity: usize::try_from(node.placement.event_capacity)
+                    .unwrap_or(usize::MAX),
+            },
             native_network: configuration.network.native.enabled,
             ..NodeApiSettings::default()
         };
-        let api = NodeApi::new(engine.clone(), api_settings, credentials, None)
+        crate::cell::fill_settings(&mut api_settings, &configuration, &mounts);
+        api_settings.resolver = Some(Arc::new(
+            PublishedResolver::new(published)
+                .with_node(&api_settings.agent_wires, &api_settings.cpu_template),
+        ));
+        let api = NodeApi::new(engine.clone(), api_settings, credentials, tickets)
             .map_err(boxed("build the node's interfaces"))?;
         let _ = interfaces.set(api.clone());
         let Some(Listen::Tcp(listen)) = configuration.api.listen.clone() else {
@@ -734,7 +962,7 @@ impl<B: Backend> ControlProcess<B> {
         let control = control_listener.local_addr();
         let mut servers = vec![spawn_server(
             control_listener,
-            api.control_router(None),
+            api.control_router(Some(control_metrics())),
             &draining,
             "control",
         )];
@@ -754,7 +982,8 @@ impl<B: Backend> ControlProcess<B> {
         progress.enter("take inventory");
         let recovering = engine.clone();
         let told = Arc::clone(&manager);
-        let recovery = tokio::task::spawn_blocking(move || match recovering.start() {
+        // Inventory, then the mount sessions' reconciliation, then the settling phase.
+        let recovery = tokio::task::spawn_blocking(move || match mounts.start(&recovering) {
             Ok((inventory, settled)) => {
                 tracing::info!(?inventory, ?settled, "the node serves");
                 told.status("serving");
@@ -762,12 +991,23 @@ impl<B: Backend> ControlProcess<B> {
             Err(error) => tracing::error!(%error, "recovery failed"),
         });
 
+        progress.enter("start the link to the network process");
+        crate::native::spawn_link(
+            Arc::clone(&net),
+            crate::net::channel_socket(&node.run_dir),
+            crate::native::resume_answer(engine.clone()),
+            draining.clone(),
+        )
+        .map_err(|error| DaemonError::io("start the link to", &node.run_dir, error))?;
+
+        progress.enter("start the control-plane client and the placement owners");
+        crate::cell::start_link(&configuration, &api, control, facts, &draining)?;
+
         progress.enter("start the background loops");
         let background = engine
             .start_background()
             .map_err(boxed("start the background loops"))?;
-        let egress = configuration.network.native.enabled.then(|| {
-            let (source, _) = crate::net::upgrade_command();
+        let egress = worker_source.map(|source| {
             let launcher =
                 crate::egress::UnitLauncher::new(configuration.clone(), crate::egress::SystemdRun);
             let supervisor = Arc::new(crate::egress::supervisor(
@@ -778,6 +1018,9 @@ impl<B: Backend> ControlProcess<B> {
             tokio::spawn(prepare_workers(Arc::clone(&supervisor), draining.clone()));
             supervisor
         });
+        if let (Some(native), Some(supervisor)) = (&native, &egress) {
+            native.attach_supervisor(Arc::clone(supervisor));
+        }
         Ok(ControlProcess {
             engine,
             api,
@@ -791,6 +1034,7 @@ impl<B: Backend> ControlProcess<B> {
             net,
             topology,
             egress,
+            native,
             manager,
             watchdog: feeding.disarm(),
         })
@@ -857,6 +1101,9 @@ impl<B: Backend> ControlProcess<B> {
         self.recovered().await;
         if let Some(background) = self.background.take() {
             let _ = tokio::task::spawn_blocking(move || background.stop()).await;
+        }
+        if let Some(native) = self.native.take() {
+            let _ = tokio::task::spawn_blocking(move || native.stop()).await;
         }
         self.engine.halt();
     }

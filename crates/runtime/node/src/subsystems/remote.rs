@@ -47,6 +47,23 @@ pub struct RemoteFile {
     pub name: String,
 }
 
+/// A read of a publication root through the remote process.
+#[derive(Clone, Copy, Debug)]
+pub struct RootRead<'a> {
+    /// The artifact the root must bind.
+    pub artifact: &'a ArtifactId,
+    /// The manifest's content digest the root must bind (`sha256:<hex>`).
+    pub manifest: &'a str,
+    /// The root: a durable location (`origin://<origin>/<root key>`) or a root copy's key.
+    pub root: &'a str,
+    /// The tenant the read is for.
+    pub tenant: &'a TenantId,
+    /// The disk chain's document the root must name, where the reader knows it.
+    pub rootfs_chain: Option<&'a str>,
+    /// When the read gives up, Unix milliseconds.
+    pub deadline_unix_ms: u64,
+}
+
 /// Where the node reads objects it does not hold: the remote process's fetches from the
 /// durable origin.
 pub trait RemoteStore: Send + Sync {
@@ -237,6 +254,50 @@ impl RemoteChannel {
         )? {
             wire::answer::Answer::Fetched(fetched) => Ok(fetched.bytes),
             other => Err(refused("a fetch", format!("answered {other:?}"), false)),
+        }
+    }
+
+    /// Fetches and validates the publication root `root` (a durable location or a root copy's
+    /// key) that must bind `artifact` and its manifest `manifest`, read for `tenant`, before
+    /// `deadline_unix_ms`; answers the stored root's bytes.
+    pub fn read_root(&self, read: RootRead<'_>) -> Result<Vec<u8>, EngineError> {
+        let left = Duration::from_millis(read.deadline_unix_ms.saturating_sub(now_unix_ms()));
+        match self.exchange(
+            "a root's read",
+            wire::request::Request::ReadRoot(wire::ReadRoot {
+                artifact: read.artifact.to_string(),
+                manifest: read.manifest.to_owned(),
+                root: read.root.to_owned(),
+                tenant: read.tenant.to_string(),
+                rootfs_chain: read.rootfs_chain.map(str::to_owned),
+                deadline_unix_millis: read.deadline_unix_ms,
+            }),
+            left + PAST_DEADLINE,
+            left + PAST_DEADLINE,
+        )? {
+            wire::answer::Answer::Document(document) => Ok(document.data),
+            other => Err(refused("a root's read", format!("answered {other:?}"), false)),
+        }
+    }
+
+    /// Fetches the document at `key` of the durable origin whole, before `deadline_unix_ms`.
+    pub fn fetch_document(&self, key: &str, deadline_unix_ms: u64) -> Result<Vec<u8>, EngineError> {
+        let left = Duration::from_millis(deadline_unix_ms.saturating_sub(now_unix_ms()));
+        match self.exchange(
+            "a document's fetch",
+            wire::request::Request::FetchDocument(wire::FetchDocument {
+                key: key.to_owned(),
+                deadline_unix_millis: deadline_unix_ms,
+            }),
+            left + PAST_DEADLINE,
+            left + PAST_DEADLINE,
+        )? {
+            wire::answer::Answer::Document(document) => Ok(document.data),
+            other => Err(refused(
+                "a document's fetch",
+                format!("answered {other:?}"),
+                false,
+            )),
         }
     }
 

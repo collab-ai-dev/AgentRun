@@ -49,6 +49,54 @@ pub trait NetworkPlane: Send + Sync {
     fn retire(&self, _sandbox: SandboxId, _epoch: u64, _mark: u32) -> Result<(), BoxError> {
         Ok(())
     }
+
+    /// Places the admission's execution in a prepared egress worker group before anything
+    /// records it open, in memory alone. The refusal says why no prepared place is left: the
+    /// start is refused as retryable, and nothing was opened.
+    fn assign(&self, _admission: &EgressAdmission) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Lends a VM about to start for run `generation` of `sandbox` the network its NIC takes:
+    /// the slot's TAP queue (a copy for each of its `queues`) and the hub. None on a node
+    /// with no native network.
+    fn lend(
+        &self,
+        _sandbox: SandboxId,
+        _generation: u64,
+        _queues: usize,
+    ) -> Result<Option<LentNetwork>, BoxError> {
+        Ok(None)
+    }
+}
+
+/// What a VM's start is lent of the native network: copies of its slot's TAP queue and the
+/// hub's namespace, held by the control process until the VMM took its own copies.
+#[derive(Debug)]
+pub struct LentNetwork {
+    /// One TAP queue copy for each queue pair of the VM's NIC.
+    pub queues: Vec<agentrun_vmm_driver::EndpointOwner>,
+    /// The hub's namespace.
+    pub namespace: agentrun_vmm_driver::EndpointOwner,
+}
+
+impl LentNetwork {
+    /// The attachment a start request carries, each endpoint observed again under this
+    /// process's `epoch`.
+    pub fn attachment(
+        &self,
+        epoch: agentrun_identity::ProcessEpoch,
+    ) -> agentrun_vmm_driver::Result<agentrun_vmm_driver::NetworkAttachment<'_>> {
+        let queues = self
+            .queues
+            .iter()
+            .map(|queue| queue.lend(epoch))
+            .collect::<agentrun_vmm_driver::Result<Vec<_>>>()?;
+        Ok(agentrun_vmm_driver::NetworkAttachment::JailTaps {
+            queues,
+            namespace: self.namespace.lend(epoch)?,
+        })
+    }
 }
 
 /// A node with no native network.
@@ -144,9 +192,15 @@ pub trait MountPlane: Send + Sync {
     /// Releases the sandbox's mount sessions after its run ended.
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError>;
 
-    /// Admits a start's or a take's live mounts before anything is written: each provider is
-    /// registered and has room, which the sandbox holds until its release.
-    fn admit_live(&self, _sandbox: SandboxId, mounts: &LiveMounts) -> Result<(), MountRefusal> {
+    /// Admits a start's or a take's mounts before anything is written, as what `start` may
+    /// carry: each provider is registered and has room, which the sandbox holds until its
+    /// release.
+    fn admit_live(
+        &self,
+        _sandbox: SandboxId,
+        _start: agentrun_mounts::StartKind,
+        mounts: &LiveMounts,
+    ) -> Result<(), MountRefusal> {
         if mounts.is_empty() {
             Ok(())
         } else {

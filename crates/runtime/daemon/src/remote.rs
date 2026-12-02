@@ -7,23 +7,30 @@
 //! The process is composed by [`agentrun_remote::compose`]: the durable origin client and the
 //! publication steps over it, the peer endpoint, and the backings' driver over the ublk device
 //! plane, which runs on a Linux host that qualifies ublk; elsewhere (and embedded) no plane runs
-//! and a backing open is refused as unsupported.
+//! and a backing open is refused as unsupported. A managed node's publications ask its cell which
+//! copies are present ([`RemoteCell`]).
 
 use std::os::fd::AsFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use agentrun_error::BoxError;
 use agentrun_node_config::NodeConfiguration;
 use agentrun_remote::channel::PeerCheck;
 use agentrun_remote::compose::{Composed, Composition, compose, origin_config};
+use agentrun_remote::copies::CellCalls;
 use agentrun_remote::process::{
     ProcessLock, RemoteProcess, Runtimes, bind_socket, check_threads, descriptor_need,
     mark_io_flusher, raise_descriptor_limit,
 };
 use agentrun_remote::settings::ProcessSettings;
+use agentrun_tls::{HopIdentity, IdentityFiles};
+use bytes::Bytes;
+use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::cell::CellClient;
 use crate::error::{DaemonError, Result, boxed};
 use crate::start::{Progress, RunMode, Step, not_composed, step};
 use crate::systemd::Manager;
@@ -122,6 +129,122 @@ fn device_plane(
     .map_err(boxed("start the ublk device plane"))
 }
 
+/// The remote process's calls to its cell: a client of the API servers at
+/// `node.control_plane_url` with the node's identity token (`node.node_token_file`) and its
+/// `[tls]` identity, each call bounded by `node.control_request_timeout_secs`. The token is read
+/// at the start, which refuses a file outside the secret rules, and again when the cell answers
+/// `401`, so a rotation needs no restart.
+pub struct RemoteCell {
+    url: String,
+    token_file: PathBuf,
+    identity: Option<HopIdentity>,
+    timeout: Duration,
+    current: Mutex<(String, CellClient)>,
+}
+
+impl std::fmt::Debug for RemoteCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteCell")
+            .field("url", &self.url)
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+fn read_token(path: &std::path::Path) -> Result<String> {
+    agentrun_tls::read_secret_file(path)
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_owned())
+        .map_err(boxed("read node.node_token_file"))
+}
+
+impl RemoteCell {
+    /// The calls of a managed node; none on a standalone node, whose publications ask no cell.
+    pub fn of(configuration: &NodeConfiguration) -> Result<Option<RemoteCell>> {
+        let node = &configuration.node;
+        if !node.managed {
+            return Ok(None);
+        }
+        let (Some(url), Some(token_file)) = (&node.control_plane_url, &node.node_token_file) else {
+            return Err(DaemonError::refused(
+                "a managed node names node.control_plane_url and node.node_token_file",
+            ));
+        };
+        let identity = configuration
+            .tls
+            .as_ref()
+            .map(|tls| {
+                HopIdentity::load(&IdentityFiles {
+                    certificate: tls.cert_file.clone(),
+                    key: tls.key_file.clone(),
+                    ca: tls.ca_file.clone(),
+                })
+            })
+            .transpose()
+            .map_err(boxed("load the node's TLS identity"))?;
+        let timeout = Duration::from_secs(node.control_request_timeout_secs.max(1));
+        let token = read_token(token_file)?;
+        let client = CellClient::new(url, token.clone(), identity.clone(), timeout)?;
+        Ok(Some(RemoteCell {
+            url: url.clone(),
+            token_file: token_file.clone(),
+            identity,
+            timeout,
+            current: Mutex::new((token, client)),
+        }))
+    }
+
+    /// The client of the token the file holds now, where it changed since the last read.
+    fn reread(&self) -> Option<CellClient> {
+        let token = match read_token(&self.token_file) {
+            Ok(token) => token,
+            Err(error) => {
+                tracing::warn!(%error, "the node token is not read again");
+                return None;
+            }
+        };
+        let mut current = self.current.lock();
+        if current.0 == token {
+            return None;
+        }
+        match CellClient::new(
+            &self.url,
+            token.clone(),
+            self.identity.clone(),
+            self.timeout,
+        ) {
+            Ok(client) => {
+                *current = (token, client.clone());
+                Some(client)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "no client of the cell for the new node token");
+                None
+            }
+        }
+    }
+}
+
+/// A node-to-cell call's answer in flight: its status and its body.
+type CellAnswer<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::result::Result<(u16, Bytes), BoxError>> + Send + 'a>,
+>;
+
+impl CellCalls for RemoteCell {
+    fn post<'a>(&'a self, path: &'a str, body: &'a serde_json::Value) -> CellAnswer<'a> {
+        Box::pin(async move {
+            let client = self.current.lock().1.clone();
+            let (status, answer) = client.post(path, body).await?;
+            if status == http::StatusCode::UNAUTHORIZED
+                && let Some(client) = self.reread()
+            {
+                let (status, answer) = client.post(path, body).await?;
+                return Ok((status.as_u16(), answer));
+            }
+            Ok((status.as_u16(), answer))
+        })
+    }
+}
+
 /// What the composition takes of the node file beside the process's settings.
 pub fn composition(
     configuration: &NodeConfiguration,
@@ -151,6 +274,7 @@ pub fn composition(
         node_instance: format!("{node_id}/{}", instance.instance),
         producer: node_id.to_owned(),
         channel,
+        cell: RemoteCell::of(configuration)?.map(|cell| Arc::new(cell) as Arc<dyn CellCalls>),
     })
 }
 

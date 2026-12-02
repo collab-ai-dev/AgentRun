@@ -33,7 +33,7 @@ use agentrun_vmm_ir::{
 use crate::checkpoint::{self, SimCheckpoint};
 use crate::fault::{Call, Fault};
 use crate::guest::{AgentBehavior, Server, SimulatedGuest};
-use crate::host::{SimHost, SimProcess, VmState};
+use crate::host::{Edge, SimHost, SimProcess, VmState};
 
 /// The owner manifest schema the simulated backend writes.
 pub const SIM_OWNER_MANIFEST_VERSION: u32 = 1;
@@ -215,6 +215,7 @@ impl SimBackend {
         vm: Option<BackendId>,
         result: Option<Disposition>,
     ) {
+        self.host.reach(call, Edge::Return, vm);
         self.host.record(call, op, vm, result);
     }
 
@@ -265,7 +266,8 @@ impl SimBackend {
             AgentBehavior::Answers
         };
         let guest = SimulatedGuest::new(behavior, machine_id);
-        let servers = match bind(&run_dir, &guest) {
+        let workload = self.host.workload().map(|workload| (workload, backend_id));
+        let servers = match bind(&run_dir, &guest, workload) {
             Ok(servers) => servers,
             Err(error) => {
                 let _ = run_dir.remove();
@@ -522,8 +524,12 @@ impl SimBackend {
     }
 }
 
-fn bind(run_dir: &RunDir, guest: &Arc<SimulatedGuest>) -> io::Result<Vec<Server>> {
-    let vsock = Server::vsock(&run_dir.vsock_socket(), Arc::clone(guest))?;
+fn bind(
+    run_dir: &RunDir,
+    guest: &Arc<SimulatedGuest>,
+    workload: Option<(Arc<dyn crate::guest::GuestWorkload>, BackendId)>,
+) -> io::Result<Vec<Server>> {
+    let vsock = Server::vsock(&run_dir.vsock_socket(), Arc::clone(guest), workload)?;
     match Server::api(&run_dir.api_socket()) {
         Ok(api) => Ok(vec![vsock, api]),
         Err(error) => {
@@ -580,6 +586,7 @@ impl Driver for SimBackend {
     }
 
     fn create(&self, op: OperationId, request: CreateRequest<'_>) -> Result<SimVm> {
+        self.host.reach("create", Edge::Entry, None);
         let start = &request.start;
         let result = self.preflight(start).and_then(|()| {
             self.start(
@@ -595,6 +602,7 @@ impl Driver for SimBackend {
     }
 
     fn restore(&self, op: OperationId, request: RestoreRequest<'_>) -> Result<SimVm> {
+        self.host.reach("restore", Edge::Entry, None);
         let start = &request.start;
         let result = (|| {
             self.preflight(start)?;
@@ -661,6 +669,7 @@ impl Driver for SimBackend {
     }
 
     fn suspend(&self, op: OperationId, vm: &SimVm) -> Result<()> {
+        self.host.reach("suspend", Edge::Entry, Some(vm.backend_id));
         let result = self
             .expect_state(vm, "suspend", &[VmState::Running])
             .and_then(
@@ -699,6 +708,7 @@ impl Driver for SimBackend {
     }
 
     fn end(&self, op: OperationId, vm: &SimVm) -> Result<()> {
+        self.host.reach("end", Edge::Entry, Some(vm.backend_id));
         if !vm.process.exited()
             && self.host.take_fault(Call::Kill, Some(vm.backend_id)) != Some(Fault::KillSurvives)
         {
@@ -717,6 +727,7 @@ impl Driver for SimBackend {
 
     fn kill(&self, op: OperationId, vm: SimVm) -> std::result::Result<Ended, HandleBack<SimVm>> {
         let id = vm.backend_id;
+        self.host.reach("kill", Edge::Entry, Some(id));
         if let Some(status) = vm.process.watch().status() {
             warn_tail(
                 &id.to_string(),
@@ -762,6 +773,8 @@ impl Driver for SimBackend {
         vm: &SimVm,
         request: CaptureRequest<'_>,
     ) -> Result<Capture> {
+        self.host
+            .reach("snapshot", Edge::Entry, Some(vm.backend_id));
         let result = self.capture(vm, &request, CaptureForm::Resumes);
         self.outcome("snapshot", op, Some(vm.backend_id), result)
     }
@@ -773,6 +786,7 @@ impl Driver for SimBackend {
         request: CaptureRequest<'_>,
     ) -> std::result::Result<Checkpointed, HandleBack<SimVm>> {
         let id = vm.backend_id;
+        self.host.reach("checkpoint", Edge::Entry, Some(id));
         let capture = match self.capture(&vm, &request, CaptureForm::Ends) {
             Ok(capture) => capture,
             Err(error) => {
@@ -820,11 +834,15 @@ impl Driver for SimBackend {
         vm: &SimVm,
         request: CaptureRequest<'_>,
     ) -> Result<Capture> {
+        self.host
+            .reach("checkpoint_held", Edge::Entry, Some(vm.backend_id));
         let result = self.capture(vm, &request, CaptureForm::Held);
         self.outcome("checkpoint_held", op, Some(vm.backend_id), result)
     }
 
     fn resume_held(&self, op: OperationId, vm: &SimVm, capture: &Capture) -> Result<()> {
+        self.host
+            .reach("resume_held", Edge::Entry, Some(vm.backend_id));
         let result = self
             .expect_state(vm, "resume_held", &[VmState::Held])
             .and_then(|_| {
@@ -875,6 +893,7 @@ impl Driver for SimBackend {
     }
 
     fn resize(&self, op: OperationId, vm: &SimVm, request: ResizeRequest) -> Result<Resized> {
+        self.host.reach("resize", Edge::Entry, Some(vm.backend_id));
         let result = (|| {
             self.expect_state(vm, "resize", &[VmState::Running])?;
             let resized = vm

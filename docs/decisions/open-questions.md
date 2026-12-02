@@ -186,8 +186,16 @@ collector; a node with no token is not called.
 [contracts/identity.md](../contracts/identity.md#identity-table): a node ID as 1 to 64 of `[A-Za-z0-9_]`, a tenant name that may end
 with a hyphen, an artifact ID whose UUID must be version 7 or 8, and a UUID as `format: uuid`, which JSON Schema spells with hyphens.
 **Meanwhile**: `specs/openapi/` follows the identity page for the first three, and an assigned name in an origin object name is
-version 7 as its parser requires. Generated models still carry a `format: uuid` field as `uuid::Uuid`, which reads both spellings and
-writes hyphens; the simple form on the wire waits for a code generator that maps `format: uuid` to the identity crate's spelling.
+version 7 as its parser requires. Code generation maps a `format: uuid` field to the identity crate's UUID (the public models to text
+under the identity page's pattern), so every UUID on the wire is the simple form.
+
+### The guest kernel in the repository
+
+[architecture/workspace.md](../architecture/workspace.md#upstream-sources) lists the guest kernel among the squashed subtrees of
+`upstream/`; [guest/boot-contract.md](../guest/boot-contract.md#kernel) says its source "is not a subtree of the repository".
+**Meanwhile**: the boot contract holds, since it defines the kernel's build. `upstream/` holds Firecracker and Cloud Hypervisor as
+subtrees; the kernel's patches are files under `upstream/patches/linux/`, each naming the pinned tag and commit, applied to a clone
+at that commit outside the repository. A kernel subtree would add about 1.5 GB to every checkout for two patches.
 
 ### Derivations without a row in the identity table
 
@@ -198,6 +206,331 @@ the shared hash. A session ID is its kind's prefix and the hex of `H("agentrun-m
 presence byte, then the field. A warm stock create is `v8(H("agentrun-warm-stock-create", tenant, fence as u64, process epoch,
 counter as u64))`. Unit tests hold golden values until vectors exist. No page states a live mount provider's name; every reader
 takes the template mount slot's pattern: 1 to 64 of `[a-z0-9.-]`, the first a letter or digit.
+
+### RDCleanPath bytes the desktop pages leave to IronRDP
+
+[guest/desktop-services.md](../guest/desktop-services.md#gateway-connection) and [control-plane/desktop-gateway.md](../control-plane/desktop-gateway.md#checks)
+name the `RDCleanPathPdu` of version 1, the request's fields and refusals and a response with the peer's chain, but no tag, type or
+error code, and nothing of a refused negotiation. **Meanwhile**: IronRDP's `ironrdp-rdcleanpath` (0.3.1; one structure since 0.1.0)
+defines every byte, and `agentrun-desktop-protocol` reproduces its test suite's and its encoder's bytes: version 3390 (3389 + 1);
+explicit tags [0] to [7] and [9] in order, [8] reserved; text as `UTF8String`, X.224 as `OCTET STRING`, the chain as `SEQUENCE OF
+OCTET STRING`; an error of `errorCode` [0] and the optional `httpStatusCode` [1], `wsaLastError` [2] (16 bits each) and
+`tlsAlertCode` [3] (8 bits); and it refuses whatever IronRDP's decoder refuses, an unknown field among them. Following IronRDP,
+a guest confirm that refuses the negotiation goes back beside error code 2, so the browser's RDP client can say why, and the
+gateway answers an unreachable owner with the standard reason 103 (and HTTP 502) and a failed guest TLS handshake with 105 (and
+its alert). Three readings are stricter than IronRDP's, each on bytes no IronRDP peer writes: another version is refused (IronRDP's
+stream detection refuses it too), a response must carry a certificate for the pin, and an answer with both an error and a
+response is read as the error.
+
+### The mount ledger's home
+
+[architecture/crates.md](../architecture/crates.md#the-crate-table) has the node store's backend implement the mount ledger port
+of `agentrun-mounts`, yet the node store depends on neither the mount plane nor anything that names the port's records. **Meanwhile**:
+`agentrun-node`, which links both, implements the port over the node store's `mount_sessions` and `mount_attachments` rows (each
+compare-and-set one transaction of the node database's writer, a holder count the count of a session's rows), bound to the store
+once the engine over it exists and holding it weakly. The node store gained one read: every attachment, which a reconciliation
+pass reads whole. The ledger holds no `live_fs` capture policy, so a sandbox whose mounts a restarted node reads back takes the
+default, `detach_on_pause`.
+
+### Scratch disks and live filesystems the engine does not hand a VM
+
+[node/mounts.md](../node/mounts.md#the-create-flow) arms each scratch disk and virtio-fs device into the VM specification and
+has the guest mount each scratch disk after readiness; the engine's start joins neither to the specification, and the guest wire
+has no step that mounts a scratch disk. Two deltas also stand for one disk: the plane makes `<dir>/<sandbox>/<mount>.delta` over
+the shared base, and the local assembly lays a copy-on-write delta over any scratch data disk the specification names. The pages
+name no directory for the plane's deltas. **Meanwhile**: the deltas go to `scratch-deltas/` of the first data directory; a node
+whose backend would mount them refuses a start that declares a scratch disk or a live filesystem as infeasible, before any side
+effect, and the simulated backend takes them as its table says (accepted; no guest mounts them, and its bases are not formatted).
+The reading for the join: the drive names the shared base and the local assembly's delta is the sandbox's, so the plane makes no
+delta of its own on a real backend.
+
+### One virtiofsd for a shared exporter session
+
+An exporter session is shared by every sandbox of the node that names the same directory session, access and cache
+([node/mounts.md](../node/mounts.md#providers-and-sessions)); a virtiofsd serves one vhost-user frontend and ends when it leaves,
+and a probe that connects to its socket would take the frontend's place. The pages also prove a socket "owned by the node's uid;
+not group or world writable" and say nothing of how Cloud Hypervisor, running as the VMM account, connects to it (connecting needs
+write permission on the socket). **Meanwhile**: the exporter
+starts one virtiofsd for each session and never connects to probe it: it proves the daemon by its pid and start time in its owner
+manifest and the socket by its file. A second sandbox on a shared session waits for the design (a holder in the exporter's
+identity, as an `exclusive` live mount has), and no start reaches the exporter until the engine hands a VM its filesystems.
+
+### The mount server's control protocol
+
+`mounts.providers.<name>` names a server binary ([node/mounts.md](../node/mounts.md#settings)), and the verification provider is
+one daemon under `<system_dir>/mount-server` that takes each credential over a control socket, but no page or schema states that
+socket's messages or the manifests a restart adopts. **Meanwhile**: the build registers no live mount provider: a provider the node
+file names is logged at start, and a start that names it is refused as infeasible before any side effect, which placement
+remembers. The node's composition takes a provider for each configured name through one seam, where a provider client plugs in.
+
+### Who asks the cell for present copies
+
+[artifacts/publication.md](../artifacts/publication.md#object-keys-and-copies) has "the node" ask `copies:present` before `send`, and
+[contracts/node-control.md](../contracts/node-control.md#node-to-cell-calls) lists it among the calls a node makes with its `nodeIdentity`
+token; [node/control-process.md](../node/control-process.md#credentials) gives the node token to the control process, whose cell client
+([control-plane link](../node/control-process.md#control-plane-link)) does not list the call, while `send` runs in the remote process and its
+order ([contracts/node-channels.md](../contracts/node-channels.md)) carries no copies. **Meanwhile**: the remote process asks within `send`,
+as [validation/worked-traces.md](../validation/worked-traces.md) has it, with `node.control_plane_url`, `node.node_token_file`, the node's
+`[tls]` identity and `node.control_request_timeout_secs`; it reads the token at its start (a file outside the secret rules refuses the start)
+and again when the cell answers `401`. A lookup the cell does not answer counts each of its names as having no present copy: a new copy is
+always correct, so a lookup never fails a publication (counted in `agentrun_publication_present_lookups_failed_total`).
+
+### The store read behind `copies:present`
+
+The API server answers `copies:present` from the store's copy rows ([artifacts/publication.md](../artifacts/publication.md#object-keys-and-copies)),
+but [contracts/schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json) has no store route that reads them and the role
+table of [control-plane/store.md](../control-plane/store.md#access-roles) gives copies to the collector alone. **Meanwhile**: the store serves
+`POST /internal/v1/origins/{origin_id}/present-copies` (`OriginCopiesRequest`, answered `OriginCopiesAnswer`) to the API server's role,
+declared in `specs/openapi/internal.yaml`. A name answers its newest `present` copy, whose row is keyed by the copy (`objects/<name>.<copy>`);
+a condemned or deleted copy answers none, and so does every copy of a name whose row a condemnation keyed by the object (`blobs/<name>`, as
+condemnations record them today) and that is not `present`, since that row does not say which copies its delete takes.
+
+### A ready transition with no copy list
+
+[Readiness](../artifacts/publication.md#readiness) has the ready request carry the copies a publication stores or reuses, insert a `present`
+row for each new one and refuse a reused one that is not `present`. The internal API's ready request, archive commit artifact and node
+publication status carry object names only (`object_digests`), so no transition binds a copy. **Meanwhile**: no `present` row is written
+outside tests, and `copies:present` answers none for every name until a transition binds copies (the store's copy logic has the binding
+for it); nothing else changes, since a new copy is always correct.
+
+### Where a node keeps the roots and documents it serves its peers
+
+[Peer exports](../artifacts/publication.md#peer-exports) keep "the canonical root where the node's range provider looks for roots", and
+[contracts/peer-transport.md](../contracts/peer-transport.md) reads documents "from the node's materialized documents, its publication store or
+a complete local origin"; no page names those places. **Meanwhile**: the publication store keeps each root its `send` stored under
+`published/roots/<digest>`, with `published/<artifact>.root` naming it, and the artifact's release takes both; the provider reads roots
+there, and documents from the publication store's objects (a chain document is a content-named object) and then the hydration store. A
+root a restore fetched and a handoff import's root and documents are not served, since no page names where they are kept or released.
+
+### A registered template's pull names no root and no copies
+
+[lifecycle/create.md](../lifecycle/create.md#the-pulls-refusals) has a node pull a registered template it does not hold, and
+[control-plane/templates.md](../control-plane/templates.md#registration) records the template's durable location and binds a copy of every
+object at registration; but `RegisteredTemplateRef` carries the origin's ID, the artifact and the manifest digest only, and a reader of an
+origin reads an object only by the physical copy a root binds ([artifacts/publication.md](../artifacts/publication.md#object-keys-and-copies)).
+The registration body names its disk chain document's copy as its root and no publication root exists for it, so the node can find neither
+the template's chain document nor its layers' copies. The node also builds no VM of a registered guest runtime yet (a tools drive, a kernel
+and overlay images by digest). **Meanwhile**: a start of a published snapshot reads the root its ready descriptor's `object_url` names, through
+the remote process, and fetches each blob at the copy the root binds (the bytes the root carries are written in place); a start that pulls a
+registered template is refused `unsupported` naming this gap. A reading that closes it: the reference carries the template's durable location
+(the chain document's copy) and the copy of each object its manifests name, as the registration bound them.
+
+### Resolving a published snapshot's record fields
+
+A restore of a published checkpoint records the checkpoint locally (template, shape, size, hooks, source sandbox), and neither the ready
+descriptor nor the root names the source sandbox or the hooks. **Meanwhile**: the shape and size are taken from the fetched closure's own
+VM description once it is laid out (the descriptor's `vcpus`/`mem_mib` stand only until then); the source sandbox recorded is the sandbox
+the restore creates; both hooks are recorded present, since a guest that holds no hook answers that none ran. A checkpoint whose
+publication stores its memory as a chain is refused `unsupported`: this engine restores memory from a file (no remote memory device yet).
+
+### What a node claims of a condemnation
+
+[artifacts/collection.md](../artifacts/collection.md#on-the-node) has a node claim "every candidate it may still read or name" and pin what a
+restore admitted during the walk will read; the candidates are object keys (`blobs/<name>`, `roots/<digest>`), and the node keeps no index
+of the origin objects its live sandboxes' chains name. **Meanwhile**: a node claims the objects its publication store and decoded store hold
+and the roots its publication store keeps, records the condemnation with those claims before it answers, answers a redelivery from the
+record, and in `enforce` mode refuses (retryably) a fetch of an unclaimed candidate, so the start asks again for current copies. A fetch that
+began before the record is not pinned: if the collector deletes what it reads, it fails and is retried.
+
+### A local fork's children at the restore gate
+
+[node/admission-and-capacity.md](../node/admission-and-capacity.md) has a fork child "its coordinator named this node" wait for a place at
+the restore gate. **Meanwhile**: a standalone node's own fork treats each child as such a child: it waits, within its budget, for the place a
+leaving restore frees (oldest child first), rather than ending the fork on a full gate.
+
+### What the store's maintenance tool does
+
+[operations/README.md](../operations/README.md#command-line) lists `agentrun-store-maintenance` with `--config FILE` (or flags) and
+`--check`, [control-plane/README.md](../control-plane/README.md) gives it the online backup, the integrity check and the restore drill, and
+[operations/runbooks.md](../operations/runbooks.md#restore-the-control-store) leaves the store's durability to PostgreSQL's replication and
+point-in-time recovery; no page says what a backup holds, what the check reads or what the drill restores into. **Meanwhile**: the tool takes
+the store's own database flags and three commands. `backup --to FILE` is a logical copy read in one snapshot on either backend (a header,
+every row of the layout as a JSON line by table and key, a trailer with each table's count), written beside its name and renamed once it is
+on disk. `integrity` opens the database at its layout, runs SQLite's `integrity_check` and `foreign_key_check` (PostgreSQL holds every foreign
+key as a constraint and owns its storage's recovery) and reads every table in one snapshot. `drill --from FILE` loads the backup into a fresh
+SQLite file of its own, foreign keys checked at the commit, checks it and compares its counts with the trailer's; the live database is never
+touched, and a PostgreSQL backup drills the same way. `agentrun-store --check` checks its flags and the files they name and opens no database.
+
+### Which transactions hold a PostgreSQL reader's horizon back
+
+[control-plane/store.md](../control-plane/store.md#stamps-the-horizon-and-feeds) sets a PostgreSQL reader's horizon one below its
+snapshot's `xmin`, which every open transaction of the whole cluster holds back, not only the store's. A store that shares its cluster with
+other work sees its feeds wait for that work's transactions. **Meanwhile**: the store's tests run again on PostgreSQL one test at a time (a
+test reads its own writes through the horizon), and a store is meant to have its cluster to itself.
+
+### Command forms the operator pages name that the binaries do not take
+
+The command-line table of [operations/README.md](../operations/README.md#command-line) gives `agentrund` the forms `--warm-up-templates`,
+`--warm-up-toolkits`, `toolkit-build`, `layer-encode` and `remote-ask`, and `agentrun-agent` the modes `--env-exec`, `--android-init`,
+`--android-ready` and `--android-exec`; [operations/runbooks.md](../operations/runbooks.md) names `agentrun-remote-image publish-tools`. The
+binaries do not take them yet, and the table's `agentrund` row is cut short inside its `remote-ask` form. **Meanwhile**: the documented-commands
+gate reports each of them; it passes once the binaries take them (or the pages drop them).
+
+### A standalone node's warm key for a bare template name
+
+[node/warm-stock.md](../node/warm-stock.md#what-warm-stock-is) keys stock by a template's artifact ID, and
+[control-plane/templates.md](../control-plane/templates.md#names) gives a bare name "no warm stock", while R1's slice creates a sandbox with
+`delivery.warm: prefer` on a standalone node whose templates are all bare names. **Meanwhile**: a standalone node serves
+`/v1/warm-profiles` itself over its own templates (a bare name it holds; at most 8 a tenant, one a source; kept in the node database's
+metadata and fed to the engine's refill), and keys their stock `local:{name}:{vcpus}x{mem_mib}:{class}:{scope}` (the scope as the warm key's,
+with the profile's network where it names one) and `…:frozen` for the frozen tier; no cell ever reads these keys. A create of a boot that does
+not refuse warm delivery takes first, for at most a quarter of its wait and 3 s, then boots; a deleted profile's idle stock is retired at
+once, since no controller runs beside a standalone node.
+
+### Where a node finds its guest kit
+
+[node/control-process.md](../node/control-process.md#templates-on-the-node) builds a node-configured template's VM from the node's guest
+runtime, tools drive and kernel, and [guest/boot-contract.md](../guest/boot-contract.md#tools-releases-and-pins) names `vmm.tools_drive` and
+`vmm.tools_drive_envd`, but the node file's typed sections carry no tools drive (and Cloud Hypervisor's section no runtime). **Meanwhile**:
+the engine registers templates only where its settings hold a guest kit (`GuestKit::of_node_file` builds one from the backend's kernel and
+boot line, the machine's default size and the template section's access time, given the tools drive and its digest); a node without one
+refuses a registration as unsupported. A registration takes no mount slot (no scratch base is prepared yet) and no whole-disk root, and its
+start is checked and kept in the row but not run (the engine starts no template application yet).
+
+### The form of a registered node's addresses
+
+[contracts/schemas/internal-api.schema.json](../contracts/schemas/internal-api.schema.json) types `control_address`,
+`data_plane_address` and `fact_address` of `NodeRegistrationRequest` as URIs, yet the scheduler's placement client and the admin worker's
+fact streams dial `https://{fact_address}`, and the data plane's node table needs an origin URL. **Meanwhile**: a node registers its control
+and data-plane addresses as URLs (`http` for a cleartext or trusted-proxy listener, `https` otherwise; the advertised address, else the bound
+one) and its fact address as `host:port`.
+
+### The answer of a node's policy catalog sync
+
+[contracts/node-control.md](../contracts/node-control.md#node-to-cell-calls) answers `nodes/network-policy-catalog:sync` with
+`NodeNetworkPolicySyncResponse` (the catalog, the mandatory epoch, revocation and the ceiling), while the API server relays the store's bare
+`NetworkPolicySyncResponse`. **Meanwhile**: the node takes either; a bare catalog states mandatory epoch 0 (which never lowers the epoch held),
+no revocation and no ceiling.
+
+### Which tenants a node's policy maintenance visits
+
+[node/network/enforcement.md](../node/network/enforcement.md#the-synchronization-worker) visits up to 4 tenants a pass round-robin without
+naming the set. **Meanwhile**: the set is every tenant the node has synchronized (a hint brings a tenant in). The catalog exists only on a
+managed node with native networking; any other node answers `network-policies:prepare` `network_unavailable` (no policy source). The
+catalog is kept under `network.native.policy_directory`, else `<system_dir>/network-policies` (the configuration's comment names an `/etc`
+path that is not the default it applies). It is held by `agentrun-node`, which for it names `agentrun-network-policy` (already in its closure
+through the node channel) beside `agentrun-internal-api`.
+
+### What a node states of its roots, memory and holdings
+
+The fact plane carries the root realizations and memory backends a node serves, while the node's starts take only an assembled root and
+local memory. **Meanwhile**: a node states `assembled` and no memory backend, whatever `remote_block.realizations` lists, until a start
+serves a device; nothing is withdrawn. Its template holdings are the start assembly's template records whose identity resolves (identity
+digest: the canonical digest of the record's identity), every readiness flag false (no remote root); a node with no such records states
+none, and a node composed without a holdings source sends no holdings section, so a placement does not require it to hold a template. The
+images section names every checkpoint the node sealed (its memory is decoded under its own directory), none mapped. The range provider
+section stays absent: the inventory is the remote process's.
+
+### The condemnations a registration adopts
+
+A registration's answer carries every decided condemnation not yet purged ([contracts/node-control.md](../contracts/node-control.md#registration)).
+**Meanwhile**: the node holds a decided condemnation by the copies it dooms (the other candidates went back to `present`), a recorded one by
+its candidates, under its mode, through the same record a delivered condemnation writes.
+
+### When a native start's slot and admission come
+
+[node/network/topology.md](../node/network/topology.md#build-adopt-and-release) claims the slot, journals the network `prepared`, binds
+the policy and opens the gates before the VMM is lent its queue; the engine records a run's admission `open` only after the guest
+answered ([lifecycle/create.md](../lifecycle/create.md) step 11 against the engine's order). **Meanwhile**: a start whose VM has a NIC
+claims its run's slot, tells the network plane its facts and binds its policy before the VMM starts, and is lent a copy of the queue and
+the hub; its admission is placed in an egress worker group (a refusal is a retryable `network_unavailable`), recorded `open`, queued and
+its gates opened after the guest answered. Until then the guest's packets meet the closed gates. A VM with no NIC gets its run's slot at
+its admission. No `prepared` journal is written: a crash leaves no record of a held slot (see the next entry).
+
+### Slots a crashed control process held
+
+The topology journal ("read the routes the native network journal holds") is not composed: the only record of the slots a process held
+is `slot-stock.json`, written at its stop. **Meanwhile**: the record names the stocked slots and the slots runs held (with the sandbox
+and run), and the next start takes both over. After a crash no record exists; the start seals the hub to no slot and the policy table to
+no binding, so the guests that outlived it lose their network (fail closed) until their run restarts. The TAP reclamation and the
+conntrack purge at start are not composed either.
+
+### The policy an admission's digest names
+
+The engine's network binding names the semantic digest of the start's policy binding, not an effective digest
+([node/network/enforcement.md](../node/network/enforcement.md#policy-representation)), and nothing maps it to a composition.
+**Meanwhile**: the control process resolves an admission's digest through a policy source; the composed one resolves none, so a native
+run's slot stays denied (no dispatch element) and its worker refuses the admission ("no prepared policy"). A source over the node's policy
+catalog binds the composition, sends each worker the content and the binding once a connection, and binds the hub's interception set.
+
+### A slot's release when its run pauses
+
+The release behind a pause ([node/network/enforcement.md](../node/network/enforcement.md#the-release-behind-a-pause)) has no engine entry.
+**Meanwhile**: the control process watches the rows: a row that ends, is removed, is paused or archiving gives its run's slot back to the
+stock (off the commit path), as does a slot whose sandbox the network plane no longer routes; a resume claims a slot for its new run.
+
+### The mark range's form
+
+`network.native.marks` is `first-last` in the configuration, `{prefix, mask}` in
+[node/network/enforcement.md](../node/network/enforcement.md#admissions-and-marks). **Meanwhile**: the engine and the claim table use
+the default range (`0x80000000`/`0x80000000`); the configured text is checked and not read. Two nodes on one host cannot hold distinct
+ranges until the forms agree.
+
+### Trusted direct routes without ports
+
+`network.native.trusted_direct` lists networks; a trusted direct selector is a network and its ports
+([node/network/enforcement.md](../node/network/enforcement.md#trusted-direct-routes)). **Meanwhile**: no direct route is installed and the
+start logs a warning when the list is not empty.
+
+### Which kernel patches a recipe applies
+
+[guest/boot-contract.md](../guest/boot-contract.md#kernel) applies "the recipe's patch files" (the ashmem memfd change to the Android
+recipe, the address space switcher to every 6.18 x86_64 recipe but Android), and `upstream/patches/linux/series` lists file names in
+apply order, one a line; no page says how the series names a patch's recipes. **Meanwhile**: a comment line `# recipe: <tag>...`
+in the series starts a group, and the patches after it, up to the next such line, belong to those tags; a patch before any group
+belongs to every recipe. The tags are `android` and `switcher`. A series parser that drops `#` lines still reads plain names, and a
+recipe whose tag the series lists no patch for is refused, so no x86_64 kernel is built without its switcher.
+
+### The busybox pin and the init's `chmod`
+
+[guest/boot-contract.md](../guest/boot-contract.md#tools-drive) pins busybox "by SHA-256" without a release, and links the applets
+`sh mount umount mkdir rmdir pivot_root cat rm ln`, while the init's step 5 runs `chmod 1777 tmp`. **Meanwhile**: busybox 1.37.0 is
+built from its release tarball pinned by SHA-256, static musl, `allnoconfig` with the init's applets on; the attestation's
+`busybox_sha256` is the binary's digest. The drive links exactly the listed applets, the init runs `busybox chmod`, and the applet
+check also requires `chmod`.
+
+### What the acceptance runs take as `--base-rootfs`
+
+[implementation/build.md](../implementation/build.md#guest-images) lets the acceptance harness take "any plain filesystem image" as
+the template's root, while the init mounts every lower image as EROFS. **Meanwhile**: the base root build writes the same tree three
+ways: a plain ext4 image, an EROFS layer (the lower an overlay root mounts) and an empty sparse writable disk holding `upper/` and
+`work/`.
+
+### The standard descriptors of an init with no console
+
+With `console=off` the kernel finds no console and starts PID 1 with no descriptors 0 to 2, so the agent's first sockets would take
+them and its log lines to standard error would land in a connection. No page says what the init gives the agent. **Meanwhile**: when
+`/dev/console` does not open, the init opens `/dev/null` as descriptors 0, 1 and 2 before anything else (its failure messages still
+go to the kernel log through descriptor 3).
+
+### The two kernels of an x86_64 recipe
+
+[guest/boot-contract.md](../guest/boot-contract.md#kernel) builds `vmlinux bzImage` on x86_64 and attests "the kernel". **Meanwhile**:
+both are shipped, `vmlinux` without its debug sections (`objcopy --strip-debug`), each with its own `<kernel>.manifest` of the same
+recipe and configuration digests.
+
+### The agent disk's attestation file
+
+[guest/boot-contract.md](../guest/boot-contract.md#tools-drive) writes a tools image's manifest beside it as `<image>.manifest`; the
+Windows agent's disk writer writes `<disk>.attestation`, and takes the wire version it was compiled with rather than reading the
+agent's bytes. **Meanwhile**: unchanged; a disk build copies the attestation to `<disk>.manifest` as well.
+
+### The kernel patches' file names
+
+[inventories/patches.md](../inventories/patches.md#linux) names `linux/0001-mm-answer-android-ashmem-ioctls-on-memfd-files.patch`
+and `linux/aspace-switcher/0001-add-the-address-space-switcher.patch`, while the upstream series rule takes one flat list numbered
+from 0001, contiguous, and applies every patch in order. **Meanwhile**: `upstream/patches/linux/` holds
+`0001-mm-answer-android-ashmem-ioctls-on-memfd-files.patch` (recipe `android`) and `0002-add-the-address-space-switcher.patch`
+(recipe `switcher`). The two touch no common file, so each applies alone and both apply together to the pinned commit.
+
+### The switcher's hook lines
+
+[sentry/switcher-kernel.md](../sentry/switcher-kernel.md#carry-rules) gives an upstream file "one hook line a function". **Meanwhile**:
+the intercept of `do_syscall_64` is one statement over two lines (`if (aspace_syscall_intercept(regs, nr))` and its
+`return aspace_sysret_ok(regs);`), the three fields of `struct task_struct` sit in one `#ifdef CONFIG_ASPACE_SWITCHER` block, and
+each private header is included at the end of its file in such a block; every other hook is one line calling an inline of
+`<linux/aspace.h>` that compiles to nothing without the option. The UMIP and vsyscall hooks extend the existing condition of their
+line, as the page says, so those two upstream lines change.
 
 ## Settled: sandbox-lab's behavior
 

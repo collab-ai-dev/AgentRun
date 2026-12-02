@@ -5,6 +5,7 @@ pub(crate) mod admit;
 pub(crate) mod archive;
 mod cancel;
 pub(crate) mod capture;
+pub(crate) mod condemn;
 pub(crate) mod create;
 mod death;
 mod delete;
@@ -14,6 +15,7 @@ pub(crate) mod pause;
 mod probe;
 pub(crate) mod publish;
 pub(crate) mod pull;
+mod register;
 pub(crate) mod remote;
 mod resize;
 pub(crate) mod resume;
@@ -39,15 +41,23 @@ use agentrun_vmm_driver::Driver;
 pub use admit::NetworkBinding;
 pub use archive::{ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage};
 pub use cancel::CancelOutcome;
+pub use condemn::CondemnationMode;
 pub use fork::{ForkOutcome, ForkRequest};
 pub use kill::KillOutcome;
 pub use probe::ProbeReport;
 pub use publish::{JobPhase, PublicationKind, PublicationOrder, PublicationStatus};
 pub use pull::{TemplateDisk, TemplatePull};
-pub use remote::{RemoteCheckpoint, RemoteDisk};
+pub use register::{
+    GuestKit, RegisterOutcome, TemplateIdentity, TemplateRegistration, check_template_name,
+    configured_registrations,
+};
+pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk};
 pub use sweep::SweepReport;
 pub use unarchive::{FenceOutcome, RestoreStatus};
-pub use warm::{TakeRequest, WarmBuildRequest, WarmKillOutcome, WarmProbeReport, WarmProfile};
+pub use warm::{
+    StockBuild, TakeRequest, WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport,
+    WarmProfile,
+};
 
 pub(crate) use kill::end_run;
 
@@ -220,6 +230,9 @@ pub struct StartOptions {
     /// An archived resume's restore: the tenancy the anchor's resume gave this node and the
     /// lease it holds the restore under.
     pub archived: Option<ArchivedLease>,
+    /// The start is a fork child its coordinator placed here: it waits at the restore gate for
+    /// a place, within its budget, where a restore would be refused.
+    pub fork_child: bool,
 }
 
 /// The tenancy and the lease of an archived resume's restore on its target node.

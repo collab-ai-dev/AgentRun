@@ -344,7 +344,7 @@ impl CowEngine {
     /// lock, rebuilds its map from its allocation and recorded zeros, walks the chain below it
     /// by its names and attaches the chain index of its parent.
     pub fn open(drive: &Path, options: EngineOptions) -> Result<Self> {
-        let (writer, map) = open_writer(drive, &options)?;
+        let (writer, map) = open_writer(drive, &options, None)?;
         let header = &writer.header;
         let below = attach_below(
             &writer.dir,
@@ -399,6 +399,12 @@ impl CowEngine {
     /// The path of the writer the engine serves.
     pub fn writer_path(&self) -> &Path {
         &self.generation.writer.path
+    }
+
+    /// The writer the engine serves, as the descriptor that holds its lock: a drive answers its
+    /// descriptor and its allocation from it, so after a switch both name the new writer.
+    pub fn writer_file(&self) -> &File {
+        &self.generation.writer.lock
     }
 
     /// The sealed deltas below the writer.
@@ -823,12 +829,16 @@ impl CowEngine {
     /// Opens and checks the child of a switch, and builds what it stands on; writes nothing.
     fn prepare_switch(&self, generation: &Generation, child: &Path) -> Result<Generation> {
         let options = &self.image.options;
+        // The child is in the writer's directory: its direct descriptor takes the writer's
+        // alignment, so a switch asks the filesystem nothing (a VMM switches under a seccomp
+        // filter that allows no `statx`).
         let (writer, map) = open_writer(
             child,
             &EngineOptions {
                 lock_wait: Duration::ZERO,
                 ..options.clone()
             },
+            generation.writer.direct.as_ref().map(|(_, align)| *align),
         )?;
         let header = &writer.header;
         ensure!(
@@ -958,10 +968,12 @@ fn seal_generation(generation: &Generation) -> Result<()> {
 }
 
 /// Opens the writer at `path` (or the symlink to it): its lock, its header, its rebuilt map,
-/// and its direct descriptor where its payload is direct.
+/// and its direct descriptor where its payload is direct, with the alignment `inherit` names or
+/// else the one the filesystem reports.
 fn open_writer(
     path: &Path,
     options: &EngineOptions,
+    inherit: Option<Align>,
 ) -> Result<(WriterFile, crate::delta::OwnershipMap)> {
     let path = fs::canonicalize(path).context(PathIoSnafu {
         op: "resolve the drive",
@@ -998,7 +1010,7 @@ fn open_writer(
     check_length(&file, &header)?;
     let map = rebuild_writer_map(&file, io.as_ref(), &header)?;
     let direct = if header.payload_cache == PayloadCache::Direct {
-        direct::open(&path)?
+        direct::open(&path, inherit)?
             .map(|(file, align)| (options.factory.wrap(file, FileRole::WriterDirect), align))
     } else {
         None
@@ -1032,8 +1044,9 @@ mod direct {
     use super::error::{PathIoSnafu, Result};
 
     /// The direct descriptor of the writer at `path`, or none where the filesystem takes no
-    /// direct I/O: every request then goes through the page cache.
-    pub(super) fn open(path: &Path) -> Result<Option<(File, Align)>> {
+    /// direct I/O: every request then goes through the page cache. The alignment is `inherit`
+    /// where given, and otherwise the one `statx` reports.
+    pub(super) fn open(path: &Path, inherit: Option<Align>) -> Result<Option<(File, Align)>> {
         let fd = match rustix::fs::open(
             path,
             OFlags::RDWR | OFlags::DIRECT | OFlags::CLOEXEC,
@@ -1049,6 +1062,9 @@ mod direct {
             }
         };
         let file = File::from(fd);
+        if let Some(align) = inherit {
+            return Ok(Some((file, align)));
+        }
         let align = match rustix::fs::statx(&file, "", AtFlags::EMPTY_PATH, StatxFlags::DIOALIGN) {
             Ok(statx) if statx.stx_mask & StatxFlags::DIOALIGN.bits() != 0 => {
                 if statx.stx_dio_mem_align == 0 || statx.stx_dio_offset_align == 0 {
@@ -1079,7 +1095,7 @@ mod direct {
     use super::Align;
     use super::error::Result;
 
-    pub(super) fn open(_path: &Path) -> Result<Option<(File, Align)>> {
+    pub(super) fn open(_path: &Path, _inherit: Option<Align>) -> Result<Option<(File, Align)>> {
         Ok(None)
     }
 }

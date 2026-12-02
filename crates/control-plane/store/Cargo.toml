@@ -11,6 +11,10 @@ publish.workspace = true
 name = "agentrun-store"
 path = "src/main.rs"
 
+[[bin]]
+name = "agentrun-store-maintenance"
+path = "src/bin/agentrun-store-maintenance.rs"
+
 [dependencies]
 agentrun-allocator.workspace = true
 agentrun-artifact-format.workspace = true

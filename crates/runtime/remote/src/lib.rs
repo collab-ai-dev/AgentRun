@@ -13,7 +13,7 @@
 //! - [`keeper`]: the keepers' judgment of backings ([`Keeper`]).
 //! - [`fill`], [`flatten`], [`publication`], [`durable`], [`documents`], [`held`]: fills,
 //!   flattens, publication steps, the durable origin client, documents in flight, held
-//!   manifests.
+//!   manifests; [`copies`]: the cell's record of present copies a publication's `send` asks.
 //! - [`peer`]: the peer endpoint, provider and consumer, over HTTP/2 on TLS 1.3 with raw
 //!   Ed25519 keys; provider admission and fair-share grants; imports from a named peer.
 //! - [`process`]: the start order, the thread and memory bounds ([`bound`]), the runtimes, and
@@ -29,6 +29,7 @@ pub mod chains;
 pub mod channel;
 pub mod clock;
 pub mod compose;
+pub mod copies;
 pub mod documents;
 pub mod driver;
 pub mod durable;

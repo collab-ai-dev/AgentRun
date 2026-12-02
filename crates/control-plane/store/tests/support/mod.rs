@@ -1,10 +1,12 @@
-//! What the store's integration tests share: a store on a SQLite file with a clock the test sets,
+//! What the store's integration tests share: a store with a clock the test sets (on a SQLite file,
+//! or on PostgreSQL in a schema of its own where `AGENTRUN_TEST_POSTGRES_URL` names a database),
 //! the store API with its four roles, and builders of valid request bodies.
 
 #![allow(dead_code)]
 
 use std::sync::Arc;
 
+use agentrun_cp_store::backend::postgres::{PostgresDatabase, PostgresSettings, Transport};
 use agentrun_cp_store::backend::sqlite::SqliteDatabase;
 use agentrun_cp_store::backend::{Access, Database, ManualClock, Tx};
 use agentrun_cp_store::http::{self, AppState, Tokens};
@@ -30,12 +32,42 @@ pub const SCRAPER: &str = "scraper-token-0123456789";
 
 static REGISTRY: Registry = Registry::new();
 
-/// A store on a SQLite file in a temporary directory.
+/// The variable that names a PostgreSQL database (a connection string usable over a loopback or
+/// trusted transport); where it is set, every harness runs on it, each in a schema of its own.
+pub const POSTGRES_URL_VARIABLE: &str = "AGENTRUN_TEST_POSTGRES_URL";
+
+/// A store on a SQLite file in a temporary directory, or on PostgreSQL in a fresh schema.
 pub struct Harness {
     pub store: Store,
     pub clock: Arc<ManualClock>,
     pub app: axum::Router,
-    _dir: tempfile::TempDir,
+    _dir: Option<tempfile::TempDir>,
+}
+
+/// Runs `f` on a thread of its own, outside any async runtime: the synchronous PostgreSQL client
+/// starts a runtime of its own, which a thread of a runtime may not (the store itself opens and
+/// calls the database on blocking threads).
+fn off_runtime<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    std::thread::scope(|scope| scope.spawn(f).join().unwrap())
+}
+
+/// The database of a harness, with the directory that holds it where it is a file.
+fn database(clock: Arc<ManualClock>, bounds: &CallBounds) -> (Database, Option<tempfile::TempDir>) {
+    if let Ok(url) = std::env::var(POSTGRES_URL_VARIABLE) {
+        let schema = format!("agentrun_t_{}", uuid::Uuid::new_v4().simple());
+        let settings = PostgresSettings {
+            url,
+            transport: Transport::TrustedProxy,
+            schema,
+            call_threads: bounds.call_threads,
+            replicas: 1,
+        };
+        let db = off_runtime(|| PostgresDatabase::open(settings).unwrap()).with_clock(clock);
+        return (Database::Postgres(Box::new(db)), None);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = SqliteDatabase::open(&dir.path().join("store.db"), clock).unwrap();
+    (Database::Sqlite(db), Some(dir))
 }
 
 impl Harness {
@@ -44,10 +76,9 @@ impl Harness {
     }
 
     pub fn with_bounds(bounds: CallBounds) -> Self {
-        let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::new(START_MS));
-        let db = SqliteDatabase::open(&dir.path().join("store.db"), clock.clone()).unwrap();
-        let store = Store::new(Database::Sqlite(db), bounds);
+        let (db, dir) = database(clock.clone(), &bounds);
+        let store = Store::new(db, bounds);
         REGISTRY.register_collection(&agentrun_cp_store::metrics::METRICS);
         let tokens = Tokens::new(
             API.to_owned(),
@@ -69,20 +100,31 @@ impl Harness {
         }
     }
 
-    /// Runs a write transaction on the calling thread.
-    pub fn write<T>(
+    /// Runs a write transaction on the calling thread (on PostgreSQL, on a thread of its own).
+    pub fn write<T: Send>(
         &self,
-        body: impl Fn(&mut dyn Tx) -> agentrun_cp_store::error::Result<T>,
+        body: impl Fn(&mut dyn Tx) -> agentrun_cp_store::error::Result<T> + Sync,
     ) -> agentrun_cp_store::error::Result<T> {
-        self.store.call_blocking(Access::Write, &body)
+        self.blocking(Access::Write, &body)
     }
 
-    /// Runs a read transaction on the calling thread.
-    pub fn read<T>(
+    fn blocking<T: Send>(
         &self,
-        body: impl Fn(&mut dyn Tx) -> agentrun_cp_store::error::Result<T>,
+        access: Access,
+        body: &(dyn Fn(&mut dyn Tx) -> agentrun_cp_store::error::Result<T> + Sync),
     ) -> agentrun_cp_store::error::Result<T> {
-        self.store.call_blocking(Access::Read, &body)
+        if self._dir.is_some() {
+            return self.store.call_blocking(access, body);
+        }
+        off_runtime(|| self.store.call_blocking(access, body))
+    }
+
+    /// Runs a read transaction on the calling thread (on PostgreSQL, on a thread of its own).
+    pub fn read<T: Send>(
+        &self,
+        body: impl Fn(&mut dyn Tx) -> agentrun_cp_store::error::Result<T> + Sync,
+    ) -> agentrun_cp_store::error::Result<T> {
+        self.blocking(Access::Read, &body)
     }
 
     /// Sends one request to the store API.

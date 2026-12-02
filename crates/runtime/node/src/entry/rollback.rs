@@ -64,8 +64,12 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let mut guard = StartGuard::new(core);
         guard.hold_lease(
-            core.plan_launch(PlanStart::Restore, checkpoint.size.mem_mib())
-                .map_err(EngineError::refused)?,
+            core.plan_launch_of(
+                PlanStart::Restore,
+                checkpoint.size.mem_mib(),
+                entry.record.network.is_some(),
+            )
+            .map_err(EngineError::refused)?,
         );
         guard.hold_reservation(
             core.reserve_memory(saved.spec().priority, checkpoint.size.mem_mib())

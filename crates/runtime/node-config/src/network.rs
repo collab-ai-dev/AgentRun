@@ -132,9 +132,13 @@ impl Default for NativeSettings {
 }
 
 /// `[network.native.workers]`: egress workers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerSettings {
+    /// The executable a worker runs from: retained by digest, so replacing the installed file
+    /// makes a new version. Absent, the control process's `argv[0]` as given, which must then
+    /// be absolute.
+    pub binary: Option<PathBuf>,
     /// Executions a worker group serves.
     pub max_executions: u32,
     /// Worker processes.
@@ -151,6 +155,7 @@ pub struct WorkerSettings {
 impl Default for WorkerSettings {
     fn default() -> Self {
         WorkerSettings {
+            binary: None,
             max_executions: 50,
             max_processes: 256,
             max_flows: 8_192,
@@ -280,6 +285,7 @@ impl NativeSettings {
         for (key, path) in [
             ("network.native.claim_directory", &self.claim_directory),
             ("network.native.policy_directory", &self.policy_directory),
+            ("network.native.workers.binary", &self.workers.binary),
         ] {
             if let Some(path) = path {
                 check.absolute(key, path);

@@ -1,7 +1,7 @@
 //! What the network topology tells the network plane of a slot: once a slot generation is bound
-//! to a sandbox's run, the hub's namespace identity, the slot's TAP, the generation's listeners
-//! and the guest's gateway, so each `Admit` of the sandbox carries them
-//! ([`NetPlane::set_slot`]).
+//! to a sandbox's run, the hub's namespace identity, the slot's TAP (named for its stock or for
+//! the create that built it), the generation's listeners and the guest's gateway, so each
+//! `Admit` of the sandbox carries them ([`NetPlane::set_slot`]).
 //!
 //! The hub is `/run/netns/arhub-<tag>`; a host where it does not exist (no native networking,
 //! or a host that is not Linux) states no slot, and the plane's `Admit` names no hub.
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentrun_identity::{NodeId, SandboxId};
-use agentrun_net::{HostNames, LISTENER_V4, LISTENER_V6, SlotGeneration};
+use agentrun_net::{HostNames, IfName, LISTENER_V4, LISTENER_V6, SlotGeneration};
 use agentrun_node::subsystems::{NetPlane, SlotFacts};
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_config::{GuestProfile, NodeConfiguration};
@@ -90,14 +90,19 @@ impl SlotTopology {
         self
     }
 
-    /// The facts of the slot generation `slot` serving run `generation` of `sandbox`; none
-    /// where the hub does not exist.
-    pub fn facts(
-        &self,
-        sandbox: &SandboxId,
-        generation: u64,
-        slot: &SlotGeneration,
-    ) -> Option<SlotFacts> {
+    /// The hub's path.
+    pub fn hub_path(&self) -> &Path {
+        &self.hub_path
+    }
+
+    /// The node's host-wide names.
+    pub fn names(&self) -> &HostNames {
+        &self.names
+    }
+
+    /// The facts of the slot generation `slot` of the TAP `tap`; none where the hub does not
+    /// exist.
+    pub fn facts(&self, tap: &IfName, slot: &SlotGeneration) -> Option<SlotFacts> {
         let jail = namespace_identity(&self.hub_path)?;
         let port = u32::from(slot.listener_port());
         let mut listeners = Vec::with_capacity(2);
@@ -115,21 +120,17 @@ impl SlotTopology {
         }
         Some(SlotFacts {
             jail,
-            interface: self
-                .names
-                .sandbox_tap(sandbox, generation)
-                .as_str()
-                .to_owned(),
+            interface: tap.as_str().to_owned(),
             listeners,
             gateway: self.gateway,
         })
     }
 
-    /// Slot generation `slot` now serves run `generation` of `sandbox`: the network plane is
+    /// Slot generation `slot` of the TAP `tap` now serves `sandbox`'s run: the network plane is
     /// told its facts, and the sandbox's admissions are sent again with them. Answers whether
     /// the slot was stated.
-    pub fn slot_bound(&self, sandbox: SandboxId, generation: u64, slot: &SlotGeneration) -> bool {
-        match self.facts(&sandbox, generation, slot) {
+    pub fn slot_bound(&self, sandbox: SandboxId, tap: &IfName, slot: &SlotGeneration) -> bool {
+        match self.facts(tap, slot) {
             Some(facts) => {
                 self.net.set_slot(sandbox, facts);
                 true

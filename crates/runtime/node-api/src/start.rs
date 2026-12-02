@@ -3,19 +3,27 @@
 //!
 //! A start binds its live mounts and, on a node with native networking, its network beside the
 //! create; a registered template or a published snapshot is resolved into what the engine
-//! fetches first. A toolkit, an export, a start environment or protection is refused as
-//! unsupported here, before anything is admitted.
+//! fetches first. A boot that names warm stock is a build of stock under its key. A toolkit, an
+//! export, a start environment or protection is refused as unsupported here, before anything is
+//! admitted.
+//!
+//! A standalone public create binds its live mounts, its network (on a node with native
+//! networking; a standalone node holds no network policy, so a selection names an inline document
+//! or nothing) and its rate limits, each rate's burst the node's default; a boot that does not
+//! refuse warm delivery tries a take of the tenant's stock first.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
 use agentrun_api::models as public;
-use agentrun_domain::{MemResize, SandboxClass, SandboxLimits, Size, VcpusResize};
+use agentrun_domain::{MemResize, SandboxClass, SandboxLimits, Size, TokenRate, VcpusResize};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, canon};
 use agentrun_internal_api::models as internal;
 use agentrun_mounts::{Declaration, LiveFsCapture};
 use agentrun_node::subsystems::LiveMounts;
-use agentrun_node::{CreateRequest, LifecyclePolicy, NetworkBinding, StartOptions, StartSource};
+use agentrun_node::{
+    CreateRequest, LifecyclePolicy, NetworkBinding, StartOptions, StartSource, StockBuild,
+};
 use agentrun_node_store::ExpiryAction;
 use snafu::ResultExt;
 
@@ -145,14 +153,46 @@ pub(crate) enum Registered {
     Snapshot(Box<internal::AuthorizedArtifactDescriptor>),
 }
 
-/// What a node workload starts: the engine's create, what it binds beside its request, and
-/// the registered artifact it names.
+/// What a node workload starts: the engine's create, what it binds beside its request, the
+/// registered artifact it names, and the stock it builds where it builds warm stock.
 #[derive(Clone, Debug)]
 pub(crate) struct WorkloadStart {
     pub(crate) create: CreateRequest,
     pub(crate) options: StartOptions,
     pub(crate) registered: Option<Registered>,
+    pub(crate) warm: Option<StockBuild>,
 }
+
+/// The stock a boot's warm specification builds: its key, egress open where it runs under its
+/// network, frozen where it says so. Stock is built with no request mount and never resizable.
+fn stock_build(
+    spec: Option<&internal::NodeWarmSpec>,
+    mounts: &LiveMounts,
+    resizable: bool,
+) -> Result<Option<StockBuild>> {
+    let Some(spec) = spec else {
+        return Ok(None);
+    };
+    if spec.key.is_empty() || spec.key.len() > WARM_KEY_MAX_BYTES {
+        return Err(NodeApiError::invalid("a warm key is 1 to 240 bytes"));
+    }
+    if !mounts.is_empty() {
+        return Err(NodeApiError::invalid(
+            "stock is built with no request mount",
+        ));
+    }
+    if resizable {
+        return Err(NodeApiError::invalid("stock is never resizable"));
+    }
+    Ok(Some(StockBuild {
+        key: spec.key.clone(),
+        network_open: spec.network_open.unwrap_or(false),
+        frozen: spec.frozen.unwrap_or(false),
+    }))
+}
+
+/// The most bytes of a warm key.
+const WARM_KEY_MAX_BYTES: usize = 240;
 
 /// The live mounts a start declares: its mounts bound by the engine's mount plane and the
 /// capture policy of its live filesystem.
@@ -243,19 +283,22 @@ pub(crate) fn workload_start(
             "the workload's tenant is not the sandbox's",
         ));
     }
-    let (source, vcpus_max, resize, mounts, registered) = match &workload.start {
+    let (source, vcpus_max, resize, mounts, registered, warm) = match &workload.start {
         internal::NodeStart::NodeBootConfigured(boot) => {
             refuse_items(&boot.toolkit_mounts, "a toolkit mount")?;
             refuse_some(&boot.export_path, "an export")?;
-            refuse_some(&boot.warm, "warm stock")?;
+            let mounts = live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?;
+            let resizable = boot.vcpus_max.is_some() || boot.mem_resize.is_some();
+            let warm = stock_build(boot.warm.as_ref(), &mounts, resizable)?;
             (
                 StartSource::Template {
                     reference: boot.template_ref.clone(),
                 },
                 boot.vcpus_max,
                 boot.mem_resize.as_ref(),
-                live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?,
+                mounts,
                 None,
+                warm,
             )
         }
         internal::NodeStart::NodeRestoreSnapshotConfigured(restore) => (
@@ -266,20 +309,24 @@ pub(crate) fn workload_start(
             None,
             live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
             None,
+            None,
         ),
         internal::NodeStart::NodeBootRegistered(boot) => {
             refuse_items(&boot.toolkit_mounts, "a toolkit mount")?;
             refuse_some(&boot.export_path, "an export")?;
-            refuse_some(&boot.warm, "warm stock")?;
             refuse_some(&boot.application, "an application of a registered template")?;
+            let mounts = live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?;
+            let resizable = boot.vcpus_max.is_some() || boot.mem_resize.is_some();
+            let warm = stock_build(boot.warm.as_ref(), &mounts, resizable)?;
             (
                 StartSource::Template {
                     reference: boot.registered.artifact_id.clone(),
                 },
                 boot.vcpus_max,
                 boot.mem_resize.as_ref(),
-                live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?,
+                mounts,
                 Some(Registered::Template(Box::new(boot.registered.clone()))),
+                warm,
             )
         }
         internal::NodeStart::NodeRestoreSnapshotRegistered(restore) => {
@@ -295,6 +342,7 @@ pub(crate) fn workload_start(
                 None,
                 live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
                 Some(Registered::Snapshot(Box::new(restore.source.clone()))),
+                None,
             )
         }
         internal::NodeStart::NodeRestoreStartupLocal(_)
@@ -353,51 +401,117 @@ pub(crate) fn workload_start(
             ..StartOptions::default()
         },
         registered,
+        warm,
     })
 }
 
-/// The engine's create of a node workload that binds nothing beside its request and names no
-/// registered artifact: what a placed create runs.
-pub(crate) fn workload_create(
-    workload: &internal::NodeWorkload,
-    resources: Option<&internal::ResourceRequest>,
-    attempt: Attempt,
-    max_budget: Duration,
-) -> Result<CreateRequest> {
-    let start = workload_start(workload, resources, attempt, max_budget, false)?;
-    if start.registered.is_some() {
-        return Err(NodeApiError::unsupported(
-            "a registered template: a placed create starts what the node holds",
-        ));
-    }
-    if !start.options.is_empty() {
-        return Err(NodeApiError::unsupported(
-            "a mount is not offered by a placed create",
-        ));
-    }
-    Ok(start.create)
+/// What a standalone public create starts: the engine's create, what it binds beside it, the
+/// network it names, and whether a take of warm stock goes first.
+#[derive(Clone, Debug)]
+pub(crate) struct PublicStart {
+    pub(crate) create: CreateRequest,
+    pub(crate) options: StartOptions,
+    /// The network the create names; none takes the covering warm profile's.
+    pub(crate) network: Option<public::NetworkInput>,
+    /// A boot that does not refuse warm delivery and asks no resize: a take goes first.
+    pub(crate) take_first: bool,
 }
 
-/// The engine's create of a standalone public create.
-pub(crate) fn public_create(
+/// The burst of a standalone create's rate, in seconds: the node's default class burst.
+pub(crate) const RATE_BURST_SECS: u32 = 30;
+
+/// The limits of a public create: each rate as asked, with the node's burst; a rate that limits
+/// nothing is no rate.
+pub(crate) fn public_limits(asked: Option<&public::LimitsRequest>) -> Result<SandboxLimits> {
+    let Some(asked) = asked else {
+        return Ok(SandboxLimits::UNLIMITED);
+    };
+    let rate = |rate: Option<&public::RateRequest>| -> Result<Option<TokenRate>> {
+        match rate {
+            Some(rate) if rate.bytes_per_sec.is_some() || rate.operations_per_sec.is_some() => {
+                TokenRate::new(rate.bytes_per_sec, rate.operations_per_sec, RATE_BURST_SECS)
+                    .map(Some)
+                    .context(DomainSnafu)
+            }
+            _ => Ok(None),
+        }
+    };
+    Ok(SandboxLimits::new(
+        rate(asked.disk.as_ref())?,
+        rate(asked.egress.as_ref())?,
+    ))
+}
+
+/// The network a public create's egress is admitted under: only a node with native networking
+/// gives one, and a standalone node holds no network policy, so the selection names an inline
+/// document or nothing; the binding names the selection by its canonical digest.
+pub(crate) fn public_network_binding(
+    network: &public::NetworkInput,
+    native: bool,
+) -> Result<NetworkBinding> {
+    if !native {
+        return Err(NodeApiError::unsupported(
+            "a network: this node runs no native network",
+        ));
+    }
+    let policy = &network.policy;
+    if !policy.restrictions.is_empty() || policy.grants.as_ref().is_some_and(|g| !g.is_empty()) {
+        return Err(NodeApiError::unsupported(
+            "a network policy reference: a standalone node holds no network policy",
+        ));
+    }
+    Ok(NetworkBinding {
+        policy_digest: digest_of("a network policy", policy)?.to_string(),
+    })
+}
+
+/// The live mounts of a public create: a create with mounts names `live_fs`, one with none
+/// names none.
+pub(crate) fn public_live_mounts(
+    mounts: Option<&Vec<public::MountDeclaration>>,
+    live_fs: Option<&public::LiveFs>,
+) -> Result<LiveMounts> {
+    let mounts = mounts.map(Vec::as_slice).unwrap_or_default();
+    if mounts.is_empty() != live_fs.is_none() {
+        return Err(NodeApiError::invalid(
+            "a create with mounts names live_fs, and one with none names none",
+        ));
+    }
+    if mounts.len() > MAX_MOUNTS {
+        return Err(NodeApiError::invalid(format!(
+            "at most {MAX_MOUNTS} mounts"
+        )));
+    }
+    let mounts = mounts
+        .iter()
+        .map(|mount| same_shape::<_, Declaration>("a mount declaration", mount))
+        .collect::<Result<Vec<_>>>()?;
+    let live_fs = live_fs
+        .map(|live_fs| {
+            same_shape::<_, LiveFsCapture>("a live filesystem capture", &live_fs.capture)
+        })
+        .transpose()?;
+    Ok(LiveMounts { mounts, live_fs })
+}
+
+/// The engine's start of a standalone public create, on a node with native networking where
+/// `native` says so.
+pub(crate) fn public_start(
     request: &public::CreateSandboxRequest,
     sandbox: SandboxId,
     digest: SemanticDigest,
     budget: Duration,
-) -> Result<CreateRequest> {
+    native: bool,
+) -> Result<PublicStart> {
     if request.restart_application == Some(true) {
         return Err(NodeApiError::unsupported(
             "replacing the template's application",
         ));
     }
-    refuse_some(&request.delivery, "a delivery")?;
-    refuse_some(&request.network, "a network input")?;
-    refuse_some(&request.live_fs, "a live filesystem")?;
     refuse_some(&request.exports, "an export")?;
     refuse_some(&request.diagnostics, "guest diagnostics")?;
     refuse_some(&request.memory_guard, "a memory guard")?;
     refuse_some(&request.source_policy, "a source policy")?;
-    refuse_items(&request.mounts, "a mount")?;
     refuse_items(&request.toolkits, "a toolkit")?;
     if request.env.as_ref().is_some_and(|env| !env.is_empty()) {
         return Err(NodeApiError::unsupported("a start environment"));
@@ -405,6 +519,12 @@ pub(crate) fn public_create(
     if let Some(labels) = &request.labels {
         agentrun_domain::check_labels(labels.len()).context(DomainSnafu)?;
     }
+    let mounts = public_live_mounts(request.mounts.as_ref(), request.live_fs.as_ref())?;
+    let network = request
+        .network
+        .as_ref()
+        .map(|network| public_network_binding(network, native))
+        .transpose()?;
     let (source, size, vcpus_resize, mem_resize) = match &request.source {
         public::CreateSource::BootSource(boot) => {
             let size = match (boot.vcpus, boot.mem_mib) {
@@ -471,15 +591,16 @@ pub(crate) fn public_create(
         },
         None => LifecyclePolicy::default(),
     };
-    let limits = match &request.limits {
-        Some(asked) if asked.disk.is_some() || asked.egress.is_some() => {
-            return Err(NodeApiError::unsupported(
-                "rate limits: this node enforces none",
-            ));
-        }
-        _ => SandboxLimits::UNLIMITED,
-    };
-    Ok(CreateRequest {
+    let take_first = matches!(source, StartSource::Template { .. })
+        && vcpus_resize.is_none()
+        && mem_resize.is_none()
+        && request
+            .delivery
+            .as_ref()
+            .and_then(|delivery| delivery.warm)
+            .unwrap_or_default()
+            != public::delivery::Warm::Never;
+    let create = CreateRequest {
         sandbox_id: sandbox,
         placement_operation_id: None,
         target_instance: None,
@@ -493,7 +614,7 @@ pub(crate) fn public_create(
         class: request
             .class
             .map_or(SandboxClass::LatencySensitive, SandboxClass::from),
-        limits,
+        limits: public_limits(request.limits.as_ref())?,
         lifecycle,
         labels: request
             .labels
@@ -503,6 +624,16 @@ pub(crate) fn public_create(
             .collect(),
         metadata: BTreeMap::new(),
         disk_mib: None,
+    };
+    Ok(PublicStart {
+        create,
+        options: StartOptions {
+            mounts,
+            network,
+            ..StartOptions::default()
+        },
+        network: request.network.clone(),
+        take_first,
     })
 }
 

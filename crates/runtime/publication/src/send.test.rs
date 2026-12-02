@@ -130,6 +130,26 @@ async fn every_object_goes_to_its_copy_and_the_root_last() {
     assert_eq!(sent.sent_bytes + sent.present_bytes, total);
 }
 
+impl Bed {
+    /// The keys of every copy of `name` the origin holds.
+    fn copies_of(&self, name: &ObjectName) -> Vec<String> {
+        let prefix = format!("{name}.");
+        fs::read_dir(self.origin_dir.join("objects"))
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    .filter(|file| file.starts_with(&prefix))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The root the send stored, as the origin holds it.
+    fn stored_root(&self, sent: &Sent) -> Vec<u8> {
+        fs::read(self.origin_dir.join(sent.location.root().key())).unwrap()
+    }
+}
+
 #[tokio::test]
 async fn a_present_copy_is_reused_and_not_stored_again() {
     let bed = bed(|_| {});
@@ -141,10 +161,62 @@ async fn a_present_copy_is_reused_and_not_stored_again() {
     assert_eq!(copy.copy, present);
     assert!(!copy.new);
     assert_eq!(
-        bed.origin_holds(&PhysicalCopy::new(blob, present).key()),
-        None
+        bed.copies_of(&blob),
+        Vec::<String>::new(),
+        "the send uploads no copy of an object the cell names present"
     );
     assert!(sent.present_bytes >= copy.size);
+    let stored = bed.stored_root(&sent);
+    let decoded = PublicationRoot::decode(&stored).unwrap();
+    assert_eq!(
+        decoded.root().copy_of(&blob),
+        Some(present),
+        "the root binds the present copy"
+    );
+    for other in sent.objects.iter().filter(|c| c.name != blob) {
+        assert!(other.new);
+        assert_eq!(decoded.root().copy_of(&other.name), Some(other.copy));
+    }
+}
+
+#[tokio::test]
+async fn a_lookup_the_cell_does_not_answer_stores_every_object_as_a_new_copy() {
+    let bed = bed(|_| {});
+    let blob = bed.encoded.blobs[0].name;
+    bed.registry.insert(blob, CopyId::new_v7());
+    bed.registry
+        .unreachable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed_before = METRICS.present_lookups_failed_total.value();
+    let sent = bed.send(&bed.order()).await.unwrap();
+    assert!(METRICS.present_lookups_failed_total.value() > failed_before);
+    for copy in &sent.objects {
+        assert!(copy.new, "{} goes to a new copy", copy.name);
+        let key = PhysicalCopy::new(copy.name, copy.copy).key();
+        assert_eq!(bed.origin_holds(&key), Some(copy.size), "{key}");
+    }
+    let stored = bed.stored_root(&sent);
+    let decoded = PublicationRoot::decode(&stored).unwrap();
+    for copy in &sent.objects {
+        assert_eq!(decoded.root().copy_of(&copy.name), Some(copy.copy));
+    }
+}
+
+#[tokio::test]
+async fn the_stored_root_is_kept_where_the_node_s_peers_read_it_until_the_release() {
+    let bed = bed(|_| {});
+    let sent = bed.send(&bed.order()).await.unwrap();
+    let root = sent.location.root().root;
+    let stored = fs::read(bed.origin_dir.join(sent.location.root().key())).unwrap();
+    assert_eq!(bed.store.kept_root(&bed.checkpoint.artifact), Some(root));
+    assert_eq!(fs::read(bed.store.root_path(&root)).unwrap(), stored);
+    // A send again keeps the same root once.
+    let again = bed.send(&bed.order()).await.unwrap();
+    assert_eq!(again.location.root().root, root);
+    assert_eq!(fs::read_dir(bed.store.roots()).unwrap().count(), 1);
+    bed.store.release(&bed.checkpoint.artifact).unwrap();
+    assert!(!bed.store.root_path(&root).exists());
+    assert_eq!(bed.store.kept_root(&bed.checkpoint.artifact), None);
 }
 
 #[tokio::test]

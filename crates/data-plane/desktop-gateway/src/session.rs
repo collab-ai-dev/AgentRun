@@ -28,7 +28,7 @@ use crate::connector::{OwnerRefusal, PortConnector};
 use crate::metrics::{Direction, METRICS};
 use crate::refusal::Refusal;
 use crate::tls::{HandshakeBudget, PinnedRdpTls};
-use crate::x224;
+use crate::x224::{self, X224Refusal};
 
 /// The address the RDCleanPath response names: the guest's RDP listener on its loopback, which
 /// the owner's port forwarder reaches.
@@ -97,10 +97,12 @@ type Sink = SplitSink<WebSocket, Message>;
 type Stream = SplitStream<WebSocket>;
 
 /// A refusal before the relay.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Failure {
     refusal: Refusal,
     owner_status: Option<u16>,
+    /// The guest's X.224 connection confirm, where it refused the negotiation.
+    confirm: Option<Vec<u8>>,
     /// Whether the browser can still read an answer.
     answer: bool,
 }
@@ -110,7 +112,21 @@ impl From<Refusal> for Failure {
         Failure {
             refusal,
             owner_status: None,
+            confirm: None,
             answer: true,
+        }
+    }
+}
+
+impl Failure {
+    /// The RDCleanPath answer the browser receives: the guest's refusing confirm beside a
+    /// negotiation error, or the refusal's error.
+    fn into_answer(self) -> CleanPathAnswer {
+        match self.confirm {
+            Some(x224_connection_response) => CleanPathAnswer::NegotiationRefused {
+                x224_connection_response,
+            },
+            None => CleanPathAnswer::Error(self.refusal.answer(self.owner_status)),
         }
     }
 }
@@ -138,8 +154,7 @@ pub(crate) async fn run<C: PortConnector>(socket: WebSocket, context: Context<'_
             METRICS.refusals_total.with(failure.refusal).inc();
             tracing::info!(reason = failure.refusal.as_str(), "desktop session refused");
             if failure.answer {
-                let answer =
-                    CleanPathAnswer::Error(failure.refusal.answer(failure.owner_status)).encode();
+                let answer = failure.into_answer().encode();
                 let sent = timeout(
                     limits.io_timeout,
                     sink.send(Message::Binary(Bytes::from(answer))),
@@ -249,7 +264,15 @@ async fn negotiate<C: PortConnector>(
         )
         .await,
     )?;
-    x224::check_confirm(&confirm, asked).map_err(|_| Refusal::X224Response)?;
+    if let Err(refused) = x224::check_confirm(&confirm, asked) {
+        // A well-formed confirm that refused goes back to the browser's RDP client, which reads
+        // the reason in it; a malformed one does not.
+        let readable = matches!(refused, X224Refusal::Failure(_) | X224Refusal::NoNla);
+        return Err(Failure {
+            confirm: readable.then_some(confirm),
+            ..Refusal::X224Response.into()
+        });
+    }
 
     let tls = PinnedRdpTls::new(capability.pin)?;
     let mut guest = match timeout(limits.io_timeout, tls.connect(guest)).await {

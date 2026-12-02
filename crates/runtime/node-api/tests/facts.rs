@@ -422,3 +422,81 @@ async fn the_fact_listener_routes_both_services_over_grpc() {
     let response = node.api.fact_router().oneshot(unknown).await.unwrap();
     assert_eq!(response.status(), http::StatusCode::NOT_FOUND);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_inventory_names_the_origin_the_restore_format_and_the_peer_key_and_reports_holdings() {
+    let templates = tempfile::tempdir().unwrap();
+    let record = agentrun_node::subsystems::TemplateRecord {
+        reference: "t0a1b2c3/base@1".to_owned(),
+        identity: Some(serde_json::json!({"root": "sha256:test"})),
+        spec: agentrun_vmm_ir::test_support::linux_spec("/tmp/facts").unwrap(),
+        disk_mib: 1_024,
+        disk_base: None,
+        kernel: None,
+        boot_args: String::new(),
+        before_checkpoint: false,
+        after_restore: false,
+        agent_wire: 1,
+        network_adapter_profile_version: 1,
+    };
+    std::fs::write(
+        templates.path().join("base.json"),
+        serde_json::to_vec(&record).unwrap(),
+    )
+    .unwrap();
+    let held = templates.path().to_path_buf();
+    let node = TestNode::build(
+        move |_, api| {
+            api.origins = vec!["origin-a".to_owned(), String::new(), "origin-a".to_owned()];
+            api.templates = Some(std::sync::Arc::new(
+                agentrun_node_api::TemplateHoldings::new(held),
+            ));
+            api.peer_key = agentrun_node_api::PeerKey::new(|| Some([7; 32]));
+        },
+        true,
+    );
+    let tag = node.api.engine().identity().node_tag();
+    let mut stream = open(
+        &node,
+        CONTROL,
+        subscribe(
+            1,
+            &[
+                facts::StateSection::Totals,
+                facts::StateSection::Holdings,
+                facts::StateSection::Warm,
+                facts::StateSection::Images,
+            ],
+        ),
+    )
+    .await
+    .unwrap();
+    let FactEvent::Inventory {
+        inventory: decoded, ..
+    } = stream.next().await
+    else {
+        panic!("the first fact is the inventory");
+    };
+    assert_eq!(decoded.tag, tag);
+    assert_eq!(decoded.origins, ["origin-a"], "the configured origin, once");
+    assert_eq!(
+        decoded.restore_formats.len(),
+        1,
+        "the driver's restore format"
+    );
+    assert!(
+        !decoded.cpu_templates.is_empty(),
+        "the driver's CPU templates"
+    );
+    let FactEvent::State(changes) = stream.next().await else {
+        panic!("then a full report");
+    };
+    assert!(changes.full);
+    let state = stream.consumer.state();
+    let holdings = state
+        .holdings()
+        .expect("a node with a holdings source states them");
+    assert!(holdings.templates.contains_key("t0a1b2c3/base@1"));
+    assert_eq!(state.images().map(|images| images.len()), Some(0));
+    assert_eq!(state.warm().count(), 0);
+}

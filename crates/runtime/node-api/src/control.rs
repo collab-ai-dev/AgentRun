@@ -17,15 +17,16 @@ use std::time::Duration;
 
 use agentrun_error::{Disposition, OperationKind};
 use agentrun_identity::{
-    ExecutionId, InstanceId, OperationId, SandboxId, SemanticDigest, Tenancy, TenantId,
+    ArtifactId, ExecutionId, InstanceId, OperationId, SandboxId, SemanticDigest, Tenancy, TenantId,
 };
 use agentrun_internal_api::models as internal;
 use agentrun_metrics::Registry;
 use agentrun_node::{
-    ArchivedLease, CancelOutcome, CreateOutcome, CreateRequest, Engine, FenceOutcome, JobPhase,
+    ArchivedLease, CancelOutcome, CondemnationMode, CreateOutcome, CreateRequest, Engine,
+    FenceOutcome, JobPhase,
     KillOutcome, LaneKind, Mutation, PauseRequest, PublicationKind, PublicationOrder,
     PublicationStatus, ResizeRequest, RestoreStatus, RollbackRequest, SandboxView, StartOptions,
-    StartSource, TakeRequest,
+    StartSource, TakeRequest, WarmKillOutcome,
 };
 use agentrun_node_store::{NodeState, OperationPhase};
 use agentrun_vmm_driver::Driver;
@@ -110,7 +111,7 @@ impl ControlVerbs {
             )
             .route("/internal/v1/warm:take", post(warm_take::<D>))
             .route("/internal/v1/warm:kill", post(warm_kill::<D>))
-            .route("/internal/v1/warm:list", post(warm_list))
+            .route("/internal/v1/warm:list", post(warm_list::<D>))
             .route("/internal/v1/template-targets", put(template_targets))
             .route(
                 "/internal/v1/templates:prepare-startup",
@@ -134,11 +135,11 @@ impl ControlVerbs {
             .route("/internal/v1/artifacts/{target}", post(artifact_action))
             .route(
                 "/internal/v1/condemnations/{origin_id}/{condemnation_id}",
-                put(condemnation).delete(condemnation_forget),
+                put(condemnation::<D>).delete(condemnation_forget::<D>),
             )
             .route(
                 "/internal/v1/network-policies:prepare",
-                post(network_policies_prepare),
+                post(network_policies_prepare::<D>),
             );
         if let Some(registry) = metrics {
             router = router.route(
@@ -338,7 +339,7 @@ async fn create_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -> R
     let owner = shared.owner.clone();
     let (response, replayed) = shared
         .run(LaneKind::Starts, move |engine| {
-            let outcome = start_workload(engine, resolver.as_deref(), start)?;
+            let outcome = start_workload(engine, resolver.as_deref(), start, None)?;
             let record = record_of(engine, &outcome.sandbox, &owner)?;
             Ok((
                 internal::NodeCreateResponse {
@@ -365,47 +366,76 @@ fn resolver_of(resolver: Option<&dyn ArtifactResolver>) -> Result<&dyn ArtifactR
     })
 }
 
+/// The Unix milliseconds at which a start of `budget` from now gives up.
+fn deadline_of(budget: std::time::Duration) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+    now.saturating_add(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Runs a workload's start: a create with what it binds beside its request, a pull of the
-/// registered template it boots, or a fetch of the published snapshot it restores.
+/// registered template it boots, or a fetch of the published snapshot it restores. Where
+/// `offer` names a ready offer of the placement actor, the start redeems it.
 pub(crate) fn start_workload<D: Driver + 'static>(
     engine: &Engine<D>,
     resolver: Option<&dyn ArtifactResolver>,
     start: WorkloadStart,
+    offer: Option<OperationId>,
 ) -> Result<CreateOutcome> {
     let WorkloadStart {
         create,
         options,
         registered,
+        warm,
     } = start;
+    if let Some(build) = warm {
+        // Stock is placed best effort: it redeems no offer.
+        let pull = match registered {
+            None => None,
+            Some(Registered::Template(template)) => {
+                let StartSource::Template { reference } = &create.source else {
+                    return Err(NodeApiError::invalid("a boot names its template"));
+                };
+                Some(
+                    resolver_of(resolver)?
+                        .template(&template, reference, deadline_of(create.budget))
+                        .context(crate::error::ResolveSnafu {
+                            what: "a registered template",
+                        })?,
+                )
+            }
+            Some(Registered::Snapshot(_)) => {
+                return Err(NodeApiError::invalid("warm stock is built by a boot"));
+            }
+        };
+        return Ok(engine.build_stock(create, build, pull, options)?);
+    }
     match registered {
-        None => Ok(engine.create_with_options(create, options)?),
-        Some(_) if !options.is_empty() => Err(NodeApiError::unsupported(
-            "a mount or a network beside a registered artifact",
-        )),
+        None => Ok(engine.create_placed(create, offer, options)?),
         Some(Registered::Template(template)) => {
             let StartSource::Template { reference } = &create.source else {
                 return Err(NodeApiError::invalid("a boot names its template"));
             };
             let pull = resolver_of(resolver)?
-                .template(&template, reference)
+                .template(&template, reference, deadline_of(create.budget))
                 .context(crate::error::ResolveSnafu {
                     what: "a registered template",
                 })?;
-            Ok(engine.create_pulling(create, pull)?)
+            Ok(engine.create_pulling_with(create, pull, offer, options)?)
         }
         Some(Registered::Snapshot(source)) => {
             if let StartSource::Checkpoint { artifact_id } = &create.source
                 && engine.holds_artifact(artifact_id)
             {
-                return Ok(engine.create(create)?);
+                return Ok(engine.create_placed(create, offer, options)?);
             }
-            let (remote, disks) =
-                resolver_of(resolver)?
-                    .checkpoint(&source)
-                    .context(crate::error::ResolveSnafu {
-                        what: "a published snapshot",
-                    })?;
-            Ok(engine.create_from_published(create, remote, disks)?)
+            let (remote, disks) = resolver_of(resolver)?
+                .checkpoint(&source, create.sandbox_id, deadline_of(create.budget))
+                .context(crate::error::ResolveSnafu {
+                    what: "a published snapshot",
+                })?;
+            Ok(engine.create_from_published_with(create, remote, disks, offer, options)?)
         }
     }
 }
@@ -933,11 +963,13 @@ async fn restore<D: Driver + 'static>(
                 None
             } else {
                 match resolver.as_deref() {
-                    Some(resolver) => Some(resolver.checkpoint(&request.source).context(
-                        crate::error::ResolveSnafu {
-                            what: "an archived checkpoint",
-                        },
-                    )?),
+                    Some(resolver) => Some(
+                        resolver
+                            .checkpoint(&request.source, sandbox, deadline_of(create.budget))
+                            .context(crate::error::ResolveSnafu {
+                                what: "an archived checkpoint",
+                            })?,
+                    ),
                     None => None,
                 }
             };
@@ -1101,6 +1133,7 @@ async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
             .into_iter()
             .collect(),
         archived: None,
+        fork_child: false,
     };
     let owner = shared.owner.clone();
     let answer = shared
@@ -1134,21 +1167,43 @@ async fn warm_kill_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
     let request: internal::NodeWarmKillRequest = decode(body)?;
     let sandbox = sandbox_id(&request.sandbox_id)?;
     check_tenant(&sandbox, &request.tenant_id)?;
+    let tenant = sandbox.tenant();
     let owner = shared.owner.clone();
     let answer = shared
-        .run(LaneKind::Reads, move |engine| {
-            // No row is warm stock here: a row of the ID was taken, or never was stock.
-            Ok(match engine.store().row(&sandbox) {
-                Some(_) => {
-                    let view = engine.get(sandbox)?;
-                    internal::NodeWarmKillResponse {
-                        outcome: internal::NodeWarmKillOutcome::Taken,
-                        sandbox: Some(record_of(engine, &view, &owner)?),
-                    }
+        .run(LaneKind::Mutations, move |engine| {
+            let record = |engine: &Engine<D>| -> Result<Option<internal::NodeSandboxRecord>> {
+                match engine.store().row(&sandbox) {
+                    Some(_) => Ok(Some(record_of(engine, &engine.get(sandbox)?, &owner)?)),
+                    None => Ok(None),
                 }
-                None => internal::NodeWarmKillResponse {
-                    outcome: internal::NodeWarmKillOutcome::NotFound,
+            };
+            Ok(match engine.kill_warm(tenant, sandbox)? {
+                WarmKillOutcome::Ended => internal::NodeWarmKillResponse {
+                    outcome: internal::NodeWarmKillOutcome::Killed,
+                    sandbox: record(engine)?,
+                },
+                WarmKillOutcome::Taken => internal::NodeWarmKillResponse {
+                    outcome: internal::NodeWarmKillOutcome::Taken,
+                    sandbox: record(engine)?,
+                },
+                WarmKillOutcome::HeldForOffer => internal::NodeWarmKillResponse {
+                    outcome: internal::NodeWarmKillOutcome::HeldForOffer,
                     sandbox: None,
+                },
+                WarmKillOutcome::Busy => internal::NodeWarmKillResponse {
+                    outcome: internal::NodeWarmKillOutcome::Busy,
+                    sandbox: None,
+                },
+                // A row of the ID that is no stock was taken, or never was stock.
+                WarmKillOutcome::NotFound => match engine.store().row(&sandbox) {
+                    Some(row) if row.state != NodeState::Ended => internal::NodeWarmKillResponse {
+                        outcome: internal::NodeWarmKillOutcome::Taken,
+                        sandbox: record(engine)?,
+                    },
+                    _ => internal::NodeWarmKillResponse {
+                        outcome: internal::NodeWarmKillOutcome::NotFound,
+                        sandbox: None,
+                    },
                 },
             })
         })
@@ -1156,17 +1211,48 @@ async fn warm_kill_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
     Ok(json(StatusCode::OK, &answer))
 }
 
-async fn warm_list(body: Bytes) -> Response {
-    let result = decode::<internal::NodeWarmListRequest>(&body).map(|_| {
-        json(
-            StatusCode::OK,
-            &internal::NodeWarmListResponse {
-                sandboxes: Vec::new(),
-                truncated: false,
-            },
-        )
-    });
-    answer(result, OperationKind::Other)
+/// The most sandboxes a warm listing answers.
+const WARM_LIST_MAX: usize = 1_024;
+
+async fn warm_list<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    body: Bytes,
+) -> Response {
+    answer(warm_list_inner(&shared, &body), OperationKind::Other)
+}
+
+/// The idle stock of a tenant and key, oldest first: what no take, probe or kill claims.
+fn warm_list_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -> Result<Response> {
+    let request: internal::NodeWarmListRequest = decode(body)?;
+    let tenant = TenantId::parse(&request.tenant_id).context(IdentitySnafu { what: "tenant" })?;
+    let now_ms = shared.engine.wall_clock_ms();
+    let mut idle: Vec<_> = shared
+        .engine
+        .warm_index()
+        .list()
+        .into_iter()
+        .filter(|stock| stock.tenant == tenant && stock.key == request.key)
+        .filter(|stock| stock.claim.is_none())
+        .collect();
+    idle.sort_by_key(|stock| stock.ready_at_ms);
+    let truncated = idle.len() > WARM_LIST_MAX;
+    idle.truncate(WARM_LIST_MAX);
+    let sandboxes = idle
+        .into_iter()
+        .map(|stock| internal::NodeWarmListed {
+            sandbox_id: stock.sandbox_id.to_string(),
+            ready_age_secs: u64::try_from(now_ms.saturating_sub(stock.ready_at_ms) / 1_000)
+                .unwrap_or(0),
+            held_for_offer: stock.held_for_offer.is_some(),
+        })
+        .collect();
+    Ok(json(
+        StatusCode::OK,
+        &internal::NodeWarmListResponse {
+            sandboxes,
+            truncated,
+        },
+    ))
 }
 
 // ---- the operations' dispositions
@@ -1378,7 +1464,21 @@ fn artifact_of(target: &str) -> Result<agentrun_identity::ArtifactId> {
 }
 
 /// The wire status of a publication job.
-fn publication_wire(status: &PublicationStatus) -> internal::NodePublicationStatus {
+/// The shape a publication's checkpoint was captured at: vCPUs, memory and disk in MiB, where
+/// the node holds its record.
+type CapturedShape = Option<(u32, u64, u64)>;
+
+fn captured_shape<D: Driver + 'static>(engine: &Engine<D>, artifact: &ArtifactId) -> CapturedShape {
+    engine
+        .checkpoint_record(artifact)
+        .ok()
+        .map(|record| (record.size.vcpus(), record.size.mem_mib(), record.disk_mib))
+}
+
+fn publication_wire(
+    status: &PublicationStatus,
+    shape: CapturedShape,
+) -> internal::NodePublicationStatus {
     let content = status.content.as_ref();
     let phase = match status.phase {
         JobPhase::Encoding => internal::NodePublicationPhase::Encoding,
@@ -1408,9 +1508,9 @@ fn publication_wire(status: &PublicationStatus) -> internal::NodePublicationStat
         manifest_digest: content.map(|content| content.manifest_digest.to_string()),
         fence: status.fence,
         phase,
-        vcpus: None,
-        mem_mib: None,
-        disk_mib: None,
+        vcpus: shape.map(|(vcpus, _, _)| vcpus),
+        mem_mib: shape.map(|(_, mem_mib, _)| mem_mib),
+        disk_mib: shape.map(|(_, _, disk_mib)| disk_mib),
         durable_location: status.location.clone(),
         memory_chain: content
             .and_then(|content| content.memory_chain.as_ref())
@@ -1448,12 +1548,13 @@ async fn publication_start<D: Driver + 'static>(
             OperationId::from_uuid(request.operation_id),
             PublicationKind::Snapshot,
         );
-        let status = shared
+        let (status, shape) = shared
             .run(LaneKind::Mutations, move |engine| {
-                Ok(engine.ensure_publication(order)?)
+                let status = engine.ensure_publication(order)?;
+                Ok((status, captured_shape(engine, &artifact)))
             })
             .await?;
-        Ok(json(StatusCode::OK, &publication_wire(&status)))
+        Ok(json(StatusCode::OK, &publication_wire(&status, shape)))
     }
     .await;
     answer(result, OperationKind::Other)
@@ -1465,13 +1566,15 @@ async fn publication_status<D: Driver + 'static>(
 ) -> Response {
     let result = async {
         let artifact = artifact_of(&target)?;
-        let status = shared
+        let (status, shape) = shared
             .run(LaneKind::Reads, move |engine| {
-                Ok(engine.publication_status(artifact)?)
+                let status = engine.publication_status(artifact)?;
+                Ok((status, captured_shape(engine, &artifact)))
             })
-            .await?
+            .await?;
+        let status = status
             .ok_or_else(|| NodeApiError::not_found(format!("a publication job of {target}")))?;
-        Ok(json(StatusCode::OK, &publication_wire(&status)))
+        Ok(json(StatusCode::OK, &publication_wire(&status, shape)))
     }
     .await;
     answer(result, OperationKind::Other)
@@ -1507,7 +1610,7 @@ async fn publication_cancel<D: Driver + 'static>(
             })
             .await?
             .ok_or_else(|| NodeApiError::not_found(format!("a publication job of {target}")))?;
-        Ok(json(StatusCode::OK, &publication_wire(&status)))
+        Ok(json(StatusCode::OK, &publication_wire(&status, None)))
     }
     .await;
     answer(result, OperationKind::Other)
@@ -1532,22 +1635,99 @@ async fn artifact_action(Path(target): Path<String>, body: Bytes) -> Response {
     }
 }
 
-async fn condemnation(body: Bytes) -> Response {
-    unsupported::<internal::NodeCondemnation>(&body, "a condemnation")
+/// A condemnation's number, as its route names it.
+fn condemnation_id(text: &str) -> Result<u64> {
+    text.parse()
+        .map_err(|_| NodeApiError::invalid(format!("{text:?} is not a condemnation's number")))
 }
 
-async fn condemnation_forget(Path((origin, condemnation)): Path<(String, String)>) -> Response {
-    refused(NodeApiError::not_found(format!(
-        "condemnation {origin}/{condemnation}"
-    )))
-}
-
-async fn network_policies_prepare(body: Bytes) -> Response {
-    let result = decode::<internal::NodeNetworkPolicyPrepareRequest>(&body).and_then(|_| {
-        Err(NodeApiError::refused(
-            agentrun_error::InternalCode::NetworkUnavailable,
-            "the node has no network policy source",
+/// `PUT /internal/v1/condemnations/{origin}/{id}`: the node records the condemnation before it
+/// answers the candidates it may still read.
+async fn condemnation<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path((origin, id)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let id = condemnation_id(&id)?;
+        let request: internal::NodeCondemnation = decode(&body)?;
+        let mode = match request.mode {
+            internal::CondemnationMode::DryRun => CondemnationMode::DryRun,
+            internal::CondemnationMode::Observe => CondemnationMode::Observe,
+            internal::CondemnationMode::Enforce => CondemnationMode::Enforce,
+        };
+        let claimed = shared
+            .run(LaneKind::Mutations, move |engine| {
+                Ok(engine.hold_condemnation(&origin, id, mode, request.candidates)?)
+            })
+            .await?;
+        let identity = shared.engine.identity();
+        Ok(json(
+            StatusCode::OK,
+            &internal::NodeCondemnationAck {
+                instance: internal::NodeInstanceKey {
+                    node_id: identity.node_id().to_string(),
+                    instance_uid: identity.instance().uuid(),
+                },
+                claimed,
+            },
         ))
+    }
+    .await;
+    answer(result, OperationKind::Other)
+}
+
+/// `DELETE /internal/v1/condemnations/{origin}/{id}`: the collector purged it; the node forgets
+/// its record. A condemnation the node does not hold is forgotten already.
+async fn condemnation_forget<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path((origin, id)): Path<(String, String)>,
+) -> Response {
+    let result = async {
+        let id = condemnation_id(&id)?;
+        shared
+            .run(LaneKind::Mutations, move |engine| {
+                Ok(engine.forget_condemnation(&origin, id)?)
+            })
+            .await?;
+        Ok(StatusCode::NO_CONTENT.into_response())
+    }
+    .await;
+    answer(result, OperationKind::Other)
+}
+
+/// `network-policies:prepare`: queues the hint for the node's policy maintenance and answers
+/// `202`; `network_unavailable` where the node has no policy source, or where its queue holds
+/// its most tenants and this one is not among them. A newer hint of a tenant replaces an older.
+async fn network_policies_prepare<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    body: Bytes,
+) -> Response {
+    let result = decode::<internal::NodeNetworkPolicyPrepareRequest>(&body).and_then(|request| {
+        let Some(catalog) = &shared.settings.policies else {
+            return Err(NodeApiError::refused(
+                agentrun_error::InternalCode::NetworkUnavailable,
+                "the node has no network policy source",
+            ));
+        };
+        let tenant =
+            TenantId::parse(&request.tenant_id).context(IdentitySnafu { what: "tenant ID" })?;
+        if request.required.len() > agentrun_node::policies::MAX_REQUIRED {
+            return Err(NodeApiError::invalid(format!(
+                "a hint names at most {} versions",
+                agentrun_node::policies::MAX_REQUIRED
+            )));
+        }
+        catalog.hint(tenant, request.required).map_err(|_| {
+            NodeApiError::refused(
+                agentrun_error::InternalCode::NetworkUnavailable,
+                format!(
+                    "{} tenants wait for preparation",
+                    agentrun_node::policies::MAX_QUEUED_TENANTS
+                ),
+            )
+        })?;
+        Ok(StatusCode::ACCEPTED.into_response())
     });
     answer(result, OperationKind::Other)
 }

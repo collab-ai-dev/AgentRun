@@ -53,6 +53,65 @@ fn resources() -> internal::ResourceRequest {
 
 const MAX: Duration = Duration::from_secs(60);
 
+/// The engine's create of a workload on a node with no native network.
+fn workload_create(
+    workload: &internal::NodeWorkload,
+    resources: Option<&internal::ResourceRequest>,
+    attempt: Attempt,
+    max_budget: Duration,
+) -> Result<CreateRequest> {
+    workload_start(workload, resources, attempt, max_budget, false).map(|start| start.create)
+}
+
+#[test]
+fn a_start_binds_its_network_and_names_its_registered_snapshot() {
+    let native =
+        workload_start(&workload(|_| {}), Some(&resources()), attempt(), MAX, true).unwrap();
+    assert!(native.options.network.is_some());
+    assert!(native.registered.is_none());
+    let descriptor = json!({
+        "kind": "ready",
+        "ready": {
+            "artifact_id": "art1-t0a1b2c3-0123456789abcdef0123456789abcdef",
+            "kind": "snapshot",
+            "manifest_digest": format!("sha256:{}", "a".repeat(64)),
+            "tenant_id": tenant().as_str(),
+            "compatibility_fingerprint": "f",
+            "cpu_template": "t2",
+            "restore_format": {"family": "firecracker", "revision": 1},
+            "agent_wire": "1.0",
+            "boot_fingerprint": format!("sha256:{}", "b".repeat(64)),
+            "ready_revision": 1,
+            "object_url": "origin://o/roots/sha256:00.01",
+            "object_access_expires_at": 0,
+        },
+    });
+    let restore = workload(|w| {
+        w["start"] = json!({
+            "kind": "restore_snapshot_registered",
+            "registered": {
+                "runtime": {},
+                "artifact_id": "art1-t0a1b2c3-fedcba9876543210fedcba9876543210",
+                "manifest_digest": format!("sha256:{}", "c".repeat(64)),
+                "origin": "o",
+                "backend": "firecracker",
+                "startups": [],
+                "level": "head",
+                "flat_disk": false,
+                "flat_memory": false,
+            },
+            "source": descriptor,
+        });
+    });
+    let start = workload_start(&restore, Some(&resources()), attempt(), MAX, true).unwrap();
+    assert!(matches!(start.registered, Some(Registered::Snapshot(_))));
+    assert!(matches!(
+        start.create.source,
+        StartSource::Checkpoint { .. }
+    ));
+    assert!(start.options.network.is_some());
+}
+
 #[test]
 fn a_configured_boot_becomes_the_engine_s_create() {
     let create = workload_create(&workload(|_| {}), Some(&resources()), attempt(), MAX).unwrap();
@@ -149,6 +208,16 @@ fn a_restore_names_the_descriptor_s_artifact_and_keeps_its_saved_size() {
     assert_eq!(create.disk_mib, None);
 }
 
+/// The engine's create of a public create on a node with no native network.
+fn public_create(
+    request: &public::CreateSandboxRequest,
+    sandbox: SandboxId,
+    digest: SemanticDigest,
+    budget: Duration,
+) -> Result<CreateRequest> {
+    public_start(request, sandbox, digest, budget, false).map(|start| start.create)
+}
+
 #[test]
 fn a_public_create_takes_its_size_whole_or_not_at_all() {
     let request =
@@ -173,16 +242,101 @@ fn a_public_create_takes_its_size_whole_or_not_at_all() {
         Err(NodeApiError::Unsupported { .. })
     ));
     let limited = request(
-        json!({"source": {"kind": "boot", "template": "t"}, "limits": {"egress": {"bytes_per_sec": 1}}}),
+        json!({"source": {"kind": "boot", "template": "t"}, "limits": {"egress": {"bytes_per_sec": 1}, "disk": {}}}),
     );
-    assert!(matches!(
-        public_create(&limited, sandbox, digest, MAX),
-        Err(NodeApiError::Unsupported { .. })
-    ));
+    let limits = public_create(&limited, sandbox, digest, MAX)
+        .unwrap()
+        .limits;
+    let egress = limits.egress().unwrap();
+    assert_eq!(egress.bytes_per_sec(), Some(1));
+    assert_eq!(egress.burst_secs(), RATE_BURST_SECS);
+    assert!(
+        limits.disk().is_none(),
+        "a rate that limits nothing is none"
+    );
     let digest_one = digest_of("x", &json!({"b": 1, "a": null})).unwrap();
     let digest_two = digest_of("x", &json!({"b": 1})).unwrap();
     assert_eq!(
         digest_one, digest_two,
         "an absent member and a null one are the same request"
     );
+}
+
+#[test]
+fn a_public_create_binds_its_network_and_mounts_and_tries_warm_stock_first() {
+    let request =
+        |value: Value| -> public::CreateSandboxRequest { serde_json::from_value(value).unwrap() };
+    let sandbox = attempt().sandbox;
+    let digest = SemanticDigest::of_bytes(b"d");
+    let network = json!({
+        "egress_mode": "native",
+        "adapter_profile_version": 1,
+        "inspection": "http_tls_sni",
+        "policy": {"restrictions": []}
+    });
+    let networked =
+        request(json!({"source": {"kind": "boot", "template": "t"}, "network": network}));
+    let start = public_start(&networked, sandbox, digest, MAX, true).unwrap();
+    assert!(start.options.network.is_some());
+    assert!(start.network.is_some());
+    assert!(start.take_first, "prefer is the default delivery");
+    assert!(matches!(
+        public_start(&networked, sandbox, digest, MAX, false),
+        Err(NodeApiError::Unsupported { .. })
+    ));
+    let mut referenced = network.clone();
+    referenced["policy"]["restrictions"] = json!([{"policy_id": "p", "version": "1"}]);
+    let referenced =
+        request(json!({"source": {"kind": "boot", "template": "t"}, "network": referenced}));
+    assert!(public_start(&referenced, sandbox, digest, MAX, true).is_err());
+    let never = request(
+        json!({"source": {"kind": "boot", "template": "t"}, "delivery": {"warm": "never"}}),
+    );
+    assert!(
+        !public_start(&never, sandbox, digest, MAX, false)
+            .unwrap()
+            .take_first
+    );
+    let resizable = request(
+        json!({"source": {"kind": "boot", "template": "t", "vcpus_resize": {"max_vcpus": 4}}}),
+    );
+    assert!(
+        !public_start(&resizable, sandbox, digest, MAX, false)
+            .unwrap()
+            .take_first
+    );
+    let mount = json!({
+        "name": "data",
+        "guest_path": "/data",
+        "source": {"kind": "ephemeral", "size_bytes": 67_108_864},
+        "snapshot_policy": "excluded"
+    });
+    let unpaired =
+        request(json!({"source": {"kind": "boot", "template": "t"}, "mounts": [mount.clone()]}));
+    assert!(matches!(
+        public_start(&unpaired, sandbox, digest, MAX, false),
+        Err(NodeApiError::Invalid { .. })
+    ));
+}
+
+#[test]
+fn a_boot_that_names_warm_stock_builds_it() {
+    let warm = workload(|w| {
+        w["start"]["vcpus_max"] = Value::Null;
+        w["start"]["warm"] = json!({"key": "local:t:2x1024:best_effort:l0", "frozen": true});
+    });
+    let start = workload_start(&warm, Some(&resources()), attempt(), MAX, false).unwrap();
+    let build = start.warm.unwrap();
+    assert!(build.frozen);
+    assert!(!build.network_open);
+    let resizable = workload(|w| w["start"]["warm"] = json!({"key": "k"}));
+    assert!(matches!(
+        workload_start(&resizable, Some(&resources()), attempt(), MAX, false),
+        Err(NodeApiError::Invalid { .. })
+    ));
+    let empty = workload(|w| {
+        w["start"]["vcpus_max"] = Value::Null;
+        w["start"]["warm"] = json!({"key": ""});
+    });
+    assert!(workload_start(&empty, Some(&resources()), attempt(), MAX, false).is_err());
 }

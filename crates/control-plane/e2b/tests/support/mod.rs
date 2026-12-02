@@ -202,6 +202,37 @@ impl Memory {
         self.now_ms.fetch_add(ms, Ordering::SeqCst);
     }
 
+    /// Acts on every running sandbox whose deadline the clock has passed, as its node would: one whose
+    /// policy pauses on expiry is paused (filesystem only where the policy says so), any other ends.
+    #[allow(dead_code)] // the SDK suite's clock; the facade tests move no deadline past
+    pub fn expire_due(&self) {
+        let now = self.now();
+        let mut s = self.state.lock();
+        let due: Vec<String> = s
+            .sandboxes
+            .iter()
+            .filter(|(_, r)| r.state == SandboxState::Running)
+            .filter(|(_, r)| r.expires_at_ms.is_some_and(|at| at <= now))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in due {
+            let Some(record) = s.sandboxes.get_mut(&id) else {
+                continue;
+            };
+            if record.effective_lifecycle.on_expiry == Some(ExpiryAction::Pause) {
+                let kind = record
+                    .effective_lifecycle
+                    .expiry_pause_kind
+                    .unwrap_or(PauseKind::Memory);
+                set_state(record, SandboxState::Paused, now);
+                record.pause_kind = Some(kind);
+            } else {
+                s.sandboxes.remove(&id);
+                s.ended.push(id);
+            }
+        }
+    }
+
     /// Makes the next call of `op` fail with `error`.
     pub fn fail(&self, op: &'static str, error: NativeError) {
         self.state
@@ -766,6 +797,12 @@ impl Harness {
             None => facade,
         };
         Harness { backend, app }
+    }
+
+    /// The router, to serve it on a listener.
+    #[allow(dead_code)] // the SDK suite serves it; the facade tests call it in process
+    pub fn app(&self) -> Router {
+        self.app.clone()
     }
 
     pub async fn send(&self, request: Request<Body>) -> Reply {

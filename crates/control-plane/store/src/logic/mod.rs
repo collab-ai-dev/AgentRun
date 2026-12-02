@@ -17,6 +17,7 @@ pub mod anchors;
 pub mod archives;
 pub mod artifacts;
 pub mod condemnations;
+pub mod copies;
 pub mod evacuations;
 pub mod handoffs;
 pub mod network;

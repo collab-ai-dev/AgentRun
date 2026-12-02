@@ -312,6 +312,16 @@ impl MountPlane {
         &self.ledger
     }
 
+    /// What the node's backend serves.
+    pub fn matrix(&self) -> &CapabilityMatrix {
+        &self.matrix
+    }
+
+    /// The plane's settings.
+    pub fn settings(&self) -> &PlaneSettings {
+        &self.settings
+    }
+
     // ---------------------------------------------------------------- admission
 
     /// Admits a start's mounts before any side effect: merges the template's with the

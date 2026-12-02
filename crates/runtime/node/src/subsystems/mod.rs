@@ -16,6 +16,7 @@ mod local;
 mod mounts;
 mod net;
 mod planes;
+mod published;
 mod remote;
 mod runs;
 
@@ -28,17 +29,19 @@ pub use link::LinkedGuest;
 pub use local::{
     HeldChains, HeldDrive, LocalAssembly, LocalSettings, MEMORY_BASE, MEMORY_WRITER, TemplateRecord,
 };
-pub use mounts::PlaneMounts;
+pub use mounts::{PlaneMounts, StoreLedger};
 pub use net::{
-    FRAMEBUFFER, KeptLink, MOUSE, NetConnection, NetLink, NetPlane, ResumeAnswer, SlotFacts,
-    TABLET, route_of,
+    FRAMEBUFFER, KeptLink, MOUSE, NetConnection, NetLink, NetPlane, NoLink, ResumeAnswer,
+    SlotFacts, TABLET, route_of,
 };
 pub use planes::{
-    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, EgressAdmission, LiveMounts, MountPlane,
-    MountRefusal, MountedLive, NetworkPlane, NoArchives, NoMounts, NoNetwork, NoPublication,
-    NoSessions, Publication, SessionActivity,
+    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, EgressAdmission, LentNetwork, LiveMounts,
+    MountPlane, MountRefusal, MountedLive, NetworkPlane, NoArchives, NoMounts, NoNetwork,
+    NoPublication, NoSessions, Publication, SessionActivity,
 };
+pub use published::{KEPT_ROOT_BYTES, PublicationReads, PublishedCheckpoint, PublishedReader};
 pub use remote::{
     ANSWER_BOUND, CANCEL_BOUND, NoRemote, RemoteChannel, RemoteFile, RemotePublication, RemoteStore,
+    RootRead,
 };
 pub use runs::derive as derive_run_table;

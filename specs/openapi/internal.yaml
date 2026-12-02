@@ -2753,6 +2753,30 @@ paths:
             application/json:
               schema: {$ref: "#/components/schemas/ObjectReachAnswer"}
         default: {$ref: "#/components/responses/Error"}
+  /internal/v1/origins/{origin_id}/present-copies:
+    post:
+      operationId: postInternalOriginsOriginIdPresentCopies
+      summary: Answer, for each object name, its present copy on the origin, or none (the API server's read for a publishing node)
+      security:
+        - {internalBearer: []}
+      x-agentrun-extension: true
+      parameters:
+        - name: origin_id
+          in: path
+          required: true
+          schema: {$ref: "#/components/schemas/OriginId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/OriginCopiesRequest"}
+      responses:
+        "200":
+          description: Success.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OriginCopiesAnswer"}
+        default: {$ref: "#/components/responses/Error"}
   /internal/v1/origins/{origin_id}/condemnations:
     get:
       operationId: getInternalOriginsOriginIdCondemnations

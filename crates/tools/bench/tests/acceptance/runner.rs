@@ -1,0 +1,342 @@
+//! The runner: every scenario of the catalog, each run on a thread of its own with a time bound,
+//! or reported as needing a Linux/KVM host with its reason; a scoreboard of every one, written as
+//! JSON; and an exit status that fails when any scenario that ran failed.
+//!
+//! Arguments follow the test harness's: names (substrings) select scenarios, `--exact` matches
+//! them whole, `--skip NAME` leaves one out, `--list` prints the catalog, `--test-threads N`
+//! bounds how many run at once; other flags of the standard harness are accepted and ignored.
+
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex;
+
+/// What a scenario answers: `Err` names the first expectation it found broken.
+pub type Outcome = Result<(), String>;
+
+/// How a scenario is run.
+pub enum Kind {
+    /// Runs on this host.
+    Run(fn() -> Outcome),
+    /// Needs a Linux/KVM host: what a mock here would not test of ours.
+    NeedsLinux(&'static str),
+}
+
+/// One scenario of the catalog.
+pub struct Scenario {
+    /// Its identifier: `<group>.<name>`.
+    pub id: &'static str,
+    /// The release that names it (`R1` to `R4`).
+    pub release: &'static str,
+    /// What it checks, in a line.
+    pub title: &'static str,
+    /// How it runs.
+    pub kind: Kind,
+    /// Its time bound.
+    pub bound: Duration,
+}
+
+impl Scenario {
+    /// A scenario run here, within the default bound.
+    pub const fn run(
+        id: &'static str,
+        release: &'static str,
+        title: &'static str,
+        body: fn() -> Outcome,
+    ) -> Scenario {
+        Scenario {
+            id,
+            release,
+            title,
+            kind: Kind::Run(body),
+            bound: Duration::from_secs(180),
+        }
+    }
+
+    /// A scenario that needs a Linux/KVM host.
+    pub const fn linux(
+        id: &'static str,
+        release: &'static str,
+        title: &'static str,
+        reason: &'static str,
+    ) -> Scenario {
+        Scenario {
+            id,
+            release,
+            title,
+            kind: Kind::NeedsLinux(reason),
+            bound: Duration::ZERO,
+        }
+    }
+
+    /// The same scenario under another time bound.
+    pub const fn within(mut self, bound: Duration) -> Scenario {
+        self.bound = bound;
+        self
+    }
+}
+
+/// How a scenario ended.
+#[derive(Clone, Debug)]
+pub struct Verdict {
+    pub id: &'static str,
+    pub release: &'static str,
+    pub title: &'static str,
+    pub status: &'static str,
+    pub reason: String,
+    pub seconds: f64,
+}
+
+#[derive(Debug, Default)]
+struct Args {
+    filters: Vec<String>,
+    skips: Vec<String>,
+    exact: bool,
+    list: bool,
+    threads: Option<usize>,
+    ignored_only: bool,
+}
+
+fn parse_args() -> Args {
+    let mut args = Args::default();
+    let mut words = std::env::args().skip(1);
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--exact" => args.exact = true,
+            "--list" => args.list = true,
+            "--ignored" => args.ignored_only = true,
+            "--skip" => {
+                if let Some(name) = words.next() {
+                    args.skips.push(name);
+                }
+            }
+            "--test-threads" => {
+                args.threads = words.next().and_then(|n| n.parse().ok());
+            }
+            // Flags of the standard harness that take a value.
+            "--color" | "--format" | "--logfile" | "-Z" | "--shuffle-seed" | "--report-time" => {
+                let _ = words.next();
+            }
+            other => {
+                if let Some(n) = other.strip_prefix("--test-threads=") {
+                    args.threads = n.parse().ok();
+                } else if let Some(name) = other.strip_prefix("--skip=") {
+                    args.skips.push(name.to_owned());
+                } else if !other.starts_with('-') {
+                    args.filters.push(other.to_owned());
+                }
+            }
+        }
+    }
+    args
+}
+
+fn selected(args: &Args, id: &str) -> bool {
+    let matches = |name: &String| {
+        if args.exact {
+            id == name
+        } else {
+            id.contains(name.as_str())
+        }
+    };
+    (args.filters.is_empty() || args.filters.iter().any(matches))
+        && !args.skips.iter().any(|skip| id.contains(skip.as_str()))
+}
+
+/// Where the scoreboard goes: `AGENTRUN_ACCEPTANCE_SCOREBOARD`, else the integration tests'
+/// temporary directory.
+fn scoreboard_path() -> PathBuf {
+    std::env::var_os("AGENTRUN_ACCEPTANCE_SCOREBOARD").map_or_else(
+        || PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("acceptance-scoreboard.json"),
+        PathBuf::from,
+    )
+}
+
+fn message(panic: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = panic.downcast_ref::<String>() {
+        text.clone()
+    } else if let Some(text) = panic.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else {
+        "panicked".to_owned()
+    }
+}
+
+/// Runs one scenario on a thread of its own within its bound. A scenario past its bound is a
+/// failure; its thread is left behind, as a hung run's would be.
+fn run_one(scenario: &Scenario, body: fn() -> Outcome) -> Verdict {
+    let started = Instant::now();
+    let (sender, receiver) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name(scenario.id.to_owned())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(body);
+            let _ = sender.send(result);
+        });
+    let (status, reason) = match spawned {
+        Err(error) => ("fail", format!("the scenario's thread did not start: {error}")),
+        Ok(_) => match receiver.recv_timeout(scenario.bound) {
+            Ok(Ok(Ok(()))) => ("pass", String::new()),
+            Ok(Ok(Err(reason))) => ("fail", reason),
+            Ok(Err(panic)) => ("fail", format!("panicked: {}", message(&*panic))),
+            Err(_) => (
+                "fail",
+                format!(
+                    "no answer within {} s (a hung step)",
+                    scenario.bound.as_secs()
+                ),
+            ),
+        },
+    };
+    Verdict {
+        id: scenario.id,
+        release: scenario.release,
+        title: scenario.title,
+        status,
+        reason,
+        seconds: started.elapsed().as_secs_f64(),
+    }
+}
+
+fn json_text(text: &str) -> String {
+    serde_json::Value::String(text.to_owned()).to_string()
+}
+
+fn write_scoreboard(path: &PathBuf, verdicts: &[Verdict]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let host = format!(
+        "{} {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    let count = |status: &str| verdicts.iter().filter(|v| v.status == status).count();
+    let mut text = String::from("{\n");
+    text.push_str(&format!("  \"host\": {},\n", json_text(&host)));
+    text.push_str(&format!(
+        "  \"counts\": {{\"pass\": {}, \"fail\": {}, \"needs-linux\": {}}},\n",
+        count("pass"),
+        count("fail"),
+        count("needs-linux")
+    ));
+    text.push_str("  \"scenarios\": [\n");
+    for (at, verdict) in verdicts.iter().enumerate() {
+        text.push_str(&format!(
+            "    {{\"scenario\": {}, \"release\": {}, \"title\": {}, \"status\": {}, \"reason\": {}, \"seconds\": {:.2}}}{}\n",
+            json_text(verdict.id),
+            json_text(verdict.release),
+            json_text(verdict.title),
+            json_text(verdict.status),
+            json_text(&verdict.reason),
+            verdict.seconds,
+            if at + 1 == verdicts.len() { "" } else { "," }
+        ));
+    }
+    text.push_str("  ]\n}\n");
+    std::fs::write(path, text)
+}
+
+/// Runs the catalog as the arguments select and exits.
+pub fn main(catalog: Vec<Scenario>) -> ! {
+    let args = parse_args();
+    if args.list {
+        for scenario in &catalog {
+            println!("{}: test", scenario.id);
+        }
+        std::process::exit(0);
+    }
+    let chosen: Vec<Scenario> = catalog
+        .into_iter()
+        .filter(|scenario| selected(&args, scenario.id))
+        .collect();
+    if args.ignored_only {
+        // No scenario is ignored: a check that cannot run is reported, never ignored.
+        println!("\nrunning 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n");
+        std::process::exit(0);
+    }
+    let threads = args
+        .threads
+        .or_else(|| {
+            std::env::var("RUST_TEST_THREADS")
+                .ok()
+                .and_then(|n| n.parse().ok())
+        })
+        .unwrap_or(2)
+        .max(1);
+    println!("\nrunning {} tests", chosen.len());
+    let verdicts: Arc<Mutex<Vec<Verdict>>> = Arc::default();
+    let queue: Arc<Mutex<std::collections::VecDeque<Scenario>>> =
+        Arc::new(Mutex::new(chosen.into_iter().collect()));
+    let workers: Vec<_> = (0..threads)
+        .map(|_| {
+            let queue = Arc::clone(&queue);
+            let verdicts = Arc::clone(&verdicts);
+            std::thread::spawn(move || {
+                loop {
+                    let Some(scenario) = queue.lock().pop_front() else {
+                        break;
+                    };
+                    let verdict = match scenario.kind {
+                        Kind::NeedsLinux(reason) => Verdict {
+                            id: scenario.id,
+                            release: scenario.release,
+                            title: scenario.title,
+                            status: "needs-linux",
+                            reason: reason.to_owned(),
+                            seconds: 0.0,
+                        },
+                        Kind::Run(body) => run_one(&scenario, body),
+                    };
+                    let shown = match verdict.status {
+                        "pass" => "ok".to_owned(),
+                        "fail" => "FAILED".to_owned(),
+                        _ => format!("ignored, needs Linux/KVM: {}", verdict.reason),
+                    };
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "test {} ... {shown}", verdict.id);
+                    drop(out);
+                    verdicts.lock().push(verdict);
+                }
+            })
+        })
+        .collect();
+    for worker in workers {
+        let _ = worker.join();
+    }
+    let mut verdicts = verdicts.lock().clone();
+    verdicts.sort_by_key(|verdict| verdict.id);
+    let failed: Vec<&Verdict> = verdicts.iter().filter(|v| v.status == "fail").collect();
+    let passed = verdicts.iter().filter(|v| v.status == "pass").count();
+    let linux = verdicts
+        .iter()
+        .filter(|v| v.status == "needs-linux")
+        .count();
+    if !failed.is_empty() {
+        println!("\nfailures:\n");
+        for verdict in &failed {
+            println!("---- {} ----\n{}\n", verdict.id, verdict.reason);
+        }
+        println!("failures:");
+        for verdict in &failed {
+            println!("    {}", verdict.id);
+        }
+    }
+    let path = scoreboard_path();
+    match write_scoreboard(&path, &verdicts) {
+        Ok(()) => println!("\nscoreboard: {}", path.display()),
+        Err(error) => println!("\nthe scoreboard was not written to {}: {error}", path.display()),
+    }
+    println!(
+        "\ntest result: {}. {passed} passed; {} failed; {linux} ignored; 0 measured; 0 filtered out\n",
+        if failed.is_empty() { "ok" } else { "FAILED" },
+        failed.len()
+    );
+    let _ = std::io::stdout().flush();
+    // Scenario threads that never answered hold nodes that would never stop: the process ends
+    // without waiting for them.
+    std::process::exit(if failed.is_empty() { 0 } else { 101 })
+}

@@ -300,3 +300,27 @@ fn a_merge_of_one_layer_drops_its_whiteouts_and_overlay_attributes() {
         [&b"user.a".to_vec()]
     );
 }
+
+/// Needs Linux: `fsck.erofs` checks the image of metadata with its two layers as devices, and as
+/// root the kernel mounts it over them and shows the merged view overlayfs would.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kernel_mounts_the_image_of_metadata_over_its_layers() {
+    let l = layers();
+    let bytes = metadata_image(&l, |_, _| {});
+    let (meta, base, upper) = (
+        l.kit.path("meta.erofs"),
+        l.kit.path("base.erofs"),
+        l.kit.path("upper.erofs"),
+    );
+    std::fs::write(&meta, &bytes).unwrap();
+    std::fs::write(&base, &l.base).unwrap();
+    std::fs::write(&upper, &l.upper).unwrap();
+    // Each layer is an image of its own too.
+    crate::testkit::kernel::fsck(&base, &[]);
+    crate::testkit::kernel::fsck(&upper, &[]);
+    // The reader's view of the merged image is the expected tree (the test above); the
+    // kernel's, the files' data read from the layers through the device table, must be too.
+    let want = describe_tree(&l.expected, &l.kit.store);
+    crate::testkit::kernel::check(&meta, &[&base, &upper], &want);
+}

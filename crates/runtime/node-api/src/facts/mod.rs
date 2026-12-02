@@ -8,7 +8,8 @@
 //! roster delta at each committed change, and a full report at each resync. `sequence` rises
 //! strictly; a payload over 512 bytes is deflated where that makes it smaller.
 
-mod inventory;
+mod holdings;
+pub(crate) mod inventory;
 mod report;
 mod roster;
 
@@ -25,9 +26,12 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
 
+pub use holdings::{Holding, Holdings, TemplateHoldings};
 pub(crate) use inventory::inventory;
-pub use report::StateSnapshot;
-pub(crate) use report::{CatalogIndex, Published, StateEncoder, StatePublisher, TenantOrdinals};
+pub use report::{StateSnapshot, WarmCount};
+pub(crate) use report::{
+    CatalogIndex, Published, ReportSources, StateEncoder, StatePublisher, TenantOrdinals,
+};
 pub use roster::RosterFeed;
 
 use crate::error::NodeApiError;

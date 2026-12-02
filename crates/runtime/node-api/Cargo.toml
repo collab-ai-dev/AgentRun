@@ -40,7 +40,9 @@ tonic.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+agentrun-artifact-format.workspace = true
 agentrun-guest-wire.workspace = true
+agentrun-image-builder.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 http-body-util.workspace = true
 tempfile.workspace = true

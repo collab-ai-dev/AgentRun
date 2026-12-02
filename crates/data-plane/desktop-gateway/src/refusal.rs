@@ -2,7 +2,8 @@
 //! RDCleanPath error each answers the browser with.
 
 use agentrun_desktop_protocol::{
-    CleanPathError, TLS_ALERT_BAD_CERTIFICATE, TLS_ALERT_DECRYPT_ERROR, TLS_ALERT_HANDSHAKE_FAILURE,
+    CleanPathError, TARGET_UNREACHABLE_ERROR, TLS_ALERT_BAD_CERTIFICATE, TLS_ALERT_DECRYPT_ERROR,
+    TLS_ALERT_HANDSHAKE_FAILURE, TLS_HANDSHAKE_FAILED_ERROR,
 };
 use agentrun_metrics::LabelSet;
 
@@ -65,7 +66,10 @@ impl Refusal {
     }
 
     /// The RDCleanPath error the browser receives. `owner_status` is the status of the owner's
-    /// refusal, which a refusal by the owner passes on.
+    /// refusal, which a refusal by the owner passes on. A refusal with a standard RDCleanPath
+    /// reason (the target unreachable, the target's TLS handshake failed) carries it with the
+    /// detail a client that predates the reason reads. A guest's X.224 confirm that refused the
+    /// negotiation travels beside [`Refusal::X224Response`]'s error instead, where there is one.
     pub const fn answer(self, owner_status: Option<u16>) -> CleanPathError {
         match self {
             Refusal::Admission => CleanPathError::http(503),
@@ -77,14 +81,22 @@ impl Refusal {
                 Some(status) => CleanPathError::http(status),
                 None => CleanPathError::http(502),
             },
-            Refusal::OwnerUnreachable | Refusal::Guest => CleanPathError::http(502),
+            Refusal::OwnerUnreachable => {
+                CleanPathError::http(502).with_code(TARGET_UNREACHABLE_ERROR)
+            }
+            Refusal::Guest => CleanPathError::http(502),
             Refusal::Timeout => CleanPathError::http(504),
             Refusal::X224Request | Refusal::X224Response => CleanPathError::negotiation(),
-            Refusal::CertificatePin => CleanPathError::tls(TLS_ALERT_BAD_CERTIFICATE),
-            Refusal::TlsSignature => CleanPathError::tls(TLS_ALERT_DECRYPT_ERROR),
-            Refusal::Tls => CleanPathError::tls(TLS_ALERT_HANDSHAKE_FAILURE),
+            Refusal::CertificatePin => tls_failed(TLS_ALERT_BAD_CERTIFICATE),
+            Refusal::TlsSignature => tls_failed(TLS_ALERT_DECRYPT_ERROR),
+            Refusal::Tls => tls_failed(TLS_ALERT_HANDSHAKE_FAILURE),
         }
     }
+}
+
+/// The guest's TLS handshake failed with `alert`.
+const fn tls_failed(alert: u8) -> CleanPathError {
+    CleanPathError::tls(alert).with_code(TLS_HANDSHAKE_FAILED_ERROR)
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use agentrun_desktop_protocol::{GENERAL_ERROR, NEGOTIATION_ERROR};
+use agentrun_desktop_protocol::{
+    GENERAL_ERROR, NEGOTIATION_ERROR, TARGET_UNREACHABLE_ERROR, TLS_HANDSHAKE_FAILED_ERROR,
+};
 
 use super::*;
 
@@ -54,6 +56,25 @@ fn each_refusal_answers_its_rdcleanpath_error() {
     assert_eq!(Refusal::Tls.answer(None).tls_alert_code, Some(40));
     for refusal in ALL {
         let answer = refusal.answer(Some(503));
-        assert!(answer.error_code == GENERAL_ERROR || answer.error_code == NEGOTIATION_ERROR);
+        // Every refusal carries a detail a client that predates a standard reason reads.
+        let detail = answer.http_status_code.is_some() || answer.tls_alert_code.is_some();
+        match refusal {
+            Refusal::OwnerUnreachable => {
+                assert_eq!(answer.error_code, TARGET_UNREACHABLE_ERROR);
+                assert_eq!(answer.http_status_code, Some(502));
+            }
+            Refusal::CertificatePin | Refusal::TlsSignature | Refusal::Tls => {
+                assert_eq!(answer.error_code, TLS_HANDSHAKE_FAILED_ERROR);
+                assert!(answer.tls_alert_code.is_some());
+            }
+            Refusal::X224Request | Refusal::X224Response => {
+                assert_eq!(answer.error_code, NEGOTIATION_ERROR);
+            }
+            _ => assert_eq!(answer.error_code, GENERAL_ERROR, "{refusal:?}"),
+        }
+        assert!(
+            detail || answer.error_code == NEGOTIATION_ERROR,
+            "{refusal:?}"
+        );
     }
 }

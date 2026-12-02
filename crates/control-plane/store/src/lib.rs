@@ -15,6 +15,7 @@ pub mod config;
 pub mod error;
 pub mod http;
 pub mod logic;
+pub mod maintenance;
 pub mod metrics;
 pub mod schema;
 

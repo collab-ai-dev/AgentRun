@@ -49,7 +49,7 @@ use crate::facts::{StateEncoder, TenantOrdinals, admit, sections, status_of};
 use crate::record::{disk_mib, node_record, served_from_of};
 use crate::server::Shared;
 use crate::settings::PlacementBounds;
-use crate::start::{Attempt, workload_create};
+use crate::start::{Attempt, WorkloadStart, workload_start};
 
 mod offers;
 
@@ -521,7 +521,7 @@ impl<D: Driver + 'static> PlacementServer<D> {
         &self,
         request: &wire::TryCreateRequest,
         operation: OperationId,
-    ) -> Result<agentrun_node::CreateRequest, wire::CreateReply> {
+    ) -> Result<WorkloadStart, wire::CreateReply> {
         let shared = &self.shared;
         let op = request.operation_id.as_str();
         let phase = RefusalPhase::DirectCreate;
@@ -569,7 +569,7 @@ impl<D: Driver + 'static> PlacementServer<D> {
         }
         let not_after_ms = (request.not_after_unix_ms != 0)
             .then(|| i64::try_from(request.not_after_unix_ms).unwrap_or(i64::MAX));
-        workload_create(
+        workload_start(
             &workload,
             Some(&resources),
             Attempt {
@@ -580,6 +580,7 @@ impl<D: Driver + 'static> PlacementServer<D> {
                 digest: SemanticDigest::of_bytes(&request.workload),
             },
             shared.engine.settings().max_create_budget,
+            shared.settings.native_network,
         )
         .map_err(|error| reply_of_error(op, &error, phase))
     }
@@ -667,10 +668,11 @@ impl<D: Driver + 'static> PlacementServer<D> {
         operation: OperationId,
         text: String,
         scheduler: String,
-        create: agentrun_node::CreateRequest,
+        start: WorkloadStart,
         offer: Option<OperationId>,
     ) {
         let shared = Arc::clone(&self.shared);
+        let resolver = shared.settings.resolver.clone();
         tokio::spawn(async move {
             let placement = &shared.placement;
             let place = Arc::clone(&placement.workers).acquire_owned().await;
@@ -681,10 +683,12 @@ impl<D: Driver + 'static> PlacementServer<D> {
                 Ok(_place) => {
                     shared
                         .run(LaneKind::Starts, move |engine| {
-                            let outcome = match offer {
-                                Some(offer) => engine.create_with_offer(create, offer)?,
-                                None => engine.create(create)?,
-                            };
+                            let outcome = crate::control::start_workload(
+                                engine,
+                                resolver.as_deref(),
+                                start,
+                                offer,
+                            )?;
                             let view = &outcome.sandbox;
                             let record = node_record(view, &owner, disk_mib(engine, view))?;
                             Ok(wire::CreateReply {
@@ -855,8 +859,8 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
         }
         // A refusal before the queue keeps no record: the next delivery is judged again. The
         // ends of queued creates are kept.
-        let create = match self.check_create(&request, operation) {
-            Ok(create) => create,
+        let start = match self.check_create(&request, operation) {
+            Ok(start) => start,
             Err(reply) => return Ok(Response::new(reply)),
         };
         let placement = &self.shared.placement;
@@ -880,11 +884,11 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
         let accepted = wire::CreateAccepted {
             node_operation_id: text.clone(),
             capacity_revision: self.shared.publisher.capacity_revision(),
-            served_from: match create.source {
+            served_from: match start.create.source {
                 agentrun_node::StartSource::Template { .. } => wire::ServedFrom::Template,
                 agentrun_node::StartSource::Checkpoint { .. } => wire::ServedFrom::Snapshot,
             } as i32,
-            sandbox_id: create.sandbox_id.to_string(),
+            sandbox_id: start.create.sandbox_id.to_string(),
             record: Vec::new(),
         };
         placement.holding.lock().insert(
@@ -897,7 +901,7 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
             operation,
             text.clone(),
             request.scheduler_instance_id,
-            create,
+            start,
             None,
         );
         Ok(Response::new(wire::CreateReply {
@@ -970,8 +974,8 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
             scheduler_instance_id: request.scheduler_instance_id.clone(),
             budget_ms: request.budget_ms,
         };
-        let create = match self.check_create(&direct, operation) {
-            Ok(create) => create,
+        let start = match self.check_create(&direct, operation) {
+            Ok(start) => start,
             Err(reply) => {
                 self.shared.actor.create_ended(&operation);
                 return Ok(Response::new(reply));
@@ -982,11 +986,11 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
         let accepted = wire::CreateAccepted {
             node_operation_id: text.clone(),
             capacity_revision: self.shared.publisher.capacity_revision(),
-            served_from: match create.source {
+            served_from: match start.create.source {
                 agentrun_node::StartSource::Template { .. } => wire::ServedFrom::Template,
                 agentrun_node::StartSource::Checkpoint { .. } => wire::ServedFrom::Snapshot,
             } as i32,
-            sandbox_id: create.sandbox_id.to_string(),
+            sandbox_id: start.create.sandbox_id.to_string(),
             record: Vec::new(),
         };
         placement.holding.lock().insert(
@@ -999,7 +1003,7 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
             operation,
             text.clone(),
             request.scheduler_instance_id,
-            create,
+            start,
             Some(operation),
         );
         Ok(Response::new(wire::CreateReply {

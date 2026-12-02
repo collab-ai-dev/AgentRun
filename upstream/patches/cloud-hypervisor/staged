@@ -1,0 +1,3 @@
+# The first-party packages the staged build of this tree links by path, one a line; the stage
+# copies them and their first-party normal and build dependencies to ../agentrun/<package>/.
+agentrun-cow

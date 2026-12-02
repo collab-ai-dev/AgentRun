@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ahash::AHashMap;
@@ -15,7 +16,7 @@ use postgres::error::SqlState;
 use postgres::types::{IsNull, ToSql, Type, to_sql_checked};
 use postgres::{Client, Config, NoTls, Statement};
 
-use super::{Access, Cond, Lock, Order, Row, Select, Tx, Value};
+use super::{Access, Clock, Cond, Lock, Order, Row, Select, Tx, Value};
 use crate::error::{
     BackendSnafu, CommitUnknownSnafu, ConfigSnafu, ContendedSnafu, LayoutMismatchSnafu, Result,
     StoreError, TimedOutSnafu, TooFewConnectionsSnafu, UnavailableSnafu,
@@ -78,6 +79,25 @@ pub struct PostgresDatabase {
     config: Config,
     settings: PostgresSettings,
     idle: Mutex<Vec<Connection>>,
+    /// The clock a transaction reads its time from; the database server's where `None`.
+    clock: Option<Arc<dyn Clock>>,
+}
+
+impl Drop for PostgresDatabase {
+    fn drop(&mut self) {
+        // Closing a synchronous client blocks on a runtime of its own, which a thread that drives
+        // async tasks may not do: there, the idle connections close on a plain thread.
+        let idle = std::mem::take(&mut *self.idle.lock());
+        if idle.is_empty() || tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let closing = std::thread::Builder::new()
+            .name("store-pg-close".to_owned())
+            .spawn(move || drop(idle));
+        if let Ok(closing) = closing {
+            let _ = closing.join();
+        }
+    }
 }
 
 impl fmt::Debug for PostgresDatabase {
@@ -331,6 +351,7 @@ impl PostgresDatabase {
             config,
             settings,
             idle: Mutex::new(Vec::new()),
+            clock: None,
         };
         let mut conn = db.connect()?;
         db.fit(&mut conn)?;
@@ -429,6 +450,13 @@ impl PostgresDatabase {
         tx.commit().map_err(classify)
     }
 
+    /// Reads each transaction's time from `clock` instead of the database server's clock, as the
+    /// SQLite backend does: a test sets the time the store's rules see.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
     /// Drops every idle connection.
     pub fn drop_idle(&self) {
         self.idle.lock().clear();
@@ -454,6 +482,7 @@ impl PostgresDatabase {
             let mut tx = PostgresTx {
                 conn: &mut conn,
                 access,
+                clock: self.clock.as_deref(),
                 now: None,
                 stamp: None,
             };
@@ -488,6 +517,7 @@ impl PostgresDatabase {
 struct PostgresTx<'c> {
     conn: &'c mut Connection,
     access: Access,
+    clock: Option<&'c dyn Clock>,
     now: Option<i64>,
     stamp: Option<i64>,
 }
@@ -564,6 +594,11 @@ impl Tx for PostgresTx<'_> {
 
     fn now_ms(&mut self) -> Result<i64> {
         if let Some(now) = self.now {
+            return Ok(now);
+        }
+        if let Some(clock) = self.clock {
+            let now = clock.now_ms();
+            self.now = Some(now);
             return Ok(now);
         }
         let now = self

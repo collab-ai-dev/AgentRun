@@ -96,7 +96,8 @@ pub enum Refusal {
     /// The guest's TLS failed with this alert; 42 (`bad_certificate`) is a certificate that is not
     /// the pinned one, as after a close or a fork revoked the grant.
     Tls(u8),
-    /// The guest refused the RDP negotiation (no network-level authentication).
+    /// The guest refused the RDP negotiation (no network-level authentication), or the browser's
+    /// request did not ask for it.
     Negotiation,
     /// The gateway refused for another reason.
     General,
@@ -107,6 +108,9 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    /// What an error says; its code matters only for a negotiation, since the detail fields
+    /// carry the rest (a standard reason such as an unreachable target comes with them, and a
+    /// code this client does not know is a general refusal).
     fn of(error: &CleanPathError) -> Self {
         if error.error_code == NEGOTIATION_ERROR {
             Refusal::Negotiation
@@ -279,6 +283,7 @@ impl BrowserClient {
                 }
                 Refusal::CertificateMismatch
             }
+            Ok(CleanPathAnswer::NegotiationRefused { .. }) => Refusal::Negotiation,
             Ok(CleanPathAnswer::Error(error)) => Refusal::of(&error),
             Err(_) => Refusal::Malformed,
         };

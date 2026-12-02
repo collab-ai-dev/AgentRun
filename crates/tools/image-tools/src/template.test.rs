@@ -204,11 +204,18 @@ fn the_start_follows_the_configuration() {
     assert_eq!(suggest_start(&serde_json::Value::Null).argv, ["/bin/sh"]);
 }
 
-// Needs Linux and e2fsprogs: the writable disk is built with `mkfs.ext4`.
+// Needs Linux and e2fsprogs: the writable disk is built with `mkfs.ext4`; skipped without it.
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "needs mkfs.ext4 from e2fsprogs"]
 fn the_build_makes_the_writable_disk() {
+    if std::process::Command::new("mkfs.ext4")
+        .arg("-V")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: mkfs.ext4 is not installed (e2fsprogs)");
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let (base, _) = base_and_child();
     let layout = dir.path().join("layout");
@@ -220,4 +227,94 @@ fn the_build_makes_the_writable_disk() {
     assert_eq!(report.root, "upper.ext4");
     let disk = output.join("upper.ext4");
     assert_eq!(std::fs::metadata(&disk).unwrap().len(), 256 << 20);
+}
+
+/// Needs Linux: erofs-utils' `fsck.erofs` checks every image a template over a base writes (its
+/// two layers, and its image of metadata with the layers as devices); as root, the kernel
+/// mounts the image of metadata over the layers and shows the child's files. Each part that
+/// cannot run here is skipped, saying why.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_kernel_and_fsck_read_a_templates_images() {
+    use std::process::Command;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (base, child) = base_and_child();
+    let layout = dir.path().join("layout");
+    write_layout(&layout, &[(&base, "base"), (&child, "child")]);
+    let output = dir.path().join("child");
+    let mut opts = options(&layout, "child", &output);
+    opts.base = Some("base".to_owned());
+    build_template(&opts).unwrap();
+    let (lower, layer, metadata) = (
+        output.join("lower.erofs"),
+        output.join("layer-2.erofs"),
+        output.join("metadata.erofs"),
+    );
+
+    let devices = [
+        format!("--device={}", lower.display()),
+        format!("--device={}", layer.display()),
+    ];
+    let fsck = |args: &[&dyn AsRef<std::ffi::OsStr>]| {
+        let mut command = Command::new("fsck.erofs");
+        for arg in args {
+            command.arg(arg);
+        }
+        command.output()
+    };
+    match fsck(&[&lower]) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipped: fsck.erofs is not installed (erofs-utils)");
+        }
+        result => {
+            for out in [
+                result.unwrap(),
+                fsck(&[&layer]).unwrap(),
+                fsck(&[&devices[0], &devices[1], &metadata]).unwrap(),
+            ] {
+                assert!(
+                    out.status.success(),
+                    "fsck.erofs: {}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+
+    let root = std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .and_then(|ids| ids.split_whitespace().nth(1).map(|id| id == "0"))
+        .unwrap_or(false);
+    if !root {
+        eprintln!("skipped: the kernel mount of a template's images needs root");
+        return;
+    }
+    let mount = tempfile::tempdir().unwrap();
+    let options = format!("ro,device={},device={}", lower.display(), layer.display());
+    let out = Command::new("mount")
+        .args(["-t", "erofs", "-o", &options])
+        .arg(&metadata)
+        .arg(mount.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "the kernel refused the image of metadata: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let read = |path: &str| std::fs::read(mount.path().join(path));
+    let seen = (
+        read("etc/os-release"),
+        read("etc/hosts"),
+        read("usr/bin/tool"),
+    );
+    let unmounted = Command::new("umount").arg(mount.path()).status().unwrap();
+    assert_eq!(seen.0.unwrap(), b"ID=child\n");
+    assert_eq!(seen.1.unwrap(), LOOPBACK_NAMES);
+    assert!(seen.2.is_err(), "the child whited the tool out");
+    assert!(unmounted.success());
 }

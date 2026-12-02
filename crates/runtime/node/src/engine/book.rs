@@ -58,7 +58,8 @@ pub(crate) fn demand_of(record: &SandboxRecord) -> SandboxDemand {
         memory_mib: record.size.mem_mib(),
         disk_mib: disk_mib_of(record),
         scratch_mib: 0,
-        native_network: false,
+        // A row whose run is admitted under a network binding holds a network slot.
+        native_network: record.network.is_some(),
     }
 }
 

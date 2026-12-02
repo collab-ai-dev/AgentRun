@@ -3,24 +3,30 @@
 //! - `POST /v1/drain` holds the operator's drain (stored before the answer); `DELETE` ends it.
 //!   Running sandboxes stay.
 //! - `GET /v1/info`: the build's version, the drain, the backend and what it offers, the host.
-//! - `PUT /v1/templates/{name}` and `POST /v1/templates/{name}/startup` need the template
-//!   registry and the startup builder, which the engine does not run yet: they answer
-//!   `unsupported_combination`, and no body is read (the contract gives them no model yet).
+//! - `PUT /v1/templates/{name}` registers a node-configured template (a standalone node's
+//!   first template): `{backend, rootfs: {path}, mounts}`, the path the absolute path of the
+//!   root's manifest in a complete-local origin. A name is an alias for one identity: `201` with
+//!   `{template}` where the name is new, `200` where it held the same content, `409` where it holds
+//!   other content. The engine reads the manifests, decodes the images, saves the row and holds
+//!   the template.
+//! - `POST /v1/templates/{name}/startup` needs the startup builder, which the engine does not run
+//!   yet: it answers `unsupported_combination`, and no body is read.
 //! - `GET /livez` answers `200` while the engine runs; `GET /readyz` `200` in the serving phase.
 //!   Both carry the phase and the fence reasons; `readyz` also `traffic_degraded`.
 
 use std::sync::Arc;
 
-use agentrun_error::OperationKind;
-use agentrun_node::{LaneKind, Phase};
+use agentrun_error::{InternalCode, OperationKind};
+use agentrun_node::{LaneKind, Phase, RegisterOutcome, TemplateRegistration};
 use agentrun_vmm_driver::Driver;
 use axum::Router;
-use axum::extract::{Request, State};
+use axum::body::Bytes;
+use axum::extract::{Path, Request, State};
 use axum::middleware::{Next, from_fn_with_state};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use http::StatusCode;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::answer::{json, node_answer};
 use crate::error::{NodeApiError, Result};
@@ -70,7 +76,7 @@ impl OperatorRoutes {
         Router::new()
             .route("/v1/drain", post(drain::<D>).delete(undrain::<D>))
             .route("/v1/info", get(info::<D>))
-            .route("/v1/templates/{first}", put(template_register))
+            .route("/v1/templates/{first}", put(template_register::<D>))
             .route("/v1/templates/{first}/startup", post(template_startup))
             .route_layer(from_fn_with_state(shared.clone(), gate::<D>))
             .with_state(shared)
@@ -207,9 +213,95 @@ async fn info<D: Driver + 'static>(State(shared): State<Arc<Shared<D>>>) -> Resp
     )
 }
 
-async fn template_register() -> Response {
-    refused(NodeApiError::unsupported(
-        "registering a node-configured template: the node runs no template registry",
+/// The most mount slots a registration names.
+const MOUNTS_MAX: usize = 64;
+
+/// What `PUT /v1/templates/{name}` takes.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterBody {
+    backend: String,
+    rootfs: RootfsBody,
+    #[serde(default)]
+    mounts: Vec<serde_json::Value>,
+}
+
+/// The root a registration names: its manifest's absolute path.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RootfsBody {
+    path: String,
+}
+
+/// What a registration answers.
+#[derive(Serialize)]
+struct RegisterAnswer {
+    template: String,
+    backend: String,
+    root: String,
+}
+
+/// The backend a registration names, as the node's capabilities spell it: the node file's
+/// spelling of Cloud Hypervisor is taken too.
+fn backend_name(name: &str) -> String {
+    match name {
+        "cloud-hv" | "cloud_hv" => "cloud-hypervisor".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+async fn template_register<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Response {
+    answer(register(&shared, name, &body).await)
+}
+
+async fn register<D: Driver + 'static>(
+    shared: &Shared<D>,
+    name: String,
+    body: &[u8],
+) -> Result<Response> {
+    let body: RegisterBody = serde_json::from_slice(body)
+        .map_err(|error| NodeApiError::invalid(format!("the body: {error}")))?;
+    if body.mounts.len() > MOUNTS_MAX {
+        return Err(NodeApiError::invalid(format!(
+            "at most {MOUNTS_MAX} mount slots"
+        )));
+    }
+    let registration = TemplateRegistration {
+        name,
+        backend: backend_name(&body.backend),
+        manifest: std::path::PathBuf::from(body.rootfs.path),
+        mounts: body.mounts,
+        start: None,
+    };
+    let outcome = shared
+        .run(LaneKind::Mutations, move |engine| {
+            Ok((engine.register_template(&registration)?, registration.name))
+        })
+        .await?;
+    let (status, identity, name) = match outcome {
+        (RegisterOutcome::Registered(identity), name) => (StatusCode::CREATED, identity, name),
+        (RegisterOutcome::Held(identity), name) => (StatusCode::OK, identity, name),
+        (RegisterOutcome::Conflict { held }, name) => {
+            return Err(NodeApiError::refused(
+                InternalCode::Conflict,
+                format!(
+                    "template {name} is {} on {}; other content takes another name",
+                    held.root, held.backend
+                ),
+            ));
+        }
+    };
+    Ok(json(
+        status,
+        &RegisterAnswer {
+            template: name,
+            backend: identity.backend,
+            root: identity.root.to_string(),
+        },
     ))
 }
 

@@ -1,0 +1,1078 @@
+//! The node's native network, composed in the control process: the hub and the tables it
+//! claims at start, the slot stock and its refill workers, each run's slot, the policy table's
+//! bindings, the gates of each admission, the egress workers' feeds, the sweep of retired
+//! generations and the link to the network process.
+//!
+//! - **Start** ([`NativeHost::claim`]): under the host's claim lock the node reads every claim
+//!   table, refuses a range or account another node holds and a policy table whose node derives
+//!   its tag, installs its claim table, makes or ensures the hub, and installs the policy table
+//!   over what is there.
+//! - **Composition** ([`NativeNetwork::compose`]): the slots an earlier process recorded are
+//!   taken over, the hub is sealed to them and the policy table to no binding (each admission
+//!   the engine restates binds its run again), and the network plane's admissions are routed
+//!   to the egress workers' feeds.
+//! - **A start** is lent its slot's TAP queue ([`NetworkPlane::lend`]): the run claims a slot
+//!   (ready, built under an inline permit, or waited for), its facts reach the plane, and its
+//!   policy is bound. The admission's execution is placed in an egress worker group before
+//!   anything records it open ([`NetworkPlane::assign`]); once it is recorded open the
+//!   admission is queued on its group's feed and its gates open, the hub's then the host's.
+//! - **A close** shuts the gates, the hub's then the host's, and queues the `Retire`; the slot
+//!   goes back to the stock at the run's release (or when its row ends, is removed or pauses),
+//!   ready once the worker confirmed the retirement.
+//! - **Threads**: the refill workers, the sweep (a pass when it is due, a failed one again a
+//!   second later), and the maintenance pass that dials each group's feed again and releases
+//!   the slots of runs that no longer have a row.
+
+pub mod feed;
+pub mod kernel;
+pub mod slots;
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use agentrun_error::BoxError;
+use agentrun_identity::{ExecutionId, NodeId, OperationId, SandboxId, SemanticDigest, Uuid};
+use agentrun_net::nft::model::Transaction;
+use agentrun_net::{
+    AdmissionMark, Binding, FragmentLimits, GuestLink, HostNames, HubLimits, HubPlan, HubSettings,
+    HubTables, Ipam, IpamSettings, MarkRange, PolicyTable, PolicyTableSettings, SlotGeneration,
+    StockSettings, SweepPass, TrustedDirect, host_gate,
+};
+use agentrun_network_policy::{CanonicalPolicy, Cidr, PolicyDigest};
+use agentrun_node::egress::{EgressSupervisor, ExecutionKey};
+use agentrun_node::subsystems::{EgressAdmission, LentNetwork, NetPlane, NetworkPlane};
+use agentrun_node_channel::net::v1 as wire;
+use agentrun_node_config::NodeConfiguration;
+use agentrun_node_store::{NodeState, RowChange, RowObserver};
+use agentrun_vmm_driver::{EndpointKind, EndpointOwner};
+use ahash::AHashMap;
+use parking_lot::Mutex;
+use sha2::{Digest as _, Sha256};
+
+use crate::error::{DaemonError, Result};
+use crate::topology::SlotTopology;
+
+pub use feed::{EgressFeeds, management_socket};
+pub use kernel::{HubKernel, SlotQueue};
+pub use slots::{Claimed, STOCK_RECORD, SlotBook, SlotSettings, TakenOver};
+
+/// How long a VM's start waits for a slot when none is ready and no inline build is permitted.
+pub const LEND_BOUND: Duration = Duration::from_secs(10);
+
+/// The delay after the sweep before a generation's addresses are given out again.
+pub const REUSE_DELAY: Duration = Duration::from_secs(30);
+
+/// The period of the maintenance pass.
+pub const MAINTAIN_EVERY: Duration = Duration::from_secs(1);
+
+/// How often the maintenance pass looks for slots of runs that have no row.
+pub const ORPHANS_EVERY: Duration = Duration::from_secs(5);
+
+/// The longest a refill worker sleeps between steps.
+const WORKER_NAP: Duration = Duration::from_millis(100);
+
+/// A policy the node can enforce: the composition an admission's digest names, its effective
+/// digest (which names its kernel chains) and what its worker judges with.
+#[derive(Clone, Debug)]
+pub struct ResolvedPolicy {
+    /// The effective digest.
+    pub effective: PolicyDigest,
+    /// The restrictions.
+    pub restrictions: Vec<Arc<CanonicalPolicy>>,
+    /// The grants; none where the selection names none.
+    pub grants: Option<Vec<Arc<CanonicalPolicy>>>,
+    /// Whether the profile inspects.
+    pub inspected: bool,
+    /// The network's DNS servers; none asks the node's resolver.
+    pub dns: Vec<SocketAddr>,
+}
+
+impl ResolvedPolicy {
+    /// What a worker is sent before the first admission of `digest` on a connection: the
+    /// content of each component, then the binding under `digest`.
+    pub fn messages(&self, digest: &str) -> Vec<wire::to_net::Message> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for policy in self.restrictions.iter().chain(self.grants.iter().flatten()) {
+            if seen.insert(*policy.digest()) {
+                out.push(wire::to_net::Message::PolicyContent(wire::PolicyContent {
+                    digest: policy.digest().to_string(),
+                    canonical: policy.canonical_bytes().as_bytes().to_vec(),
+                }));
+            }
+        }
+        out.push(wire::to_net::Message::PolicyBinding(wire::PolicyBinding {
+            digest: digest.to_owned(),
+            restrictions: self
+                .restrictions
+                .iter()
+                .map(|policy| policy.digest().to_string())
+                .collect(),
+            has_grants: self.grants.is_some(),
+            grants: self
+                .grants
+                .iter()
+                .flatten()
+                .map(|policy| policy.digest().to_string())
+                .collect(),
+            inspection: self.inspected,
+            dns: self
+                .dns
+                .iter()
+                .map(|server| wire::Listener {
+                    address: match server.ip() {
+                        IpAddr::V4(v4) => v4.octets().to_vec(),
+                        IpAddr::V6(v6) => v6.octets().to_vec(),
+                    },
+                    port: u32::from(server.port()),
+                })
+                .collect(),
+        }));
+        out
+    }
+
+    fn binding(&self, generation: SlotGeneration) -> Binding {
+        Binding {
+            generation,
+            digest: self.effective,
+            restrictions: self.restrictions.clone(),
+            grants: self.grants.clone(),
+        }
+    }
+}
+
+/// Where the policies admissions name are resolved: a digest the source cannot resolve leaves
+/// its run's slot denied (no dispatch element), and its worker refuses the admission.
+pub trait PolicySource: Send + Sync {
+    /// The policy an admission's digest names.
+    fn resolve(&self, digest: &str) -> Option<ResolvedPolicy>;
+}
+
+/// A source that resolves nothing: every native run stays denied.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoPolicies;
+
+impl PolicySource for NoPolicies {
+    fn resolve(&self, _digest: &str) -> Option<ResolvedPolicy> {
+        None
+    }
+}
+
+/// What the native network is built from, derived from the node file.
+#[derive(Clone, Debug)]
+pub struct NativeSettings {
+    /// The node's host-wide names.
+    pub names: HostNames,
+    /// The hub's plan.
+    pub plan: HubPlan,
+    /// The hub's tables.
+    pub hub: HubSettings,
+    /// The policy table's settings.
+    pub policy: PolicyTableSettings,
+    /// The IPAM.
+    pub ipam: IpamSettings,
+    /// The slot stock.
+    pub slots: SlotSettings,
+    /// The admission marks.
+    pub marks: MarkRange,
+    /// The network process's account.
+    pub net_uid: u32,
+    /// The host's claim lock directory.
+    pub claim_directory: PathBuf,
+}
+
+fn invalid(key: &str, reason: impl std::fmt::Display) -> DaemonError {
+    DaemonError::refused(format!("{key}: {reason}"))
+}
+
+impl NativeSettings {
+    /// The settings of node `node` as `configuration` shapes them, its marks `(prefix, mask)`.
+    pub fn of(
+        configuration: &NodeConfiguration,
+        node: NodeId,
+        marks: (u32, u32),
+    ) -> Result<NativeSettings> {
+        let native = &configuration.network.native;
+        let names = HostNames::new(node);
+        let profile = native.guest_profile;
+        let cidr = |key: &str, text: &str| Cidr::parse(text).map_err(|error| invalid(key, error));
+        let link = |key: &str, text: &str| {
+            GuestLink::of(cidr(key, text)?).map_err(|error| invalid(key, error))
+        };
+        let ipv4 = profile
+            .ipv4()
+            .then(|| link("network.native.guest_ipv4_cidr", &native.guest_ipv4_cidr))
+            .transpose()?;
+        let ipv6 = profile
+            .ipv6()
+            .then(|| link("network.native.guest_ipv6_cidr", &native.guest_ipv6_cidr))
+            .transpose()?;
+        let ipv4_pool = profile
+            .ipv4()
+            .then(|| cidr("network.native.ipv4_cidr", &native.ipv4_cidr))
+            .transpose()?;
+        let ipv6_pool = profile
+            .ipv6()
+            .then(|| cidr("network.native.ipv6_cidr", &native.ipv6_cidr))
+            .transpose()?;
+        let pools: Vec<Cidr> = ipv4_pool.into_iter().chain(ipv6_pool).collect();
+        let marks = MarkRange::new(marks.0, marks.1)
+            .map_err(|error| invalid("network.native.marks", error))?;
+        let pool = &configuration.pool;
+        let ipam = IpamSettings {
+            ipv4_pool,
+            ipv6_pool,
+            max_network_slots: u32::try_from(configuration.admission.max_network_slots)
+                .unwrap_or(u32::MAX),
+            pooled_jails: pool
+                .process
+                .high_watermark
+                .saturating_add(pool.slot.high_watermark),
+            reuse_delay: REUSE_DELAY,
+        };
+        let uplink = Ipam::new(&ipam)
+            .map_err(|error| invalid("network.native", error))?
+            .uplink();
+        if !native.trusted_direct.is_empty() {
+            tracing::warn!(
+                "network.native.trusted_direct names networks without ports: no direct route is installed"
+            );
+        }
+        let plan = HubPlan {
+            names: names.clone(),
+            mtu: native.mtu,
+            uplink,
+            ipv4,
+            ipv6,
+            pools: pools.clone(),
+            fragments: FragmentLimits::default(),
+        };
+        let network = &configuration.network;
+        let deny = agentrun_net::deny_set_from_files(
+            network.internal_allow_file.as_deref(),
+            network.deny_always_file.as_deref(),
+        )
+        .map_err(|error| invalid("network.deny_always_file", error))?;
+        let policy = PolicyTableSettings {
+            names: names.clone(),
+            pools: pools.clone(),
+            masquerade_v4: true,
+            masquerade_v6: true,
+            nat64: Vec::new(),
+            deny: Arc::new(deny),
+        };
+        let hub = HubSettings {
+            names: names.clone(),
+            ipv4,
+            ipv6,
+            marks,
+            direct: TrustedDirect::default(),
+            limits: HubLimits::default(),
+        };
+        let stock = StockSettings {
+            low_watermark: pool.slot.low_watermark as usize,
+            high_watermark: pool.slot.high_watermark as usize,
+            refill_workers: pool.slot.refill_workers as usize,
+            inline_builds: pool.slot.inline_builds as usize,
+        };
+        let slots = SlotSettings {
+            mtu: native.mtu,
+            stock,
+            plan: plan_digest(&plan),
+            record: configuration.node.system_dir.join(STOCK_RECORD),
+        };
+        Ok(NativeSettings {
+            names,
+            plan,
+            hub,
+            policy,
+            ipam,
+            slots,
+            marks,
+            net_uid: native.net_uid.unwrap_or(0),
+            claim_directory: native
+                .claim_directory
+                .clone()
+                .unwrap_or_else(|| configuration.node.run_dir.join("claims")),
+        })
+    }
+}
+
+/// The digest of what a slot's build depends on: the node's tag, the MTU, the guest links and
+/// the transit pools. A recorded slot of another digest is destroyed, not taken over.
+pub fn plan_digest(plan: &HubPlan) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"agentrun-slot-plan\0\x01");
+    hasher.update(plan.names.tag().as_str().as_bytes());
+    hasher.update(plan.mtu.to_be_bytes());
+    for link in [plan.ipv4, plan.ipv6] {
+        match link {
+            Some(link) => hasher.update(format!("{}/{};", link.guest, link.gateway)),
+            None => hasher.update(b"-;"),
+        }
+    }
+    for pool in &plan.pools {
+        hasher.update(format!("{pool};"));
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// What the start's claim step built: the hub's kernel, its tables and the policy table.
+pub struct NativeHost {
+    settings: NativeSettings,
+    kernel: Arc<dyn HubKernel>,
+}
+
+impl std::fmt::Debug for NativeHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeHost")
+            .field("hub", &self.settings.names.hub())
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeHost {
+    /// A host whose kernel is `kernel` (a test's), with its tables installed over it.
+    pub fn over(settings: NativeSettings, kernel: Arc<dyn HubKernel>) -> Result<NativeHost> {
+        let host = NativeHost { settings, kernel };
+        host.install_tables()?;
+        Ok(host)
+    }
+
+    fn install_tables(&self) -> Result<()> {
+        let table = PolicyTable::new(self.settings.policy.clone());
+        self.kernel
+            .root(&table.install(), "the policy table's install")
+            .map_err(|error| DaemonError::component("install the native policy table", error))
+    }
+
+    /// The start step that claims the node's marks and installs the native policy table: under
+    /// the host's claim lock, the claim tables and policy tables of every node are read, a
+    /// conflicting claim or tag refuses the start, the node's claim table is installed, then
+    /// the hub is made or ensured and the policy table installed. None where native networking
+    /// is off.
+    pub fn claim(
+        configuration: &NodeConfiguration,
+        node: &NodeId,
+        marks: (u32, u32),
+    ) -> Result<Option<NativeHost>> {
+        if !configuration.network.native.enabled {
+            return Ok(None);
+        }
+        let settings = NativeSettings::of(configuration, node.clone(), marks)?;
+        claim_on_host(settings).map(Some)
+    }
+
+    /// The node's names.
+    pub fn names(&self) -> &HostNames {
+        &self.settings.names
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn claim_on_host(_settings: NativeSettings) -> Result<NativeHost> {
+    Err(crate::error::UnsupportedSnafu {
+        what: "native networking",
+    }
+    .build())
+}
+
+#[cfg(target_os = "linux")]
+fn claim_on_host(settings: NativeSettings) -> Result<NativeHost> {
+    use agentrun_net::{Claim, ClaimDecision, claim_install};
+    use std::os::fd::AsFd as _;
+
+    let dir = &settings.claim_directory;
+    std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
+    let lock_path = dir.join("startup.lock");
+    // Opened create, read-write, never truncated and never removed: a recreated file is
+    // another lock.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| DaemonError::io("open the claim lock", &lock_path, error))?;
+    rustix::fs::flock(lock.as_fd(), rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|errno| DaemonError::io("take the claim lock", &lock_path, errno.into()))?;
+    let tables = list_tables()?;
+    let names: Vec<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
+    if let Some(table) = settings.names.tag_conflict(names.iter().copied()) {
+        return Err(DaemonError::refused(format!(
+            "the policy table {table} of another node derives this node's hub tag"
+        )));
+    }
+    let claim = Claim {
+        node: settings.names.node().clone(),
+        range: settings.marks,
+        net_uid: settings.net_uid,
+    };
+    let decision = claim
+        .decide(
+            tables
+                .iter()
+                .map(|(name, comment)| (name.as_str(), comment.as_deref())),
+        )
+        .map_err(boxed_net("claim the node's marks"))?;
+    let tables = HubTables::new(settings.hub.clone());
+    let kernel = kernel::LinuxHub::ensure(&settings.plan, &tables)
+        .map_err(|error| DaemonError::component("make or ensure the hub", error))?;
+    kernel
+        .root(&claim_install(&settings.names, &claim), "the claim table")
+        .map_err(|error| DaemonError::component("install the claim table", error))?;
+    drop(lock);
+    tracing::info!(
+        recovered = decision == ClaimDecision::Recover,
+        hub = %settings.names.hub(),
+        "the node's marks are claimed and its hub is ensured"
+    );
+    NativeHost::over(settings, Arc::new(kernel))
+}
+
+#[cfg(target_os = "linux")]
+fn boxed_net(what: &'static str) -> impl FnOnce(agentrun_net::NetError) -> DaemonError {
+    move |error| DaemonError::component(what, BoxError::new(error))
+}
+
+/// Every `inet` table on the host with its comment, as `nft -j list tables` lists them.
+#[cfg(target_os = "linux")]
+fn list_tables() -> Result<Vec<(String, Option<String>)>> {
+    let mut command = std::process::Command::new("nft");
+    command.args(["-j", "list", "tables"]);
+    let output = crate::systemd::without_inherited(&mut command)
+        .output()
+        .map_err(|error| DaemonError::io("run", "nft", error))?;
+    if !output.status.success() {
+        return Err(DaemonError::refused(format!(
+            "nft -j list tables answered {}",
+            output.status
+        )));
+    }
+    parse_tables(&output.stdout)
+}
+
+/// The `inet` tables of an `nft -j list tables` listing, with their comments.
+pub fn parse_tables(json: &[u8]) -> Result<Vec<(String, Option<String>)>> {
+    let listing: serde_json::Value = serde_json::from_slice(json)
+        .map_err(|error| DaemonError::refused(format!("the nft listing: {error}")))?;
+    let entries = listing
+        .get("nftables")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Ok(entries
+        .iter()
+        .filter_map(|entry| entry.get("table"))
+        .filter(|table| table.get("family").and_then(serde_json::Value::as_str) == Some("inet"))
+        .filter_map(|table| {
+            let name = table.get("name")?.as_str()?.to_owned();
+            let comment = table
+                .get("comment")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            Some((name, comment))
+        })
+        .collect())
+}
+
+/// A run's policy as the policy table holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Bound {
+    generation: SlotGeneration,
+    digest: String,
+}
+
+/// The native network of the control process.
+pub struct NativeNetwork {
+    names: HostNames,
+    marks: MarkRange,
+    net: Arc<NetPlane>,
+    topology: Arc<SlotTopology>,
+    kernel: Arc<dyn HubKernel>,
+    tables: HubTables,
+    policy: Mutex<PolicyTable>,
+    policies: Arc<dyn PolicySource>,
+    slots: Arc<SlotBook>,
+    feeds: Arc<EgressFeeds>,
+    bound: Mutex<AHashMap<SandboxId, Bound>>,
+    /// Slots whose run's row ended, went or paused: released off the commit path.
+    releases: Mutex<Option<mpsc::Sender<SandboxId>>>,
+    released: Mutex<Option<mpsc::Receiver<SandboxId>>>,
+    stopping: Arc<AtomicBool>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    refill_workers: usize,
+}
+
+impl std::fmt::Debug for NativeNetwork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeNetwork")
+            .field("hub", &self.names.hub())
+            .field("slots", &self.slots)
+            .finish_non_exhaustive()
+    }
+}
+
+fn component(what: &str) -> impl FnOnce(BoxError) -> BoxError + '_ {
+    move |error| BoxError::new(DaemonError::component(what, error))
+}
+
+impl NativeNetwork {
+    /// Composes the native network over `host`: the recorded slots taken over, the hub sealed
+    /// to them, the policy table sealed to no binding, and `net`'s admissions routed to the
+    /// egress workers' feeds under `run_dir`. Nothing runs until [`NativeNetwork::start`].
+    pub fn compose(
+        host: NativeHost,
+        net: Arc<NetPlane>,
+        topology: Arc<SlotTopology>,
+        policies: Arc<dyn PolicySource>,
+        run_dir: &Path,
+    ) -> Result<Arc<NativeNetwork>> {
+        let NativeHost { settings, kernel } = host;
+        let tables = HubTables::new(settings.hub.clone());
+        let ipam = Ipam::new(&settings.ipam).map_err(|error| {
+            DaemonError::component("hold the transit pools", BoxError::new(error))
+        })?;
+        let refill_workers = settings.slots.stock.refill_workers;
+        let slots = Arc::new(
+            SlotBook::new(
+                settings.names.clone(),
+                tables.clone(),
+                Arc::clone(&kernel),
+                ipam,
+                settings.slots.clone(),
+            )
+            .map_err(|error| DaemonError::component("build the slot stock", error))?,
+        );
+        let taken = slots.take_over();
+        tracing::info!(
+            stocked = taken.stocked,
+            held = taken.held,
+            doomed = taken.doomed,
+            refused = taken.refused,
+            "the slots an earlier process left are taken over"
+        );
+        kernel
+            .hub(&tables.seal(&taken.elements, &[]), "the hub's seal")
+            .map_err(|error| DaemonError::component("seal the hub", error))?;
+        let mut policy = PolicyTable::new(settings.policy.clone());
+        kernel
+            .root(&policy.seal(&[]), "the policy table's seal")
+            .map_err(|error| DaemonError::component("seal the policy table", error))?;
+        let confirmed = Arc::downgrade(&slots);
+        let hub_kernel = Arc::clone(&kernel);
+        let feeds = EgressFeeds::new(
+            run_dir,
+            Arc::clone(&net),
+            Arc::new(move || hub_kernel.hub_namespace()),
+            Arc::clone(&policies),
+            Arc::new(move |key| {
+                if let Some(slots) = confirmed.upgrade() {
+                    slots.retired(key);
+                }
+            }),
+        );
+        net.route_admissions(Arc::clone(&feeds) as _);
+        let (releases, released) = mpsc::channel();
+        Ok(Arc::new(NativeNetwork {
+            names: settings.names,
+            marks: settings.marks,
+            net,
+            topology,
+            kernel,
+            tables,
+            policy: Mutex::new(policy),
+            policies,
+            slots,
+            feeds,
+            bound: Mutex::new(AHashMap::new()),
+            releases: Mutex::new(Some(releases)),
+            released: Mutex::new(Some(released)),
+            stopping: Arc::new(AtomicBool::new(false)),
+            threads: Mutex::new(Vec::new()),
+            refill_workers,
+        }))
+    }
+
+    /// The slot stock.
+    pub fn slots(&self) -> &Arc<SlotBook> {
+        &self.slots
+    }
+
+    /// The egress workers' feeds.
+    pub fn feeds(&self) -> &Arc<EgressFeeds> {
+        &self.feeds
+    }
+
+    /// Places executions through `supervisor` from now on.
+    pub fn attach_supervisor(&self, supervisor: Arc<EgressSupervisor>) {
+        self.feeds.attach(supervisor);
+    }
+
+    /// Starts the refill workers, the sweep and the maintenance pass.
+    pub fn start(self: &Arc<Self>) -> Result<()> {
+        let mut threads = self.threads.lock();
+        let spawn = |name: &str, body: Box<dyn FnOnce() + Send>| {
+            std::thread::Builder::new()
+                .name(name.to_owned())
+                .spawn(body)
+                .map_err(|error| {
+                    DaemonError::io("start a thread of the native network", name, error)
+                })
+        };
+        for _ in 0..self.refill_workers.max(1) {
+            let slots = Arc::clone(&self.slots);
+            let stopping = Arc::clone(&self.stopping);
+            threads.push(spawn(
+                "slot-refill",
+                Box::new(move || {
+                    while !stopping.load(Ordering::Acquire) {
+                        let wait = slots.work_once();
+                        if !wait.is_zero() {
+                            std::thread::sleep(wait.min(WORKER_NAP));
+                        }
+                    }
+                }),
+            )?);
+        }
+        let network = Arc::clone(self);
+        threads.push(spawn(
+            "slot-sweep",
+            Box::new(move || {
+                while !network.stopping.load(Ordering::Acquire) {
+                    network.sweep_once();
+                    std::thread::sleep(agentrun_net::SWEEP_RETRY.min(Duration::from_millis(250)));
+                }
+            }),
+        )?);
+        let network = Arc::clone(self);
+        let released = self.released.lock().take();
+        threads.push(spawn(
+            "native-maintain",
+            Box::new(move || network.maintain_loop(released)),
+        )?);
+        Ok(())
+    }
+
+    fn maintain_loop(self: Arc<Self>, released: Option<mpsc::Receiver<SandboxId>>) {
+        let mut next_pass = Instant::now();
+        let mut next_orphans = Instant::now() + ORPHANS_EVERY;
+        while !self.stopping.load(Ordering::Acquire) {
+            let wait = next_pass
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250));
+            match released.as_ref().map(|channel| channel.recv_timeout(wait)) {
+                Some(Ok(sandbox)) => {
+                    self.release_slot(sandbox);
+                    continue;
+                }
+                Some(Err(_)) => {}
+                None => std::thread::sleep(wait),
+            }
+            let now = Instant::now();
+            if now >= next_pass {
+                self.feeds.maintain();
+                next_pass = now + MAINTAIN_EVERY;
+            }
+            if now >= next_orphans {
+                self.release_orphans();
+                next_orphans = now + ORPHANS_EVERY;
+            }
+        }
+    }
+
+    /// One sweep step: a pass over the retired generations where one is due. Answers whether a
+    /// pass ran and deleted what its generations left.
+    pub fn sweep_once(&self) -> Option<bool> {
+        let generations = self.slots.sweep_due()?;
+        if generations.is_empty() {
+            return None;
+        }
+        let pass = SweepPass::new(generations.clone());
+        let mut deleted = match self.kernel.sweep(&pass) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, "a sweep pass failed: its generations wait for the next");
+                false
+            }
+        };
+        if deleted {
+            // Whatever a failed step left of the generations' elements, in the hub and in the
+            // policy table.
+            let mut hub = Transaction::new();
+            for generation in &generations {
+                hub.append(self.tables.retire(generation));
+            }
+            if let Err(error) = self.kernel.hub(&hub, "a sweep's hub elements") {
+                tracing::warn!(%error, "a sweep's hub elements were not removed");
+                deleted = false;
+            }
+            let purges = self.policy.lock().purge(&generations);
+            for purge in purges {
+                if let Err(error) = self.kernel.root(&purge, "a sweep's policy elements") {
+                    tracing::warn!(%error, "a sweep's policy elements were not removed");
+                    deleted = false;
+                }
+            }
+        }
+        self.slots.swept(&generations, deleted);
+        Some(deleted)
+    }
+
+    /// Stops the threads and records every slot the process holds for the next one.
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.releases.lock().take();
+        self.slots.wake();
+        let threads: Vec<JoinHandle<()>> = self.threads.lock().drain(..).collect();
+        for thread in threads {
+            let _ = thread.join();
+        }
+        match self.slots.record() {
+            Ok(recorded) => {
+                tracing::info!(recorded, "the slot stock is recorded for the next process")
+            }
+            Err(error) => tracing::warn!(%error, "the slot stock was not recorded"),
+        }
+    }
+
+    /// Gives run `run` of `sandbox` its slot: its facts go to the plane once the slot is new to
+    /// the run, and its policy is bound where it is not yet.
+    fn claim_and_bind(
+        &self,
+        sandbox: SandboxId,
+        run: u64,
+        digest: Option<&str>,
+        deadline: Instant,
+    ) -> std::result::Result<Claimed, BoxError> {
+        let known = self.slots.claimed(&sandbox);
+        let claimed = self.slots.claim(sandbox, run, deadline)?;
+        if known.as_ref().map(|(held_run, held)| (*held_run, held)) != Some((run, &claimed)) {
+            self.topology
+                .slot_bound(sandbox, &claimed.tap, &claimed.generation);
+        }
+        if let Some(digest) = digest {
+            self.bind(sandbox, &claimed, digest);
+        }
+        Ok(claimed)
+    }
+
+    /// Binds the run's slot generation to `digest` in the policy table and the hub's
+    /// interception set; a digest no source resolves leaves the slot denied.
+    fn bind(&self, sandbox: SandboxId, claimed: &Claimed, digest: &str) {
+        let wanted = Bound {
+            generation: claimed.generation,
+            digest: digest.to_owned(),
+        };
+        if self.bound.lock().get(&sandbox) == Some(&wanted) {
+            return;
+        }
+        self.unbind(sandbox);
+        let Some(policy) = self.policies.resolve(digest) else {
+            tracing::warn!(%sandbox, digest, "no content resolves the policy: the slot stays denied");
+            return;
+        };
+        let binding = policy.binding(claimed.generation);
+        let mut table = self.policy.lock();
+        let plan = table.plan_bind(&binding);
+        let applied = match &plan.elements {
+            Some(elements) => self
+                .kernel
+                .root(elements, "a binding's elements")
+                .or_else(|_| self.kernel.root(&plan.full, "a binding")),
+            None => self.kernel.root(&plan.full, "a binding"),
+        };
+        if let Err(error) = applied {
+            tracing::warn!(%sandbox, %error, "a policy bind was refused: the slot stays denied");
+            return;
+        }
+        table.bound(&binding);
+        drop(table);
+        if let Err(error) = self.kernel.hub(
+            &self
+                .tables
+                .bind(claimed.generation.mark(), policy.inspected),
+            "a binding's interception",
+        ) {
+            tracing::warn!(%sandbox, %error, "a binding's interception element was refused");
+        }
+        self.bound.lock().insert(sandbox, wanted);
+    }
+
+    /// Removes the run's binding: its elements in the policy table, then its interception.
+    fn unbind(&self, sandbox: SandboxId) {
+        let Some(bound) = self.bound.lock().remove(&sandbox) else {
+            return;
+        };
+        let (elements, deletions) = self.policy.lock().unbind(&bound.generation);
+        if let Err(error) = self.kernel.root(&elements, "a binding's release") {
+            tracing::warn!(%sandbox, %error, "a binding's elements were not removed: the sweep removes them");
+        }
+        for deletion in deletions {
+            // The kernel refuses a chain an element still jumps to.
+            let _ = self.kernel.root(&deletion, "an idle digest's chains");
+        }
+        if let Err(error) = self.kernel.hub(
+            &self.tables.unbind(bound.generation.mark()),
+            "a binding's interception release",
+        ) {
+            tracing::warn!(%sandbox, %error, "a binding's interception was not removed");
+        }
+    }
+
+    /// Releases the slot of `sandbox`'s run, whose VMM exited: its binding goes, and the slot
+    /// goes back to the stock.
+    fn release_slot(&self, sandbox: SandboxId) {
+        self.unbind(sandbox);
+        if self.slots.release(&sandbox).is_some() {
+            tracing::debug!(%sandbox, "a run's slot went back to the stock");
+        }
+    }
+
+    /// Releases the slots of runs whose sandbox the plane no longer routes (a row that ended
+    /// or went while nothing watched, a slot taken over for a run that did not come back).
+    pub fn release_orphans(&self) -> usize {
+        let orphans: Vec<SandboxId> = self
+            .slots
+            .holders()
+            .into_iter()
+            .filter(|sandbox| self.net.route(sandbox).is_none())
+            .collect();
+        for sandbox in &orphans {
+            self.release_slot(*sandbox);
+        }
+        orphans.len()
+    }
+
+    /// Opens or closes an admission's gates: the hub's (its mark in `open`, its generation's
+    /// in `guest_open`), then the host's.
+    fn gates(
+        &self,
+        mark: u32,
+        generation: SlotGeneration,
+        open: bool,
+    ) -> std::result::Result<(), BoxError> {
+        let mark = AdmissionMark::new(self.marks, mark).map_err(BoxError::new)?;
+        let hub = if open {
+            self.tables.open(mark, generation.mark())
+        } else {
+            self.tables.close(mark, generation.mark())
+        };
+        self.kernel.hub(&hub, "an admission's hub gates")?;
+        self.kernel.root(
+            &host_gate(&self.names, mark, open),
+            "an admission's host gate",
+        )
+    }
+}
+
+impl NetworkPlane for NativeNetwork {
+    fn hand_over(&self, sandbox: SandboxId) -> std::result::Result<(), BoxError> {
+        self.net.hand_over(sandbox)
+    }
+
+    fn close_egress(&self, sandbox: SandboxId) -> std::result::Result<(), BoxError> {
+        self.net.close_egress(sandbox)
+    }
+
+    fn open_egress(&self, sandbox: SandboxId) -> std::result::Result<(), BoxError> {
+        self.net.open_egress(sandbox)
+    }
+
+    fn release(&self, sandbox: SandboxId) -> std::result::Result<(), BoxError> {
+        self.net.release(sandbox)?;
+        self.release_slot(sandbox);
+        Ok(())
+    }
+
+    fn assign(&self, admission: &EgressAdmission) -> std::result::Result<(), String> {
+        self.feeds
+            .assign(
+                (admission.epoch, admission.mark),
+                ExecutionKey {
+                    epoch: admission.epoch,
+                    sandbox: admission.sandbox,
+                    generation: admission.generation,
+                },
+            )
+            .map(|_| ())
+    }
+
+    fn lend(
+        &self,
+        sandbox: SandboxId,
+        generation: u64,
+        queues: usize,
+    ) -> std::result::Result<Option<LentNetwork>, BoxError> {
+        if queues != 1 {
+            return Err(BoxError::new(
+                crate::error::UnsupportedSnafu {
+                    what: format!("a NIC of {queues} queue pairs (a slot's TAP has one queue)"),
+                }
+                .build(),
+            ));
+        }
+        self.claim_and_bind(sandbox, generation, None, Instant::now() + LEND_BOUND)?;
+        let queue = self.slots.lend(&sandbox).ok_or_else(|| {
+            BoxError::new(DaemonError::refused("the run's slot went meanwhile"))
+        })??;
+        let namespace = self.kernel.hub_namespace()?;
+        let owner = |label: &str, kind, fd| {
+            EndpointOwner::from_fd(label, kind, fd).map_err(|error| {
+                BoxError::new(DaemonError::io("observe a lent endpoint", label, error))
+            })
+        };
+        Ok(Some(LentNetwork {
+            queues: vec![owner("tap-queue", EndpointKind::TapQueue, queue)?],
+            namespace: owner("hub", EndpointKind::Namespace, namespace)?
+                .at_path(self.topology.hub_path()),
+        }))
+    }
+
+    fn admit(&self, admission: &EgressAdmission) -> std::result::Result<(), BoxError> {
+        let sandbox = admission.sandbox;
+        let claimed = self
+            .claim_and_bind(
+                sandbox,
+                admission.generation,
+                Some(&admission.policy_digest),
+                Instant::now() + LEND_BOUND,
+            )
+            .map_err(component("claim an admission's slot"))?;
+        // Queued for its worker; nothing waits for the answer.
+        self.net.admit(admission)?;
+        self.slots
+            .opened(&sandbox, (admission.epoch, admission.mark));
+        self.gates(admission.mark, claimed.generation, true)
+            .map_err(component("open an admission's gates"))
+    }
+
+    fn retire(
+        &self,
+        sandbox: SandboxId,
+        epoch: u64,
+        mark: u32,
+    ) -> std::result::Result<(), BoxError> {
+        let closed = match self.slots.claimed(&sandbox) {
+            Some((_, claimed)) => self.gates(mark, claimed.generation, false),
+            // A close whose elements are absent cuts nothing and still queues the `Retire`.
+            None => Ok(()),
+        };
+        self.slots.retiring((epoch, mark));
+        self.net.retire(sandbox, epoch, mark)?;
+        closed.map_err(component("close an admission's gates"))
+    }
+}
+
+impl RowObserver for NativeNetwork {
+    fn committed(&self, change: &RowChange) {
+        let gone = change.after.as_ref().is_none_or(|after| {
+            matches!(
+                after.state,
+                NodeState::Ended | NodeState::Paused | NodeState::Archiving
+            )
+        });
+        if gone && let Some(releases) = self.releases.lock().as_ref() {
+            let _ = releases.send(change.sandbox_id);
+        }
+    }
+}
+
+/// How the control process answers the network process's resume asks: a traffic resume of
+/// the paused run the request found, under the operation derived from it, so every request of
+/// one pause joins one resume.
+pub fn resume_answer<B: crate::backend::Backend>(
+    engine: agentrun_node::Engine<B>,
+) -> Arc<dyn Fn(&wire::Resume) -> wire::resumed::Outcome + Send + Sync> {
+    Arc::new(move |ask: &wire::Resume| {
+        let refused = |reason: String, retry_after_ms: Option<u64>| {
+            wire::resumed::Outcome::Refused(wire::ResumeRefused {
+                reason,
+                retry_after_ms,
+                explicit_resume_required: false,
+            })
+        };
+        let Ok(sandbox) = SandboxId::parse(&ask.sandbox_id) else {
+            return refused("the ask names no sandbox".to_owned(), None);
+        };
+        let Ok(bytes) = <[u8; 16]>::try_from(ask.paused_execution_id.as_slice()) else {
+            return refused("the ask names no paused run".to_owned(), None);
+        };
+        let execution = ExecutionId::from_uuid(Uuid::from_bytes(bytes));
+        let operation = OperationId::traffic_resume(sandbox, ask.paused_tenancy, execution);
+        let mutation = agentrun_node::Mutation {
+            operation_id: operation,
+            digest: SemanticDigest::of_bytes(operation.uuid().as_bytes()),
+            run: Some(execution),
+        };
+        match engine.resume(sandbox, mutation) {
+            Ok(view) => wire::resumed::Outcome::Resumed(wire::ResumedTo {
+                tenancy: view.entry().record.tenancy.0,
+                execution_id: view
+                    .execution_id()
+                    .map(|execution| execution.uuid().as_bytes().to_vec())
+                    .unwrap_or_default(),
+            }),
+            Err(error) => {
+                use agentrun_error::ErrorExt as _;
+                let retry = error
+                    .retry_after()
+                    .map(|after| u64::try_from(after.as_millis()).unwrap_or(u64::MAX));
+                refused(error.to_string(), retry)
+            }
+        }
+    })
+}
+
+/// The link to the network process: `<run_dir>/net/net.sock` dialled, and dialled again
+/// whenever the connection ends (100 ms doubling to 2 s while it refuses); each connection
+/// states everything first. Runs until `stop`.
+pub fn spawn_link(
+    plane: Arc<NetPlane>,
+    socket: PathBuf,
+    resume: Arc<dyn Fn(&wire::Resume) -> wire::resumed::Outcome + Send + Sync>,
+    stop: tokio_util::sync::CancellationToken,
+) -> std::io::Result<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("net-link".to_owned())
+        .spawn(move || {
+            let mut backoff = Duration::from_millis(100);
+            while !stop.is_cancelled() {
+                let answer = Arc::clone(&resume);
+                let connected = agentrun_node::subsystems::NetConnection::connect(
+                    &socket,
+                    &plane,
+                    Box::new(move |ask| answer(ask)),
+                );
+                match connected {
+                    Ok(connection) => {
+                        tracing::info!("the network process's link is up");
+                        backoff = Duration::from_millis(100);
+                        while !connection.ended() && !stop.is_cancelled() {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        if !stop.is_cancelled() {
+                            tracing::info!("the network process's link ended: dialling again");
+                        }
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "the network process does not answer yet");
+                        std::thread::sleep(backoff);
+                        backoff = (backoff * 2).min(Duration::from_secs(2));
+                    }
+                }
+            }
+        })
+}
+
+#[cfg(test)]
+#[path = "native/testkit.test.rs"]
+pub(crate) mod testkit;
+
+#[cfg(test)]
+#[path = "native.test.rs"]
+mod tests;

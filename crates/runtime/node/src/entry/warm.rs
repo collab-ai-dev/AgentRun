@@ -150,17 +150,50 @@ pub enum WarmKillOutcome {
     NotFound,
 }
 
-/// A profile of stock the node keeps by itself: `count` sandboxes of `key` built from `create`.
+/// A profile of stock the node keeps by itself: `count` running sandboxes of `key` and
+/// `frozen_count` frozen ones of `frozen_key`, each built from `create`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WarmProfile {
-    /// The warm key.
+    /// The warm key of its running stock.
     pub key: String,
-    /// The stock to keep, idle and building.
+    /// The running stock to keep, idle and building.
     pub count: usize,
+    /// The warm key of its frozen stock; unused while `frozen_count` is 0.
+    pub frozen_key: String,
+    /// The frozen stock to keep, idle and building.
+    pub frozen_count: usize,
     /// The create each build runs; its sandbox ID is minted anew for each.
     pub create: CreateRequest,
     /// The stock runs under its network.
     pub network_open: bool,
+    /// What each build binds beside its create: the network its egress is admitted under. Stock
+    /// is built with no request mount.
+    pub options: StartOptions,
+    /// The last build of the profile that failed.
+    pub last_failure: Option<WarmFailure>,
+}
+
+/// A build of a profile's stock that failed: the refusal's code, what it said, and when.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarmFailure {
+    /// The code of the failure, as the node's internal answers spell it.
+    pub code: &'static str,
+    /// What the failure said.
+    pub message: String,
+    /// When it failed, Unix milliseconds.
+    pub at_ms: i64,
+}
+
+/// What a build of stock is: its warm key, whether it runs under its network with egress open,
+/// and whether it is frozen into a local checkpoint before it enters the index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StockBuild {
+    /// The warm key.
+    pub key: String,
+    /// The stock runs under its network with egress open.
+    pub network_open: bool,
+    /// The stock is captured into a local checkpoint once its application is up.
+    pub frozen: bool,
 }
 
 /// What a round of the stock probe did.
@@ -230,6 +263,38 @@ impl<D: Driver + 'static> Engine<D> {
         self.create_with(&request.create, Some(&spec), None, &options)
     }
 
+    /// Builds stock as `build` says, of a template the node holds or, where `pull` names it, of
+    /// a registered template pulled first; `options` binds the network the stock's egress is
+    /// admitted under (withheld but where the stock runs under its network). Frozen stock never
+    /// opens its egress; a take does. Stock is built with no request mount and is never
+    /// resizable.
+    pub fn build_stock(
+        &self,
+        create: CreateRequest,
+        build: StockBuild,
+        pull: Option<crate::entry::TemplatePull>,
+        options: StartOptions,
+    ) -> Result<CreateOutcome> {
+        if build.key.is_empty() {
+            return Err(EngineError::invalid("a warm key is not empty"));
+        }
+        if !options.mounts.is_empty() {
+            return Err(EngineError::invalid("stock is built with no request mount"));
+        }
+        if create.vcpus_resize.is_some() || create.mem_resize.is_some() {
+            return Err(EngineError::invalid("stock is never resizable"));
+        }
+        let spec = WarmSpec {
+            key: build.key,
+            network_open: build.network_open && !build.frozen,
+            frozen: build.frozen,
+        };
+        match pull {
+            Some(pull) => self.create_pulling_as(create, pull, Some(&spec), None, options),
+            None => self.create_with(&create, Some(&spec), None, &options),
+        }
+    }
+
     /// Takes warm stock, in the take's fixed order.
     pub fn take(&self, request: TakeRequest) -> Result<CreateOutcome> {
         self.take_with(request, StartOptions::default())
@@ -282,7 +347,7 @@ impl<D: Driver + 'static> Engine<D> {
         // as capacity.
         let _restart_place = if request.restart_application {
             Some(
-                RestorePlace::enter(&core.restore_gate, GateEntry::Restore)
+                RestorePlace::enter(&core.restore_gate, GateEntry::Take)
                     .map_err(EngineError::refused)?,
             )
         } else {
@@ -381,7 +446,10 @@ impl<D: Driver + 'static> Engine<D> {
         if options.mounts.is_empty() {
             return Ok(MountedLive::default());
         }
-        match core.mounts.admit_live(sandbox, &options.mounts) {
+        match core
+            .mounts
+            .admit_live(sandbox, agentrun_mounts::StartKind::Take, &options.mounts)
+        {
             Ok(()) => {}
             Err(MountRefusal::Failed(error)) => {
                 return Err(TakeFailure::Destroy(Core::<D>::subsystem(
@@ -656,7 +724,7 @@ impl<D: Driver + 'static> Engine<D> {
             }));
         };
         let directory = std::path::PathBuf::from(&snapshot.directory);
-        let _place = RestorePlace::enter(&core.restore_gate, GateEntry::Restore)
+        let _place = RestorePlace::enter(&core.restore_gate, GateEntry::Take)
             .map_err(|refusal| give_back(EngineError::refused(refusal)))?;
         let generation = next_generation(entry.record.execution_generation).map_err(give_back)?;
         let journal = begin(
@@ -871,13 +939,44 @@ impl<D: Driver + 'static> Engine<D> {
         report
     }
 
-    /// The profiles of stock the node keeps by itself (a standalone node's own warm pools).
-    pub fn set_warm_profiles(&self, profiles: Vec<WarmProfile>) {
-        *self.core.warm_profiles.lock() = profiles;
+    /// The profiles of stock the node keeps by itself (a standalone node's own warm pools). A
+    /// profile whose running key was kept before keeps its last failure.
+    pub fn set_warm_profiles(&self, mut profiles: Vec<WarmProfile>) {
+        let mut held = self.core.warm_profiles.lock();
+        for profile in &mut profiles {
+            if profile.last_failure.is_none() {
+                profile.last_failure = held
+                    .iter()
+                    .find(|old| old.key == profile.key)
+                    .and_then(|old| old.last_failure.clone());
+            }
+        }
+        *held = profiles;
     }
 
-    /// Builds the stock each profile lacks, one sandbox at a time; answers what each build did.
-    /// A refusal (the ceiling, pressure, capacity) stops the profile's refill for this round.
+    /// Now on the engine's wall clock, Unix milliseconds: the clock stock's `ready_at` reads.
+    pub fn wall_clock_ms(&self) -> i64 {
+        self.core.now_ms()
+    }
+
+    /// The profiles of stock the node keeps by itself, with each one's last failure.
+    pub fn warm_profiles(&self) -> Vec<WarmProfile> {
+        self.core.warm_profiles.lock().clone()
+    }
+
+    /// The size a boot of the template `reference` runs at when its create names none; none
+    /// where the node holds no such template.
+    pub fn template_size(&self, reference: &str) -> Option<agentrun_domain::Size> {
+        self.core
+            .assembly
+            .resolve_template(reference)
+            .ok()
+            .map(|template| template.spec.size)
+    }
+
+    /// Builds the stock each profile lacks, one sandbox at a time, its running stock first;
+    /// answers what each build did. A refusal (the ceiling, pressure, capacity) stops that tier
+    /// of the profile for this round and is kept as the profile's last failure.
     pub fn refill_warm(&self) -> Vec<Result<SandboxId>> {
         let core = &self.core;
         let mut built = Vec::new();
@@ -888,35 +987,77 @@ impl<D: Driver + 'static> Engine<D> {
         let counts = core.stock.counts();
         for profile in profiles {
             let tenant = profile.create.sandbox_id.tenant();
-            let have = counts
-                .iter()
-                .find(|((t, key), _)| *t == tenant && *key == profile.key)
-                .map_or(0, |(_, count)| count.ready + count.held + count.building);
-            for _ in have..profile.count {
-                let mut create = profile.create.clone();
-                create.sandbox_id =
-                    SandboxId::from_uuid(tenant, Uuid::now_v7(), core.identity.node_tag());
-                create.digest = agentrun_identity::SemanticDigest::of_bytes(
-                    create.sandbox_id.to_string().as_bytes(),
-                );
-                create.placement_operation_id = None;
-                create.target_instance = None;
-                let sandbox = create.sandbox_id;
-                let result = self
-                    .build_warm(WarmBuildRequest {
-                        create,
-                        key: profile.key.clone(),
-                        network_open: profile.network_open,
-                    })
-                    .map(|_| sandbox);
-                let stop = result.is_err();
-                built.push(result);
-                if stop {
-                    break;
+            let have = |key: &str| {
+                counts
+                    .iter()
+                    .find(|((t, k), _)| *t == tenant && k == key)
+                    .map_or(0, |(_, count)| count.ready + count.held + count.building)
+            };
+            let tiers = [
+                (profile.key.as_str(), profile.count, false),
+                (profile.frozen_key.as_str(), profile.frozen_count, true),
+            ];
+            for (key, wanted, frozen) in tiers {
+                if wanted == 0 || key.is_empty() {
+                    continue;
+                }
+                for _ in have(key)..wanted {
+                    let mut create = profile.create.clone();
+                    create.sandbox_id =
+                        SandboxId::from_uuid(tenant, Uuid::now_v7(), core.identity.node_tag());
+                    create.digest = agentrun_identity::SemanticDigest::of_bytes(
+                        create.sandbox_id.to_string().as_bytes(),
+                    );
+                    create.placement_operation_id = None;
+                    create.target_instance = None;
+                    let sandbox = create.sandbox_id;
+                    let result = self
+                        .build_stock(
+                            create,
+                            StockBuild {
+                                key: key.to_owned(),
+                                network_open: profile.network_open,
+                                frozen,
+                            },
+                            None,
+                            profile.options.clone(),
+                        )
+                        .map(|_| sandbox);
+                    if let Err(error) = &result {
+                        self.keep_failure(&profile.key, error);
+                    }
+                    let stop = result.is_err();
+                    built.push(result);
+                    if stop {
+                        break;
+                    }
                 }
             }
         }
         built
+    }
+
+    /// Keeps `error` as the last failure of the profile of running key `key`.
+    fn keep_failure(&self, key: &str, error: &EngineError) {
+        use agentrun_error::ErrorExt as _;
+        let code = match error.status_code() {
+            agentrun_error::StatusCode::Internal(code) => code.as_str(),
+            agentrun_error::StatusCode::Public(answer) => answer.code.as_str(),
+        };
+        let failure = WarmFailure {
+            code,
+            message: error.to_string(),
+            at_ms: self.core.now_ms(),
+        };
+        if let Some(profile) = self
+            .core
+            .warm_profiles
+            .lock()
+            .iter_mut()
+            .find(|profile| profile.key == key)
+        {
+            profile.last_failure = Some(failure);
+        }
     }
 
     /// Rebuilds the warm index from the rows of stock, as a restart finds them: a row whose VM

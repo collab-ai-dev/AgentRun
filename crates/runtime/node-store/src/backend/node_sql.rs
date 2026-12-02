@@ -709,6 +709,15 @@ pub(crate) fn get_attachment(
     .optional()
 }
 
+pub(crate) fn attachments(conn: &Connection) -> SqlResult<Vec<MountAttachmentRow>> {
+    collect(
+        conn,
+        &format!("{ATTACHMENT} ORDER BY sandbox_id, mount_name"),
+        [],
+        attachment,
+    )
+}
+
 pub(crate) fn attachments_of_sandbox(
     conn: &Connection,
     sandbox: &SandboxId,

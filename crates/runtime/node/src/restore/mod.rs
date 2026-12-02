@@ -135,6 +135,29 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         RestoreFailure::NotStarted(error)
     };
     let seed = seed(core).map_err(unwind)?;
+    // A NIC takes its slot's TAP queue and the hub, lent for the start.
+    let lent = crate::entry::admit::lend_network(
+        core,
+        &input.operation,
+        input.sandbox,
+        input.generation.0,
+        &description,
+    )
+    .map_err(unwind)?;
+    let network = match lent
+        .as_ref()
+        .map(|lent| lent.attachment(core.identity.process_epoch()))
+    {
+        None => NetworkAttachment::None,
+        Some(Ok(network)) => network,
+        Some(Err(error)) => {
+            return Err(unwind(EngineError::Driver {
+                operation: "lend the network",
+                source: error,
+                location: snafu::location!(),
+            }));
+        }
+    };
     let layered = core.assembly.memory_layers(input.sandbox, input.generation);
     let memory = match &layered {
         Some(layered) => MemorySource::Layers {
@@ -155,7 +178,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
                 owner: &claim,
                 template: input.template,
                 network_adapter_profile_version: 1,
-                network: NetworkAttachment::None,
+                network,
                 devices: Vec::new(),
                 deadline: input.deadline,
             },

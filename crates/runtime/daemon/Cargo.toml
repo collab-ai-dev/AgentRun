@@ -15,12 +15,16 @@ path = "src/main.rs"
 agentrun-agent-link.workspace = true
 agentrun-allocator.workspace = true
 agentrun-capability.workspace = true
+agentrun-domain.workspace = true
 agentrun-egress.workspace = true
 agentrun-error.workspace = true
 agentrun-identity.workspace = true
 agentrun-internal-api.workspace = true
 agentrun-launch.workspace = true
+agentrun-metrics.workspace = true
+agentrun-mounts.workspace = true
 agentrun-net.workspace = true
+agentrun-network-policy.workspace = true
 agentrun-node.workspace = true
 agentrun-node-api.workspace = true
 agentrun-node-channel.workspace = true
@@ -28,12 +32,14 @@ agentrun-node-config.workspace = true
 agentrun-node-store.workspace = true
 agentrun-owner-ingress.workspace = true
 agentrun-remote.workspace = true
+agentrun-ticket.workspace = true
 agentrun-tls.workspace = true
 agentrun-vmm-cloud-hypervisor.workspace = true
 agentrun-vmm-driver.workspace = true
 agentrun-vmm-firecracker.workspace = true
 agentrun-vmm-ir.workspace = true
 agentrun-vmm-simulated.workspace = true
+ahash.workspace = true
 axum.workspace = true
 bytes.workspace = true
 hex.workspace = true
@@ -41,7 +47,8 @@ http.workspace = true
 http-body-util.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
 parking_lot.workspace = true
-rustix = { workspace = true, features = ["net", "process"] }
+prost.workspace = true
+rustix = { workspace = true, features = ["net", "param", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -52,7 +59,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-agentrun-domain.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 

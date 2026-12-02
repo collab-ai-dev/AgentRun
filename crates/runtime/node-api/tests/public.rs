@@ -428,7 +428,6 @@ async fn what_a_standalone_node_cannot_do_answers_unsupported_and_an_unknown_act
         ("GET", "/v1/templates".to_owned(), None),
         ("GET", "/v1/templates/acme/base".to_owned(), None),
         ("GET", "/v1/toolkits".to_owned(), None),
-        ("GET", "/v1/warm-profiles".to_owned(), None),
         ("GET", "/v1/network-policies".to_owned(), None),
     ] {
         let answer = call(

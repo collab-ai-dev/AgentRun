@@ -5,8 +5,10 @@
 //! node, which discovers and adopts the VMs still running.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use agentrun_error::Disposition;
 use agentrun_identity::{BackendId, OperationId};
@@ -14,10 +16,10 @@ use agentrun_vmm_driver::discovery::HostView;
 use agentrun_vmm_driver::jail::run_dir::RunDir;
 use agentrun_vmm_driver::{ExitSignal, ExitStatus, ExitWatch, FileIdentity};
 use agentrun_vmm_ir::{OwnerManifest, VmDescription};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::fault::{Armed, Call, Fault};
-use crate::guest::{Server, SimulatedGuest};
+use crate::guest::{GuestWorkload, Server, SimulatedGuest};
 
 /// One driver call as the simulated host saw it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,7 +111,82 @@ struct Inner {
     ticks: AtomicU64,
     faults: Mutex<Vec<Armed>>,
     events: Mutex<Vec<SimEvent>>,
+    breakpoints: Mutex<Vec<Breakpoint>>,
+    workload: Mutex<Option<Arc<dyn GuestWorkload>>>,
 }
+
+/// Which edge of a driver call a [`Breakpoint`] stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edge {
+    /// The call's entry, before it does anything.
+    Entry,
+    /// The call's return, after its effect and before its caller sees the answer.
+    Return,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Armed,
+    Holding,
+    Released,
+}
+
+#[derive(Debug)]
+struct BreakState {
+    call: &'static str,
+    edge: Edge,
+    vm: Option<BackendId>,
+    phase: Mutex<Phase>,
+    changed: Condvar,
+}
+
+/// A breakpoint at a driver call, as a debugger sets one at a VMM driver operation: the first
+/// thread that reaches the call's edge stops there and is held until [`Breakpoint::release`].
+/// A thread never released never runs again, as the thread of a process killed at the
+/// breakpoint.
+#[derive(Clone, Debug)]
+pub struct Breakpoint {
+    state: Arc<BreakState>,
+}
+
+impl Breakpoint {
+    /// The driver call it names.
+    pub fn call(&self) -> &'static str {
+        self.state.call
+    }
+
+    /// Waits until a thread stopped at the breakpoint; false if none did within `timeout`.
+    pub fn wait_held(&self, timeout: Duration) -> bool {
+        let mut phase = self.state.phase.lock();
+        if *phase == Phase::Armed {
+            let _ = self.state.changed.wait_for(&mut phase, timeout);
+        }
+        *phase != Phase::Armed
+    }
+
+    /// Whether a thread stopped at the breakpoint.
+    pub fn held(&self) -> bool {
+        *self.state.phase.lock() != Phase::Armed
+    }
+
+    /// Lets the held thread (and every later one) go on.
+    pub fn release(&self) {
+        *self.state.phase.lock() = Phase::Released;
+        self.state.changed.notify_all();
+    }
+
+    fn stop_here(&self) {
+        let mut phase = self.state.phase.lock();
+        *phase = Phase::Holding;
+        self.state.changed.notify_all();
+        while *phase == Phase::Holding {
+            self.state.changed.wait(&mut phase);
+        }
+    }
+}
+
+/// The hosts of this process, by the system directory of the node that runs on each.
+static SHARED: OnceLock<Mutex<HashMap<PathBuf, SimHost>>> = OnceLock::new();
 
 /// The simulated host. Cloning it shares it.
 #[derive(Clone, Debug)]
@@ -131,6 +208,63 @@ impl SimHost {
         inner.ticks.store(1_000, Ordering::SeqCst);
         SimHost {
             inner: Arc::new(inner),
+        }
+    }
+
+    /// The host of the node whose system directory is `system_dir`, the same one for every
+    /// control process of this OS process: a control process that stops and starts again
+    /// within one process (a restart) finds the VMs its predecessor left running.
+    pub fn shared(system_dir: &Path) -> SimHost {
+        let hosts = SHARED.get_or_init(|| Mutex::new(HashMap::new()));
+        hosts
+            .lock()
+            .entry(system_dir.to_path_buf())
+            .or_default()
+            .clone()
+    }
+
+    /// Runs `workload` behind the agent port of every guest this host starts from now on, in
+    /// place of the built-in agent that runs no workload.
+    pub fn run_workload(&self, workload: Arc<dyn GuestWorkload>) {
+        *self.inner.workload.lock() = Some(workload);
+    }
+
+    pub(crate) fn workload(&self) -> Option<Arc<dyn GuestWorkload>> {
+        self.inner.workload.lock().clone()
+    }
+
+    /// Stops the next driver call named `call` (`create`, `restore`, `suspend`, `snapshot`,
+    /// `checkpoint`, `checkpoint_held`, `resume_held`, `resize`, `kill`, `end`) at `edge`, of
+    /// any VM where `vm` is none.
+    pub fn break_at(&self, call: &'static str, edge: Edge, vm: Option<BackendId>) -> Breakpoint {
+        let breakpoint = Breakpoint {
+            state: Arc::new(BreakState {
+                call,
+                edge,
+                vm,
+                phase: Mutex::new(Phase::Armed),
+                changed: Condvar::new(),
+            }),
+        };
+        self.inner.breakpoints.lock().push(breakpoint.clone());
+        breakpoint
+    }
+
+    /// A driver call reached `edge`: a breakpoint armed there holds the thread.
+    pub(crate) fn reach(&self, call: &'static str, edge: Edge, vm: Option<BackendId>) {
+        let hit = {
+            let mut breakpoints = self.inner.breakpoints.lock();
+            let index = breakpoints.iter().position(|breakpoint| {
+                let state = &breakpoint.state;
+                state.call == call
+                    && state.edge == edge
+                    && (state.vm.is_none() || state.vm == vm)
+                    && *state.phase.lock() == Phase::Armed
+            });
+            index.map(|index| breakpoints.remove(index))
+        };
+        if let Some(breakpoint) = hit {
+            breakpoint.stop_here();
         }
     }
 

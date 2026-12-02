@@ -56,7 +56,7 @@ fn the_node_tag_is_drawn_once_for_the_node_id() {
     let key = OwnerKey::from_bytes([9; 32]);
     let node = NodeId::parse("node1").unwrap();
     let store = open();
-    let mut first =
+    let first =
         NodeIdentity::establish(&store, node.clone(), store_identity.instance, key.clone())
             .unwrap();
     let tag = first.node_tag();
@@ -79,4 +79,33 @@ fn the_node_tag_is_drawn_once_for_the_node_id() {
     let claim = accepted.sign_claim(sandbox(), None, 4).unwrap();
     claim.verify(accepted.owner_key()).unwrap();
     assert_eq!(claim.generation, 4);
+}
+
+#[test]
+fn a_tag_drawn_again_is_the_tag_of_every_copy_of_the_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_identity = StoreIdentity {
+        instance: InstanceId::from_uuid(agentrun_identity::Uuid::now_v7()),
+        boot_id: "b".into(),
+    };
+    let store = NodeStore::open(
+        StoreConfig::new(dir.path()),
+        store_identity.clone(),
+        Box::new(RowCountBook::default()),
+    )
+    .unwrap();
+    let identity = NodeIdentity::establish(
+        &store,
+        NodeId::parse("node1").unwrap(),
+        store_identity.instance,
+        OwnerKey::from_bytes([9; 32]),
+    )
+    .unwrap();
+    let engine_copy = identity.clone();
+    let redrawn = identity.redraw_tag(&store).unwrap();
+    assert_eq!(engine_copy.node_tag(), redrawn);
+    engine_copy.accept_tag(&store).unwrap();
+    assert!(identity.tag_accepted());
+    engine_copy.accept_tag(&store).unwrap();
+    assert!(identity.redraw_tag(&store).is_err());
 }

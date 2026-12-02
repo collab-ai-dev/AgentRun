@@ -254,6 +254,89 @@ impl SqliteDatabase {
         self.path.as_deref()
     }
 
+    /// SQLite's own checks of the file: `integrity_check` and `foreign_key_check`. Answers each
+    /// problem found; none on a sound file.
+    pub fn integrity(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock();
+        let mut problems = Vec::new();
+        let mut check = conn.prepare("PRAGMA integrity_check").map_err(classify)?;
+        let lines = check
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(classify)?;
+        for line in lines {
+            let line = line.map_err(classify)?;
+            if line != "ok" {
+                problems.push(line);
+            }
+        }
+        let mut keys = conn.prepare("PRAGMA foreign_key_check").map_err(classify)?;
+        let missing = keys
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(classify)?;
+        for row in missing {
+            let (table, rowid, parent) = row.map_err(classify)?;
+            let rowid = rowid.map_or_else(|| "?".to_owned(), |r| r.to_string());
+            problems.push(format!(
+                "row {rowid} of {table} names a row of {parent} that is not there"
+            ));
+        }
+        Ok(problems)
+    }
+
+    /// Loads rows in one transaction whose foreign keys are checked at its commit (a row may name
+    /// one loaded after it); a row whose key is present replaces it (the layout's own rows, made
+    /// at open). Answers the rows loaded.
+    pub fn load(&self, rows: &mut dyn Iterator<Item = Result<Row>>) -> Result<u64> {
+        let conn = self.conn.lock();
+        if !conn.is_autocommit() {
+            let _ = conn.execute_batch("ROLLBACK");
+        }
+        conn.execute_batch("BEGIN IMMEDIATE; PRAGMA defer_foreign_keys=ON;")
+            .map_err(classify)?;
+        let mut open = Open {
+            conn: &conn,
+            finished: false,
+        };
+        let result = (|| {
+            let mut tx = SqliteTx {
+                conn: &conn,
+                access: Access::Write,
+                clock: self.clock.as_ref(),
+                now: None,
+                stamp: None,
+            };
+            let mut loaded = 0;
+            for row in rows {
+                let row = row?;
+                if !tx.update(&row)? {
+                    tx.insert(&row)?;
+                }
+                loaded += 1;
+            }
+            Ok(loaded)
+        })();
+        open.finished = true;
+        match result {
+            Ok(loaded) => match conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(loaded),
+                Err(error) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(classify(error))
+                }
+            },
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
     /// Runs `body` as one transaction. A body that panics leaves no transaction open: the guard
     /// rolls it back as the panic unwinds.
     pub fn transaction(

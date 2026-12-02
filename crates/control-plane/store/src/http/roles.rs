@@ -10,7 +10,7 @@ use crate::error::{ConfigSnafu, Result};
 pub enum AccessRole {
     /// Tenants and policies, node registration and watch, operations, archives and handoffs,
     /// anchors, artifact reads, templates, network policies, the toolkit catalog, a toolkit's
-    /// delete and push flag, tools release reads.
+    /// delete and push flag, tools release reads, the present copies a publishing node asks.
     ApiServer,
     /// Pending operations and leases, the node snapshot and node contact, the reap tenure, the
     /// tenant policy snapshot (quota reconciliation reads it), artifact staging and transitions,

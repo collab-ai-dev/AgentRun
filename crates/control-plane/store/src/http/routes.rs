@@ -22,8 +22,8 @@ use super::{
 };
 use crate::backend::Access;
 use crate::logic::{
-    anchors, archives, artifacts, condemnations, evacuations, handoffs, network, nodes, notices,
-    operations, page, templates, tenants, tenures, toolkits,
+    anchors, archives, artifacts, condemnations, copies, evacuations, handoffs, network, nodes,
+    notices, operations, page, templates, tenants, tenures, toolkits,
 };
 
 const A: R = R::ApiServer;
@@ -118,6 +118,10 @@ pub(super) fn router() -> Router<AppState> {
         .route("/internal/v1/artifacts/{artifact_id}/objects", post(post_artifact_objects))
         // Collection.
         .route("/internal/v1/origins/{origin_id}/reached", post(post_reached))
+        .route(
+            "/internal/v1/origins/{origin_id}/present-copies",
+            post(post_present_copies),
+        )
         .route(
             "/internal/v1/origins/{origin_id}/condemnations",
             get(get_condemnations).post(post_condemnation),
@@ -1067,6 +1071,20 @@ async fn post_reached(
     let request = decode_or_return!(models::ObjectReachQuery, body);
     respond(&s, Access::Read, move |tx| {
         condemnations::reach(tx, &origin_id, &request).map(Answer::ok)
+    })
+    .await
+}
+
+async fn post_present_copies(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(origin_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    admit_or_return!(s, headers, &[A]);
+    let request = decode_or_return!(models::OriginCopiesRequest, body);
+    respond(&s, Access::Read, move |tx| {
+        copies::present(tx, &origin_id, &request).map(Answer::ok)
     })
     .await
 }

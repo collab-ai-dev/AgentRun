@@ -1,0 +1,695 @@
+//! The slot stock composed: the stock's decisions ([`SlotStock`]) carried out over the IPAM's
+//! generations ([`Ipam`]), the hub's slot elements ([`HubTables`]) and the kernel
+//! ([`HubKernel`]).
+//!
+//! - **Refill workers** ask the stock for their next work ([`SlotBook::work_once`]): build a
+//!   slot (a generation, its TAP, one transaction of its elements), recycle a ready released
+//!   slot into a new generation in one transaction, or destroy one (its elements, then its
+//!   TAP); every generation a recycle or a destroy leaves goes to the sweep.
+//! - **A claim** ([`SlotBook::claim`]) gives a sandbox's run a ready slot at once; with none it
+//!   builds the run's own slot under an inline permit, or waits for a refill until its
+//!   deadline. A run keeps its slot until its release, which hands the slot back to the stock:
+//!   it is ready for a recycle once its VMM exited (the engine releases after that) and its
+//!   egress worker confirmed its last admission's retirement.
+//! - **The sweep** takes the retired generations when a pass is due, and gives them back to
+//!   the IPAM once the pass deleted what they left.
+//! - **Restart**: at stop every slot the process holds stays in the hub and is recorded in
+//!   `<system_dir>/slot-stock.json`; the next start reads the record once, removes it, holds
+//!   each slot's generation again and attaches to its TAP. A slot whose plan digest is another
+//!   is queued for destruction.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use agentrun_error::BoxError;
+use agentrun_identity::{SandboxId, Uuid};
+use agentrun_net::{
+    HostNames, HubTables, IfName, Ipam, ReleaseTicket, SlotElements, SlotGeneration, SlotStock,
+    StockSettings, Work, Zone, pass_due,
+};
+use ahash::AHashMap;
+use parking_lot::{Condvar, Mutex, MutexGuard};
+use serde::{Deserialize, Serialize};
+
+use super::kernel::{HubKernel, SlotQueue};
+
+/// The record of the slots a stopped process left in the hub.
+pub const STOCK_RECORD: &str = "slot-stock.json";
+
+/// The record's schema.
+const RECORD_SCHEMA: u32 = 1;
+
+/// The most generations one sweep pass takes.
+pub const SWEEP_MOST: usize = 4_096;
+
+/// How long a worker waits after a build failed.
+const BUILD_BACKOFF: Duration = Duration::from_millis(100);
+
+/// How long a retirement no worker confirmed is remembered.
+const UNCONFIRMED_FOR: Duration = Duration::from_secs(60);
+
+/// One slot: a TAP in the hub serving one generation.
+#[derive(Debug)]
+pub struct Slot {
+    /// The name its TAP is hashed from: a stock name, or a create's own.
+    name: String,
+    tap: IfName,
+    generation: SlotGeneration,
+    queue: Box<dyn SlotQueue>,
+}
+
+impl Slot {
+    fn elements(&self) -> SlotElements {
+        SlotElements {
+            tap: self.tap.clone(),
+            index: self.queue.index(),
+            generation: self.generation,
+        }
+    }
+}
+
+/// What a claim gives a sandbox's run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claimed {
+    /// The slot's TAP.
+    pub tap: IfName,
+    /// The generation it serves.
+    pub generation: SlotGeneration,
+}
+
+/// A slot a sandbox's run holds.
+#[derive(Debug)]
+struct Held {
+    slot: Slot,
+    run: u64,
+    /// The run's last admission, whose retirement frees the slot.
+    admission: Option<(u64, u32)>,
+}
+
+#[derive(Debug)]
+struct Book {
+    ipam: Ipam,
+    stock: SlotStock<Slot>,
+    held: AHashMap<SandboxId, Held>,
+    /// Admissions whose retirement was queued and no worker confirmed yet.
+    unconfirmed: AHashMap<(u64, u32), Instant>,
+    /// Released slots waiting for their admission's confirmation.
+    awaiting: AHashMap<(u64, u32), ReleaseTicket>,
+    /// An allocation found the pools spent while generations waited for the sweep.
+    pool_spent: bool,
+}
+
+/// What the book is built from.
+#[derive(Clone, Debug)]
+pub struct SlotSettings {
+    /// The MTU of every TAP.
+    pub mtu: u32,
+    /// The stock's settings.
+    pub stock: StockSettings,
+    /// The digest of the build plan: a recorded slot of another plan is destroyed.
+    pub plan: String,
+    /// Where the record of a stopped process's slots is kept.
+    pub record: PathBuf,
+}
+
+/// One slot of the record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotRecord {
+    name: String,
+    tap: String,
+    zone: u16,
+    subnet: u32,
+    /// The sandbox and run that held it, for a slot that was not stocked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held_by: Option<(String, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StockRecord {
+    schema: u32,
+    plan: String,
+    slots: Vec<SlotRecord>,
+}
+
+/// What a takeover found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TakenOver {
+    /// Slots stocked again.
+    pub stocked: usize,
+    /// Slots held again by their sandbox's run.
+    pub held: usize,
+    /// Slots queued for destruction.
+    pub doomed: usize,
+    /// Records refused (a generation held twice, a TAP that is gone).
+    pub refused: usize,
+    /// The elements of every slot kept, which the hub's seal builds.
+    pub elements: Vec<SlotElements>,
+}
+
+/// The slot stock of a node over its kernel.
+pub struct SlotBook {
+    names: HostNames,
+    tables: HubTables,
+    kernel: std::sync::Arc<dyn HubKernel>,
+    settings: SlotSettings,
+    book: Mutex<Book>,
+    /// A slot was stocked: claims that wait look again.
+    stocked: Condvar,
+}
+
+impl std::fmt::Debug for SlotBook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let book = self.book.lock();
+        f.debug_struct("SlotBook")
+            .field("ready", &book.stock.ready())
+            .field("held", &book.held.len())
+            .finish_non_exhaustive()
+    }
+}
+
+fn failed(reason: impl Into<String>) -> BoxError {
+    BoxError::new(crate::DaemonError::refused(reason))
+}
+
+impl SlotBook {
+    /// The book of `ipam`'s generations over `kernel`.
+    pub fn new(
+        names: HostNames,
+        tables: HubTables,
+        kernel: std::sync::Arc<dyn HubKernel>,
+        ipam: Ipam,
+        settings: SlotSettings,
+    ) -> Result<SlotBook, BoxError> {
+        let stock = SlotStock::new(settings.stock).map_err(BoxError::new)?;
+        Ok(SlotBook {
+            names,
+            tables,
+            kernel,
+            settings,
+            book: Mutex::new(Book {
+                ipam,
+                stock,
+                held: AHashMap::new(),
+                unconfirmed: AHashMap::new(),
+                awaiting: AHashMap::new(),
+                pool_spent: false,
+            }),
+            stocked: Condvar::new(),
+        })
+    }
+
+    /// Ready slots.
+    pub fn ready(&self) -> usize {
+        self.book.lock().stock.ready()
+    }
+
+    /// Slots runs hold.
+    pub fn held(&self) -> usize {
+        self.book.lock().held.len()
+    }
+
+    /// Released slots not ready yet, and slots waiting for destruction.
+    pub fn returning(&self) -> (usize, usize) {
+        let book = self.book.lock();
+        (book.stock.released(), book.stock.doomed())
+    }
+
+    /// Generations waiting for the sweep.
+    pub fn sweeping(&self) -> usize {
+        self.book.lock().ipam.waiting_for_sweep()
+    }
+
+    /// The generation `sandbox`'s run holds, where it holds a slot.
+    pub fn claimed(&self, sandbox: &SandboxId) -> Option<(u64, Claimed)> {
+        self.book.lock().held.get(sandbox).map(|held| {
+            (
+                held.run,
+                Claimed {
+                    tap: held.slot.tap.clone(),
+                    generation: held.slot.generation,
+                },
+            )
+        })
+    }
+
+    /// The sandboxes whose runs hold a slot.
+    pub fn holders(&self) -> Vec<SandboxId> {
+        self.book.lock().held.keys().copied().collect()
+    }
+
+    /// A copy of the TAP queue of the slot `sandbox`'s run holds, for its VMM.
+    pub fn lend(&self, sandbox: &SandboxId) -> Option<Result<std::os::fd::OwnedFd, BoxError>> {
+        self.book
+            .lock()
+            .held
+            .get(sandbox)
+            .map(|held| held.slot.queue.lend())
+    }
+
+    /// A generation, or why there is none.
+    fn allocate(&self) -> Result<SlotGeneration, BoxError> {
+        let mut book = self.book.lock();
+        match book.ipam.allocate(Instant::now()) {
+            Ok(generation) => Ok(generation),
+            Err(error) => {
+                book.pool_spent = book.ipam.waiting_for_sweep() > 0;
+                Err(BoxError::new(error))
+            }
+        }
+    }
+
+    fn retire(&self, generation: SlotGeneration) {
+        self.book.lock().ipam.retire(generation, Instant::now());
+    }
+
+    /// Builds one slot named `name` over a new generation: its TAP, then its elements in one
+    /// transaction. A failed step removes what it made and retires the generation.
+    fn build(&self, name: String, tap: IfName) -> Result<Slot, BoxError> {
+        let generation = self.allocate()?;
+        let queue = match self.kernel.make_tap(&tap, self.settings.mtu) {
+            Ok(queue) => queue,
+            Err(error) => {
+                self.retire(generation);
+                return Err(error);
+            }
+        };
+        let slot = Slot {
+            name,
+            tap,
+            generation,
+            queue,
+        };
+        if let Err(error) = self
+            .kernel
+            .hub(&self.tables.build(&slot.elements()), "a slot's build")
+        {
+            self.destroy(slot);
+            return Err(error);
+        }
+        Ok(slot)
+    }
+
+    /// A stocked slot's build, under a fresh stock name.
+    fn build_stocked(&self) -> Result<Slot, BoxError> {
+        let name = Uuid::now_v7().to_string();
+        let tap = self.names.stock_tap(&name);
+        self.build(name, tap)
+    }
+
+    /// Destroys a slot: its elements in one transaction, then its TAP; its generation goes to
+    /// the sweep, which deletes whatever of it a failed step left.
+    fn destroy(&self, slot: Slot) {
+        if let Err(error) = self.kernel.hub(
+            &self.tables.destroy_slot(&slot.elements()),
+            "a slot's destroy",
+        ) {
+            tracing::warn!(tap = %slot.tap, %error, "a slot's elements were not removed");
+        }
+        let generation = slot.generation;
+        if let Err(error) = slot.queue.destroy() {
+            tracing::warn!(tap = %slot.tap, %error, "a slot's TAP was not removed");
+        }
+        self.retire(generation);
+    }
+
+    /// Recycles a ready released slot into a new generation: one transaction moves its TAP's
+    /// keys and builds the new generation's elements, then the queue is drained and reset. A
+    /// failed step destroys the slot and retires both generations.
+    fn recycle(&self, mut slot: Slot) {
+        let next = match self.allocate() {
+            Ok(next) => next,
+            Err(error) => {
+                tracing::debug!(%error, "no generation to recycle a slot into");
+                self.book.lock().stock.recycle_failed();
+                self.destroy(slot);
+                return;
+            }
+        };
+        let moved = self
+            .kernel
+            .hub(
+                &self.tables.regenerate(&slot.elements(), &next),
+                "a slot's recycle",
+            )
+            .and_then(|()| slot.queue.reset());
+        match moved {
+            Ok(()) => {
+                let old = std::mem::replace(&mut slot.generation, next);
+                let mut book = self.book.lock();
+                book.ipam.retire(old, Instant::now());
+                book.stock.recycled(slot);
+                drop(book);
+                self.stocked.notify_all();
+            }
+            Err(error) => {
+                tracing::warn!(tap = %slot.tap, %error, "a slot's recycle failed: it is destroyed");
+                {
+                    let mut book = self.book.lock();
+                    book.stock.recycle_failed();
+                    book.ipam.retire(next, Instant::now());
+                }
+                self.destroy(slot);
+            }
+        }
+    }
+
+    /// One refill worker's step: the stock's next work, carried out. Answers how long the
+    /// worker waits before its next step.
+    pub fn work_once(&self) -> Duration {
+        let work = {
+            let mut book = self.book.lock();
+            let now = Instant::now();
+            let Book {
+                unconfirmed,
+                awaiting,
+                stock,
+                ..
+            } = &mut *book;
+            unconfirmed.retain(|_, at| now.saturating_duration_since(*at) < UNCONFIRMED_FOR);
+            // A release whose confirmation never came is destroyed by the stock meanwhile.
+            awaiting.retain(|key, _| unconfirmed.contains_key(key));
+            stock.next_work(now)
+        };
+        match work {
+            Work::Build => {
+                let started = Instant::now();
+                match self.build_stocked() {
+                    Ok(slot) => {
+                        let now = Instant::now();
+                        self.book.lock().stock.built(
+                            slot,
+                            now.saturating_duration_since(started),
+                            now,
+                        );
+                        self.stocked.notify_all();
+                        Duration::ZERO
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "a slot's build failed");
+                        self.book.lock().stock.build_failed();
+                        BUILD_BACKOFF
+                    }
+                }
+            }
+            Work::Recycle(slot) => {
+                self.recycle(slot);
+                Duration::ZERO
+            }
+            Work::Destroy(slot) => {
+                self.destroy(slot);
+                Duration::ZERO
+            }
+            Work::Wait(wait) => wait,
+        }
+    }
+
+    /// Gives run `run` of `sandbox` a slot: the one it holds, a ready one at once, or the run's
+    /// own built under an inline permit; with neither it waits for a refill until `deadline`.
+    /// A slot of an earlier run of the sandbox is released first: its VMM is gone.
+    pub fn claim(
+        &self,
+        sandbox: SandboxId,
+        run: u64,
+        deadline: Instant,
+    ) -> Result<Claimed, BoxError> {
+        let mut book = self.book.lock();
+        if let Some(held) = book.held.get(&sandbox) {
+            if held.run == run {
+                return Ok(Claimed {
+                    tap: held.slot.tap.clone(),
+                    generation: held.slot.generation,
+                });
+            }
+            if let Some(earlier) = book.held.remove(&sandbox) {
+                Self::give_back(&mut book, earlier, Instant::now());
+            }
+        }
+        book.stock.start_began(Instant::now());
+        let claimed = self.take_or_build(&mut book, sandbox, run, deadline);
+        book.stock.start_ended(Instant::now());
+        let slot = claimed?;
+        let claimed = Claimed {
+            tap: slot.tap.clone(),
+            generation: slot.generation,
+        };
+        book.held.insert(
+            sandbox,
+            Held {
+                slot,
+                run,
+                admission: None,
+            },
+        );
+        Ok(claimed)
+    }
+
+    fn take_or_build(
+        &self,
+        book: &mut MutexGuard<'_, Book>,
+        sandbox: SandboxId,
+        run: u64,
+        deadline: Instant,
+    ) -> Result<Slot, BoxError> {
+        // The first look takes, or raises the stock's target by one.
+        let mut look = true;
+        loop {
+            if look || book.stock.ready() > 0 {
+                look = false;
+                if let Some(slot) = book.stock.take(Instant::now()) {
+                    return Ok(slot);
+                }
+            }
+            if book.stock.inline_permit() {
+                let tap = self.names.sandbox_tap(&sandbox, run);
+                let built =
+                    MutexGuard::unlocked(book, || self.build(format!("{sandbox}/{run}"), tap));
+                book.stock.inline_done();
+                return built;
+            }
+            if Instant::now() >= deadline {
+                return Err(failed(format!(
+                    "no ready slot and no build permit for {sandbox} by its deadline"
+                )));
+            }
+            self.stocked.wait_until(book, deadline);
+        }
+    }
+
+    /// The run of `sandbox` opened the admission `key` on its slot.
+    pub fn opened(&self, sandbox: &SandboxId, key: (u64, u32)) {
+        if let Some(held) = self.book.lock().held.get_mut(sandbox) {
+            held.admission = Some(key);
+        }
+    }
+
+    /// The admission `key`'s retirement was queued for its egress worker.
+    pub fn retiring(&self, key: (u64, u32)) {
+        self.book.lock().unconfirmed.insert(key, Instant::now());
+    }
+
+    /// An egress worker confirmed the admission `key` is retired: a released slot that waited
+    /// for it is ready.
+    pub fn retired(&self, key: (u64, u32)) {
+        let mut book = self.book.lock();
+        book.unconfirmed.remove(&key);
+        if let Some(ticket) = book.awaiting.remove(&key) {
+            book.stock.retired(ticket);
+        }
+    }
+
+    /// Releases the slot `sandbox`'s run holds, after its VMM exited; answers the generation it
+    /// served.
+    pub fn release(&self, sandbox: &SandboxId) -> Option<SlotGeneration> {
+        let mut book = self.book.lock();
+        let held = book.held.remove(sandbox)?;
+        let generation = held.slot.generation;
+        Self::give_back(&mut book, held, Instant::now());
+        Some(generation)
+    }
+
+    fn give_back(book: &mut Book, held: Held, now: Instant) {
+        let ticket = book.stock.release(held.slot, now);
+        book.stock.exited(ticket);
+        match held.admission {
+            Some(key) if book.unconfirmed.contains_key(&key) => {
+                book.awaiting.insert(key, ticket);
+            }
+            _ => book.stock.retired(ticket),
+        }
+    }
+
+    /// The generations a sweep pass takes now, where one is due; they stay held until
+    /// [`SlotBook::swept`].
+    pub fn sweep_due(&self) -> Option<Vec<SlotGeneration>> {
+        let mut book = self.book.lock();
+        let due = pass_due(
+            book.ipam.waiting_for_sweep(),
+            book.ipam.oldest_retired(),
+            Instant::now(),
+            book.pool_spent,
+        );
+        if !due {
+            return None;
+        }
+        book.pool_spent = false;
+        Some(book.ipam.sweep_batch(SWEEP_MOST))
+    }
+
+    /// A pass over `generations` ended: on success the IPAM gives them out again (their
+    /// addresses after the reuse delay); a failed pass puts them back for the next.
+    pub fn swept(&self, generations: &[SlotGeneration], deleted: bool) {
+        let mut book = self.book.lock();
+        if deleted {
+            book.ipam.swept(generations, Instant::now());
+        } else {
+            book.ipam.sweep_failed(generations, Instant::now());
+        }
+    }
+
+    /// The stop: every slot the process holds stays in the hub and is recorded, stocked or held
+    /// by its run, so the next process takes them over. Answers the slots recorded.
+    pub fn record(&self) -> Result<usize, BoxError> {
+        let mut book = self.book.lock();
+        let now = Instant::now();
+        let mut slots = Vec::new();
+        let record = |slot: &Slot, held_by: Option<(String, u64)>| SlotRecord {
+            name: slot.name.clone(),
+            tap: slot.tap.as_str().to_owned(),
+            zone: slot.generation.zone.get(),
+            subnet: slot.generation.subnet,
+            held_by,
+        };
+        for (sandbox, held) in book.held.drain() {
+            slots.push(record(&held.slot, Some((sandbox.to_string(), held.run))));
+        }
+        while book.stock.ready() > 0 {
+            let Some(slot) = book.stock.take(now) else {
+                break;
+            };
+            slots.push(record(&slot, None));
+        }
+        let count = slots.len();
+        let bytes = serde_json::to_vec(&StockRecord {
+            schema: RECORD_SCHEMA,
+            plan: self.settings.plan.clone(),
+            slots,
+        })
+        .map_err(|error| failed(format!("the slot record does not encode: {error}")))?;
+        let path = &self.settings.record;
+        let staged = path.with_extension("json.tmp");
+        std::fs::write(&staged, bytes)
+            .and_then(|()| std::fs::rename(&staged, path))
+            .map_err(|error| {
+                BoxError::new(crate::DaemonError::io(
+                    "record the slot stock in",
+                    path,
+                    error,
+                ))
+            })?;
+        Ok(count)
+    }
+
+    /// The start's takeover of the slots an earlier process recorded: the record is read once
+    /// and removed; each slot's generation is held again before its TAP is attached; a slot of
+    /// this plan is stocked again (up to the high watermark) or held again by its run, and
+    /// every other is queued for destruction.
+    pub fn take_over(&self) -> TakenOver {
+        let path = &self.settings.record;
+        let Ok(bytes) = std::fs::read(path) else {
+            return TakenOver::default();
+        };
+        if let Err(error) = std::fs::remove_file(path) {
+            tracing::warn!(%error, "the slot record was not removed");
+        }
+        let record = match serde_json::from_slice::<StockRecord>(&bytes) {
+            Ok(record) if record.schema == RECORD_SCHEMA => record,
+            Ok(_) | Err(_) => {
+                tracing::warn!("the slot record is of another shape: no slot is taken over");
+                return TakenOver::default();
+            }
+        };
+        let same_plan = record.plan == self.settings.plan;
+        let mut taken = TakenOver::default();
+        for entry in record.slots {
+            let Some((tap, generation)) = self.hold_again(&entry) else {
+                taken.refused += 1;
+                continue;
+            };
+            let queue = match self.kernel.attach_tap(&tap) {
+                Ok(queue) => queue,
+                Err(error) => {
+                    tracing::warn!(%tap, %error, "a recorded slot's TAP is not there");
+                    self.retire(generation);
+                    taken.refused += 1;
+                    continue;
+                }
+            };
+            let slot = Slot {
+                name: entry.name.clone(),
+                tap,
+                generation,
+                queue,
+            };
+            let mut book = self.book.lock();
+            if !same_plan {
+                book.stock.doom(slot);
+                taken.doomed += 1;
+                continue;
+            }
+            let elements = slot.elements();
+            let held_by = entry
+                .held_by
+                .as_ref()
+                .and_then(|(sandbox, run)| Some((SandboxId::parse(sandbox).ok()?, *run)));
+            match held_by {
+                Some((sandbox, run)) if !book.held.contains_key(&sandbox) => {
+                    book.held.insert(
+                        sandbox,
+                        Held {
+                            slot,
+                            run,
+                            admission: None,
+                        },
+                    );
+                    taken.held += 1;
+                    taken.elements.push(elements);
+                }
+                _ => {
+                    if book.stock.adopt(slot) {
+                        taken.stocked += 1;
+                        taken.elements.push(elements);
+                    } else {
+                        taken.doomed += 1;
+                    }
+                }
+            }
+        }
+        taken
+    }
+
+    fn hold_again(&self, entry: &SlotRecord) -> Option<(IfName, SlotGeneration)> {
+        if !self.names.is_tap(&entry.tap) {
+            return None;
+        }
+        let tap = IfName::new(entry.tap.clone()).ok()?;
+        let zone = Zone::new(entry.zone).ok()?;
+        match self.book.lock().ipam.hold(zone, entry.subnet) {
+            Ok(generation) => Some((tap, generation)),
+            Err(error) => {
+                tracing::warn!(%tap, %error, "a recorded slot's generation is not held again");
+                None
+            }
+        }
+    }
+
+    /// Wakes every claim that waits, so it looks at the stock again.
+    pub fn wake(&self) {
+        self.stocked.notify_all();
+    }
+}
+
+#[cfg(test)]
+#[path = "slots.test.rs"]
+mod tests;

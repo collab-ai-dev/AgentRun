@@ -290,6 +290,11 @@ impl<D: Driver + 'static> PlacementActor<D> {
         (state.tickets.len(), state.offers.len())
     }
 
+    /// The queue revision: it rises with each ticket queued or ended.
+    pub fn queue_revision(&self) -> u64 {
+        self.state.lock().revision
+    }
+
     /// Queues a wait ticket. A refusal travels to the scheduler as `ticket_rejected`.
     pub fn enqueue(
         &self,

@@ -79,3 +79,28 @@ fn a_written_image_agrees_with_its_recipe() {
         assert!(r.check_erofs(&image, 0, 0).is_err());
     }
 }
+
+/// Needs Linux: an image written with a recipe's options passes `fsck.erofs`, and as root the
+/// kernel mounts it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_image_of_a_recipe_passes_fsck_and_mounts() {
+    use crate::testkit::{describe_tree, put};
+    let mut kit = Kit::new();
+    let r = recipe();
+    let mut t = tree();
+    put(&mut t, "home/user/notes", kit.file(b"kept", 0o600));
+    put(&mut t, "etc/hostname", kit.file(b"sandbox\n", 0o644));
+    let mut bytes = Vec::new();
+    write_image(
+        &t,
+        &kit.store,
+        &r.erofs_options(1_700_000_000, Vec::new()),
+        &mut bytes,
+        &kit.path("x"),
+    )
+    .unwrap();
+    let path = kit.path("recipe.erofs");
+    std::fs::write(&path, &bytes).unwrap();
+    crate::testkit::kernel::check(&path, &[], &describe_tree(&t, &kit.store));
+}

@@ -907,9 +907,10 @@ fn encode_set(table: &TableRef, set: &SetDecl, anonymous_id: Option<u32>) -> Vec
         }
         attrs.end();
     }
-    if let Some(id) = anonymous_id {
-        attrs.be32(NFTA_SET_ID, id);
-    }
+    // The kernel refuses a new set without an ID, named or anonymous; IDs come from one
+    // counter of the process, so no batch holds two sets of one ID.
+    let id = anonymous_id.unwrap_or_else(|| SET_IDS.fetch_add(1, Ordering::Relaxed));
+    attrs.be32(NFTA_SET_ID, id);
     let mut udata = Vec::new();
     let key_order = set
         .key

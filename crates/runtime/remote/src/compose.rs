@@ -1,7 +1,8 @@
 //! The remote process composed from its settings: the read engine and the hydration store,
-//! the durable origin client and the publication steps over it, the peer endpoint (its client,
-//! its named-peer imports and, where the node serves its peers, its provider) and the backings'
-//! driver over a device plane.
+//! the durable origin client and the publication steps over it (asking the cell, where the node
+//! has one, which copies are present), the peer endpoint (its client, its named-peer imports
+//! and, where the node serves its peers, its provider over the objects, documents and roots the
+//! node holds) and the backings' driver over a device plane.
 //!
 //! The device plane is the caller's: ublk on Linux ([`crate::driver::ublk::UblkPlane`]), a fake
 //! in tests. With no plane, every backing open is refused as unsupported, as a node that serves
@@ -15,14 +16,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentrun_artifact_format::ObjectName;
-use agentrun_error::BoxError;
-use agentrun_identity::CopyId;
 use agentrun_origin::{Origin, OriginClient, OriginConfig};
 use agentrun_publication::journal::StepJournal;
 use agentrun_publication::runner::Publisher;
 use agentrun_publication::store::PublicationStore;
-use agentrun_publication::target::{CopyRegistry, OriginTarget};
+use agentrun_publication::target::OriginTarget;
 use agentrun_remote_reads::{Engine, EngineSettings, OriginSource, RemoteSource};
 use snafu::ResultExt;
 use tokio::net::TcpListener;
@@ -31,6 +29,7 @@ use tokio::runtime::Handle;
 use crate::backing::{BackingDriver, Backings, BackingsSettings, LIVENESS_INTERVAL, NoDriver};
 use crate::channel::PeerCheck;
 use crate::channel::server::ChannelSettings;
+use crate::copies::{CellCalls, CellCopies};
 use crate::documents::DocumentFetches;
 use crate::driver::{DeviceDriver, DevicePlane};
 use crate::durable::{DurableOrigin, PublishPermits};
@@ -69,22 +68,24 @@ pub struct Composition {
     pub producer: String,
     /// Who may connect to the channel.
     pub channel: PeerCheck,
+    /// The node-to-cell calls of a managed node; none on a standalone node, whose publications
+    /// find no present copy.
+    pub cell: Option<Arc<dyn CellCalls>>,
 }
 
-/// The cell's record of present copies as this process sees it: none, so every object a send
-/// stores goes to a new copy. Storing a new copy is always correct; only its deduplication
-/// against the cell's record is given up.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoPresentCopies;
-
-impl CopyRegistry for NoPresentCopies {
-    async fn present(
-        &self,
-        _origin: &str,
-        names: &[ObjectName],
-    ) -> std::result::Result<Vec<Option<CopyId>>, BoxError> {
-        Ok(vec![None; names.len()])
-    }
+/// Where the peer provider reads what this node holds: objects in the hydration store and the
+/// publication store; canonical documents (chain documents are content-named objects) in the
+/// publication store, then the hydration store; publication roots where the publication store
+/// keeps them.
+pub fn held_dirs(
+    hydration_dirs: &[PathBuf],
+    store: &PublicationStore,
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    let mut objects = hydration_dirs.to_vec();
+    objects.push(store.objects());
+    let mut documents = vec![store.objects()];
+    documents.extend(hydration_dirs.iter().cloned());
+    (objects, documents, vec![store.roots()])
 }
 
 /// Loads the range identity at `path`, or mints it where no file exists: 32 random bytes, mode
@@ -202,7 +203,10 @@ pub async fn compose<P: DevicePlane + 'static>(
                 store.clone(),
                 journal,
                 Arc::new(target),
-                NoPresentCopies,
+                composition
+                    .cell
+                    .clone()
+                    .map_or_else(CellCopies::none, CellCopies::over),
                 &composition.producer,
             )))
         }
@@ -233,8 +237,7 @@ pub async fn compose<P: DevicePlane + 'static>(
         composition.hydration_dirs.clone(),
         engine.scheduler().clone(),
     );
-    let mut objects = composition.hydration_dirs.clone();
-    objects.push(store.objects());
+    let (objects, documents, roots) = held_dirs(&composition.hydration_dirs, &store);
     let (provider, members, admission) = if settings.provider_enabled {
         let members = MemberView::new();
         let authorization = if settings.allowed_endpoints.is_empty() {
@@ -254,7 +257,7 @@ pub async fn compose<P: DevicePlane + 'static>(
             composition.node_instance.clone(),
             authorization,
             admission.clone(),
-            Arc::new(LocalHeld::new(objects, Vec::new(), Vec::new())),
+            Arc::new(LocalHeld::new(objects, documents, roots)),
             settings.provider,
         )?;
         let listener = TcpListener::bind(settings.provider_bind)

@@ -9,6 +9,7 @@
 //! - [`session`], [`provider`]: sessions, their identities and endpoints, and the providers
 //!   that hand them out with five verbs.
 //! - [`ledger`]: the mount ledger port the node store implements, and an in-memory ledger.
+//! - [`exporter`]: the node-owned virtiofsd that serves a host directory.
 //! - [`plane`]: the orchestrator: admission, the create flow, teardown, the pause and resume of
 //!   live mounts; [`reconcile`]: reconciliation at start.
 //! - [`scratch`]: scratch disks, their shared bases and per-sandbox deltas.
@@ -28,6 +29,7 @@ pub mod credential;
 pub mod declaration;
 mod domain;
 mod error;
+pub mod exporter;
 pub mod ledger;
 pub mod live;
 mod metrics;

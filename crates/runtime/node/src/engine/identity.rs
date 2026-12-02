@@ -5,10 +5,12 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agentrun_identity::{InstanceId, NodeId, NodeTag, ProcessEpoch, SandboxId, TenantId};
 use agentrun_node_store::{NodeIdentityRow, NodeStore, WriterUse};
 use agentrun_vmm_ir::{OwnerClaim, OwnerKey};
+use parking_lot::Mutex;
 use snafu::ResultExt;
 
 use crate::error::{IoSnafu, Result, StoreSnafu};
@@ -96,14 +98,20 @@ fn read_owner_key(path: &Path) -> io::Result<OwnerKey> {
     Ok(OwnerKey::from_bytes(key))
 }
 
+/// The node's tag and whether the control plane accepted it: shared by every copy of the
+/// identity, so a tag drawn again before acceptance is the one every later start mints with.
+#[derive(Debug)]
+struct Tag {
+    held: Mutex<(NodeTag, bool)>,
+}
+
 /// The node's identity for one process.
 #[derive(Clone, Debug)]
 pub struct NodeIdentity {
     node_id: NodeId,
     instance: InstanceId,
     process_epoch: ProcessEpoch,
-    node_tag: NodeTag,
-    tag_accepted: bool,
+    tag: Arc<Tag>,
     owner_key: OwnerKey,
 }
 
@@ -141,8 +149,9 @@ impl NodeIdentity {
             node_id,
             instance,
             process_epoch: ProcessEpoch::new_v7(),
-            node_tag,
-            tag_accepted,
+            tag: Arc::new(Tag {
+                held: Mutex::new((node_tag, tag_accepted)),
+            }),
             owner_key,
         })
     }
@@ -164,32 +173,38 @@ impl NodeIdentity {
 
     /// The node tag: the last part of every sandbox ID the node mints.
     pub fn node_tag(&self) -> NodeTag {
-        self.node_tag
+        self.tag.held.lock().0
     }
 
     /// Whether the control plane accepted the tag.
     pub fn tag_accepted(&self) -> bool {
-        self.tag_accepted
+        self.tag.held.lock().1
     }
 
     /// Draws the tag again, as a registration that finds it bound to another node does before
-    /// the control plane accepted it. Refused once the tag was accepted.
-    pub fn redraw_tag(&mut self, store: &NodeStore) -> Result<NodeTag> {
-        if self.tag_accepted {
+    /// the control plane accepted it. Refused once the tag was accepted. Every copy of the
+    /// identity sees the new tag.
+    pub fn redraw_tag(&self, store: &NodeStore) -> Result<NodeTag> {
+        let mut held = self.tag.held.lock();
+        if held.1 {
             return Err(crate::EngineError::invalid(
                 "the node tag was accepted and is never drawn again",
             ));
         }
         let tag = draw_tag()?;
         self.store_tag(store, tag, false)?;
-        self.node_tag = tag;
+        held.0 = tag;
         Ok(tag)
     }
 
     /// Records that the control plane accepted the tag.
-    pub fn accept_tag(&mut self, store: &NodeStore) -> Result<()> {
-        self.store_tag(store, self.node_tag, true)?;
-        self.tag_accepted = true;
+    pub fn accept_tag(&self, store: &NodeStore) -> Result<()> {
+        let mut held = self.tag.held.lock();
+        if held.1 {
+            return Ok(());
+        }
+        self.store_tag(store, held.0, true)?;
+        held.1 = true;
         Ok(())
     }
 
