@@ -8,7 +8,7 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::io;
-use std::io::{Seek, SeekFrom};
+use std::io::SeekFrom;
 use std::ops::Deref;
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
@@ -41,6 +41,13 @@ pub type GuestMemoryMmap = vm_memory::GuestRegionCollection<GuestRegionMmapExt>;
 /// Chosen to enable optimizations on host kernel, e.g. allow huge pages at the beginning of the memory space.
 const GUEST_MEMORY_ALIGNMENT: usize = mib_to_bytes(2);
 /// A mask to extract mmap's flags related to HUGETLB
+/// Memory layers a restore maps over its memory file.
+pub mod layers;
+/// Guest memory restored from a snapshot file, mapped in pieces.
+pub mod pieces;
+/// How the kernel reads guest memory in from its files.
+pub mod read_advice;
+
 const HUGETLB_FLAG_MASK: libc::c_int = libc::MAP_HUGETLB | (0x3F << libc::MAP_HUGE_SHIFT);
 
 /// Errors associated with dumping guest memory to file.
@@ -58,6 +65,10 @@ pub enum MemoryError {
     MemfdSetLen(std::io::Error),
     /// Total sum of memory regions exceeds largest possible file offset
     OffsetTooLarge,
+    /// The data runs of the memory file: {0}
+    DataRuns(String),
+    /// Memory layers: {0}
+    Layers(String),
     /// Memory region has zero size
     ZeroSize,
     /// Guest memory size of {0} bytes exceeds the architectural maximum of {1} bytes
@@ -426,7 +437,9 @@ pub struct GuestMemorySlot<'a> {
 
 impl From<&GuestMemorySlot<'_>> for kvm_userspace_memory_region {
     fn from(mem_slot: &GuestMemorySlot) -> Self {
-        let flags = if mem_slot.slice.bitmap().is_some() {
+        let flags = if mem_slot.slice.bitmap().is_some()
+            && crate::vstate::written_pages::slots_log()
+        {
             KVM_MEM_LOG_DIRTY_PAGES
         } else {
             0
@@ -972,9 +985,7 @@ pub fn memory_regions_from_ranges_file_backed(
         })
         .ok_or(MemoryError::OffsetTooLarge)?;
     // Use the end offset rather than `fstat`: a block device reports `st_size == 0`.
-    let file_size = file_offset
-        .file()
-        .seek(SeekFrom::End(0))
+    let file_size = crate::utils::file_size::backing_size(file_offset.file())
         .map_err(MemoryError::SeekError)?;
 
     // Ensure we do not mmap beyond EOF. The kernel would allow that, but a SIGBUS is triggered

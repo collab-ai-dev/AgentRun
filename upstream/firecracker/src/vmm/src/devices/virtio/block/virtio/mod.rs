@@ -10,11 +10,16 @@ pub mod metrics;
 pub mod persist;
 pub mod request;
 pub mod test_utils;
+#[cfg_attr(not(feature = "local-cow"), allow(unused))]
+mod local_cow_drive;
 mod worker;
+mod zeroes;
 
 use vm_memory::GuestMemoryError;
 
 pub use self::device::VirtioBlock;
+pub use self::io::direct;
+pub(crate) use self::worker::ahead as worker_ahead;
 pub use self::request::*;
 pub use crate::devices::virtio::block::CacheType;
 use crate::devices::virtio::queue::FIRECRACKER_MAX_QUEUE_SIZE;
@@ -76,4 +81,8 @@ pub enum VirtioBlockError {
     Persist(crate::devices::virtio::persist::PersistError),
     /// Error spawning the block worker thread: {0}
     ThreadSpawn(std::io::Error),
+    /// Direct I/O: {0}
+    DirectIo(io::direct::DirectError),
+    /// Indirect descriptors: {0}
+    Indirect(crate::devices::virtio::queue::indirect::IndirectError),
 }

@@ -1,0 +1,130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:28:23 +0800
+Subject: [PATCH] vmm: a VM created ahead has the kernel's interrupt
+ controllers
+
+On Linux 6.18 and later each registration on a VM's I/O bus frees the
+old bus after an SRCU grace period the kernel does not hurry, and the
+next change of the VM's memory slots waits one to three host ticks
+behind it: the four registrations of the interrupt controllers held a
+restore's first vCPU 2.0 to 2.8 ms.
+
+On x86_64 a VM created ahead of its build (by `--create-vm-ahead`, or
+by a restore before it maps its memory) now has the in-kernel interrupt
+controllers (no PIT), and the build creates them only where the VM has
+none (`KVM_GET_IRQCHIP` of the master PIC answers). Controllers that
+cannot be created ahead are left to the build. No seccomp rule changes:
+this runs before the VMM thread's filter.
+
+Logic in `src/vmm/src/arch/x86_64/irqchip_ahead.rs`.
+---
+ src/vmm/src/arch/x86_64/irqchip_ahead.rs | 49 ++++++++++++++++++++++++
+ src/vmm/src/arch/x86_64/mod.rs           |  2 +
+ src/vmm/src/arch/x86_64/vm.rs            |  2 +-
+ src/vmm/src/vstate/vm_ahead.rs           | 10 ++++-
+ 4 files changed, 61 insertions(+), 2 deletions(-)
+ create mode 100644 src/vmm/src/arch/x86_64/irqchip_ahead.rs
+
+diff --git a/src/vmm/src/arch/x86_64/irqchip_ahead.rs b/src/vmm/src/arch/x86_64/irqchip_ahead.rs
+new file mode 100644
+index 0000000..d798836
+--- /dev/null
++++ b/src/vmm/src/arch/x86_64/irqchip_ahead.rs
+@@ -0,0 +1,49 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! The in-kernel interrupt controllers of a VM created ahead.
++//!
++//! On Linux 6.18 and later each registration on a VM's I/O bus frees the old bus after an SRCU
++//! grace period the kernel does not hurry, and the next change of the VM's memory slots waits one
++//! to three host ticks behind it: the four registrations of the interrupt controllers held a
++//! restore's first vCPU 2.0 to 2.8 ms. A VM created ahead of its build therefore has its
++//! interrupt controllers too, and the build creates them only where the VM has none.
++
++use kvm_bindings::{KVM_IRQCHIP_PIC_MASTER, kvm_irqchip};
++
++use crate::arch::KvmVmError;
++use crate::vstate::vm::KvmVm;
++
++/// Whether the VM has its in-kernel interrupt controllers: `KVM_GET_IRQCHIP` of the master PIC
++/// answers.
++pub fn has_irqchip(vm: &KvmVm) -> bool {
++    let mut chip = kvm_irqchip {
++        chip_id: KVM_IRQCHIP_PIC_MASTER,
++        ..Default::default()
++    };
++    vm.fd().get_irqchip(&mut chip).is_ok()
++}
++
++/// Creates the VM's in-kernel interrupt controllers where it has none.
++pub fn setup_irqchip_where_absent(vm: &KvmVm) -> Result<(), KvmVmError> {
++    if has_irqchip(vm) {
++        return Ok(());
++    }
++    vm.setup_irqchip()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::vstate::vm::tests::setup_vm;
++
++    #[test]
++    fn test_irqchip_created_once() {
++        let vm = setup_vm();
++        assert!(!has_irqchip(&vm));
++        setup_irqchip_where_absent(&vm).unwrap();
++        assert!(has_irqchip(&vm));
++        // A second build step finds it and creates none.
++        setup_irqchip_where_absent(&vm).unwrap();
++    }
++}
+diff --git a/src/vmm/src/arch/x86_64/mod.rs b/src/vmm/src/arch/x86_64/mod.rs
+index 162f1ba..59c377c 100644
+--- a/src/vmm/src/arch/x86_64/mod.rs
++++ b/src/vmm/src/arch/x86_64/mod.rs
+@@ -27,6 +27,8 @@ pub mod vcpu;
+ pub mod vm;
+ /// The TSC rate of a restored VM where KVM cannot scale it.
+ pub mod tsc_rate;
++/// The in-kernel interrupt controllers of a VM created ahead.
++pub mod irqchip_ahead;
+ /// The vCPU IDs of a VM, limited to its vCPU count.
+ pub mod vcpu_ids;
+ /// Logic for configuring XSTATE features.
+diff --git a/src/vmm/src/arch/x86_64/vm.rs b/src/vmm/src/arch/x86_64/vm.rs
+index 8c021d2..5f41e85 100644
+--- a/src/vmm/src/arch/x86_64/vm.rs
++++ b/src/vmm/src/arch/x86_64/vm.rs
+@@ -120,7 +120,7 @@ impl KvmVm {
+         crate::arch::x86_64::vcpu_ids::limit_vcpu_ids(self.fd(), vcpu_count)
+             .map_err(KvmVmError::LimitVcpuIds)?;
+         // For x86_64 we need to create the interrupt controller before calling `KVM_CREATE_VCPUS`
+-        self.setup_irqchip()
++        crate::arch::x86_64::irqchip_ahead::setup_irqchip_where_absent(self)
+     }
+ 
+     /// Post-vCPU creation setup.
+diff --git a/src/vmm/src/vstate/vm_ahead.rs b/src/vmm/src/vstate/vm_ahead.rs
+index a1e4ac0..cda8bbc 100644
+--- a/src/vmm/src/vstate/vm_ahead.rs
++++ b/src/vmm/src/vstate/vm_ahead.rs
+@@ -34,7 +34,15 @@ fn create(modifiers: &[KvmCapability]) -> Option<KvmVm> {
+         }
+     };
+     match KvmVm::new(kvm) {
+-        Ok(vm) => Some(vm),
++        Ok(vm) => {
++            // On x86_64 the VM made ahead has its in-kernel interrupt controllers; where they
++            // cannot be made, the build makes them.
++            #[cfg(target_arch = "x86_64")]
++            if let Err(err) = vm.setup_irqchip() {
++                warn!("Cannot create the interrupt controllers ahead of the build: {err}");
++            }
++            Some(vm)
++        }
+         Err(err) => {
+             warn!("Cannot create the KVM VM ahead of the build: {err}");
+             None

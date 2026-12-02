@@ -81,6 +81,10 @@ pub struct Vsock<B> {
 
     /// Gates RX delivery while a TRANSPORT_RESET is awaiting guest ack.
     pub(crate) pending_event_ack: bool,
+    /// A restored device sends a TRANSPORT_RESET when it is activated; never persisted.
+    pub(crate) reset_on_activate: bool,
+    /// The backend's descriptors in the VMM's event loop.
+    pub(crate) event_loop: super::event_loop::LoopState,
 }
 
 impl<B> Vsock<B>
@@ -112,6 +116,8 @@ where
             rx_packet: VsockPacketRx::new()?,
             tx_packet: VsockPacketTx::default(),
             pending_event_ack: false,
+            reset_on_activate: false,
+            event_loop: Default::default(),
         })
     }
 
@@ -403,6 +409,7 @@ where
         }
 
         self.device_state = DeviceState::Activated(ActiveState { mem, interrupt });
+        self.send_reset_on_activate();
 
         Ok(())
     }
@@ -417,6 +424,7 @@ where
 
     fn _reset(&mut self) -> bool {
         self.backend.reset();
+        self.wake_after_reset();
         self.rx_packet.clear();
         self.tx_packet.clear();
         self.pending_event_ack = false;
@@ -486,16 +494,6 @@ where
                     err
                 );
             }
-        }
-    }
-
-    fn prepare_save(&mut self) {
-        // Send Transport event to reset connections if device
-        // is activated.
-        if self.is_activated() {
-            self.send_transport_reset_event().unwrap_or_else(|err| {
-                error!("Failed to send reset transport event: {:?}", err);
-            });
         }
     }
 }
@@ -718,21 +716,6 @@ mod tests {
         // (non-blocking read returns an error when the eventfd has no pending count).
         ctx.device.queue_events[RXQ_INDEX].read().unwrap_err();
         ctx.device.queue_events[EVQ_INDEX].read().unwrap_err();
-    }
-
-    #[test]
-    fn test_prepare_save_emits_transport_reset_when_active() {
-        // The snapshot path goes through prepare_save -> send_transport_reset_event.
-        // Both the evq publication and the RX gate must be observable afterwards.
-        let test_ctx = TestContext::new();
-        let mut ctx = test_ctx.create_event_handler_context();
-        ctx.mock_activate(test_ctx.mem.clone(), test_ctx.interrupt.clone());
-        publish_evq_descriptor(&mut ctx);
-
-        ctx.device.prepare_save();
-
-        assert!(ctx.device.pending_event_ack);
-        assert_eq!(ctx.guest_evvq.used.idx.get(), 1);
     }
 
     #[test]

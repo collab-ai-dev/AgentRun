@@ -1,0 +1,743 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:07:42 +0800
+Subject: [PATCH] vmm: take the set of pages a running guest wrote, and give a
+ set back
+
+A running migration copies a guest's memory in rounds while the guest
+runs, so that its stop moves only the pages of the last round. A round
+needs the set of pages written since the round before, taken and
+cleared at one instant without a pause.
+
+`PUT /dirty-pages/harvest` and `PUT /dirty-pages/restore`, body
+`{"bitmap_path": "<path>"}` (unknown fields refused), post-boot, the VM
+running or paused, on the VMM thread under the VMM lock:
+
+- A harvest first makes each device commit the used-ring pages it noted
+  to the device dirty record, then, for each plugged memory slot, joins
+  KVM's dirty log (`KVM_GET_DIRTY_LOG`, cleared by the read) with the
+  device dirty record, taken and cleared one 64-bit word at a time with
+  an atomic swap, so no mark a device makes meanwhile is lost. The set
+  is written whole, in place, to the file at the path (opened
+  `O_WRONLY | O_NOFOLLOW`, never created): a dirty set file, magic
+  `ARDIRTY1`, little-endian, carrying for each slot its number, guest
+  address, size, the host address where the VMM maps it (a copy reads
+  page p at host address + p * page size with `process_vm_readv`) and
+  its bitmap. A failed write first gives the set back to the device
+  record, so no page leaves both records.
+- A restore reads such a file whole and ORs each slot's bitmap back
+  into the device record, after checking every slot.
+- Refused (400, the VM runs on) without dirty tracking, without KVM, on
+  a `KVM_GET_DIRTY_LOG` error, a slot the VM does not have, a page size
+  that is not the host's, a format or an I/O error. A
+  `KVM_GET_DIRTY_LOG` error on slot k drops the logs already read of
+  the slots before k: the caller then treats the round as failed.
+
+The dirty set format is the first-party `agentrun-cow` crate's, which
+the VMM links by path in a staged build.
+
+Logic in `src/vmm/src/vstate/dirty_rounds.rs`.
+---
+ Cargo.lock                                    |  85 +++-
+ .../src/api_server/parsed_request.rs          |   4 +
+ .../src/api_server/request/dirty_pages.rs     |  66 ++++
+ src/firecracker/src/api_server/request/mod.rs |   1 +
+ src/vmm/Cargo.toml                            |   1 +
+ src/vmm/src/rpc_interface.rs                  |  20 +
+ src/vmm/src/vstate/dirty_rounds.rs            | 370 ++++++++++++++++++
+ src/vmm/src/vstate/mod.rs                     |   2 +
+ 8 files changed, 547 insertions(+), 2 deletions(-)
+ create mode 100644 src/firecracker/src/api_server/request/dirty_pages.rs
+ create mode 100644 src/vmm/src/vstate/dirty_rounds.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index c56949d..5faca3a 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -18,6 +18,45 @@ version = "2.0.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+ 
++[[package]]
++name = "agentrun-block-sys"
++version = "0.1.0"
++dependencies = [
++ "agentrun-error",
++ "rustix",
++ "snafu",
++]
++
++[[package]]
++name = "agentrun-cow"
++version = "0.1.0"
++dependencies = [
++ "agentrun-block-sys",
++ "agentrun-error",
++ "crc32c",
++ "io-uring",
++ "rustix",
++ "snafu",
++]
++
++[[package]]
++name = "agentrun-error"
++version = "0.1.0"
++dependencies = [
++ "agentrun-error-macro",
++ "serde",
++ "snafu",
++]
++
++[[package]]
++name = "agentrun-error-macro"
++version = "0.1.0"
++dependencies = [
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "aho-corasick"
+ version = "1.1.5"
+@@ -436,6 +475,15 @@ dependencies = [
+  "libc",
+ ]
+ 
++[[package]]
++name = "crc32c"
++version = "0.6.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "7f132a176423ee852e8f0a35d43088d1850966b50745be818a88b76f64b1c6cb"
++dependencies = [
++ "rustc_version",
++]
++
+ [[package]]
+ name = "crc32fast"
+ version = "1.5.0"
+@@ -785,6 +833,17 @@ dependencies = [
+  "hashbrown",
+ ]
+ 
++[[package]]
++name = "io-uring"
++version = "0.7.17"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "42a8b27af47f173c8ccb750868620435d2afc8190ca314356f9dc29470274123"
++dependencies = [
++ "bitflags 2.13.2",
++ "cfg-if",
++ "libc",
++]
++
+ [[package]]
+ name = "is_terminal_polyfill"
+ version = "1.70.2"
+@@ -1317,9 +1376,9 @@ dependencies = [
+ 
+ [[package]]
+ name = "rustix"
+-version = "1.1.5"
++version = "1.1.6"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
++checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+ dependencies = [
+  "bitflags 2.13.2",
+  "errno",
+@@ -1449,6 +1508,27 @@ version = "1.16.3"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "5b3dc8af474f516a851ff4bd12db780f948b9250ad37211e4eec0bccea54e01b"
+ 
++[[package]]
++name = "snafu"
++version = "0.8.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "6e84b3f4eacbf3a1ce05eac6763b4d629d60cbc94d632e4092c54ade71f1e1a2"
++dependencies = [
++ "snafu-derive",
++]
++
++[[package]]
++name = "snafu-derive"
++version = "0.8.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "c1c97747dbf44bb1ca44a561ece23508e99cb592e862f22222dcf42f51d1e451"
++dependencies = [
++ "heck",
++ "proc-macro2",
++ "quote",
++ "syn 2.0.119",
++]
++
+ [[package]]
+ name = "snapshot-editor"
+ version = "1.18.0-dev"
+@@ -1753,6 +1833,7 @@ name = "vmm"
+ version = "0.1.0"
+ dependencies = [
+  "acpi_tables",
++ "agentrun-cow",
+  "arrayvec",
+  "aws-lc-rs",
+  "base64",
+diff --git a/src/firecracker/src/api_server/parsed_request.rs b/src/firecracker/src/api_server/parsed_request.rs
+index bf73717..b1aa823 100644
+--- a/src/firecracker/src/api_server/parsed_request.rs
++++ b/src/firecracker/src/api_server/parsed_request.rs
+@@ -15,6 +15,7 @@ use super::request::actions::parse_put_actions;
+ use super::request::balloon::{parse_get_balloon, parse_patch_balloon, parse_put_balloon};
+ use super::request::boot_source::parse_put_boot_source;
+ use super::request::cpu_configuration::parse_put_cpu_config;
++use super::request::dirty_pages::parse_put_dirty_pages;
+ use super::request::drive::{parse_patch_drive, parse_put_drive};
+ use super::request::enclave::{parse_get_enclave, parse_put_enclave};
+ use super::request::entropy::parse_put_entropy;
+@@ -115,6 +116,9 @@ impl TryFrom<&Request> for ParsedRequest {
+             (Method::Put, "snapshot", Some(body)) => parse_put_snapshot(body, path_tokens.next()),
+             (Method::Put, "vsock", Some(body)) => parse_put_vsock(body),
+             (Method::Put, "vcpu-cgroup", Some(body)) => parse_put_vcpu_cgroup(body),
++            (Method::Put, "dirty-pages", Some(body)) => {
++                parse_put_dirty_pages(body, path_tokens.next())
++            }
+             (Method::Put, "entropy", Some(body)) => parse_put_entropy(body),
+             (Method::Put, "hotplug", Some(body)) if path_tokens.next() == Some("memory") => {
+                 parse_put_memory_hotplug(body)
+diff --git a/src/firecracker/src/api_server/request/dirty_pages.rs b/src/firecracker/src/api_server/request/dirty_pages.rs
+new file mode 100644
+index 0000000..eb1449d
+--- /dev/null
++++ b/src/firecracker/src/api_server/request/dirty_pages.rs
+@@ -0,0 +1,66 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++use vmm::rpc_interface::VmmAction;
++use vmm::vstate::dirty_rounds::DirtyPagesConfig;
++
++use super::super::parsed_request::{ParsedRequest, RequestError};
++use super::Body;
++
++pub(crate) fn parse_put_dirty_pages(
++    body: &Body,
++    request_type: Option<&str>,
++) -> Result<ParsedRequest, RequestError> {
++    let config = serde_json::from_slice::<DirtyPagesConfig>(body.raw())?;
++    match request_type {
++        Some("harvest") => Ok(ParsedRequest::new_sync(VmmAction::HarvestDirtyPages(
++            config,
++        ))),
++        Some("restore") => Ok(ParsedRequest::new_sync(VmmAction::RestoreDirtyPages(
++            config,
++        ))),
++        Some(other) => Err(RequestError::InvalidPathMethod(
++            format!("/dirty-pages/{other}"),
++            micro_http::Method::Put,
++        )),
++        None => Err(RequestError::Generic(
++            micro_http::StatusCode::BadRequest,
++            "Missing dirty pages operation type.".to_string(),
++        )),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::path::PathBuf;
++
++    use super::*;
++    use crate::api_server::parsed_request::tests::vmm_action_from_request;
++
++    #[test]
++    fn test_parse_put_dirty_pages() {
++        let body = r#"{"bitmap_path": "round-set/set"}"#;
++        let config = DirtyPagesConfig {
++            bitmap_path: PathBuf::from("round-set/set"),
++        };
++        assert_eq!(
++            vmm_action_from_request(
++                parse_put_dirty_pages(&Body::new(body), Some("harvest")).unwrap()
++            ),
++            VmmAction::HarvestDirtyPages(config.clone())
++        );
++        assert_eq!(
++            vmm_action_from_request(
++                parse_put_dirty_pages(&Body::new(body), Some("restore")).unwrap()
++            ),
++            VmmAction::RestoreDirtyPages(config)
++        );
++        parse_put_dirty_pages(&Body::new(body), Some("other")).unwrap_err();
++        parse_put_dirty_pages(&Body::new(body), None).unwrap_err();
++        parse_put_dirty_pages(
++            &Body::new(r#"{"bitmap_path": "x", "more": 1}"#),
++            Some("harvest"),
++        )
++        .unwrap_err();
++    }
++}
+diff --git a/src/firecracker/src/api_server/request/mod.rs b/src/firecracker/src/api_server/request/mod.rs
+index f6ba4e9..55ad394 100644
+--- a/src/firecracker/src/api_server/request/mod.rs
++++ b/src/firecracker/src/api_server/request/mod.rs
+@@ -5,6 +5,7 @@ pub mod actions;
+ pub mod balloon;
+ pub mod boot_source;
+ pub mod cpu_configuration;
++pub mod dirty_pages;
+ pub mod drive;
+ pub mod enclave;
+ pub mod entropy;
+diff --git a/src/vmm/Cargo.toml b/src/vmm/Cargo.toml
+index 2a3e82d..d59c722 100644
+--- a/src/vmm/Cargo.toml
++++ b/src/vmm/Cargo.toml
+@@ -17,6 +17,7 @@ fuzzing = []
+ [dependencies]
+ 
+ acpi_tables = { path = "../acpi-tables" }
++agentrun-cow = { path = "../../../agentrun/agentrun-cow" }
+ arrayvec = { version = "0.7.6", optional = true }
+ aws-lc-rs = "1.17.0"
+ base64 = "0.23.0"
+diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
+index 5a1ee6f..15bc443 100644
+--- a/src/vmm/src/rpc_interface.rs
++++ b/src/vmm/src/rpc_interface.rs
+@@ -163,6 +163,10 @@ pub enum VmmAction {
+     HotUnplugDevice(VirtioDeviceId, bool),
+     /// Move each vCPU thread into the cgroup the process was lent. Pre-boot only.
+     ConfineVcpus(crate::vstate::vcpu_cgroup::VcpuCgroupConfig),
++    /// Take and clear the pages the guest wrote, into a dirty set file. Post-boot only.
++    HarvestDirtyPages(crate::vstate::dirty_rounds::DirtyPagesConfig),
++    /// Give the pages of a dirty set file back to the device dirty record. Post-boot only.
++    RestoreDirtyPages(crate::vstate::dirty_rounds::DirtyPagesConfig),
+ }
+ 
+ /// Wrapper for all errors associated with VMM actions.
+@@ -214,6 +218,8 @@ pub enum VmmActionError {
+     OperationNotSupportedPostBoot,
+     /// vCPU cgroup error: {0}
+     VcpuCgroup(#[from] crate::vstate::vcpu_cgroup::VcpuCgroupError),
++    /// Dirty pages error: {0}
++    DirtyRounds(#[from] crate::vstate::dirty_rounds::DirtyRoundsError),
+     /// The requested operation is not supported before starting the microVM.
+     OperationNotSupportedPreBoot,
+     /// Start microvm error: {0}
+@@ -548,6 +554,8 @@ impl<'a> PrebootApiController<'a> {
+             | GetFreePageHintingStatus
+             | StopFreePageHinting
+             | HotUnplugDevice(..)
++            | HarvestDirtyPages(_)
++            | RestoreDirtyPages(_)
+             | SendCtrlAltDel => Err(VmmActionError::OperationNotSupportedPreBoot),
+         }
+     }
+@@ -842,6 +850,18 @@ impl RuntimeApiController {
+                 .hot_unplug_device(device_id, event_manager, force)
+                 .map(|()| VmmData::Empty),
+             Pause => self.pause(),
++            HarvestDirtyPages(config) => crate::vstate::dirty_rounds::harvest(
++                &self.vmm.lock().expect("Poisoned lock"),
++                &config,
++            )
++            .map(|()| VmmData::Empty)
++            .map_err(VmmActionError::DirtyRounds),
++            RestoreDirtyPages(config) => crate::vstate::dirty_rounds::restore(
++                &self.vmm.lock().expect("Poisoned lock"),
++                &config,
++            )
++            .map(|()| VmmData::Empty)
++            .map_err(VmmActionError::DirtyRounds),
+             PutMMDS(value) => mmds_put_data(
+                 self.vmm
+                     .lock()
+diff --git a/src/vmm/src/vstate/dirty_rounds.rs b/src/vmm/src/vstate/dirty_rounds.rs
+new file mode 100644
+index 0000000..e624020
+--- /dev/null
++++ b/src/vmm/src/vstate/dirty_rounds.rs
+@@ -0,0 +1,370 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! Rounds of the pages a running guest wrote.
++//!
++//! A running migration copies memory in rounds while the guest runs; a round needs the set of
++//! pages written since the round before, taken and cleared at one instant without a pause.
++//!
++//! `PUT /dirty-pages/harvest` takes, for each plugged memory slot, KVM's dirty log (cleared by
++//! the read) joined with the device dirty record, which the devices first commit their used-ring
++//! pages to, and which is taken and cleared one 64-bit word at a time with an atomic swap, so no
++//! mark a device makes meanwhile is lost. The set is written whole, in place, into the file the
++//! request names (a dirty set file: magic `ARDIRTY1`, little-endian, with each slot's host
++//! address, where a copy reads its pages). A write that fails first gives the set back to the
++//! device record, so no page leaves both records. `PUT /dirty-pages/restore` reads such a file and
++//! ORs each slot's bitmap back into the device record.
++
++use std::fs::{File, OpenOptions};
++use std::io::{self, Read, Write};
++use std::os::unix::fs::OpenOptionsExt;
++use std::path::{Path, PathBuf};
++
++use agentrun_cow::{DirtySet, DirtySlot};
++use serde::{Deserialize, Serialize};
++use vm_memory::{GuestMemoryBackend, GuestMemoryRegion};
++
++use crate::Vmm;
++use crate::arch::host_page_size;
++use crate::utils::{u64_to_usize, usize_to_u64};
++use crate::vstate::memory::GuestRegionMmapExt;
++use crate::vstate::vm::KvmVm;
++
++/// The body of `PUT /dirty-pages/harvest` and `PUT /dirty-pages/restore`.
++#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct DirtyPagesConfig {
++    /// The dirty set file: written by a harvest, read by a restore.
++    pub bitmap_path: PathBuf,
++}
++
++/// Errors of a round.
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum DirtyRoundsError {
++    /// The VM does not track dirty pages
++    NoTracking,
++    /// The VM is not a KVM VM
++    NoKvm,
++    /// KVM_GET_DIRTY_LOG of slot {0}: {1}
++    GetDirtyLog(u32, kvm_ioctls::Error),
++    /// The dirty set names slot {0}, which the VM does not have plugged
++    UnknownSlot(u32),
++    /// Slot {0} of the dirty set does not match the VM's slot of that number
++    SlotMismatch(u32),
++    /// The dirty set's page size {0} is not the host's {1}
++    PageSize(u64, u64),
++    /// The dirty set file: {0}
++    Format(String),
++    /// The dirty set file {0}: {1}
++    Io(String, io::Error),
++}
++
++/// The words of a region's device dirty record, taken and cleared one word at a time.
++fn take_record(region: &GuestRegionMmapExt) -> Option<Vec<u64>> {
++    (**region)
++        .bitmap()
++        .as_ref()
++        .map(|bitmap| bitmap.get_and_reset())
++}
++
++/// ORs `words`, the bitmap of the pages of a slot that starts `first_page` pages into `region`,
++/// into the region's device dirty record.
++fn give_back_words(region: &GuestRegionMmapExt, first_page: usize, words: &[u64]) {
++    let Some(bitmap) = (**region).bitmap().as_ref() else {
++        return;
++    };
++    for (w, word) in words.iter().enumerate() {
++        let mut bits = *word;
++        while bits != 0 {
++            let bit = bits.trailing_zeros() as usize;
++            bitmap.set_bit(first_page + w * 64 + bit);
++            bits &= bits - 1;
++        }
++    }
++}
++
++/// The words of `words` for the `pages` pages from `first_page` on.
++fn slot_words(words: &[u64], first_page: usize, pages: usize) -> Vec<u64> {
++    let mut out = vec![0u64; pages.div_ceil(64)];
++    if first_page.is_multiple_of(64) {
++        let first = first_page / 64;
++        for (i, word) in out.iter_mut().enumerate() {
++            *word = words.get(first + i).copied().unwrap_or(0);
++        }
++    } else {
++        for page in 0..pages {
++            let at = first_page + page;
++            if words.get(at / 64).is_some_and(|w| w >> (at % 64) & 1 == 1) {
++                out[page / 64] |= 1 << (page % 64);
++            }
++        }
++    }
++    if pages % 64 != 0
++        && let Some(last) = out.last_mut()
++    {
++        *last &= (1u64 << (pages % 64)) - 1;
++    }
++    out
++}
++
++/// Takes and clears the set of pages the guest and the devices wrote since the last harvest or
++/// diff snapshot, slot by slot.
++pub fn take_set(vm: &KvmVm) -> Result<DirtySet, DirtyRoundsError> {
++    let page_size = host_page_size();
++    let mut slots = Vec::new();
++    for region in vm.guest_memory().iter() {
++        let plugged: Vec<_> = region.plugged_slots().collect();
++        let mut logs = Vec::with_capacity(plugged.len());
++        for mem_slot in &plugged {
++            let log = vm
++                .fd()
++                .get_dirty_log(mem_slot.slot, mem_slot.slice.len())
++                .map_err(|err| DirtyRoundsError::GetDirtyLog(mem_slot.slot, err))?;
++            logs.push(log);
++        }
++        let record = take_record(region).unwrap_or_default();
++        for (mem_slot, log) in plugged.iter().zip(logs) {
++            let offset = mem_slot.guest_addr.0 - region.start_addr().0;
++            let pages = mem_slot.slice.len() / page_size;
++            let first_page = u64_to_usize(offset) / page_size;
++            let mut words = slot_words(&record, first_page, pages);
++            for (word, kvm) in words.iter_mut().zip(log) {
++                *word |= kvm;
++            }
++            slots.push(DirtySlot {
++                slot: mem_slot.slot,
++                guest_address: mem_slot.guest_addr.0,
++                size: usize_to_u64(mem_slot.slice.len()),
++                host_address: mem_slot.slice.ptr_guard().as_ptr() as u64,
++                words,
++            });
++        }
++    }
++    Ok(DirtySet {
++        page_size: usize_to_u64(page_size),
++        slots,
++    })
++}
++
++/// ORs each slot's bitmap of `set` back into the device dirty record. Every slot is checked
++/// before any is given back.
++pub fn give_back_set(vm: &KvmVm, set: &DirtySet) -> Result<(), DirtyRoundsError> {
++    let page_size = host_page_size();
++    if set.page_size != usize_to_u64(page_size) {
++        return Err(DirtyRoundsError::PageSize(
++            set.page_size,
++            usize_to_u64(page_size),
++        ));
++    }
++    let mut targets = Vec::with_capacity(set.slots.len());
++    for slot in &set.slots {
++        let found = vm.guest_memory().iter().find_map(|region| {
++            region
++                .plugged_slots()
++                .find(|mem_slot| mem_slot.slot == slot.slot)
++                .map(|mem_slot| (region, mem_slot.guest_addr.0, mem_slot.slice.len()))
++        });
++        let Some((region, guest_address, len)) = found else {
++            return Err(DirtyRoundsError::UnknownSlot(slot.slot));
++        };
++        if guest_address != slot.guest_address || usize_to_u64(len) != slot.size {
++            return Err(DirtyRoundsError::SlotMismatch(slot.slot));
++        }
++        let first_page = u64_to_usize(guest_address - region.start_addr().0) / page_size;
++        targets.push((region, first_page, &slot.words));
++    }
++    for (region, first_page, words) in targets {
++        give_back_words(region, first_page, words);
++    }
++    Ok(())
++}
++
++fn open_lent(path: &Path, write: bool) -> Result<File, DirtyRoundsError> {
++    OpenOptions::new()
++        .read(!write)
++        .write(write)
++        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
++        .open(path)
++        .map_err(|err| DirtyRoundsError::Io(path.display().to_string(), err))
++}
++
++fn checked_vm(vmm: &Vmm) -> Result<&KvmVm, DirtyRoundsError> {
++    let vm = vmm.vm.as_kvm().ok_or(DirtyRoundsError::NoKvm)?;
++    if !vmm.machine_config.track_dirty_pages {
++        return Err(DirtyRoundsError::NoTracking);
++    }
++    Ok(vm)
++}
++
++/// `PUT /dirty-pages/harvest`: takes the set and writes it whole into the file the node lent.
++pub fn harvest(vmm: &Vmm, config: &DirtyPagesConfig) -> Result<(), DirtyRoundsError> {
++    let vm = checked_vm(vmm)?;
++    // The file is opened before the set is taken: a path the VMM cannot open takes nothing.
++    let mut file = open_lent(&config.bitmap_path, true)?;
++    vmm.device_manager.commit_dirty();
++    let set = take_set(vm)?;
++    let written = set
++        .encode()
++        .map_err(|err| DirtyRoundsError::Format(err.to_string()))
++        .and_then(|bytes| {
++            file.write_all(&bytes)
++                .and_then(|()| file.set_len(usize_to_u64(bytes.len())))
++                .map_err(|err| DirtyRoundsError::Io(config.bitmap_path.display().to_string(), err))
++        });
++    if let Err(err) = written {
++        // The set goes back to the device record: no page leaves both records.
++        give_back_set(vm, &set)?;
++        return Err(err);
++    }
++    Ok(())
++}
++
++/// `PUT /dirty-pages/restore`: reads a set whole and gives it back to the device record.
++pub fn restore(vmm: &Vmm, config: &DirtyPagesConfig) -> Result<(), DirtyRoundsError> {
++    let vm = checked_vm(vmm)?;
++    let mut bytes = Vec::new();
++    open_lent(&config.bitmap_path, false)?
++        .read_to_end(&mut bytes)
++        .map_err(|err| DirtyRoundsError::Io(config.bitmap_path.display().to_string(), err))?;
++    let set = DirtySet::decode(&bytes).map_err(|err| DirtyRoundsError::Format(err.to_string()))?;
++    give_back_set(vm, &set)
++}
++
++#[cfg(test)]
++mod tests {
++    use std::sync::Arc;
++    use std::sync::atomic::{AtomicBool, Ordering};
++
++    use vm_memory::Bytes;
++    use vmm_sys_util::tempfile::TempFile;
++
++    use super::*;
++    use crate::vstate::memory::{GuestAddress, GuestMemoryExtension};
++    use crate::vstate::vm::tests::setup_vm;
++
++    fn tracked_vm(len: usize) -> KvmVm {
++        let mut vm = setup_vm();
++        let regions = crate::vstate::memory::anonymous(
++            &[(GuestAddress(0), len)],
++            true,
++            crate::vmm_config::machine_config::HugePageConfig::None,
++        )
++        .unwrap();
++        vm.register_dram_memory_regions(regions).unwrap();
++        vm
++    }
++
++    #[test]
++    fn test_slot_words() {
++        let words = [0b1011u64, u64::MAX];
++        assert_eq!(slot_words(&words, 0, 64), vec![0b1011]);
++        assert_eq!(slot_words(&words, 64, 3), vec![0b111]);
++        assert_eq!(slot_words(&words, 1, 3), vec![0b101]);
++    }
++
++    #[test]
++    fn test_take_set_joins_the_device_record_and_clears_it() {
++        let vm = tracked_vm(1 << 20);
++        let page = host_page_size();
++        vm.guest_memory()
++            .mark_dirty(GuestAddress(3 * page as u64), 1);
++        vm.guest_memory()
++            .write_slice(&[1u8; 8], GuestAddress(5 * page as u64))
++            .unwrap();
++        let set = take_set(&vm).unwrap();
++        assert_eq!(set.slots.len(), 1);
++        let slot = &set.slots[0];
++        assert!(slot.is_written(3) && slot.is_written(5));
++        assert!(!slot.is_written(4));
++        assert_eq!(
++            slot.host_address,
++            vm.guest_memory().iter().next().unwrap().as_ptr() as u64
++        );
++        // Taken and cleared.
++        let again = take_set(&vm).unwrap();
++        assert_eq!(again.slots[0].written_count(), 0);
++
++        // Given back, the next take holds the pages again.
++        give_back_set(&vm, &set).unwrap();
++        let back = take_set(&vm).unwrap();
++        assert_eq!(back.slots[0].words, slot.words);
++    }
++
++    #[test]
++    fn test_give_back_refuses_unknown_slots_and_page_sizes() {
++        let vm = tracked_vm(1 << 20);
++        let mut set = take_set(&vm).unwrap();
++        set.slots[0].slot = 77;
++        assert!(matches!(
++            give_back_set(&vm, &set),
++            Err(DirtyRoundsError::UnknownSlot(77))
++        ));
++        let mut set = take_set(&vm).unwrap();
++        set.slots[0].guest_address += 4096;
++        assert!(matches!(
++            give_back_set(&vm, &set),
++            Err(DirtyRoundsError::SlotMismatch(_))
++        ));
++        let mut set = take_set(&vm).unwrap();
++        set.page_size *= 2;
++        assert!(matches!(
++            give_back_set(&vm, &set),
++            Err(DirtyRoundsError::PageSize(..))
++        ));
++    }
++
++    #[test]
++    fn test_no_mark_is_lost_to_concurrent_producers() {
++        // Producers mark pages while harvests run; every mark is in exactly one harvested set or
++        // in the record at the end.
++        let vm = Arc::new(tracked_vm(4 << 20));
++        let page = host_page_size() as u64;
++        let pages = (4u64 << 20) / page;
++        let stop = Arc::new(AtomicBool::new(false));
++        let producers: Vec<_> = (0..4)
++            .map(|t| {
++                let vm = vm.clone();
++                let stop = stop.clone();
++                std::thread::spawn(move || {
++                    let mut marked = std::collections::BTreeSet::new();
++                    let mut p = t;
++                    while !stop.load(Ordering::Relaxed) {
++                        vm.guest_memory()
++                            .mark_dirty(GuestAddress((p % pages) * page), 1);
++                        marked.insert(p % pages);
++                        p += 4;
++                    }
++                    marked
++                })
++            })
++            .collect();
++        let mut seen = std::collections::BTreeSet::new();
++        for _ in 0..200 {
++            let set = take_set(&vm).unwrap();
++            seen.extend(set.slots[0].written_pages());
++        }
++        stop.store(true, Ordering::Relaxed);
++        let mut marked = std::collections::BTreeSet::new();
++        for producer in producers {
++            marked.extend(producer.join().unwrap());
++        }
++        seen.extend(take_set(&vm).unwrap().slots[0].written_pages());
++        assert_eq!(seen, marked);
++    }
++
++    #[test]
++    fn test_file_round_trip() {
++        let vm = tracked_vm(1 << 20);
++        vm.guest_memory().mark_dirty(GuestAddress(0), 1);
++        let set = take_set(&vm).unwrap();
++        let file = TempFile::new().unwrap();
++        let mut writer = file.as_file();
++        writer.write_all(&set.encode().unwrap()).unwrap();
++        let mut bytes = Vec::new();
++        open_lent(file.as_path(), false)
++            .unwrap()
++            .read_to_end(&mut bytes)
++            .unwrap();
++        assert_eq!(DirtySet::decode(&bytes).unwrap(), set);
++    }
++}
+diff --git a/src/vmm/src/vstate/mod.rs b/src/vmm/src/vstate/mod.rs
+index bdb3496..8f1dc86 100644
+--- a/src/vmm/src/vstate/mod.rs
++++ b/src/vmm/src/vstate/mod.rs
+@@ -5,6 +5,8 @@
+ pub mod bus;
+ /// VM interrupts implementation.
+ pub mod interrupts;
++/// Rounds of the pages a running guest wrote.
++pub mod dirty_rounds;
+ /// Module with Kvm implementation.
+ pub mod kvm;
+ /// Module with GuestMemory implementation.

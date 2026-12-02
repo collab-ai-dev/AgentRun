@@ -80,6 +80,12 @@ enum MainError {
     RunWithApi(ApiServerError),
     /// RunWithoutApiError error: {0}
     RunWithoutApiError(RunWithoutApiError),
+    /// Direct I/O: {0}
+    DirectIo(vmm::devices::virtio::block::virtio::direct::DirectError),
+    /// vCPU cgroup: {0}
+    VcpuCgroup(vmm::vstate::vcpu_cgroup::VcpuCgroupError),
+    /// Threads made ahead: {0}
+    ThreadsAhead(vmm::vstate::threads_ahead::ThreadsAheadError),
 }
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -278,6 +284,31 @@ fn main_exec() -> Result<(), MainError> {
                 Argument::new("enable-pci")
                     .takes_value(false)
                     .help("Enables PCIe support."),
+            )
+            .arg(
+                Argument::new("direct-io-block-devices")
+                    .takes_value(false)
+                    .help("Opens every drive that is a host block device with O_DIRECT."),
+            )
+            .arg(
+                Argument::new("direct-io-file")
+                    .takes_value(true)
+                    .help("Opens the drive of this regular file with O_DIRECT (benchmarks)."),
+            )
+            .arg(
+                Argument::new("vcpu-cgroup-fd")
+                    .takes_value(true)
+                    .help("An inherited descriptor of a threaded cgroup's cgroup.threads."),
+            )
+            .arg(
+                Argument::new("create-vm-ahead")
+                    .takes_value(false)
+                    .help("Creates the KVM VM as the process starts, before the API serves."),
+            )
+            .arg(
+                Argument::new("threads-ahead")
+                    .takes_value(false)
+                    .help("Starts the first vCPU's and one block worker's threads at start."),
             );
 
     arg_parser.parse_from_cmdline()?;
@@ -332,6 +363,20 @@ fn main_exec() -> Result<(), MainError> {
         .map_err(MainError::LoggerInitialization)?;
     info_unrestricted!("Running Firecracker v{FIRECRACKER_VERSION}");
 
+    if arguments.flag_present("direct-io-block-devices") {
+        vmm::devices::virtio::block::virtio::direct::set_block_devices();
+    }
+    if let Some(path) = arguments.single_value("direct-io-file") {
+        vmm::devices::virtio::block::virtio::direct::set_file(std::path::Path::new(path))
+            .map_err(MainError::DirectIo)?;
+    }
+    if let Some(value) = arguments.single_value("vcpu-cgroup-fd") {
+        vmm::vstate::vcpu_cgroup::set_descriptor(value).map_err(MainError::VcpuCgroup)?;
+    }
+    if arguments.flag_present("create-vm-ahead") {
+        vmm::vstate::vm_ahead::create_ahead();
+    }
+
     #[cfg(feature = "fuzzing")]
     warn_unrestricted!(
         "This Firecracker binary was built with the `fuzzing` feature enabled. This disables \
@@ -383,6 +428,9 @@ fn main_exec() -> Result<(), MainError> {
     )
     .and_then(seccomp::get_filters)
     .map_err(MainError::SeccompFilter)?;
+    if arguments.flag_present("threads-ahead") {
+        vmm::vstate::threads_ahead::start(&seccomp_filters).map_err(MainError::ThreadsAhead)?;
+    }
 
     let vmm_config_json = arguments
         .single_value("config-file")
@@ -689,6 +737,7 @@ fn run_without_api(
             .expect("Failed to start the event manager");
 
         let mut locked_vmm = vmm.lock().expect("Poisoned lock");
+        locked_vmm.end_turn(&mut event_manager);
         locked_vmm.complete_hotplug_removals(&mut event_manager);
 
         match locked_vmm.shutdown_exit_code() {

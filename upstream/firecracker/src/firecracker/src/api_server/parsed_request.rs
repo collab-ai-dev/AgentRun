@@ -15,6 +15,7 @@ use super::request::actions::parse_put_actions;
 use super::request::balloon::{parse_get_balloon, parse_patch_balloon, parse_put_balloon};
 use super::request::boot_source::parse_put_boot_source;
 use super::request::cpu_configuration::parse_put_cpu_config;
+use super::request::dirty_pages::parse_put_dirty_pages;
 use super::request::drive::{parse_patch_drive, parse_put_drive};
 use super::request::enclave::{parse_get_enclave, parse_put_enclave};
 use super::request::entropy::parse_put_entropy;
@@ -23,13 +24,17 @@ use super::request::logger::parse_put_logger;
 use super::request::machine_configuration::{
     parse_get_machine_config, parse_patch_machine_config, parse_put_machine_config,
 };
+use super::request::memory_layers::parse_put_memory_layers;
+use super::request::memory_read_advice::parse_put_memory_read_advice;
 use super::request::metrics::parse_put_metrics;
 use super::request::mmds::{parse_get_mmds, parse_patch_mmds, parse_put_mmds};
 use super::request::net::{parse_patch_net, parse_put_net};
 use super::request::pmem::{parse_patch_pmem, parse_put_pmem};
 use super::request::snapshot::{parse_patch_vm_state, parse_put_snapshot};
+use super::request::vcpu_cgroup::parse_put_vcpu_cgroup;
 use super::request::version::parse_get_version;
 use super::request::vsock::parse_put_vsock;
+use super::request::written_pages::parse_put_written_pages;
 use crate::api_server::request::hotplug::memory::{
     parse_get_memory_hotplug, parse_patch_memory_hotplug, parse_put_memory_hotplug,
 };
@@ -113,6 +118,17 @@ impl TryFrom<&Request> for ParsedRequest {
             }
             (Method::Put, "snapshot", Some(body)) => parse_put_snapshot(body, path_tokens.next()),
             (Method::Put, "vsock", Some(body)) => parse_put_vsock(body),
+            (Method::Put, "vcpu-cgroup", Some(body)) => parse_put_vcpu_cgroup(body),
+            (Method::Put, "dirty-pages", Some(body)) => {
+                parse_put_dirty_pages(body, path_tokens.next())
+            }
+            (Method::Put, "written-pages", Some(body)) => {
+                parse_put_written_pages(body, &request.files)
+            }
+            (Method::Put, "memory-layers", Some(body)) => {
+                parse_put_memory_layers(body, &request.files)
+            }
+            (Method::Put, "memory-read-advice", Some(body)) => parse_put_memory_read_advice(body),
             (Method::Put, "entropy", Some(body)) => parse_put_entropy(body),
             (Method::Put, "hotplug", Some(body)) if path_tokens.next() == Some("memory") => {
                 parse_put_memory_hotplug(body)

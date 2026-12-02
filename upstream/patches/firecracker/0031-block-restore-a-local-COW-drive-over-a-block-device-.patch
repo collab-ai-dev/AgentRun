@@ -1,0 +1,631 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 09:11:02 +0800
+Subject: [PATCH] block: restore a local COW drive over a block device on the
+ raw engine
+
+A guest whose delta was sealed into a checkpoint is restored where the
+node does not hold the disk's chain whole: the node then serves the disk
+as a block device. And a guest saved on a raw drive may be restored
+where its writer is a local delta. Firecracker restores each drive on
+the engine its state saved, so a restore now chooses:
+
+- A drive saved on the local COW engine whose path is now a block device
+  restores on the raw async engine.
+- A writable drive saved raw whose path is a regular file with a valid
+  writer's delta header restores on the local COW engine.
+- Any other drive restores on its saved engine.
+
+The guest negotiated `SEG_MAX` and indirect descriptors with the local
+COW drive, so the raw async engine takes a request of several segments
+in one submission: an `IORING_OP_READV` or `IORING_OP_WRITEV` straight
+through guest memory where direct I/O takes every segment (or the file
+takes none); else one lent bounce buffer, filled or copied segment by
+segment; else, where no buffer holds the request, the transfer on the
+device's thread in 2 MiB pieces. A read marks each segment it wrote
+dirty. The engine's ring allows both opcodes, so no seccomp rule
+changes.
+
+Logic in `src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs`,
+`src/vmm/src/devices/virtio/block/virtio/io/async_io/bounce.rs` and
+`src/vmm/src/io_uring/operation/vectored.rs`.
+---
+ .../virtio/block/virtio/io/async_io.rs        |   4 +
+ .../virtio/block/virtio/io/async_io/bounce.rs | 216 ++++++++++++++++--
+ .../devices/virtio/block/virtio/io/direct.rs  |  63 +++++
+ .../virtio/block/virtio/local_cow_drive.rs    |  71 ++++++
+ .../devices/virtio/block/virtio/persist.rs    |   9 +-
+ .../virtio/block/virtio/request/segments.rs   |  14 +-
+ src/vmm/src/io_uring/operation/mod.rs         |   7 +
+ src/vmm/src/io_uring/operation/vectored.rs    |  40 ++++
+ 8 files changed, 406 insertions(+), 18 deletions(-)
+ create mode 100644 src/vmm/src/io_uring/operation/vectored.rs
+
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs b/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
+index 5c7bfca..5b7cba9 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
+@@ -93,6 +93,10 @@ impl AsyncFileEngine {
+                 Restriction::AllowOpCode(OpCode::Read),
+                 Restriction::AllowOpCode(OpCode::Write),
+                 Restriction::AllowOpCode(OpCode::Fsync),
++                // A request of several segments, which a drive restored from a local COW drive
++                // takes.
++                Restriction::AllowOpCode(OpCode::Readv),
++                Restriction::AllowOpCode(OpCode::Writev),
+             ],
+             Some(completion_fd),
+         )
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/async_io/bounce.rs b/src/vmm/src/devices/virtio/block/virtio/io/async_io/bounce.rs
+index 37c72df..d963f03 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/async_io/bounce.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/async_io/bounce.rs
+@@ -18,7 +18,7 @@
+ 
+ use std::collections::VecDeque;
+ 
+-use vm_memory::Bytes;
++use vm_memory::{Bytes, GuestMemoryBackend};
+ 
+ use super::super::direct::{
+     Alignment, BARRIER_TRIES, BOUNCE_LEN, Buffer, LENT_BUFFERS, SyncDirect,
+@@ -30,12 +30,23 @@ use crate::io_uring::operation::{Cqe, Operation};
+ use crate::logger::error;
+ use crate::vstate::memory::{GuestAddress, GuestMemoryMmap};
+ 
+-/// The bounce buffer a request in flight borrowed.
++/// An entry of a vectored transfer's `iovec` array (the layout of `struct iovec` on a 64-bit host).
++#[repr(C)]
++#[derive(Debug, Clone, Copy)]
++struct IoVec {
++    base: u64,
++    len: u64,
++}
++
++/// What a request in flight borrowed: a bounce buffer, or the segments and the `iovec` array of a
++/// vectored transfer straight through guest memory, kept until the kernel completes it.
+ #[derive(Debug)]
+ pub struct Lent {
+-    index: usize,
++    index: Option<usize>,
+     addr: GuestAddress,
+     read: bool,
++    segments: Vec<(GuestAddress, u32)>,
++    iovecs: Box<[IoVec]>,
+ }
+ 
+ /// The direct I/O of an async engine.
+@@ -169,9 +180,11 @@ impl AsyncFileEngine {
+         let buf = direct.buffer(index).addr();
+         let mut wrapped = WrappedRequest::new(req);
+         wrapped.bounce = Some(Lent {
+-            index,
++            index: Some(index),
+             addr,
+             read: true,
++            segments: Vec::new(),
++            iovecs: Box::new([]),
+         });
+         let pushed = self
+             .ring
+@@ -229,9 +242,11 @@ impl AsyncFileEngine {
+         let buf = buffer.addr();
+         let mut wrapped = WrappedRequest::new(req);
+         wrapped.bounce = Some(Lent {
+-            index,
++            index: Some(index),
+             addr,
+             read: false,
++            segments: Vec::new(),
++            iovecs: Box::new([]),
+         });
+         let pushed = self
+             .ring
+@@ -263,21 +278,151 @@ impl AsyncFileEngine {
+         };
+         let mut res = raw_result(&cqe);
+         let mut wrapped = cqe.user_data();
+-        if let Some(lent) = wrapped.bounce.take()
+-            && let Some(direct) = self.direct.as_mut()
+-        {
+-            direct.busy[lent.index] = false;
+-            if lent.read && res > 0 {
+-                let len = usize::try_from(res).unwrap_or(0);
+-                let buffer = direct.buffer(lent.index);
+-                if mem.write_slice(buffer.slice(len), lent.addr).is_err() {
+-                    res = -libc::EFAULT;
++        if let Some(lent) = wrapped.bounce.take() {
++            let len = usize::try_from(res).unwrap_or(0);
++            match (lent.index, self.direct.as_mut()) {
++                (Some(index), Some(direct)) => {
++                    direct.busy[index] = false;
++                    if lent.read && res > 0 {
++                        let buffer = direct.buffer(index);
++                        let copied = if lent.segments.is_empty() {
++                            mem.write_slice(buffer.slice(len), lent.addr).is_ok()
++                        } else {
++                            scatter(mem, buffer.slice(len), &lent.segments)
++                        };
++                        if !copied {
++                            res = -libc::EFAULT;
++                        }
++                    }
+                 }
++                // A vectored read straight into guest memory: each segment it wrote is dirty.
++                (None, _) if lent.read && res > 0 => mark_written(mem, &lent.segments, len),
++                _ => {}
+             }
++            drop(lent.iovecs);
+         }
+         Ok(Some(Cqe::new(res, wrapped)))
+     }
+ 
++    /// A read or a write of several segments, which a drive's guest sends where it negotiated
++    /// `SEG_MAX` with a local COW drive this drive restored from: one `IORING_OP_READV` or
++    /// `IORING_OP_WRITEV` straight through guest memory where direct I/O takes every segment (or
++    /// the file takes no direct I/O); else one lent bounce buffer, filled or copied segment by
++    /// segment; else, where no buffer holds the request, the transfer on the device's thread.
++    pub(crate) fn push_segments(
++        &mut self,
++        to_memory: bool,
++        offset: u64,
++        mem: &GuestMemoryMmap,
++        segments: &[(GuestAddress, u32)],
++        req: PendingRequest,
++    ) -> Result<(), RequestError<AsyncIoError>> {
++        let total: u32 = segments.iter().map(|s| s.1).sum();
++        let fits = self.direct.as_ref().is_none_or(|direct| {
++            segments
++                .iter()
++                .all(|&(addr, len)| direct.sync.fits(mem, addr, len))
++        });
++        if fits {
++            let mut iovecs = Vec::with_capacity(segments.len());
++            for &(addr, len) in segments {
++                match mem.get_slice(addr, len as usize) {
++                    Ok(slice) => iovecs.push(IoVec {
++                        base: slice.ptr_guard_mut().as_ptr() as u64,
++                        len: u64::from(len),
++                    }),
++                    Err(err) => {
++                        return Err(RequestError {
++                            req,
++                            error: AsyncIoError::GuestMemory(err),
++                        });
++                    }
++                }
++            }
++            let iovecs = iovecs.into_boxed_slice();
++            let (ptr, count) = (
++                iovecs.as_ptr() as usize,
++                u32::try_from(iovecs.len()).unwrap_or(0),
++            );
++            let mut wrapped = WrappedRequest::new(req);
++            wrapped.bounce = Some(Lent {
++                index: None,
++                addr: segments[0].0,
++                read: to_memory,
++                segments: segments.to_vec(),
++                iovecs,
++            });
++            let op = if to_memory {
++                Operation::readv(0, ptr, count, offset, wrapped)
++            } else {
++                Operation::writev(0, ptr, count, offset, wrapped)
++            };
++            return self
++                .ring
++                .push(op)
++                .map_err(|(io_uring_error, data)| RequestError {
++                    req: data.req,
++                    error: AsyncIoError::IoUring(io_uring_error),
++                });
++        }
++        // Not aligned: through a lent buffer, else on the device's thread.
++        let direct = self
++            .direct
++            .as_mut()
++            .expect("a misaligned segment needs direct I/O");
++        let lent = (total as usize <= BOUNCE_LEN)
++            .then(|| direct.borrow())
++            .flatten();
++        let Some(index) = lent else {
++            let res = match direct.sync.transfer_segments(
++                &mut self.file,
++                offset,
++                mem,
++                segments,
++                to_memory,
++            ) {
++                Ok(count) => i32::try_from(count).unwrap_or(i32::MAX),
++                Err(err) => {
++                    error!("Failed to transfer a block request on the device's thread: {err}");
++                    -libc::EIO
++                }
++            };
++            self.complete_locally(res, req);
++            return Ok(());
++        };
++        let buffer = direct.buffer(index);
++        if !to_memory && !gather(mem, buffer.slice_mut(total as usize), segments) {
++            direct.busy[index] = false;
++            return Err(RequestError {
++                req,
++                error: AsyncIoError::IO(std::io::Error::from_raw_os_error(libc::EFAULT)),
++            });
++        }
++        let buf = buffer.addr();
++        let mut wrapped = WrappedRequest::new(req);
++        wrapped.bounce = Some(Lent {
++            index: Some(index),
++            addr: segments[0].0,
++            read: to_memory,
++            segments: segments.to_vec(),
++            iovecs: Box::new([]),
++        });
++        let op = if to_memory {
++            Operation::read(0, buf, total, offset, wrapped)
++        } else {
++            Operation::write(0, buf, total, offset, wrapped)
++        };
++        self.ring.push(op).map_err(|(io_uring_error, data)| {
++            if let Some(direct) = self.direct.as_mut() {
++                direct.busy[index] = false;
++            }
++            RequestError {
++                req: data.req,
++                error: AsyncIoError::IoUring(io_uring_error),
++            }
++        })
++    }
++
+     /// After a drain that discarded every completion: no buffer is lent and no request waits.
+     pub(super) fn drained(&mut self) {
+         if let Some(direct) = self.direct.as_mut() {
+@@ -315,6 +460,49 @@ impl AsyncFileEngine {
+     }
+ }
+ 
++/// Copies `bytes` into the guest's `segments`, in order; false where guest memory refuses a copy.
++fn scatter(mem: &GuestMemoryMmap, bytes: &[u8], segments: &[(GuestAddress, u32)]) -> bool {
++    let mut at = 0usize;
++    for &(addr, len) in segments {
++        let end = (at + len as usize).min(bytes.len());
++        if at >= end {
++            break;
++        }
++        if mem.write_slice(&bytes[at..end], addr).is_err() {
++            return false;
++        }
++        at = end;
++    }
++    true
++}
++
++/// Copies the guest's `segments`, in order, into `bytes`; false where guest memory refuses a copy.
++fn gather(mem: &GuestMemoryMmap, bytes: &mut [u8], segments: &[(GuestAddress, u32)]) -> bool {
++    let mut at = 0usize;
++    for &(addr, len) in segments {
++        let end = at + len as usize;
++        if end > bytes.len() || mem.read_slice(&mut bytes[at..end], addr).is_err() {
++            return false;
++        }
++        at = end;
++    }
++    true
++}
++
++/// Marks dirty the first `count` bytes a vectored read wrote into the guest's `segments`.
++fn mark_written(mem: &GuestMemoryMmap, segments: &[(GuestAddress, u32)], count: usize) {
++    use crate::vstate::memory::GuestMemoryExtension;
++    let mut left = count;
++    for &(addr, len) in segments {
++        let n = left.min(len as usize);
++        if n == 0 {
++            break;
++        }
++        mem.mark_dirty(addr, n);
++        left -= n;
++    }
++}
++
+ impl Drop for AsyncFileEngine {
+     fn drop(&mut self) {
+         self.barrier();
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/direct.rs b/src/vmm/src/devices/virtio/block/virtio/io/direct.rs
+index 7bf1983..20fac45 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/direct.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/direct.rs
+@@ -434,6 +434,69 @@ impl SyncDirect {
+     }
+ }
+ 
++impl SyncDirect {
++    /// Transfers a request of several segments, `to_memory` (a read) or from it (a write), at
++    /// `offset` through the bounce buffer, in 2 MiB pieces of the request: a write gathers the
++    /// segments of a piece, a read scatters a piece into them.
++    pub fn transfer_segments(
++        &mut self,
++        file: &mut File,
++        offset: u64,
++        mem: &GuestMemoryMmap,
++        segments: &[(GuestAddress, u32)],
++        to_memory: bool,
++    ) -> Result<u32, SyncIoError> {
++        let total: u64 = segments.iter().map(|s| u64::from(s.1)).sum();
++        let buffer = self.buffer()?;
++        let mut done = 0u64;
++        while done < total {
++            let piece = (total - done).min(BOUNCE_LEN as u64);
++            file.seek(SeekFrom::Start(offset + done))
++                .map_err(SyncIoError::Seek)?;
++            let bytes = buffer.slice_mut(piece as usize);
++            if to_memory {
++                read_exact(file, bytes).map_err(SyncIoError::Bounce)?;
++                copy_piece(mem, segments, done, bytes, true)?;
++            } else {
++                copy_piece(mem, segments, done, bytes, false)?;
++                file.write_all(bytes).map_err(SyncIoError::Bounce)?;
++            }
++            done += piece;
++        }
++        u32::try_from(total)
++            .map_err(|_| SyncIoError::Bounce(io::Error::from_raw_os_error(libc::EINVAL)))
++    }
++}
++
++/// Copies the bytes of a piece that starts `at` bytes into a request of `segments` between the
++/// piece's buffer `bytes` and guest memory: into the guest where `to_memory`, out of it otherwise.
++fn copy_piece(
++    mem: &GuestMemoryMmap,
++    segments: &[(GuestAddress, u32)],
++    at: u64,
++    bytes: &mut [u8],
++    to_memory: bool,
++) -> Result<(), SyncIoError> {
++    let fault = || SyncIoError::Bounce(io::Error::from_raw_os_error(libc::EFAULT));
++    let end = at + bytes.len() as u64;
++    let mut seg_start = 0u64;
++    for &(addr, len) in segments {
++        let seg_end = seg_start + u64::from(len);
++        let (from, to) = (seg_start.max(at), seg_end.min(end));
++        if from < to {
++            let guest = addr.unchecked_add(from - seg_start);
++            let piece = &mut bytes[(from - at) as usize..(to - at) as usize];
++            if to_memory {
++                mem.write_slice(piece, guest).map_err(|_| fault())?;
++            } else {
++                mem.read_slice(piece, guest).map_err(|_| fault())?;
++            }
++        }
++        seg_start = seg_end;
++    }
++    Ok(())
++}
++
+ /// Reads exactly `buf.len()` bytes, retrying an interrupted read.
+ fn read_exact(file: &mut File, buf: &mut [u8]) -> io::Result<()> {
+     let mut filled = 0;
+diff --git a/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs b/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
+index 7fcb69b..c8dcfbf 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
+@@ -266,3 +266,74 @@ mod tests {
+         assert_eq!(engine.writer_path(), child.canonicalize().unwrap());
+     }
+ }
++
++/// The engine a restored drive runs on: a drive saved on the local COW engine whose path is now a
++/// block device restores on the raw async engine; a writable drive saved raw whose path is a
++/// regular file with a valid writer's delta header restores on the local COW engine; any other
++/// drive restores on its saved engine.
++pub(crate) fn restore_engine(
++    saved: super::device::FileEngineType,
++    path: &str,
++    read_only: bool,
++) -> super::device::FileEngineType {
++    #[cfg(feature = "local-cow")]
++    {
++        use std::io::Read;
++        use std::os::unix::fs::FileTypeExt;
++
++        let Ok(meta) = std::fs::metadata(path) else {
++            return saved;
++        };
++        if saved == FileEngineType::LocalCow && meta.file_type().is_block_device() {
++            return FileEngineType::Async;
++        }
++        if saved != FileEngineType::LocalCow && !read_only && meta.file_type().is_file() {
++            let mut header = vec![0u8; 4096];
++            let is_writer = std::fs::File::open(path)
++                .and_then(|mut file| file.read_exact(&mut header))
++                .ok()
++                .and_then(|()| agentrun_cow::DeltaHeader::decode(&header).ok())
++                .is_some_and(|header| !header.sealed);
++            if is_writer {
++                return FileEngineType::LocalCow;
++            }
++        }
++    }
++    let _ = (path, read_only);
++    saved
++}
++
++#[cfg(all(test, feature = "local-cow"))]
++mod restore_tests {
++    use super::*;
++    use crate::devices::virtio::block::virtio::io::local_cow::tests::delta_drive;
++
++    #[test]
++    fn test_restore_engine() {
++        let (dir, drive) = delta_drive(1 << 20);
++        let drive = drive.to_str().unwrap();
++        // A raw drive whose path is now a writer restores on the local COW engine.
++        assert_eq!(
++            restore_engine(FileEngineType::Async, drive, false),
++            FileEngineType::LocalCow
++        );
++        assert_eq!(
++            restore_engine(FileEngineType::Sync, drive, false),
++            FileEngineType::LocalCow
++        );
++        assert_eq!(
++            restore_engine(FileEngineType::Sync, drive, true),
++            FileEngineType::Sync
++        );
++        assert_eq!(
++            restore_engine(FileEngineType::LocalCow, drive, false),
++            FileEngineType::LocalCow
++        );
++        // A raw file stays raw.
++        let base = dir.as_path().join("base.raw");
++        assert_eq!(
++            restore_engine(FileEngineType::Async, base.to_str().unwrap(), false),
++            FileEngineType::Async
++        );
++    }
++}
+diff --git a/src/vmm/src/devices/virtio/block/virtio/persist.rs b/src/vmm/src/devices/virtio/block/virtio/persist.rs
+index 560670e..6ac2b94 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/persist.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/persist.rs
+@@ -133,6 +133,11 @@ impl Persist<'_> for VirtioBlock {
+         let num_queues = state
+             .num_queues
+             .map_or(DEFAULT_BLOCK_NUM_QUEUES, NonZeroU16::get);
++        let file_engine_type = super::local_cow_drive::restore_engine(
++            state.file_engine_type.into(),
++            &state.disk_path,
++            is_read_only,
++        );
+         let mq_offered = state.virtio_state.avail_features & (1u64 << VIRTIO_BLK_F_MQ) != 0;
+         if num_queues > 1 && !mq_offered {
+             return Err(VirtioBlockError::Persist(PersistError::InvalidInput));
+@@ -148,7 +153,7 @@ impl Persist<'_> for VirtioBlock {
+             num_queues: state.num_queues,
+             path_on_host: state.disk_path.clone(),
+             rate_limiter: rate_limiter_config.into_option(),
+-            file_engine_type: state.file_engine_type.into(),
++            file_engine_type,
+             image_format: state.disk_image_format,
+             blk_size: Some(state.blk_size),
+             topology: Some(state.topology),
+@@ -173,7 +178,7 @@ impl Persist<'_> for VirtioBlock {
+                     &resources,
+                     &state.disk_path,
+                     is_read_only,
+-                    state.file_engine_type.into(),
++                    file_engine_type,
+                     state.disk_image_format,
+                 )?,
+                 is_io_engine_throttled: false,
+diff --git a/src/vmm/src/devices/virtio/block/virtio/request/segments.rs b/src/vmm/src/devices/virtio/block/virtio/request/segments.rs
+index a09ecfd..6f1e394 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/request/segments.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/request/segments.rs
+@@ -107,8 +107,9 @@ pub(crate) fn parse_segments(
+ }
+ 
+ impl FileEngine {
+-    /// A read or a write of several segments: the local COW engine takes it whole; another
+-    /// engine refuses it.
++    /// A read or a write of several segments: the local COW engine takes it whole, and the async
++    /// engine (of a drive restored from a local COW drive) in one submission; another engine
++    /// refuses it.
+     pub(crate) fn transfer_segments(
+         &mut self,
+         to_memory: bool,
+@@ -133,6 +134,15 @@ impl FileEngine {
+                     }),
+                 }
+             }
++            FileEngine::Async(engine) => {
++                match engine.push_segments(to_memory, offset, mem, segments, req) {
++                    Ok(()) => Ok(FileEngineOk::Submitted),
++                    Err(err) => Err(RequestError {
++                        req: err.req,
++                        error: BlockIoError::Async(err.error),
++                    }),
++                }
++            }
+             _ => {
+                 let _ = (to_memory, offset, mem, segments);
+                 Err(RequestError {
+diff --git a/src/vmm/src/io_uring/operation/mod.rs b/src/vmm/src/io_uring/operation/mod.rs
+index ead96df..c8b4219 100644
+--- a/src/vmm/src/io_uring/operation/mod.rs
++++ b/src/vmm/src/io_uring/operation/mod.rs
+@@ -5,6 +5,7 @@
+ 
+ mod cqe;
+ mod sqe;
++mod vectored;
+ 
+ use std::convert::From;
+ use std::fmt::{self, Debug};
+@@ -29,6 +30,10 @@ pub enum OpCode {
+     Write = io_uring_op::IORING_OP_WRITE as u8,
+     /// Fsync operation.
+     Fsync = io_uring_op::IORING_OP_FSYNC as u8,
++    /// Vectored read operation.
++    Readv = io_uring_op::IORING_OP_READV as u8,
++    /// Vectored write operation.
++    Writev = io_uring_op::IORING_OP_WRITEV as u8,
+ }
+ 
+ // Useful for outputting errors.
+@@ -38,6 +43,8 @@ impl From<OpCode> for &'static str {
+             OpCode::Read => "read",
+             OpCode::Write => "write",
+             OpCode::Fsync => "fsync",
++            OpCode::Readv => "readv",
++            OpCode::Writev => "writev",
+         }
+     }
+ }
+diff --git a/src/vmm/src/io_uring/operation/vectored.rs b/src/vmm/src/io_uring/operation/vectored.rs
+new file mode 100644
+index 0000000..f8c5546
+--- /dev/null
++++ b/src/vmm/src/io_uring/operation/vectored.rs
+@@ -0,0 +1,40 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! Vectored reads and writes (`IORING_OP_READV`, `IORING_OP_WRITEV`): a request of several
++//! segments in one submission.
++
++use std::fmt::Debug;
++
++use super::{FixedFd, OpCode, Operation};
++
++impl<T: Debug> Operation<T> {
++    /// A vectored read into the `count` `iovec`s at `iovecs`, which stay valid until the
++    /// operation completes.
++    pub fn readv(fd: FixedFd, iovecs: usize, count: u32, offset: u64, user_data: T) -> Self {
++        let mut op = Self::read(fd, iovecs, count, offset, user_data);
++        op.opcode = OpCode::Readv;
++        op
++    }
++
++    /// A vectored write from the `count` `iovec`s at `iovecs`, which stay valid until the
++    /// operation completes.
++    pub fn writev(fd: FixedFd, iovecs: usize, count: u32, offset: u64, user_data: T) -> Self {
++        let mut op = Self::write(fd, iovecs, count, offset, user_data);
++        op.opcode = OpCode::Writev;
++        op
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_vectored_opcodes() {
++        let op = Operation::readv(0, 0x1000, 3, 512, 7u8);
++        assert!(matches!(op.opcode, OpCode::Readv));
++        assert_eq!(op.len, Some(3));
++        assert_eq!(<&'static str>::from(OpCode::Writev), "writev");
++    }
++}

@@ -775,18 +775,6 @@
                         "index": 1,
                         "type": "dword",
                         "op": "eq",
-                        "val": 2154868383,
-                        "comment": "KVM_GET_PIT2"
-                    }
-                ]
-            },
-            {
-                "syscall": "ioctl",
-                "args": [
-                    {
-                        "index": 1,
-                        "type": "dword",
-                        "op": "eq",
                         "val": 1075883590,
                         "comment": "KVM_SET_USER_MEMORY_REGION, used to (un)plug memory for the virtio-mem device"
                     }
@@ -999,6 +987,62 @@
                         "type": "dword",
                         "op": "eq",
                         "val": 0
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used to size a block device that backs guest memory, a pmem device or a drive",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 2148012658,
+                        "comment": "BLKGETSIZE64"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used to find the pages a guest wrote in the VMM pagemap",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3227543056,
+                        "comment": "PAGEMAP_SCAN"
+                    }
+                ]
+            },
+            {
+                "syscall": "flock",
+                "comment": "Used by the local COW engine to lock the writer it serves"
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used by the local COW engine to check a read-only device base",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 4702,
+                        "comment": "BLKROGET"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used by the local COW engine to check a device base incarnation",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 2148012672,
+                        "comment": "BLKGETDISKSEQ"
                     }
                 ]
             }
@@ -1300,6 +1344,19 @@
             {
                 "syscall": "restart_syscall",
                 "comment": "automatically issued by the kernel when specific timing-related syscalls (e.g. nanosleep) get interrupted by SIGSTOP"
+            },
+            {
+                "syscall": "fcntl",
+                "comment": "Used to keep a descriptor a request lent",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1030,
+                        "comment": "F_DUPFD_CLOEXEC"
+                    }
+                ]
             }
         ]
     },
@@ -2037,6 +2094,49 @@
             {
                 "syscall": "fstat",
                 "comment": "Used by disk update"
+            },
+            {
+                "syscall": "flock",
+                "comment": "Used by the local COW engine to lock the writer it serves"
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used by the local COW engine to check a read-only device base",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 4702,
+                        "comment": "BLKROGET"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used by the local COW engine to check a device base incarnation",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 2148012672,
+                        "comment": "BLKGETDISKSEQ"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used by the local COW engine to size a device base",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 2148012658,
+                        "comment": "BLKGETSIZE64"
+                    }
+                ]
             }
         ]
     }

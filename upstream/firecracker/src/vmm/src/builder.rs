@@ -200,10 +200,12 @@ pub fn build_microvm_for_boot(
         .cpu_template
         .get_cpu_template()?;
 
-    let kvm = Kvm::new(cpu_template.kvm_capabilities.clone())?;
     // Set up KVM VM and register memory regions.
     // Build custom CPU config if a custom template is provided.
-    let mut vm = KvmVm::new(kvm)?;
+    let mut vm = match crate::vstate::vm_ahead::take(&cpu_template.kvm_capabilities) {
+        Some(vm) => vm,
+        None => KvmVm::new(Kvm::new(cpu_template.kvm_capabilities.clone())?)?,
+    };
     let mut vcpus = vm.create_vcpus(vcpu_count)?;
     vm.register_dram_memory_regions(guest_memory)?;
 
@@ -451,6 +453,8 @@ pub enum BuildMicrovmFromSnapshotError {
     RestoreDevices(#[from] DeviceManagerPersistError),
     /// clock_realtime is not supported on aarch64.
     UnsupportedClockRealtime,
+    /// Failed to register the ioeventfds of the restored devices: {0}
+    Ioevents(vmm_sys_util::errno::Error),
 }
 
 /// Align restored TSC offsets before starting any vCPU threads.
@@ -509,11 +513,14 @@ pub fn build_microvm_from_snapshot(
     // Reject an out-of-range vCPU count before doing any work for the restore.
     let vcpu_count = kvm_vcpu_count(&vm_resources.machine_config)?;
 
-    let kvm = Kvm::new(microvm_state.kvm_state.kvm_cap_modifiers.clone())
-        .map_err(StartMicrovmError::Kvm)?;
+    let modifiers = &microvm_state.kvm_state.kvm_cap_modifiers;
     // Set up KVM VM and register memory regions.
     // Build custom CPU config if a custom template is provided.
-    let mut vm = KvmVm::new(kvm).map_err(StartMicrovmError::KvmVm)?;
+    let mut vm = match crate::vstate::vm_ahead::take(modifiers) {
+        Some(vm) => vm,
+        None => KvmVm::new(Kvm::new(modifiers.clone()).map_err(StartMicrovmError::Kvm)?)
+            .map_err(StartMicrovmError::KvmVm)?,
+    };
 
     let mut vcpus = vm
         .create_vcpus(vcpu_count)
@@ -528,7 +535,9 @@ pub fn build_microvm_from_snapshot(
         if let Some(state_tsc) = microvm_state.vcpu_states[0].tsc_khz {
             // Scale the TSC frequency for all VCPUs. If a TSC frequency is not specified in the
             // snapshot, by default it uses the host frequency.
-            if vcpus[0].kvm_vcpu.is_tsc_scaling_required(state_tsc)? {
+            if vcpus[0].kvm_vcpu.is_tsc_scaling_required(state_tsc)?
+                && crate::arch::x86_64::tsc_rate::may_scale_tsc(&vm.kvm().fd, state_tsc)
+            {
                 for vcpu in &vcpus {
                     vcpu.kvm_vcpu.set_tsc_khz(state_tsc)?;
                 }
@@ -585,9 +594,13 @@ pub fn build_microvm_from_snapshot(
         vcpus_exit_evt: kvm_vm.vcpus_exit_evt(),
         blk_worker_filter: seccomp_filters.get("blk_worker").cloned(),
     };
+    let kept_ioevents = crate::vstate::ioevents::KeptIoevents::begin();
     #[allow(unused_mut)]
     let mut device_manager =
         DeviceManager::restore(device_ctor_args, &microvm_state.device_states)?;
+    kept_ioevents
+        .register(&kvm_vm)
+        .map_err(BuildMicrovmFromSnapshotError::Ioevents)?;
 
     let vmm = Vmm {
         instance_info: instance_info.clone(),

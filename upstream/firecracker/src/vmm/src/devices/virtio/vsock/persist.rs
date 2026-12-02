@@ -119,6 +119,7 @@ where
         vsock.avail_features = state.virtio_state.avail_features;
         vsock.device_state = DeviceState::Inactive;
         vsock.pending_event_ack = state.pending_event_ack;
+        vsock.arm_reset_on_activate(state.virtio_state.activated);
         Ok(vsock)
     }
 }

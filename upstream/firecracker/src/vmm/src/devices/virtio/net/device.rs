@@ -313,10 +313,10 @@ impl Net {
         tx_rate_limiter: RateLimiter,
         mtu: Option<u16>,
     ) -> Result<Self, NetError> {
-        let tap = Tap::open_named(tap_if_name).map_err(NetError::TapOpen)?;
+        let tap = Tap::open(tap_if_name).map_err(NetError::TapOpen)?;
 
         let vnet_hdr_size = i32::try_from(vnet_hdr_len()).unwrap();
-        tap.set_vnet_hdr_size(vnet_hdr_size)
+        tap.set_vnet_hdr_size_unless_owned(vnet_hdr_size)
             .map_err(NetError::TapSetVnetHdrSize)?;
 
         Self::new_with_tap(id, tap, guest_mac, rx_rate_limiter, tx_rate_limiter, mtu)
@@ -1024,7 +1024,7 @@ impl VirtioDevice for Net {
 
         let supported_flags: u32 = Net::build_tap_offload_features(self.acked_features);
         self.tap
-            .set_offload(supported_flags)
+            .set_offload_unless_owned(supported_flags)
             .map_err(super::super::ActivateError::TapSetOffload)?;
 
         self.rx_buffer.min_buffer_size = self.minimum_rx_buffer_size();

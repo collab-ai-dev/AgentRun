@@ -1,0 +1,339 @@
+// Copyright 2026 AgentRun authors.
+// SPDX-License-Identifier: Apache-2.0
+
+//! The drive configurations a local COW engine takes.
+
+use super::VirtioBlockError;
+#[cfg(feature = "local-cow")]
+use super::device::FileEngineType;
+use super::device::VirtioBlockConfig;
+#[cfg(feature = "local-cow")]
+use super::io::{BlockIoError, DiskImageFormat, local_cow::LocalCowError};
+
+/// Refuses a local COW drive the engine does not take: a read-only one (the engine writes its
+/// writer), or one of another image format.
+pub(crate) fn check_config(config: &VirtioBlockConfig) -> Result<(), VirtioBlockError> {
+    #[cfg(feature = "local-cow")]
+    if config.file_engine_type == FileEngineType::LocalCow {
+        let refuse = |what| {
+            VirtioBlockError::FileEngine(BlockIoError::LocalCow(LocalCowError::Unsupported(what)))
+        };
+        if config.is_read_only {
+            return Err(refuse("read-only drive"));
+        }
+        if config.image_format != DiskImageFormat::Raw {
+            return Err(refuse("image format but a local delta"));
+        }
+    }
+    let _ = config;
+    Ok(())
+}
+
+/// The bound of a running cut's wait for the requests a drive holds.
+pub const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// What a drive update asks of a local COW drive's engine.
+#[cfg(feature = "local-cow")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CowUpdate {
+    /// Seal the writer where it is: the update named the writer itself.
+    Seal,
+    /// Seal the writer and serve the child at this absolute path, made over it.
+    Switch(std::path::PathBuf),
+}
+
+/// An absolute path for `path`: a relative one resolves against the process's working directory,
+/// read from `/proc/self/cwd` (the VMM thread's filter allows no `getcwd`).
+#[cfg(feature = "local-cow")]
+fn absolute(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    Ok(std::fs::read_link("/proc/self/cwd")?.join(path))
+}
+
+/// The update a `PATCH /drives/{id}` path asks of a drive whose engine serves `writer`: a seal
+/// where the path names the writer itself (same device and inode), else a switch to a child.
+#[cfg(feature = "local-cow")]
+pub(crate) fn cow_update(
+    writer: &std::path::Path,
+    path: &str,
+) -> Result<CowUpdate, VirtioBlockError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let io = |err: std::io::Error| VirtioBlockError::BackingFile(err, path.to_string());
+    let asked = std::fs::metadata(path).map_err(io)?;
+    let current = std::fs::metadata(writer).map_err(io)?;
+    if asked.dev() == current.dev() && asked.ino() == current.ino() {
+        return Ok(CowUpdate::Seal);
+    }
+    Ok(CowUpdate::Switch(
+        absolute(std::path::Path::new(path)).map_err(io)?,
+    ))
+}
+
+/// Applies `update` to the engine of a drive's only queue. The queue's requests run whole on the
+/// thread that serves it, so a drive that answers an update holds no request: its completions are
+/// on the used ring already, and the settle is immediate. New requests wait in the available ring
+/// meanwhile, and the guest runs on.
+#[cfg(feature = "local-cow")]
+pub(crate) fn apply(
+    engine: &mut super::io::local_cow::LocalCowEngine,
+    update: &CowUpdate,
+) -> Result<(), VirtioBlockError> {
+    let started = std::time::Instant::now();
+    let result = match update {
+        CowUpdate::Seal => engine.engine().seal(),
+        CowUpdate::Switch(child) => engine.engine().switch_to(child),
+    };
+    if started.elapsed() > SETTLE_WAIT {
+        crate::logger::warn!("A local COW drive update took {:?}", started.elapsed());
+    }
+    result.map_err(|err| {
+        VirtioBlockError::FileEngine(BlockIoError::LocalCow(LocalCowError::Engine(
+            err.to_string(),
+        )))
+    })
+}
+
+/// A `PATCH /drives/{id}` of a local COW drive: seal its writer, or seal it and switch to a child,
+/// keeping the drive's configured path and identity. Answers false for a drive of another engine.
+#[cfg(feature = "local-cow")]
+pub(crate) fn update_drive(
+    block: &mut super::VirtioBlock,
+    path: &str,
+) -> Result<bool, VirtioBlockError> {
+    use super::device::BlockRuntimeState;
+    use super::io::FileEngine;
+
+    if block.file_engine_type() != FileEngineType::LocalCow {
+        return Ok(false);
+    }
+    let read_only = block.config.is_read_only;
+    let resources = match &mut block.state {
+        BlockRuntimeState::Configuring(resources, _) => resources.as_mut_slice(),
+        BlockRuntimeState::Inline(worker) => std::slice::from_mut(&mut worker.resources),
+        BlockRuntimeState::Threaded(active) => {
+            update_workers(&active.worker_handles, path, read_only)?;
+            return Ok(true);
+        }
+        BlockRuntimeState::Placeholder => return Ok(false),
+    };
+    if let [resource] = resources {
+        let FileEngine::LocalCow(engine) = &mut resource.disk.file_engine else {
+            return Ok(false);
+        };
+        let update = cow_update(engine.writer_path(), path)?;
+        apply(engine, &update)?;
+        return Ok(true);
+    }
+    // Several queues not yet started: each engine joins, the last applies.
+    for resource in resources {
+        resource.disk.update(path.to_string(), read_only)?;
+    }
+    Ok(true)
+}
+
+/// The update of a drive whose queues run on workers: every worker pauses (each settles its
+/// queue), each joins the update in turn and the last engine to join applies it, then every worker
+/// resumes. A refusal on any engine refuses the update, and the drive keeps its writer.
+#[cfg(feature = "local-cow")]
+fn update_workers(
+    handles: &[super::worker::WorkerHandle],
+    path: &str,
+    read_only: bool,
+) -> Result<(), VirtioBlockError> {
+    use super::worker::FlushMode;
+
+    for handle in handles {
+        handle.pause(FlushMode::Drain);
+    }
+    let mut result = Ok(());
+    for handle in handles {
+        if let Err(err) = handle.update_disk_image(path.to_string(), read_only) {
+            result = Err(err);
+            break;
+        }
+    }
+    for handle in handles {
+        handle.kick(true);
+    }
+    result
+}
+
+/// The join of one engine of a drive of several queues to the update `path` asks: the last engine
+/// to join applies it.
+#[cfg(feature = "local-cow")]
+pub(crate) fn join_update(
+    engine: &mut super::io::local_cow::LocalCowEngine,
+    path: &str,
+) -> Result<(), VirtioBlockError> {
+    let update = match cow_update(engine.writer_path(), path)? {
+        CowUpdate::Seal => agentrun_cow::DriveUpdate::Seal,
+        CowUpdate::Switch(child) => agentrun_cow::DriveUpdate::Switch { child },
+    };
+    if engine.engine().engines() == 1 {
+        return apply(
+            engine,
+            &match update {
+                agentrun_cow::DriveUpdate::Switch { child } => CowUpdate::Switch(child),
+                _ => CowUpdate::Seal,
+            },
+        );
+    }
+    engine.engine().join(&update).map(drop).map_err(|err| {
+        VirtioBlockError::FileEngine(BlockIoError::LocalCow(LocalCowError::Engine(
+            err.to_string(),
+        )))
+    })
+}
+
+/// The disk of queue `resources.len()` of a drive: a local COW drive's queues after the first
+/// attach to the first one's engine, over one image; every other drive opens its file per queue.
+pub(crate) fn queue_disk(
+    resources: &[super::device::BlockResources],
+    path: &str,
+    read_only: bool,
+    engine_type: super::device::FileEngineType,
+    image_format: super::io::DiskImageFormat,
+) -> Result<super::device::DiskProperties, VirtioBlockError> {
+    #[cfg(feature = "local-cow")]
+    if let Some(first) = resources.first()
+        && let super::io::FileEngine::LocalCow(engine) = &first.disk.file_engine
+    {
+        let attached = engine
+            .attach()
+            .map_err(|err| VirtioBlockError::FileEngine(BlockIoError::LocalCow(err)))?;
+        return Ok(super::device::DiskProperties {
+            file_engine: super::io::FileEngine::LocalCow(attached),
+            nsectors: first.disk.nsectors,
+            image_id: first.disk.image_id,
+            direct: None,
+        });
+    }
+    let _ = resources;
+    super::device::DiskProperties::new(path, read_only, engine_type, image_format)
+}
+
+#[cfg(all(test, feature = "local-cow"))]
+mod tests {
+    use std::fs::File;
+
+    use agentrun_cow::DeltaHeader;
+    use agentrun_cow::delta::{FlushPolicy, ParentKind, PartKind, PayloadCache};
+
+    use super::*;
+    use crate::devices::virtio::block::virtio::io::local_cow::LocalCowEngine;
+    use crate::devices::virtio::block::virtio::io::local_cow::tests::delta_drive;
+
+    #[test]
+    fn test_seal_then_switch() {
+        let (dir, drive) = delta_drive(4 << 20);
+        let mut engine = LocalCowEngine::open(&drive, File::open(&drive).unwrap()).unwrap();
+        let writer = dir.as_path().join("disk.cow");
+
+        // The writer's own path seals it.
+        let update = cow_update(engine.writer_path(), writer.to_str().unwrap()).unwrap();
+        assert_eq!(update, CowUpdate::Seal);
+        apply(&mut engine, &update).unwrap();
+        assert!(engine.engine().is_sealed());
+
+        // A child over the writer: the drive moves to it.
+        let child = dir.as_path().join("disk.1.cow");
+        let header = DeltaHeader {
+            size: 4 << 20,
+            sealed: false,
+            parent_kind: ParentKind::SealedDelta,
+            parent_name: "disk.cow".into(),
+            flush_policy: FlushPolicy::Order,
+            payload_cache: PayloadCache::PageCache,
+            level: 0,
+            part_kind: PartKind::Payload,
+            allocate_ahead: 0,
+            rebase: false,
+            remote: None,
+        };
+        agentrun_cow::file::create_delta(&child, &header).unwrap();
+        let update = cow_update(engine.writer_path(), child.to_str().unwrap()).unwrap();
+        assert!(matches!(update, CowUpdate::Switch(_)));
+        apply(&mut engine, &update).unwrap();
+        assert_eq!(engine.writer_path(), child.canonicalize().unwrap());
+
+        // A path that is neither is refused by the engine; the drive keeps its writer.
+        let stray = dir.as_path().join("base.raw");
+        let update = cow_update(engine.writer_path(), stray.to_str().unwrap()).unwrap();
+        apply(&mut engine, &update).unwrap_err();
+        assert_eq!(engine.writer_path(), child.canonicalize().unwrap());
+    }
+}
+
+/// The engine a restored drive runs on: a drive saved on the local COW engine whose path is now a
+/// block device restores on the raw async engine; a writable drive saved raw whose path is a
+/// regular file with a valid writer's delta header restores on the local COW engine; any other
+/// drive restores on its saved engine.
+pub(crate) fn restore_engine(
+    saved: super::device::FileEngineType,
+    path: &str,
+    read_only: bool,
+) -> super::device::FileEngineType {
+    #[cfg(feature = "local-cow")]
+    {
+        use std::io::Read;
+        use std::os::unix::fs::FileTypeExt;
+
+        let Ok(meta) = std::fs::metadata(path) else {
+            return saved;
+        };
+        if saved == FileEngineType::LocalCow && meta.file_type().is_block_device() {
+            return FileEngineType::Async;
+        }
+        if saved != FileEngineType::LocalCow && !read_only && meta.file_type().is_file() {
+            let mut header = vec![0u8; 4096];
+            let is_writer = std::fs::File::open(path)
+                .and_then(|mut file| file.read_exact(&mut header))
+                .ok()
+                .and_then(|()| agentrun_cow::DeltaHeader::decode(&header).ok())
+                .is_some_and(|header| !header.sealed);
+            if is_writer {
+                return FileEngineType::LocalCow;
+            }
+        }
+    }
+    let _ = (path, read_only);
+    saved
+}
+
+#[cfg(all(test, feature = "local-cow"))]
+mod restore_tests {
+    use super::*;
+    use crate::devices::virtio::block::virtio::io::local_cow::tests::delta_drive;
+
+    #[test]
+    fn test_restore_engine() {
+        let (dir, drive) = delta_drive(1 << 20);
+        let drive = drive.to_str().unwrap();
+        // A raw drive whose path is now a writer restores on the local COW engine.
+        assert_eq!(
+            restore_engine(FileEngineType::Async, drive, false),
+            FileEngineType::LocalCow
+        );
+        assert_eq!(
+            restore_engine(FileEngineType::Sync, drive, false),
+            FileEngineType::LocalCow
+        );
+        assert_eq!(
+            restore_engine(FileEngineType::Sync, drive, true),
+            FileEngineType::Sync
+        );
+        assert_eq!(
+            restore_engine(FileEngineType::LocalCow, drive, false),
+            FileEngineType::LocalCow
+        );
+        // A raw file stays raw.
+        let base = dir.as_path().join("base.raw");
+        assert_eq!(
+            restore_engine(FileEngineType::Async, base.to_str().unwrap(), false),
+            FileEngineType::Async
+        );
+    }
+}

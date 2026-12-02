@@ -14,6 +14,8 @@ use crate::utils::u64_to_usize;
 use crate::vstate::memory::{ByteValued, GuestAddress};
 use crate::vstate::memory_slice::{DirtyTracking, GuestMemorySlice, GuestMemorySliceMut};
 
+pub mod indirect;
+
 pub const VIRTQ_DESC_F_NEXT: u16 = 0x1;
 pub const VIRTQ_DESC_F_WRITE: u16 = 0x2;
 

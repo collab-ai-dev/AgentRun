@@ -79,6 +79,8 @@ pub mod nitro_enclave;
 pub mod pci_mngr;
 /// Device managers (de)serialization support.
 pub mod persist;
+/// The end of a turn of the VMM's event loop.
+pub mod turn_end;
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 /// Error while creating a new [`DeviceManager`]

@@ -25,6 +25,12 @@ pub mod regs;
 pub mod vcpu;
 /// Architecture specific VM state code
 pub mod vm;
+/// The TSC rate of a restored VM where KVM cannot scale it.
+pub mod tsc_rate;
+/// The in-kernel interrupt controllers of a VM created ahead.
+pub mod irqchip_ahead;
+/// The vCPU IDs of a VM, limited to its vCPU count.
+pub mod vcpu_ids;
 /// Logic for configuring XSTATE features.
 pub mod xstate;
 

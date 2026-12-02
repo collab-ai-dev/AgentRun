@@ -1,0 +1,491 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:17:29 +0800
+Subject: [PATCH] vmm: map the holes of a snapshot memory file as anonymous
+ memory
+
+A first write of a restored guest to a hole of its memory file, mapped
+privately, read a page of zeros into the file's page cache and copied
+it, so every restore was charged up to its holes' size in pages of
+zeros: a startup snapshot of a 2 GiB guest holds 95 MB of data and
+2,052 MB of holes.
+
+A `File` load now maps the guest's memory in pieces: it reserves each
+region, then maps in place (`MAP_FIXED`) each piece of the file between
+its holes (`MAP_PRIVATE` of the file) and each hole as private
+anonymous memory, advised `MADV_NOHUGEPAGE`. A guest's first write to a
+hole takes one anonymous page, the page cache keeps no page of zeros,
+and a capture that finds written pages by the pagemap finds only the
+pages the guest wrote. No mapping of the file is split, so each piece
+takes the file's `i_mmap_rwsem` once.
+
+The holes are sought with `lseek(SEEK_DATA)` and `lseek(SEEK_HOLE)`
+over each region's range of the file (`ENXIO`: the rest is a hole); a
+block device has no hole and is not sought. They are cut at the
+regions' bounds and rounded inward to pages, and those of at least
+2 MiB are kept, at most 256, the largest first: a remapped hole costs
+up to two mappings. A failed mapping or advice fails the load.
+
+Logic in `src/vmm/src/vstate/memory/pieces.rs`.
+---
+ src/vmm/src/persist.rs              |   4 +-
+ src/vmm/src/vstate/memory.rs        |   3 +
+ src/vmm/src/vstate/memory/pieces.rs | 417 ++++++++++++++++++++++++++++
+ 3 files changed, 422 insertions(+), 2 deletions(-)
+ create mode 100644 src/vmm/src/vstate/memory/pieces.rs
+
+diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
+index c922900..8e5699e 100644
+--- a/src/vmm/src/persist.rs
++++ b/src/vmm/src/persist.rs
+@@ -560,11 +560,11 @@ fn guest_memory_from_file(
+     huge_pages: HugePageConfig,
+ ) -> Result<Vec<GuestRegionMmap>, GuestMemoryFromFileError> {
+     let mem_file = File::open(mem_file_path)?;
+-    let guest_mem = memory::snapshot_file(
++    let guest_mem = memory::pieces::snapshot_file_in_pieces(
+         mem_file,
+         &mem_state.regions(),
+         track_dirty_pages,
+-        huge_pages,
++        huge_pages.madvise_flags(),
+     )?;
+     Ok(guest_mem)
+ }
+diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
+index 979440a..fce914c 100644
+--- a/src/vmm/src/vstate/memory.rs
++++ b/src/vmm/src/vstate/memory.rs
+@@ -41,6 +41,9 @@ pub type GuestMemoryMmap = vm_memory::GuestRegionCollection<GuestRegionMmapExt>;
+ /// Chosen to enable optimizations on host kernel, e.g. allow huge pages at the beginning of the memory space.
+ const GUEST_MEMORY_ALIGNMENT: usize = mib_to_bytes(2);
+ /// A mask to extract mmap's flags related to HUGETLB
++/// Guest memory restored from a snapshot file, mapped in pieces.
++pub mod pieces;
++
+ const HUGETLB_FLAG_MASK: libc::c_int = libc::MAP_HUGETLB | (0x3F << libc::MAP_HUGE_SHIFT);
+ 
+ /// Errors associated with dumping guest memory to file.
+diff --git a/src/vmm/src/vstate/memory/pieces.rs b/src/vmm/src/vstate/memory/pieces.rs
+new file mode 100644
+index 0000000..403d954
+--- /dev/null
++++ b/src/vmm/src/vstate/memory/pieces.rs
+@@ -0,0 +1,417 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! Guest memory restored from a snapshot file, mapped in pieces.
++//!
++//! A first write to a hole of a memory file mapped privately reads a page of zeros into the page
++//! cache and copies it, so every restore was charged up to its holes' size in pages of zeros. The
++//! load reserves each region of the guest's memory, then maps in place (`MAP_FIXED`) each piece of
++//! the file between its holes, and each hole as private anonymous memory advised
++//! `MADV_NOHUGEPAGE`: a guest's first write there takes one anonymous page, and the page cache
++//! keeps no page of zeros. No mapping of the file is split, so each piece takes the file's
++//! `i_mmap_rwsem` once.
++//!
++//! The holes are sought with `lseek(SEEK_DATA)` and `lseek(SEEK_HOLE)` over each region's range of
++//! the file (`ENXIO`: the rest is a hole); a block device has no hole and is not sought. Holes are
++//! rounded inward to pages, and those of at least 2 MiB are kept, at most 256, the largest first: a
++//! remapped hole costs up to two mappings.
++
++use std::fs::File;
++use std::io;
++use std::os::fd::AsRawFd;
++use std::sync::Arc;
++
++use vm_memory::FileOffset;
++use vm_memory::mmap::{MmapRegionBuilder, NewBitmap};
++
++use super::{AtomicBitmap, GuestAddress, GuestRegionMmap, MemoryError, RawGuestRegionMmap};
++use crate::arch::host_page_size;
++use crate::utils::file_size::{backing_size, is_block_device};
++use crate::utils::u64_to_usize;
++
++/// The smallest hole mapped as anonymous memory.
++pub const MIN_HOLE: u64 = 2 << 20;
++/// The most holes mapped as anonymous memory.
++pub const MAX_HOLES: usize = 256;
++
++/// Where a piece of guest memory is mapped from.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum PieceSource {
++    /// The memory file, at the piece's own offset.
++    Base,
++    /// Private anonymous memory: a hole of the file.
++    Anonymous,
++}
++
++/// A piece of the memory file, by byte offset and length.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Piece {
++    /// The piece's first byte in the memory file.
++    pub start: u64,
++    /// The piece's length.
++    pub len: u64,
++    /// Where it is mapped from.
++    pub source: PieceSource,
++}
++
++/// The holes of the file within each of `ranges` (byte offset, length), by seeking.
++pub fn seek_holes(file: &File, ranges: &[(u64, u64)]) -> io::Result<Vec<(u64, u64)>> {
++    let fd = file.as_raw_fd();
++    let seek = |offset: u64, whence: libc::c_int| -> io::Result<Option<u64>> {
++        let offset = libc::off_t::try_from(offset)
++            .map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
++        // SAFETY: lseek on a descriptor the caller owns.
++        let ret = unsafe { libc::lseek(fd, offset, whence) };
++        if ret < 0 {
++            let err = io::Error::last_os_error();
++            return if err.raw_os_error() == Some(libc::ENXIO) {
++                Ok(None)
++            } else {
++                Err(err)
++            };
++        }
++        Ok(Some(u64::try_from(ret).unwrap_or(0)))
++    };
++    let mut holes = Vec::new();
++    for &(start, len) in ranges {
++        let end = start + len;
++        let mut at = start;
++        while at < end {
++            let data = seek(at, libc::SEEK_DATA)?.unwrap_or(end).min(end);
++            if data > at {
++                holes.push((at, data - at));
++            }
++            if data >= end {
++                break;
++            }
++            at = seek(data, libc::SEEK_HOLE)?.unwrap_or(end).min(end);
++        }
++    }
++    Ok(holes)
++}
++
++/// The holes mapped as anonymous memory: each of `holes` cut at the regions' bounds and rounded
++/// inward to pages, those of at least 2 MiB, at most 256, the largest first; sorted by offset.
++pub fn select_holes(holes: &[(u64, u64)], ranges: &[(u64, u64)], page: u64) -> Vec<(u64, u64)> {
++    let mut kept: Vec<(u64, u64)> = Vec::new();
++    for &(start, len) in holes {
++        let end = start.saturating_add(len);
++        for &(region, region_len) in ranges {
++            let (from, to) = (start.max(region), end.min(region + region_len));
++            if from >= to {
++                continue;
++            }
++            let (from, to) = (from.next_multiple_of(page), to - to % page);
++            if to > from && to - from >= MIN_HOLE {
++                kept.push((from, to - from));
++            }
++        }
++    }
++    kept.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
++    kept.truncate(MAX_HOLES);
++    kept.sort_by_key(|hole| hole.0);
++    kept
++}
++
++/// The pieces of the region at `start` of the file, `len` bytes long, with `holes` (sorted, apart)
++/// mapped as anonymous memory.
++pub fn region_pieces(start: u64, len: u64, holes: &[(u64, u64)]) -> Vec<Piece> {
++    let end = start + len;
++    let mut pieces = Vec::new();
++    let mut at = start;
++    for &(hole, hole_len) in holes {
++        let (from, to) = (hole.max(start), (hole + hole_len).min(end));
++        if from >= to {
++            continue;
++        }
++        if from > at {
++            pieces.push(Piece {
++                start: at,
++                len: from - at,
++                source: PieceSource::Base,
++            });
++        }
++        pieces.push(Piece {
++            start: from,
++            len: to - from,
++            source: PieceSource::Anonymous,
++        });
++        at = to;
++    }
++    if at < end {
++        pieces.push(Piece {
++            start: at,
++            len: end - at,
++            source: PieceSource::Base,
++        });
++    }
++    pieces
++}
++
++fn mmap_fixed(
++    addr: usize,
++    len: u64,
++    flags: libc::c_int,
++    fd: libc::c_int,
++    offset: u64,
++) -> Result<(), MemoryError> {
++    let offset = libc::off_t::try_from(offset).map_err(|_| MemoryError::OffsetTooLarge)?;
++    // SAFETY: the range lies within a reservation of the caller's, which this mapping replaces in
++    // place.
++    let ret = unsafe {
++        libc::mmap(
++            addr as *mut libc::c_void,
++            u64_to_usize(len),
++            libc::PROT_READ | libc::PROT_WRITE,
++            flags | libc::MAP_FIXED | libc::MAP_NORESERVE,
++            fd,
++            offset,
++        )
++    };
++    if ret == libc::MAP_FAILED {
++        return Err(MemoryError::MmapRegionError(
++            vm_memory::mmap::MmapRegionError::Mmap(io::Error::last_os_error()),
++        ));
++    }
++    Ok(())
++}
++
++fn madvise(addr: usize, len: u64, advice: libc::c_int) -> Result<(), MemoryError> {
++    // SAFETY: the range was just mapped.
++    if unsafe { libc::madvise(addr as *mut libc::c_void, u64_to_usize(len), advice) } != 0 {
++        return Err(MemoryError::Madvise(io::Error::last_os_error()));
++    }
++    Ok(())
++}
++
++/// Maps the region of `size` bytes at `guest_base` from `file` at `file_start`, in `pieces`.
++fn map_region(
++    guest_base: GuestAddress,
++    size: usize,
++    file: &Arc<File>,
++    file_start: u64,
++    pieces: &[Piece],
++    track_dirty_pages: bool,
++    madvise_flags: libc::c_int,
++) -> Result<GuestRegionMmap, MemoryError> {
++    let raw = RawGuestRegionMmap::allocate_protected(size, 0)?;
++    let base = raw.mmap_address as usize;
++    let flags = libc::MAP_NORESERVE | libc::MAP_PRIVATE;
++    for piece in pieces {
++        let addr = base + u64_to_usize(piece.start - file_start);
++        match piece.source {
++            PieceSource::Base => mmap_fixed(
++                addr,
++                piece.len,
++                libc::MAP_PRIVATE,
++                file.as_raw_fd(),
++                piece.start,
++            )?,
++            PieceSource::Anonymous => mmap_fixed(
++                addr,
++                piece.len,
++                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                -1,
++                0,
++            )?,
++        }
++    }
++    madvise(base, size as u64, madvise_flags)?;
++    for piece in pieces {
++        if piece.source == PieceSource::Anonymous {
++            let addr = base + u64_to_usize(piece.start - file_start);
++            madvise(addr, piece.len, libc::MADV_NOHUGEPAGE)?;
++        }
++    }
++
++    let file_offset = FileOffset::from_arc(Arc::clone(file), file_start);
++    let builder = MmapRegionBuilder::new_with_bitmap(
++        size,
++        track_dirty_pages.then(|| AtomicBitmap::with_len(size)),
++    )
++    .with_mmap_prot(libc::PROT_READ | libc::PROT_WRITE)
++    .with_mmap_flags(flags)
++    .with_file_offset(file_offset);
++    // SAFETY: the reservation is mapped whole, readable and writable, with the flags given to the
++    // builder, and outlives the region that owns it.
++    let builder = unsafe { builder.with_raw_mmap_pointer(raw.mmap_address) };
++    let mmap_region = builder.build().map_err(MemoryError::MmapRegionError)?;
++    assert!(!mmap_region.owned());
++    Ok(GuestRegionMmap {
++        _region: raw,
++        proxy: vm_memory::GuestRegionMmap::new(mmap_region, guest_base)
++            .ok_or(MemoryError::VmMemoryError)?,
++    })
++}
++
++/// The ranges of the memory file the regions take, one after another from offset 0.
++fn file_ranges(regions: &[(GuestAddress, usize)]) -> Vec<(u64, u64)> {
++    let mut at = 0u64;
++    regions
++        .iter()
++        .map(|&(_, size)| {
++            let range = (at, size as u64);
++            at += size as u64;
++            range
++        })
++        .collect()
++}
++
++/// Maps the guest memory of a snapshot file in pieces: each region reserved, then each piece of
++/// the file between the holes in place and each hole as anonymous memory.
++pub fn snapshot_file_in_pieces(
++    file: File,
++    regions: &[(GuestAddress, usize)],
++    track_dirty_pages: bool,
++    madvise_flags: libc::c_int,
++) -> Result<Vec<GuestRegionMmap>, MemoryError> {
++    let ranges = file_ranges(regions);
++    let end = ranges.last().map_or(0, |(start, len)| start + len);
++    let file_size = backing_size(&file).map_err(MemoryError::SeekError)?;
++    if end > file_size {
++        return Err(MemoryError::OffsetTooLarge);
++    }
++    let holes = if is_block_device(&file).map_err(MemoryError::SeekError)? {
++        Vec::new()
++    } else {
++        let found = seek_holes(&file, &ranges).map_err(MemoryError::SeekError)?;
++        select_holes(&found, &ranges, host_page_size() as u64)
++    };
++    let file = Arc::new(file);
++    regions
++        .iter()
++        .zip(&ranges)
++        .map(|(&(guest_base, size), &(start, len))| {
++            map_region(
++                guest_base,
++                size,
++                &file,
++                start,
++                &region_pieces(start, len, &holes),
++                track_dirty_pages,
++                madvise_flags,
++            )
++        })
++        .collect()
++}
++
++#[cfg(test)]
++mod tests {
++    use std::io::{Seek, SeekFrom, Write};
++
++    use vm_memory::{Bytes, GuestMemoryRegion};
++    use vmm_sys_util::tempfile::TempFile;
++
++    use super::*;
++
++    const MIB: u64 = 1 << 20;
++
++    fn sparse_file(len: u64, data: &[(u64, u64)]) -> File {
++        let mut file = TempFile::new().unwrap().into_file();
++        file.set_len(len).unwrap();
++        for &(at, n) in data {
++            file.seek(SeekFrom::Start(at)).unwrap();
++            file.write_all(&vec![0x5a; u64_to_usize(n)]).unwrap();
++        }
++        file
++    }
++
++    #[test]
++    fn test_select_holes_rounds_and_bounds() {
++        let page = 4096;
++        // Rounded inward, cut at region bounds, small ones dropped.
++        let holes = select_holes(
++            &[(100, 3 * MIB), (5 * MIB, MIB), (7 * MIB, 4 * MIB)],
++            &[(0, 8 * MIB), (8 * MIB, 8 * MIB)],
++            page,
++        );
++        assert_eq!(holes, vec![(4096, 3 * MIB - 4096), (8 * MIB, 3 * MIB)]);
++        // At most 256, the largest first, sorted by offset.
++        let many: Vec<_> = (0..300u64)
++            .map(|i| (i * 8 * MIB, 2 * MIB + i * 4096))
++            .collect();
++        let kept = select_holes(&many, &[(0, 300 * 8 * MIB)], page);
++        assert_eq!(kept.len(), MAX_HOLES);
++        assert_eq!(kept[0].0, 44 * 8 * MIB);
++        assert!(kept.windows(2).all(|w| w[0].0 < w[1].0));
++    }
++
++    #[test]
++    fn test_region_pieces() {
++        let pieces = region_pieces(0, 16 * MIB, &[(2 * MIB, 2 * MIB), (12 * MIB, 4 * MIB)]);
++        assert_eq!(
++            pieces,
++            vec![
++                Piece {
++                    start: 0,
++                    len: 2 * MIB,
++                    source: PieceSource::Base
++                },
++                Piece {
++                    start: 2 * MIB,
++                    len: 2 * MIB,
++                    source: PieceSource::Anonymous
++                },
++                Piece {
++                    start: 4 * MIB,
++                    len: 8 * MIB,
++                    source: PieceSource::Base
++                },
++                Piece {
++                    start: 12 * MIB,
++                    len: 4 * MIB,
++                    source: PieceSource::Anonymous
++                },
++            ]
++        );
++    }
++
++    #[test]
++    fn test_seek_holes() {
++        let file = sparse_file(16 * MIB, &[(4 * MIB, 4096), (10 * MIB, 4096)]);
++        let holes = seek_holes(&file, &[(0, 16 * MIB)]).unwrap();
++        // A filesystem may round data out to its blocks; the holes surround the data.
++        assert!(holes.first().unwrap().0 == 0);
++        assert!(holes.iter().all(|&(s, l)| s + l <= 16 * MIB));
++        assert!(!holes.iter().any(|&(s, l)| s <= 4 * MIB && 4 * MIB < s + l));
++    }
++
++    #[test]
++    fn test_snapshot_file_in_pieces_reads_the_file_and_zeros() {
++        let file = sparse_file(16 * MIB, &[(4 * MIB, 4096)]);
++        let regions = [
++            (GuestAddress(0), u64_to_usize(8 * MIB)),
++            (GuestAddress(1 << 32), u64_to_usize(8 * MIB)),
++        ];
++        let mapped = snapshot_file_in_pieces(file, &regions, true, libc::MADV_NORMAL).unwrap();
++        assert_eq!(mapped.len(), 2);
++        let mut byte = [0u8; 1];
++        mapped[0]
++            .read_slice(&mut byte, vm_memory::MemoryRegionAddress(4 * MIB))
++            .unwrap();
++        assert_eq!(byte[0], 0x5a);
++        mapped[1]
++            .read_slice(&mut byte, vm_memory::MemoryRegionAddress(0))
++            .unwrap();
++        assert_eq!(byte[0], 0);
++        // A write lands in the guest's private copy.
++        mapped[1]
++            .write_slice(&[7], vm_memory::MemoryRegionAddress(MIB))
++            .unwrap();
++        mapped[1]
++            .read_slice(&mut byte, vm_memory::MemoryRegionAddress(MIB))
++            .unwrap();
++        assert_eq!(byte[0], 7);
++        assert_eq!(mapped[1].start_addr(), GuestAddress(1 << 32));
++        assert_eq!(mapped[1].file_offset().unwrap().start(), 8 * MIB);
++    }
++
++    #[test]
++    fn test_snapshot_file_too_short() {
++        let file = sparse_file(MIB, &[]);
++        assert!(matches!(
++            snapshot_file_in_pieces(file, &[(GuestAddress(0), u64_to_usize(2 * MIB))], false, 0),
++            Err(MemoryError::OffsetTooLarge)
++        ));
++    }
++}

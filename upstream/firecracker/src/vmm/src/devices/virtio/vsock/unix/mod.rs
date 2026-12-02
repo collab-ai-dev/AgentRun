@@ -7,10 +7,12 @@
 /// `muxer::VsockMuxer`, a connection multiplexer that uses `super::csm::VsockConnection` for
 /// handling vsock connection states.
 /// Check out `muxer.rs` for a more detailed explanation of the inner workings of this backend.
+mod loop_interest;
 mod muxer;
 mod muxer_killq;
 mod muxer_rxq;
 
+pub use loop_interest::LoopInterest;
 pub use muxer::VsockMuxer as VsockUnixBackend;
 
 use crate::devices::virtio::vsock::csm::VsockConnectionBackend;

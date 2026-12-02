@@ -278,6 +278,8 @@ mod tests {
                 snapshot_path: PathBuf::new(),
                 mem_file_path: PathBuf::new(),
                 sync_snapshot_files: true,
+                mem_file_offset: None,
+                mem_file_direct: false,
             })),
             start_time_us,
         );
@@ -292,6 +294,8 @@ mod tests {
                 snapshot_path: PathBuf::new(),
                 mem_file_path: PathBuf::new(),
                 sync_snapshot_files: true,
+                mem_file_offset: None,
+                mem_file_direct: false,
             })),
             start_time_us,
         );

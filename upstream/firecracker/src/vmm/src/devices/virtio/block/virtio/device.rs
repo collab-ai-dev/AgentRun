@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::cmp;
 use std::convert::From;
 use std::fs::{File, OpenOptions};
+// The tests seek the backing files.
+#[allow(unused_imports)]
 use std::io::{Seek, SeekFrom};
 use std::num::NonZeroU16;
 use std::ops::Deref;
@@ -56,6 +58,9 @@ pub enum FileEngineType {
     /// Use a Sync engine, based on blocking system calls.
     #[default]
     Sync,
+    /// Use the local COW engine over a local delta.
+    #[cfg(feature = "local-cow")]
+    LocalCow,
 }
 
 /// Helper object for setting up all `Block` fields derived from its backing file.
@@ -64,6 +69,8 @@ pub struct DiskProperties {
     pub file_engine: FileEngine,
     pub nsectors: u64,
     pub image_id: [u8; VIRTIO_BLK_ID_BYTES as usize],
+    /// The alignment of the drive's transfers where its file takes direct I/O.
+    pub direct: Option<block_io::direct::Alignment>,
 }
 
 impl DiskProperties {
@@ -78,8 +85,7 @@ impl DiskProperties {
 
     // Helper function that gets the size of the file
     fn file_size(disk_image_path: &str, disk_image: &mut File) -> Result<u64, VirtioBlockError> {
-        let disk_size = disk_image
-            .seek(SeekFrom::End(0))
+        let disk_size = crate::utils::file_size::backing_size(disk_image)
             .map_err(|x| VirtioBlockError::BackingFile(x, disk_image_path.to_string()))?;
 
         // We only support disk size, which uses the first two words of the configuration space.
@@ -122,6 +128,14 @@ impl DiskProperties {
                 let disk_size = vmdk_engine.disk_size();
                 Ok((FileEngine::Vmdk(vmdk_engine), disk_size))
             }
+            #[cfg(feature = "local-cow")]
+            DiskImageFormat::Raw if file_engine_type == FileEngineType::LocalCow => {
+                let engine =
+                    block_io::local_cow::LocalCowEngine::open(Path::new(disk_image_path), disk_image)
+                        .map_err(|err| VirtioBlockError::FileEngine(block_io::BlockIoError::LocalCow(err)))?;
+                let disk_size = engine.size();
+                Ok((FileEngine::LocalCow(engine), disk_size))
+            }
             DiskImageFormat::Raw => {
                 let disk_size = Self::file_size(disk_image_path, &mut disk_image)?;
                 let engine = FileEngine::from_file(disk_image, file_engine_type)
@@ -135,6 +149,8 @@ impl DiskProperties {
         match self.file_engine {
             FileEngine::Async(_) => FileEngineType::Async,
             FileEngine::Sync(_) | FileEngine::Vmdk(_) => FileEngineType::Sync,
+            #[cfg(feature = "local-cow")]
+            FileEngine::LocalCow(_) => FileEngineType::LocalCow,
         }
     }
 
@@ -146,19 +162,25 @@ impl DiskProperties {
         image_format: DiskImageFormat,
     ) -> Result<Self, VirtioBlockError> {
         let disk_image = Self::open_file(disk_image_path, is_disk_read_only)?;
+        let (disk_image, direct) =
+            block_io::direct::open_drive(disk_image_path, disk_image, is_disk_read_only)
+                .map_err(VirtioBlockError::DirectIo)?;
+        block_io::direct::check_engine(file_engine_type, direct).map_err(VirtioBlockError::DirectIo)?;
         let image_id = Self::build_disk_image_id(&disk_image);
-        let (file_engine, disk_size) = Self::from_disk_image(
+        let (mut file_engine, disk_size) = Self::from_disk_image(
             disk_image_path,
             disk_image,
             is_disk_read_only,
             file_engine_type,
             image_format,
         )?;
+        file_engine.set_direct(direct);
 
         Ok(Self {
             file_engine,
             nsectors: disk_size >> SECTOR_SHIFT,
             image_id,
+            direct,
         })
     }
 
@@ -168,7 +190,15 @@ impl DiskProperties {
         disk_image_path: String,
         is_disk_read_only: bool,
     ) -> Result<(), VirtioBlockError> {
-        let mut disk_image = Self::open_file(&disk_image_path, is_disk_read_only)?;
+        // An engine of a local COW drive of several queues joins the update.
+        #[cfg(feature = "local-cow")]
+        if let FileEngine::LocalCow(engine) = &mut self.file_engine {
+            return super::local_cow_drive::join_update(engine, &disk_image_path);
+        }
+        let disk_image = Self::open_file(&disk_image_path, is_disk_read_only)?;
+        let (mut disk_image, direct) =
+            block_io::direct::open_drive(&disk_image_path, disk_image, is_disk_read_only)
+                .map_err(VirtioBlockError::DirectIo)?;
         let image_id = Self::build_disk_image_id(&disk_image);
 
         // A raw image is a single file the engine can be pointed at. Formatted images
@@ -181,6 +211,7 @@ impl DiskProperties {
             self.file_engine
                 .update_file_path(disk_image)
                 .map_err(VirtioBlockError::FileEngine)?;
+            self.file_engine.set_direct(direct);
             disk_size
         } else {
             let (file_engine, disk_size) = Self::from_disk_image(
@@ -196,6 +227,7 @@ impl DiskProperties {
 
         self.image_id = image_id;
         self.nsectors = disk_size >> SECTOR_SHIFT;
+        self.direct = direct;
 
         Ok(())
     }
@@ -334,6 +366,11 @@ pub struct ConfigSpace {
     pub max_discard_sectors: u32,
     pub max_discard_seg: u32,
     pub discard_sector_alignment: u32,
+    pub max_write_zeroes_sectors: u32,
+    pub max_write_zeroes_seg: u32,
+    pub write_zeroes_may_unmap: u8,
+    pub unused1: [u8; 3],
+    pub max_secure_erase_sectors: u32,
 }
 
 impl Default for ConfigSpace {
@@ -356,6 +393,11 @@ impl Default for ConfigSpace {
             max_discard_sectors: MAX_DISCARD_SECTORS,
             max_discard_seg: 1,
             discard_sector_alignment: 1,
+            max_write_zeroes_sectors: 0,
+            max_write_zeroes_seg: 0,
+            write_zeroes_may_unmap: 0,
+            unused1: [0; 3],
+            max_secure_erase_sectors: 0,
         }
     }
 }
@@ -532,12 +574,9 @@ impl VirtioBlock {
     ///
     /// The given file must be seekable and sizable.
     pub fn new(mut config: VirtioBlockConfig) -> Result<VirtioBlock, VirtioBlockError> {
+        super::local_cow_drive::check_config(&config)?;
         if config.discard && config.is_read_only {
             return Err(VirtioBlockError::DiscardReadOnlyUnsupported);
-        }
-
-        if config.discard && config.file_engine_type == FileEngineType::Async {
-            return Err(VirtioBlockError::DiscardAsyncUnsupported);
         }
 
         let num_queues = config
@@ -549,7 +588,8 @@ impl VirtioBlock {
                 queue: Queue::new(BLOCK_QUEUE_SIZE),
                 queue_evt: EventFd::new(libc::EFD_NONBLOCK).map_err(VirtioBlockError::EventFd)?,
                 queue_idx,
-                disk: DiskProperties::new(
+                disk: super::local_cow_drive::queue_disk(
+                    &resources,
                     &config.path_on_host,
                     config.is_read_only,
                     config.file_engine_type,
@@ -581,6 +621,14 @@ impl VirtioBlock {
         }
         if config.discard {
             avail_features |= 1u64 << VIRTIO_BLK_F_DISCARD;
+            super::zeroes::offer_write_zeroes(&mut avail_features);
+        }
+
+        #[cfg(feature = "local-cow")]
+        if config.file_engine_type == FileEngineType::LocalCow {
+            super::request::offer_seg_max(&mut avail_features);
+            avail_features |=
+                1u64 << crate::devices::virtio::queue::indirect::VIRTIO_RING_F_INDIRECT_DESC;
         }
 
         let mut config_space = ConfigSpace {
@@ -588,6 +636,8 @@ impl VirtioBlock {
             num_queues: num_queues.to_le(),
             ..Default::default()
         };
+        config_space = super::zeroes::write_zeroes_config(config_space, avail_features);
+        config_space.seg_max = super::request::seg_max(avail_features).to_le();
 
         if config.blk_size.is_none()
             && config.topology.is_none()
@@ -611,6 +661,8 @@ impl VirtioBlock {
             }
         }
 
+        block_io::direct::check_blk_size(resources[0].disk.direct, config_space.blk_size)
+            .map_err(VirtioBlockError::DirectIo)?;
         config.blk_size = Some(config_space.blk_size);
         config.topology = Some(config_space.topology);
 
@@ -725,6 +777,14 @@ impl VirtioBlock {
 
     /// Update the backing file and the config space of the block device.
     pub fn update_disk_image(&mut self, disk_image_path: String) -> Result<(), VirtioBlockError> {
+        // A local COW drive seals its writer or moves to a child, keeping its path and identity.
+        #[cfg(feature = "local-cow")]
+        if super::local_cow_drive::update_drive(self, &disk_image_path)? {
+            self.metrics.update_count.inc();
+            return Ok(());
+        }
+        block_io::direct::check_update(&disk_image_path, self.config_space.blk_size)
+            .map_err(VirtioBlockError::DirectIo)?;
         let config_path = disk_image_path.clone();
         let read_only = self.config.is_read_only;
         let nsectors = match &mut self.state {
@@ -1455,7 +1515,7 @@ mod tests {
         assert_eq!(block.config_space.discard_sector_alignment, 8);
 
         let async_config = VirtioBlockConfig {
-            drive_id: "discard_async_unsupported".to_string(),
+            drive_id: "discard_async".to_string(),
             path_on_host: path,
             is_root_device: false,
             partuuid: None,
@@ -1470,10 +1530,12 @@ mod tests {
             blk_size: None,
             topology: None,
         };
-        assert!(matches!(
-            VirtioBlock::new(async_config),
-            Err(VirtioBlockError::DiscardAsyncUnsupported)
-        ));
+        // An async drive discards on the device's thread.
+        let async_block = VirtioBlock::new(async_config).unwrap();
+        assert_eq!(
+            async_block.avail_features & (1u64 << VIRTIO_BLK_F_DISCARD),
+            1u64 << VIRTIO_BLK_F_DISCARD
+        );
 
         let f = TempFile::new().unwrap();
         f.as_file().set_len(0x1000).unwrap();

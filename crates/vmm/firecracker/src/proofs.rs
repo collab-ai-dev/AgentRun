@@ -1,7 +1,7 @@
-//! The start-up proofs a node asks of its Firecracker binary, each against the binary itself,
-//! never its version string: the data runs of a load (required) and the direct I/O of a host
-//! block device (optional). Each starts a VMM of its own in a directory the caller owns and ends
-//! it before it answers.
+//! The start-up proofs a node asks of its Firecracker binary that need no guest, each against the
+//! binary itself, never its version string: the data runs of a load (required), the discard of an
+//! `Async` drive and the direct I/O of a host block device (optional). Each starts a VMM of its own
+//! in a directory the caller owns and ends it before it answers.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,7 +49,9 @@ impl ProofVmm {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|error| FirecrackerError::host(format!("start {}", binary.display()), error))?;
+            .map_err(|error| {
+                FirecrackerError::host(format!("start {}", binary.display()), error)
+            })?;
         let mut vmm = ProofVmm {
             child,
             client: ApiClient::new(socket.clone(), runtime.clone()),
@@ -124,6 +126,44 @@ pub fn memory_runs(binary: &Path, dir: &Path, runtime: &Handle) -> Result<Memory
     }
 }
 
+/// The topology of a proof's drive.
+const PROOF_TOPOLOGY: Topology = Topology {
+    physical_block_exp: 0,
+    alignment_offset: 0,
+    min_io_size: 0,
+    opt_io_size: 128,
+};
+
+/// The discard proof (optional): a VMM takes a writable `Async` drive with `discard`; false where
+/// it refuses the drive.
+pub fn discard(binary: &Path, dir: &Path, runtime: &Handle) -> Result<bool> {
+    let backing = dir.join("discard.img");
+    fs::File::create(&backing)
+        .and_then(|file| file.set_len(1 << 20))
+        .map_err(|error| FirecrackerError::host(format!("create {}", backing.display()), error))?;
+    let vmm = ProofVmm::start(binary, dir, &["--enable-pci"], runtime)?;
+    let drive = ApiCall::Drive(Drive {
+        drive_id: "proof".into(),
+        path_on_host: backing.display().to_string(),
+        is_root_device: false,
+        is_read_only: false,
+        io_engine: DriveEngine::Async,
+        rate_limiter: None,
+        num_queues: None,
+        discard: true,
+        blk_size: 4096,
+        topology: PROOF_TOPOLOGY,
+    });
+    let answer = vmm.client.call(&drive, &[], REQUEST_BOUND);
+    drop(vmm);
+    let _ = fs::remove_file(&backing);
+    match answer {
+        Ok(_) => Ok(true),
+        Err(FirecrackerError::Fault { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// The `flags:` of each descriptor of process `pid` that names `target`.
 fn descriptor_flags(pid: u32, target: &Path) -> Vec<u64> {
     let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
@@ -163,12 +203,7 @@ pub fn direct_io(binary: &Path, dir: &Path, device: &Path, runtime: &Handle) -> 
         num_queues: None,
         discard: false,
         blk_size: 4096,
-        topology: Topology {
-            physical_block_exp: 0,
-            alignment_offset: 0,
-            min_io_size: 0,
-            opt_io_size: 128,
-        },
+        topology: PROOF_TOPOLOGY,
     });
     vmm.client.call(&drive, &[], REQUEST_BOUND)?;
     let target: PathBuf = fs::canonicalize(device)

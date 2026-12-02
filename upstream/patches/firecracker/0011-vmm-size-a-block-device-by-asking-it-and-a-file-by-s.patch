@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:03:26 +0800
+Subject: [PATCH] vmm: size a block device by asking it, and a file by seeking
+ its end
+
+`fstat` reports a block device as 0 bytes, so pmem over a block device
+was refused (`BackingFileZeroSize`), and the size of a pmem backing file
+came from an `fstat` that panicked on error. A seek of a block device to
+its end takes the device's inode lock exclusively, behind every buffered
+read of the device: guests of one checkpoint that map one memory device,
+which a remote process prefaults, waited for each other's reads (the
+first 240 VMMs of a burst of 1,000 waited up to 17 s in all).
+
+A file that backs guest memory, a pmem device or a drive is now sized
+with `BLKGETSIZE64` where `fstat` reports a block device, and with
+`lseek(SEEK_END)` otherwise. An error of either call fails the device or
+the load, never panics.
+
+The VMM thread's filter allows `BLKGETSIZE64`, which a drive update to a
+block device asks at run time; at load and at a pmem device's creation
+the query runs before any filter.
+
+Logic in `src/vmm/src/utils/file_size.rs`.
+---
+ .../seccomp/aarch64-unknown-linux-musl.json   | 13 +++
+ .../seccomp/x86_64-unknown-linux-musl.json    | 13 +++
+ .../src/devices/virtio/block/virtio/device.rs |  5 +-
+ src/vmm/src/devices/virtio/pmem/device.rs     |  3 +-
+ src/vmm/src/utils/file_size.rs                | 90 +++++++++++++++++++
+ src/vmm/src/utils/mod.rs                      |  2 +
+ src/vmm/src/vstate/memory.rs                  |  6 +-
+ 7 files changed, 125 insertions(+), 7 deletions(-)
+ create mode 100644 src/vmm/src/utils/file_size.rs
+
+diff --git a/resources/seccomp/aarch64-unknown-linux-musl.json b/resources/seccomp/aarch64-unknown-linux-musl.json
+index 668fa09..e13df67 100644
+--- a/resources/seccomp/aarch64-unknown-linux-musl.json
++++ b/resources/seccomp/aarch64-unknown-linux-musl.json
+@@ -986,6 +986,19 @@
+                         "val": 0
+                     }
+                 ]
++            },
++            {
++                "syscall": "ioctl",
++                "comment": "Used to size a block device that backs guest memory, a pmem device or a drive",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 2148012658,
++                        "comment": "BLKGETSIZE64"
++                    }
++                ]
+             }
+         ]
+     },
+diff --git a/resources/seccomp/x86_64-unknown-linux-musl.json b/resources/seccomp/x86_64-unknown-linux-musl.json
+index 2dbe4f6..5ab68a7 100644
+--- a/resources/seccomp/x86_64-unknown-linux-musl.json
++++ b/resources/seccomp/x86_64-unknown-linux-musl.json
+@@ -989,6 +989,19 @@
+                         "val": 0
+                     }
+                 ]
++            },
++            {
++                "syscall": "ioctl",
++                "comment": "Used to size a block device that backs guest memory, a pmem device or a drive",
++                "args": [
++                    {
++                        "index": 1,
++                        "type": "dword",
++                        "op": "eq",
++                        "val": 2148012658,
++                        "comment": "BLKGETSIZE64"
++                    }
++                ]
+             }
+         ]
+     },
+diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/devices/virtio/block/virtio/device.rs
+index 36bbe48..544d8f7 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/device.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
+@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
+ use std::cmp;
+ use std::convert::From;
+ use std::fs::{File, OpenOptions};
++// The tests seek the backing files.
++#[allow(unused_imports)]
+ use std::io::{Seek, SeekFrom};
+ use std::num::NonZeroU16;
+ use std::ops::Deref;
+@@ -80,8 +82,7 @@ impl DiskProperties {
+ 
+     // Helper function that gets the size of the file
+     fn file_size(disk_image_path: &str, disk_image: &mut File) -> Result<u64, VirtioBlockError> {
+-        let disk_size = disk_image
+-            .seek(SeekFrom::End(0))
++        let disk_size = crate::utils::file_size::backing_size(disk_image)
+             .map_err(|x| VirtioBlockError::BackingFile(x, disk_image_path.to_string()))?;
+ 
+         // We only support disk size, which uses the first two words of the configuration space.
+diff --git a/src/vmm/src/devices/virtio/pmem/device.rs b/src/vmm/src/devices/virtio/pmem/device.rs
+index ced6023..73d877f 100644
+--- a/src/vmm/src/devices/virtio/pmem/device.rs
++++ b/src/vmm/src/devices/virtio/pmem/device.rs
+@@ -186,7 +186,8 @@ impl PmemMmap {
+             .write(!read_only)
+             .open(path)
+             .map_err(PmemError::BackingFile)?;
+-        let file_len = file.metadata().unwrap().len();
++        let file_len =
++            crate::utils::file_size::backing_size(&file).map_err(PmemError::BackingFile)?;
+         if file_len == 0 {
+             return Err(PmemError::BackingFileZeroSize);
+         }
+diff --git a/src/vmm/src/utils/file_size.rs b/src/vmm/src/utils/file_size.rs
+new file mode 100644
+index 0000000..26eac28
+--- /dev/null
++++ b/src/vmm/src/utils/file_size.rs
+@@ -0,0 +1,90 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! The size of a file that backs guest memory, a pmem device or a drive.
++//!
++//! `fstat` reports a block device as 0 bytes, and a seek of a block device to its end takes the
++//! device's inode lock exclusively, behind every buffered read of the device: guests of one
++//! checkpoint that map one memory device would wait for each other's reads. A block device is
++//! asked its size (`BLKGETSIZE64`); any other file is sought to its end.
++
++use std::fs::File;
++use std::io::{self, Seek, SeekFrom};
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::FileTypeExt;
++
++/// `BLKGETSIZE64`: the size of a block device in bytes.
++#[allow(clippy::cast_possible_wrap)]
++const BLKGETSIZE64: libc::Ioctl = 0x8008_1272_u32 as libc::Ioctl;
++
++/// Whether `file` is a block device.
++pub fn is_block_device(file: &File) -> io::Result<bool> {
++    Ok(file.metadata()?.file_type().is_block_device())
++}
++
++/// The size of a block device.
++pub fn block_device_size(file: &File) -> io::Result<u64> {
++    let mut size: u64 = 0;
++    // SAFETY: BLKGETSIZE64 writes one u64 into the pointer it is given.
++    if unsafe { libc::ioctl(file.as_raw_fd(), BLKGETSIZE64, &mut size) } < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    Ok(size)
++}
++
++/// The size of a file that backs guest memory, a pmem device or a drive: `BLKGETSIZE64` for a
++/// block device, `lseek(SEEK_END)` otherwise.
++pub fn backing_size(file: &File) -> io::Result<u64> {
++    if is_block_device(file)? {
++        return block_device_size(file);
++    }
++    let mut file = file;
++    file.seek(SeekFrom::End(0))
++}
++
++#[cfg(test)]
++mod tests {
++    use std::io::Write;
++
++    use vmm_sys_util::tempfile::TempFile;
++
++    use super::*;
++
++    #[test]
++    fn test_regular_file_is_sought() {
++        let mut file = TempFile::new().unwrap().into_file();
++        file.write_all(&[1; 5000]).unwrap();
++        assert!(!is_block_device(&file).unwrap());
++        assert_eq!(backing_size(&file).unwrap(), 5000);
++    }
++
++    #[test]
++    fn test_block_device_query_of_a_regular_file_fails() {
++        let file = TempFile::new().unwrap().into_file();
++        block_device_size(&file).unwrap_err();
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn test_loop_device_is_asked_its_size() {
++        // Needs root to attach a loop device; skipped elsewhere.
++        let backing = TempFile::new().unwrap();
++        backing.as_file().set_len(2 << 20).unwrap();
++        let Ok(out) = std::process::Command::new("losetup")
++            .args(["--find", "--show"])
++            .arg(backing.as_path())
++            .output()
++        else {
++            return;
++        };
++        if !out.status.success() {
++            return;
++        }
++        let device = String::from_utf8(out.stdout).unwrap().trim().to_string();
++        let size = File::open(&device).and_then(|file| backing_size(&file));
++        let _ = std::process::Command::new("losetup")
++            .args(["-d", &device])
++            .status();
++        assert_eq!(size.unwrap(), 2 << 20);
++    }
++}
+diff --git a/src/vmm/src/utils/mod.rs b/src/vmm/src/utils/mod.rs
+index 157109d..52f562f 100644
+--- a/src/vmm/src/utils/mod.rs
++++ b/src/vmm/src/utils/mod.rs
+@@ -3,6 +3,8 @@
+ 
+ /// Module with helpers to read/write bytes into slices
+ pub mod byte_order;
++/// The size of a file that backs guest memory, a pmem device or a drive.
++pub mod file_size;
+ /// Module with network related helpers
+ pub mod net;
+ /// Module with external libc functions
+diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
+index 559d60d..960992c 100644
+--- a/src/vmm/src/vstate/memory.rs
++++ b/src/vmm/src/vstate/memory.rs
+@@ -8,7 +8,7 @@
+ use std::ffi::c_void;
+ use std::fs::File;
+ use std::io;
+-use std::io::{Seek, SeekFrom};
++use std::io::SeekFrom;
+ use std::ops::Deref;
+ use std::os::fd::AsRawFd;
+ use std::sync::{Arc, Mutex};
+@@ -972,9 +972,7 @@ pub fn memory_regions_from_ranges_file_backed(
+         })
+         .ok_or(MemoryError::OffsetTooLarge)?;
+     // Use the end offset rather than `fstat`: a block device reports `st_size == 0`.
+-    let file_size = file_offset
+-        .file()
+-        .seek(SeekFrom::End(0))
++    let file_size = crate::utils::file_size::backing_size(file_offset.file())
+         .map_err(MemoryError::SeekError)?;
+ 
+     // Ensure we do not mmap beyond EOF. The kernel would allow that, but a SIGBUS is triggered

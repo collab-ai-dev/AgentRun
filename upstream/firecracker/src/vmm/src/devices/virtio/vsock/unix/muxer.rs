@@ -36,13 +36,14 @@ use std::io::Read;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 
-use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+use vmm_sys_util::epoll::{ControlOperation, EpollEvent, EventSet};
 
 use super::super::csm::ConnState;
 use super::super::defs::uapi;
 use super::super::{VsockBackend, VsockChannel, VsockEpollListener, VsockError};
 use super::muxer_killq::MuxerKillQ;
 use super::muxer_rxq::MuxerRxQ;
+use super::LoopInterest;
 use super::{MuxerConnection, VsockUnixBackendError, defs};
 use crate::devices::virtio::vsock::metrics::METRICS;
 use crate::devices::virtio::vsock::packet::{VsockPacketRx, VsockPacketTx};
@@ -104,8 +105,8 @@ pub struct VsockMuxer {
     /// The file system path of the host-side Unix socket. This is used to figure out the path
     /// to Unix sockets listening on specific ports. I.e. `"<this path>_<port number>"`.
     pub(crate) host_sock_path: String,
-    /// The nested epoll event set, used to register epoll listeners.
-    epoll: Epoll,
+    /// What the muxer wants of the VMM's event loop, which watches each of its descriptors.
+    epoll: LoopInterest,
     /// A hash set used to keep track of used host-side (local) ports, in order to assign local
     /// ports to host-initiated connections.
     local_port_set: HashSet<u32>,
@@ -333,6 +334,10 @@ impl VsockBackend for VsockMuxer {
         self.local_port_set.clear();
         self.local_port_last = (1u32 << 30) - 1;
     }
+
+    fn loop_interest(&mut self) -> Option<&mut LoopInterest> {
+        Some(&mut self.epoll)
+    }
 }
 
 impl VsockMuxer {
@@ -348,7 +353,7 @@ impl VsockMuxer {
             cid,
             host_sock,
             host_sock_path,
-            epoll: Epoll::new().map_err(VsockUnixBackendError::EpollFdCreate)?,
+            epoll: LoopInterest::new().map_err(VsockUnixBackendError::EpollFdCreate)?,
             rxq: MuxerRxQ::new(),
             conn_map: HashMap::with_capacity(defs::MAX_CONNECTIONS),
             listener_map: HashMap::with_capacity(defs::MAX_CONNECTIONS + 1),

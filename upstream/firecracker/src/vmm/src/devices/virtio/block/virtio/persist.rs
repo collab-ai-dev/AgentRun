@@ -9,7 +9,7 @@ use std::num::NonZeroU16;
 use std::sync::{Arc, Mutex};
 use vmm_sys_util::eventfd::EventFd;
 
-use super::device::{BlockResources, BlockRuntimeState, DiskProperties};
+use super::device::{BlockResources, BlockRuntimeState};
 use super::io::DiskImageFormat;
 use super::worker::WorkerHandle;
 use super::*;
@@ -38,6 +38,9 @@ pub enum FileEngineTypeState {
     Sync,
     /// Async File Engine.
     Async,
+    /// Local COW engine.
+    #[cfg(feature = "local-cow")]
+    LocalCow,
 }
 
 impl From<FileEngineType> for FileEngineTypeState {
@@ -45,6 +48,8 @@ impl From<FileEngineType> for FileEngineTypeState {
         match file_engine_type {
             FileEngineType::Sync => FileEngineTypeState::Sync,
             FileEngineType::Async => FileEngineTypeState::Async,
+            #[cfg(feature = "local-cow")]
+            FileEngineType::LocalCow => FileEngineTypeState::LocalCow,
         }
     }
 }
@@ -54,6 +59,8 @@ impl From<FileEngineTypeState> for FileEngineType {
         match file_engine_type_state {
             FileEngineTypeState::Sync => FileEngineType::Sync,
             FileEngineTypeState::Async => FileEngineType::Async,
+            #[cfg(feature = "local-cow")]
+            FileEngineTypeState::LocalCow => FileEngineType::LocalCow,
         }
     }
 }
@@ -126,6 +133,11 @@ impl Persist<'_> for VirtioBlock {
         let num_queues = state
             .num_queues
             .map_or(DEFAULT_BLOCK_NUM_QUEUES, NonZeroU16::get);
+        let file_engine_type = super::local_cow_drive::restore_engine(
+            state.file_engine_type.into(),
+            &state.disk_path,
+            is_read_only,
+        );
         let mq_offered = state.virtio_state.avail_features & (1u64 << VIRTIO_BLK_F_MQ) != 0;
         if num_queues > 1 && !mq_offered {
             return Err(VirtioBlockError::Persist(PersistError::InvalidInput));
@@ -141,7 +153,7 @@ impl Persist<'_> for VirtioBlock {
             num_queues: state.num_queues,
             path_on_host: state.disk_path.clone(),
             rate_limiter: rate_limiter_config.into_option(),
-            file_engine_type: state.file_engine_type.into(),
+            file_engine_type,
             image_format: state.disk_image_format,
             blk_size: Some(state.blk_size),
             topology: Some(state.topology),
@@ -162,10 +174,11 @@ impl Persist<'_> for VirtioBlock {
                 queue,
                 queue_evt: EventFd::new(libc::EFD_NONBLOCK).map_err(VirtioBlockError::EventFd)?,
                 queue_idx,
-                disk: DiskProperties::new(
+                disk: super::local_cow_drive::queue_disk(
+                    &resources,
                     &state.disk_path,
                     is_read_only,
-                    state.file_engine_type.into(),
+                    file_engine_type,
                     state.disk_image_format,
                 )?,
                 is_io_engine_throttled: false,
@@ -180,6 +193,13 @@ impl Persist<'_> for VirtioBlock {
             num_queues: num_queues.to_le(),
             ..Default::default()
         };
+        let mut config_space =
+            zeroes::write_zeroes_config(config_space, state.virtio_state.avail_features);
+        // A restore derives `seg_max` from the saved features.
+        config_space.seg_max = request::seg_max(state.virtio_state.avail_features).to_le();
+
+        io::direct::check_blk_size(resources[0].disk.direct, state.blk_size)
+            .map_err(VirtioBlockError::DirectIo)?;
 
         Ok(VirtioBlock {
             avail_features: state.virtio_state.avail_features,

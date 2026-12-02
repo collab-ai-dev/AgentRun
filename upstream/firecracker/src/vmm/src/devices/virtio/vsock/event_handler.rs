@@ -135,7 +135,7 @@ where
         Ok(used_queues)
     }
 
-    fn register_runtime_events(&self, ops: &mut EventOps) {
+    fn register_runtime_events(&mut self, ops: &mut EventOps) {
         if let Err(err) = ops.add(Events::with_data(
             &self.queue_events[RXQ_INDEX],
             Self::PROCESS_RXQ,
@@ -157,6 +157,10 @@ where
         )) {
             error!("Failed to register ev queue event: {}", err);
         }
+        if self.backend_in_loop() {
+            self.sync_loop(ops);
+            return;
+        }
         if let Err(err) = ops.add(Events::with_data(
             &self.backend,
             Self::PROCESS_NOTIFY_BACKEND,
@@ -176,7 +180,7 @@ where
         }
     }
 
-    fn handle_activate_event(&self, ops: &mut EventOps) {
+    fn handle_activate_event(&mut self, ops: &mut EventOps) {
         if let Err(err) = self.activate_evt.read() {
             error!("Failed to consume net activate event: {:?}", err);
         }
@@ -209,6 +213,7 @@ where
                 Self::PROCESS_TXQ => self.handle_txq_event(evset),
                 Self::PROCESS_EVQ => self.handle_evq_event(evset),
                 Self::PROCESS_NOTIFY_BACKEND => self.notify_backend(evset).unwrap(),
+                Self::PROCESS_BACKEND_FD => self.notify_backend_fd(event.fd(), evset),
                 _ => {
                     warn!("Unexpected vsock event received: {:?}", source);
                     Vec::new()
@@ -227,6 +232,7 @@ where
                 self.drain_queue_events();
             }
         }
+        self.after_callback(ops);
     }
 
     fn init(&mut self, ops: &mut EventOps) {

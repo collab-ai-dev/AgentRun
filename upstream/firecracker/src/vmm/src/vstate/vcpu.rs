@@ -29,6 +29,8 @@ use crate::utils::signal::{Killable, register_signal_handler, sigrtmin};
 use crate::vstate::bus::Bus;
 use crate::vstate::vm::KvmVm;
 
+pub(crate) mod ahead;
+
 /// Signal number (SIGRTMIN) used to kick Vcpus.
 pub const VCPU_RTSIG_OFFSET: i32 = 0;
 
@@ -141,7 +143,7 @@ impl Vcpu {
     pub fn new(index: u8, vm: &KvmVm, exit_evt: EventFd) -> Result<Self, VcpuError> {
         let (event_sender, event_receiver) = channel();
         let (response_sender, response_receiver) = channel();
-        let kvm_vcpu = KvmVcpu::new(index, vm).unwrap();
+        let kvm_vcpu = KvmVcpu::new(index, vm).map_err(VcpuError::VcpuResponse)?;
 
         Ok(Vcpu {
             exit_evt,
@@ -190,9 +192,19 @@ impl Vcpu {
         let vcpu_fd = self
             .copy_kvm_vcpu_fd(vm)
             .map_err(StartThreadedError::CopyFd)?;
+        if ahead::takes(&self) {
+            let vcpu_thread = self.start_on_thread_ahead(barrier);
+            return Ok(VcpuHandle::new(
+                event_sender,
+                response_receiver,
+                vcpu_fd,
+                vcpu_thread,
+            ));
+        }
         let vcpu_thread = thread::Builder::new()
             .name(format!("fc_vcpu {}", self.kvm_vcpu.index))
             .spawn(move || {
+                crate::vstate::vcpu_cgroup::move_current_thread();
                 let filter = &*seccomp_filter;
                 self.register_kick_signal_handler();
                 // Synchronization to make sure thread local data is initialized.
@@ -1180,5 +1192,15 @@ pub(crate) mod tests {
     #[test]
     fn test_vcpu_rtsig_offset() {
         validate_signal_num(sigrtmin() + VCPU_RTSIG_OFFSET).unwrap();
+    }
+
+    #[test]
+    fn test_failed_vcpu_creation_is_an_error() {
+        // KVM refuses a second vCPU of an index that exists (EEXIST): the creation answers the
+        // error instead of panicking the process.
+        let (vm, _vcpu) = setup_vcpu(0x1000);
+        let exit_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let err = Vcpu::new(0, &vm, exit_evt).unwrap_err();
+        assert!(matches!(err, VcpuError::VcpuResponse(_)), "{err:?}");
     }
 }

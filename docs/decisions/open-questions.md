@@ -768,3 +768,79 @@ store has no in-place path across layouts. **Settled**: sandbox-lab's behavior: 
 A template version pins its tools image and its kernel for its life ([guest/boot-contract.md](../guest/boot-contract.md#tools-releases-and-pins)), so a
 kernel fix reaches a template only through a new version. The source's owner asked for a re-pin of a version to a later release; it is not built.
 **Settled**: as built; a fix reaches a template through a new version, and no version moves to a later release.
+
+## Found while building the Cloud Hypervisor series
+
+### Cells of the Cloud Hypervisor page cut at a `|`
+
+Several table cells of [vmm/cloud-hypervisor.md](../vmm/cloud-hypervisor.md) end at a `|` inside code (the pagemap check
+after the write of `0xA5`, `MAP_FIXED |`, the input kinds, the read advice values). **Meanwhile**: the series reads them
+from [vmm/firecracker.md](../vmm/firecracker.md) and [node/memory/layers.md](../node/memory/layers.md#mapping): a written
+page must read `PRESENT`; pieces map `MAP_PRIVATE | MAP_FIXED`; the input kinds are `Tablet` and `Mouse`; the advice is
+`random` or `normal`.
+
+### `local_cow_update` is not in the required feature table
+
+The Local COW engine section gives the change the feature `local_cow_update`, which the page's required list leaves out.
+**Meanwhile**: the binary lists it and the driver requires it with the others; `local-cow` is listed as a build feature
+beside `io_uring` and `kvm`.
+
+### Holes and zero runs of a copy-on-write restore
+
+The mapping rule maps each kept hole and each zero run as private anonymous memory. A Cloud Hypervisor restore maps its
+file over guest RAM the VMM created as private anonymous memory and has not touched. **Meanwhile**: the VMM leaves holes
+and zero runs as that memory (advised against huge pages unless the VM takes them) instead of mapping it again: the same
+pages, two fewer system calls each, and still no mapping of the file is split.
+
+### The patched Cloud Hypervisor tree builds only staged
+
+`vmm` names `agentrun-cow` for the run table, and Cargo resolves every path dependency, so the tree in the repository does
+not build in place. **Meanwhile**: `vmm` depends on `agentrun-cow` always (the run table is not a local COW engine
+matter), and every build and the upstream-tests gate stage the tree.
+
+### Runtime proofs on a nested aarch64 host
+
+Guests on the round's nested aarch64 VM stop a few seconds after boot once virtio-pci uses MSI. **Meanwhile**: the
+series' memory, restore, pause and stock proofs boot their guest with `pci=nomsi` and a PL011 console; the receive path,
+the rate a guest sees, and the interrupt routes a restore gives at once are proved by unit tests only, until an x86_64
+or bare-metal aarch64 host runs them.
+
+## Found while building the macOS acceptance harness
+
+### Where a cell-level acceptance test lives
+
+[implementation/test-strategy.md](../implementation/test-strategy.md#levels) runs integration and acceptance on Linux/KVM hosts,
+and [architecture/workspace.md](../architecture/workspace.md#tests) puts integration tests in a crate's `tests/`. The node's
+processes are composed by `agentrun-daemon`, but no crate composes a cell: a control-plane crate may not reach the node
+(rule 8), and the daemon may not name the CLI (rule 11). **Meanwhile**: the harness that runs the acceptance scenarios on a
+macOS or Linux host without KVM is an integration test of `agentrun-bench` (`tests/acceptance`, its own runner): a tools
+crate may depend on any crate, and only `agentrun-bench` may depend on another tools crate. It composes the daemon's
+processes, the control store, the API servers, the admin worker and the SDK in one process, runs the CLI as its built
+binary, and writes a scoreboard of every scenario. A check that needs a Linux/KVM host is reported with its reason, never
+run against a mock that tests nothing of ours.
+
+### Kill points without a debugger
+
+[implementation/fault-injection.md](../implementation/fault-injection.md#kill-points) stops a debug build at a named boundary
+with a debugger and sends `SIGKILL`; the simulated backend's VMs live in the process that runs it, so a killed process takes
+its guests with it. **Meanwhile**: on a host without KVM the harness stops the driver's operations at their entry and
+return (boundaries the breakpoint means names) through the simulated host's breakpoints, then crashes the control process in
+the same OS process: its engine halts where it stands, the stopped thread never runs again, and a new control process over
+the same directories and simulated host takes inventory. The boundaries between two commits that no driver call or guest
+request marks (`P4`, the encode's `E1` to `E4`) stay for the debugger harness on Linux.
+
+### The simulated guest's workload
+
+[vmm/README.md](../vmm/README.md#the-simulated-backend) gives the simulated backend "a deterministic regular exec"; its guest
+answers readiness, the seed and the node's lifecycle requests, and refuses exec, files and PTY sessions as `unsupported`.
+**Meanwhile**: the simulated host takes a workload that serves each agent-port connection in place of its built-in agent,
+through a relay that carries bytes only while the guest's vCPUs run; the harness serves the agent core there over a
+platform of host processes, so exec, transfers and PTY sessions cross the SDK, owner ingress, tickets and the relay as on a
+real node. The built-in exec stays to be written.
+
+### One simulated host per system directory
+
+A `SimHost` outlives each backend over it, as a host outlives its control process, but the daemon built a new host at each
+start of the control process, so a control process restarted in the same OS process found no VM. **Meanwhile**: the
+daemon's simulated backend takes the process-wide host of its system directory (`SimHost::shared`); a development node
+runs one control process per OS process, so nothing else changes.

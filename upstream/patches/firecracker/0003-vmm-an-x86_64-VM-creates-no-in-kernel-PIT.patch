@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 07:41:06 +0800
+Subject: [PATCH] vmm: an x86_64 VM creates no in-kernel PIT
+
+`KVM_CREATE_PIT2` starts a kernel thread for each VM and is among the
+slowest ioctls of a restore, and a guest on kvm-clock and the local
+APIC's timer uses no PIT. An x86_64 VM now creates only the in-kernel
+interrupt controllers:
+
+- `setup_irqchip` makes no PIT, and the VM state saves and restores no
+  PIT state;
+- the default capabilities no longer require `KVM_CAP_PIT2` and
+  `KVM_CAP_PIT_STATE2`;
+- the `KVM_GET_PIT2` rule leaves the VMM thread's seccomp filter.
+
+The VM state's layout changes, so the snapshot state format's major
+moves to 14 (14.0.0). A loader accepts the same major and a minor no
+greater than its own.
+---
+ .../seccomp/x86_64-unknown-linux-musl.json    | 12 -------
+ src/vmm/src/arch/x86_64/kvm.rs                |  4 +--
+ src/vmm/src/arch/x86_64/vm.rs                 | 31 ++++---------------
+ src/vmm/src/persist.rs                        |  2 +-
+ 4 files changed, 8 insertions(+), 41 deletions(-)
+
+diff --git a/resources/seccomp/x86_64-unknown-linux-musl.json b/resources/seccomp/x86_64-unknown-linux-musl.json
+index 7e4ec3f..2dbe4f6 100644
+--- a/resources/seccomp/x86_64-unknown-linux-musl.json
++++ b/resources/seccomp/x86_64-unknown-linux-musl.json
+@@ -768,18 +768,6 @@
+                     }
+                 ]
+             },
+-            {
+-                "syscall": "ioctl",
+-                "args": [
+-                    {
+-                        "index": 1,
+-                        "type": "dword",
+-                        "op": "eq",
+-                        "val": 2154868383,
+-                        "comment": "KVM_GET_PIT2"
+-                    }
+-                ]
+-            },
+             {
+                 "syscall": "ioctl",
+                 "args": [
+diff --git a/src/vmm/src/arch/x86_64/kvm.rs b/src/vmm/src/arch/x86_64/kvm.rs
+index bad7f13..9bd72c5 100644
+--- a/src/vmm/src/arch/x86_64/kvm.rs
++++ b/src/vmm/src/arch/x86_64/kvm.rs
+@@ -28,14 +28,12 @@ pub struct Kvm {
+ }
+ 
+ impl Kvm {
+-    pub(crate) const DEFAULT_CAPABILITIES: [u32; 14] = [
++    pub(crate) const DEFAULT_CAPABILITIES: [u32; 12] = [
+         kvm_bindings::KVM_CAP_IRQCHIP,
+         kvm_bindings::KVM_CAP_IOEVENTFD,
+         kvm_bindings::KVM_CAP_IRQFD,
+         kvm_bindings::KVM_CAP_USER_MEMORY,
+         kvm_bindings::KVM_CAP_SET_TSS_ADDR,
+-        kvm_bindings::KVM_CAP_PIT2,
+-        kvm_bindings::KVM_CAP_PIT_STATE2,
+         kvm_bindings::KVM_CAP_ADJUST_CLOCK,
+         kvm_bindings::KVM_CAP_DEBUGREGS,
+         kvm_bindings::KVM_CAP_MP_STATE,
+diff --git a/src/vmm/src/arch/x86_64/vm.rs b/src/vmm/src/arch/x86_64/vm.rs
+index 56ace88..8c021d2 100644
+--- a/src/vmm/src/arch/x86_64/vm.rs
++++ b/src/vmm/src/arch/x86_64/vm.rs
+@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
+ 
+ use kvm_bindings::{
+     KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
+-    KVM_PIT_SPEAKER_DUMMY, MsrList, kvm_clock_data, kvm_irqchip, kvm_pit_config, kvm_pit_state2,
++    MsrList, kvm_clock_data, kvm_irqchip,
+ };
+ use kvm_ioctls::Cap;
+ use serde::{Deserialize, Serialize};
+@@ -143,9 +143,6 @@ impl KvmVm {
+         state: &VmState,
+         clock_realtime: bool,
+     ) -> Result<(), KvmVmError> {
+-        self.fd()
+-            .set_pit2(&state.pitstate)
+-            .map_err(KvmVmError::SetPit2)?;
+         let mut clock = state.clock;
+         clock.flags = if clock_realtime {
+             // clock_realtime needs to be present in the snapshot
+@@ -171,26 +168,16 @@ impl KvmVm {
+         Ok(())
+     }
+ 
+-    /// Creates the irq chip and an in-kernel device model for the PIT.
++    /// Creates the irq chip. The VM has no in-kernel PIT: a guest on kvm-clock and the local
++    /// APIC's timer uses none, and `KVM_CREATE_PIT2` starts a kernel thread for each VM.
+     pub fn setup_irqchip(&self) -> Result<(), KvmVmError> {
+         self.fd()
+             .create_irq_chip()
+-            .map_err(KvmVmError::VmSetIrqChip)?;
+-        // We need to enable the emulation of a dummy speaker port stub so that writing to port 0x61
+-        // (i.e. KVM_SPEAKER_BASE_ADDRESS) does not trigger an exit to user space.
+-        let pit_config = kvm_pit_config {
+-            flags: KVM_PIT_SPEAKER_DUMMY,
+-            ..Default::default()
+-        };
+-        self.fd()
+-            .create_pit2(pit_config)
+             .map_err(KvmVmError::VmSetIrqChip)
+     }
+ 
+     /// Saves and returns the KVM VM state.
+     pub fn save_state(&self) -> Result<VmState, KvmVmError> {
+-        let pitstate = self.fd().get_pit2().map_err(KvmVmError::VmGetPit2)?;
+-
+         let clock = self.fd().get_clock().map_err(KvmVmError::VmGetClock)?;
+ 
+         let mut pic_master = kvm_irqchip {
+@@ -220,7 +207,6 @@ impl KvmVm {
+         Ok(VmState {
+             memory: self.common.guest_memory.describe(),
+             resource_allocator: self.resource_allocator().save(),
+-            pitstate,
+             clock,
+             pic_master,
+             pic_slave,
+@@ -246,7 +232,6 @@ pub struct VmState {
+     pub memory: GuestMemoryState,
+     /// resource allocator
+     pub resource_allocator: ResourceAllocatorState,
+-    pitstate: kvm_pit_state2,
+     clock: kvm_clock_data,
+     // TODO: rename this field to adopt inclusive language once Linux updates it, too.
+     pic_master: kvm_irqchip,
+@@ -258,7 +243,6 @@ pub struct VmState {
+ impl fmt::Debug for VmState {
+     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+         f.debug_struct("VmState")
+-            .field("pitstate", &self.pitstate)
+             .field("clock", &self.clock)
+             .field("pic_master", &"?")
+             .field("pic_slave", &"?")
+@@ -271,7 +255,6 @@ impl fmt::Debug for VmState {
+ mod tests {
+     use kvm_bindings::{
+         KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
+-        KVM_PIT_SPEAKER_DUMMY,
+     };
+     use kvm_ioctls::Cap;
+     use std::time::SystemTime;
+@@ -284,17 +267,15 @@ mod tests {
+     #[test]
+     fn test_vm_save_restore_state() {
+         let vm = setup_vm();
+-        // Irqchips, clock and pitstate are not configured so trying to save state should fail.
++        // Irqchips and clock are not configured so trying to save state should fail.
+         vm.save_state().unwrap_err();
+ 
+         let vm = setup_vm_with_memory(0x1000);
+         vm.setup_irqchip().unwrap();
++        // The VM has no in-kernel PIT.
++        vm.fd().get_pit2().unwrap_err();
+ 
+         let vm_state = vm.save_state().unwrap();
+-        assert_eq!(
+-            vm_state.pitstate.flags | KVM_PIT_SPEAKER_DUMMY,
+-            KVM_PIT_SPEAKER_DUMMY
+-        );
+         assert_eq!(vm_state.pic_master.chip_id, KVM_IRQCHIP_PIC_MASTER);
+         assert_eq!(vm_state.pic_slave.chip_id, KVM_IRQCHIP_PIC_SLAVE);
+         assert_eq!(vm_state.ioapic.chip_id, KVM_IRQCHIP_IOAPIC);
+diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
+index a2c7b77..d41d4fa 100644
+--- a/src/vmm/src/persist.rs
++++ b/src/vmm/src/persist.rs
+@@ -167,7 +167,7 @@ pub enum CreateSnapshotError {
+ }
+ 
+ /// Snapshot version
+-pub const SNAPSHOT_VERSION: Version = Version::new(13, 0, 0);
++pub const SNAPSHOT_VERSION: Version = Version::new(14, 0, 0);
+ 
+ /// Creates a Microvm snapshot.
+ pub fn create_snapshot(

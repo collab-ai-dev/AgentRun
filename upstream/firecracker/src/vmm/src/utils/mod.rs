@@ -3,6 +3,8 @@
 
 /// Module with helpers to read/write bytes into slices
 pub mod byte_order;
+/// The size of a file that backs guest memory, a pmem device or a drive.
+pub mod file_size;
 /// Module with network related helpers
 pub mod net;
 /// Module with external libc functions

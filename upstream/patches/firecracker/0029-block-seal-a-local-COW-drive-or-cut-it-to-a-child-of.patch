@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 09:07:49 +0800
+Subject: [PATCH] block: seal a local COW drive, or cut it to a child of its
+ writer
+
+A capture seals each writer of its guest, and a capture after which the
+guest runs on (a fork source, a publication's cut, each round of a
+running handoff) gives the snapshot the disk as it was while the guest
+writes on in a new delta. The engine holds the writer's exact map, so
+it seals the writer by writing the map pages it changed and the sealed
+byte: no pause scans a payload.
+
+`PATCH /drives/{id}` of a local COW drive:
+
+- With the path of the drive's writer itself (same `st_dev` and
+  `st_ino`), the engine seals the writer where it is.
+- With the path of a child delta made over the writer, the engine seals
+  the writer and serves the child, in one call. The child must be an
+  unsealed delta over the writer, of the same size, with no data, with a
+  direct descriptor exactly when its payload is direct; it is opened
+  with the writer's direct alignment, so the switch asks the filesystem
+  nothing the VMM thread's filter refuses, and a relative path resolves
+  against the process's working directory read from `/proc/self/cwd`.
+  The drive keeps its configured path and identity, and the guest sees
+  no configuration change.
+- The update first settles the drive: its requests run whole on the
+  thread that serves its queue, so a drive that answers an update holds
+  none and its completions are on the used ring; new requests wait in
+  the available ring and the guest runs on, unpaused. An update that
+  takes longer than the settle bound (150 ms) is logged. A refused
+  update leaves the drive on its writer.
+
+No seccomp rule changes beyond the engine's: `flock` locks the child.
+
+Logic in `src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs`.
+---
+ .../src/devices/virtio/block/virtio/device.rs |   6 +
+ .../virtio/block/virtio/io/local_cow.rs       |   5 +
+ .../virtio/block/virtio/local_cow_drive.rs    | 154 ++++++++++++++++++
+ 3 files changed, 165 insertions(+)
+
+diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/devices/virtio/block/virtio/device.rs
+index 4fcfd09..2ec74cb 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/device.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
+@@ -771,6 +771,12 @@ impl VirtioBlock {
+ 
+     /// Update the backing file and the config space of the block device.
+     pub fn update_disk_image(&mut self, disk_image_path: String) -> Result<(), VirtioBlockError> {
++        // A local COW drive seals its writer or moves to a child, keeping its path and identity.
++        #[cfg(feature = "local-cow")]
++        if super::local_cow_drive::update_drive(self, &disk_image_path)? {
++            self.metrics.update_count.inc();
++            return Ok(());
++        }
+         block_io::direct::check_update(&disk_image_path, self.config_space.blk_size)
+             .map_err(VirtioBlockError::DirectIo)?;
+         let config_path = disk_image_path.clone();
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs b/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs
+index afef261..c6f5afb 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/local_cow.rs
+@@ -127,6 +127,11 @@ impl LocalCowEngine {
+         self.engine.size()
+     }
+ 
++    /// The path of the writer the engine serves.
++    pub fn writer_path(&self) -> &Path {
++        self.engine.writer_path()
++    }
++
+     /// The drive as the device opened it.
+     pub fn file(&self) -> &File {
+         &self.file
+diff --git a/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs b/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
+index 0fc08f2..80a9458 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/local_cow_drive.rs
+@@ -31,3 +31,157 @@ pub(crate) fn check_config(config: &VirtioBlockConfig) -> Result<(), VirtioBlock
+     let _ = config;
+     Ok(())
+ }
++
++/// The bound of a running cut's wait for the requests a drive holds.
++pub const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_millis(150);
++
++/// What a drive update asks of a local COW drive's engine.
++#[cfg(feature = "local-cow")]
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum CowUpdate {
++    /// Seal the writer where it is: the update named the writer itself.
++    Seal,
++    /// Seal the writer and serve the child at this absolute path, made over it.
++    Switch(std::path::PathBuf),
++}
++
++/// An absolute path for `path`: a relative one resolves against the process's working directory,
++/// read from `/proc/self/cwd` (the VMM thread's filter allows no `getcwd`).
++#[cfg(feature = "local-cow")]
++fn absolute(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
++    if path.is_absolute() {
++        return Ok(path.to_path_buf());
++    }
++    Ok(std::fs::read_link("/proc/self/cwd")?.join(path))
++}
++
++/// The update a `PATCH /drives/{id}` path asks of a drive whose engine serves `writer`: a seal
++/// where the path names the writer itself (same device and inode), else a switch to a child.
++#[cfg(feature = "local-cow")]
++pub(crate) fn cow_update(
++    writer: &std::path::Path,
++    path: &str,
++) -> Result<CowUpdate, VirtioBlockError> {
++    use std::os::unix::fs::MetadataExt;
++
++    let io = |err: std::io::Error| VirtioBlockError::BackingFile(err, path.to_string());
++    let asked = std::fs::metadata(path).map_err(io)?;
++    let current = std::fs::metadata(writer).map_err(io)?;
++    if asked.dev() == current.dev() && asked.ino() == current.ino() {
++        return Ok(CowUpdate::Seal);
++    }
++    Ok(CowUpdate::Switch(
++        absolute(std::path::Path::new(path)).map_err(io)?,
++    ))
++}
++
++/// Applies `update` to the engine of a drive's only queue. The queue's requests run whole on the
++/// thread that serves it, so a drive that answers an update holds no request: its completions are
++/// on the used ring already, and the settle is immediate. New requests wait in the available ring
++/// meanwhile, and the guest runs on.
++#[cfg(feature = "local-cow")]
++pub(crate) fn apply(
++    engine: &mut super::io::local_cow::LocalCowEngine,
++    update: &CowUpdate,
++) -> Result<(), VirtioBlockError> {
++    let started = std::time::Instant::now();
++    let result = match update {
++        CowUpdate::Seal => engine.engine().seal(),
++        CowUpdate::Switch(child) => engine.engine().switch_to(child),
++    };
++    if started.elapsed() > SETTLE_WAIT {
++        crate::logger::warn!("A local COW drive update took {:?}", started.elapsed());
++    }
++    result.map_err(|err| {
++        VirtioBlockError::FileEngine(BlockIoError::LocalCow(LocalCowError::Engine(
++            err.to_string(),
++        )))
++    })
++}
++
++/// A `PATCH /drives/{id}` of a local COW drive: seal its writer, or seal it and switch to a child,
++/// keeping the drive's configured path and identity. Answers false for a drive of another engine.
++#[cfg(feature = "local-cow")]
++pub(crate) fn update_drive(
++    block: &mut super::VirtioBlock,
++    path: &str,
++) -> Result<bool, VirtioBlockError> {
++    use super::device::BlockRuntimeState;
++    use super::io::FileEngine;
++
++    if block.file_engine_type() != FileEngineType::LocalCow {
++        return Ok(false);
++    }
++    let resources = match &mut block.state {
++        BlockRuntimeState::Configuring(resources, _) => resources.as_mut_slice(),
++        BlockRuntimeState::Inline(worker) => std::slice::from_mut(&mut worker.resources),
++        BlockRuntimeState::Threaded(_) | BlockRuntimeState::Placeholder => {
++            return Err(VirtioBlockError::FileEngine(BlockIoError::LocalCow(
++                LocalCowError::Unsupported("update of a drive of several queues"),
++            )));
++        }
++    };
++    let [resource] = resources else {
++        return Err(VirtioBlockError::FileEngine(BlockIoError::LocalCow(
++            LocalCowError::Unsupported("update of a drive of several queues"),
++        )));
++    };
++    let FileEngine::LocalCow(engine) = &mut resource.disk.file_engine else {
++        return Ok(false);
++    };
++    let update = cow_update(engine.writer_path(), path)?;
++    apply(engine, &update)?;
++    Ok(true)
++}
++
++#[cfg(all(test, feature = "local-cow"))]
++mod tests {
++    use std::fs::File;
++
++    use agentrun_cow::DeltaHeader;
++    use agentrun_cow::delta::{FlushPolicy, ParentKind, PartKind, PayloadCache};
++
++    use super::*;
++    use crate::devices::virtio::block::virtio::io::local_cow::LocalCowEngine;
++    use crate::devices::virtio::block::virtio::io::local_cow::tests::delta_drive;
++
++    #[test]
++    fn test_seal_then_switch() {
++        let (dir, drive) = delta_drive(4 << 20);
++        let mut engine = LocalCowEngine::open(&drive, File::open(&drive).unwrap()).unwrap();
++        let writer = dir.as_path().join("disk.cow");
++
++        // The writer's own path seals it.
++        let update = cow_update(engine.writer_path(), writer.to_str().unwrap()).unwrap();
++        assert_eq!(update, CowUpdate::Seal);
++        apply(&mut engine, &update).unwrap();
++        assert!(engine.engine().is_sealed());
++
++        // A child over the writer: the drive moves to it.
++        let child = dir.as_path().join("disk.1.cow");
++        let header = DeltaHeader {
++            size: 4 << 20,
++            sealed: false,
++            parent_kind: ParentKind::SealedDelta,
++            parent_name: "disk.cow".into(),
++            flush_policy: FlushPolicy::Order,
++            payload_cache: PayloadCache::PageCache,
++            level: 0,
++            part_kind: PartKind::Payload,
++            allocate_ahead: 0,
++            rebase: false,
++            remote: None,
++        };
++        agentrun_cow::file::create_delta(&child, &header).unwrap();
++        let update = cow_update(engine.writer_path(), child.to_str().unwrap()).unwrap();
++        assert!(matches!(update, CowUpdate::Switch(_)));
++        apply(&mut engine, &update).unwrap();
++        assert_eq!(engine.writer_path(), child.canonicalize().unwrap());
++
++        // A path that is neither is refused by the engine; the drive keeps its writer.
++        let stray = dir.as_path().join("base.raw");
++        let update = cow_update(engine.writer_path(), stray.to_str().unwrap()).unwrap();
++        apply(&mut engine, &update).unwrap_err();
++        assert_eq!(engine.writer_path(), child.canonicalize().unwrap());
++    }
++}

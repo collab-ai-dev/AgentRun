@@ -76,6 +76,8 @@ impl<'a> Persist<'a> for Pmem {
         )?;
         pmem.rate_limiter = RateLimiter::restore((), &state.rate_limiter_state)
             .map_err(PmemPersistError::RateLimiter)?;
+        crate::vstate::memory::read_advice::advise_pmem_at_load(&pmem.mmap)
+            .map_err(|err| PmemPersistError::Pmem(PmemError::BackingFile(err)))?;
 
         Ok(pmem)
     }

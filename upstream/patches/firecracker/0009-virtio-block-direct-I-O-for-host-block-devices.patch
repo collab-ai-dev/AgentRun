@@ -1,0 +1,1443 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 07:59:35 +0800
+Subject: [PATCH] virtio-block: direct I/O for host block devices
+
+With the page cache in front of a host block device, a write the guest
+saw complete can still wait for writeback, and a failed writeback is
+lost silently.
+
+`--direct-io-block-devices` (no value) is a process-wide policy that no
+snapshot records: the restoring process's flag decides. At every drive
+open, a drive whose file is a block device is reopened by path with
+`O_DIRECT`, keeping its access mode, and the buffered descriptor is
+closed. The reopened file must be a block device of the same `st_rdev`,
+or the open fails (`Replaced`). The logical block size comes from
+`BLKSSZGET`, and a transfer's buffer must be aligned to the larger of it
+and the page size. The guest's block size must be a non-zero multiple of
+the logical block size: checked when the drive is created, before a
+drive update moves it to another file, and at restore.
+
+A guest buffer that is not aligned goes through a bounce buffer of
+2 MiB, aligned to 2 MiB. The sync engine transfers through one, in
+2 MiB pieces. The async engine lends at most seven to the requests in
+flight (a write copies into it before it is pushed, a read copies out of
+it when it is popped); a larger request, or one that finds none free, is
+transferred on the device's thread through an eighth buffer and
+completes through a queue the engine pops before its ring. A drive's
+engine holds at most eight buffers (16 MiB), each allocated on its first
+use. A bounced read whose copy to the guest fails answers `-EFAULT`.
+
+Before its ring is replaced (a drive update) or dropped, the async
+engine submits and waits until no submission is in flight, at most 16
+times; if the wait fails, the buffers lent to requests in flight are
+leaked rather than freed while the kernel may still use them.
+
+`--direct-io-file <path>` selects one regular file for `O_DIRECT`, with
+the alignment `statx(STATX_DIOALIGN)` reports when the process starts;
+it serves benchmarks.
+
+No seccomp rule changes: the reopen happens where a drive is opened,
+and `BLKSSZGET` is already allowed.
+
+Logic in `src/vmm/src/devices/virtio/block/virtio/io/direct.rs` and
+`src/vmm/src/devices/virtio/block/virtio/io/async_io/bounce.rs`.
+---
+ src/firecracker/src/main.rs                   |  20 +
+ .../src/devices/virtio/block/virtio/device.rs |  20 +-
+ .../virtio/block/virtio/io/async_io.rs        |  24 +-
+ .../virtio/block/virtio/io/async_io/bounce.rs | 484 +++++++++++++++
+ .../devices/virtio/block/virtio/io/direct.rs  | 565 ++++++++++++++++++
+ .../src/devices/virtio/block/virtio/io/mod.rs |   1 +
+ .../devices/virtio/block/virtio/io/sync_io.rs |  15 +-
+ .../src/devices/virtio/block/virtio/mod.rs    |   3 +
+ .../devices/virtio/block/virtio/persist.rs    |   3 +
+ 9 files changed, 1130 insertions(+), 5 deletions(-)
+ create mode 100644 src/vmm/src/devices/virtio/block/virtio/io/async_io/bounce.rs
+ create mode 100644 src/vmm/src/devices/virtio/block/virtio/io/direct.rs
+
+diff --git a/src/firecracker/src/main.rs b/src/firecracker/src/main.rs
+index 085d2a6..f9121f7 100644
+--- a/src/firecracker/src/main.rs
++++ b/src/firecracker/src/main.rs
+@@ -80,6 +80,8 @@ enum MainError {
+     RunWithApi(ApiServerError),
+     /// RunWithoutApiError error: {0}
+     RunWithoutApiError(RunWithoutApiError),
++    /// Direct I/O: {0}
++    DirectIo(vmm::devices::virtio::block::virtio::direct::DirectError),
+ }
+ 
+ #[derive(Debug, thiserror::Error, displaydoc::Display)]
+@@ -278,6 +280,16 @@ fn main_exec() -> Result<(), MainError> {
+                 Argument::new("enable-pci")
+                     .takes_value(false)
+                     .help("Enables PCIe support."),
++            )
++            .arg(
++                Argument::new("direct-io-block-devices")
++                    .takes_value(false)
++                    .help("Opens every drive that is a host block device with O_DIRECT."),
++            )
++            .arg(
++                Argument::new("direct-io-file")
++                    .takes_value(true)
++                    .help("Opens the drive of this regular file with O_DIRECT (benchmarks)."),
+             );
+ 
+     arg_parser.parse_from_cmdline()?;
+@@ -332,6 +344,14 @@ fn main_exec() -> Result<(), MainError> {
+         .map_err(MainError::LoggerInitialization)?;
+     info_unrestricted!("Running Firecracker v{FIRECRACKER_VERSION}");
+ 
++    if arguments.flag_present("direct-io-block-devices") {
++        vmm::devices::virtio::block::virtio::direct::set_block_devices();
++    }
++    if let Some(path) = arguments.single_value("direct-io-file") {
++        vmm::devices::virtio::block::virtio::direct::set_file(std::path::Path::new(path))
++            .map_err(MainError::DirectIo)?;
++    }
++
+     #[cfg(feature = "fuzzing")]
+     warn_unrestricted!(
+         "This Firecracker binary was built with the `fuzzing` feature enabled. This disables \
+diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/devices/virtio/block/virtio/device.rs
+index be09249..36bbe48 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/device.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
+@@ -64,6 +64,8 @@ pub struct DiskProperties {
+     pub file_engine: FileEngine,
+     pub nsectors: u64,
+     pub image_id: [u8; VIRTIO_BLK_ID_BYTES as usize],
++    /// The alignment of the drive's transfers where its file takes direct I/O.
++    pub direct: Option<block_io::direct::Alignment>,
+ }
+ 
+ impl DiskProperties {
+@@ -146,19 +148,24 @@ impl DiskProperties {
+         image_format: DiskImageFormat,
+     ) -> Result<Self, VirtioBlockError> {
+         let disk_image = Self::open_file(disk_image_path, is_disk_read_only)?;
++        let (disk_image, direct) =
++            block_io::direct::open_drive(disk_image_path, disk_image, is_disk_read_only)
++                .map_err(VirtioBlockError::DirectIo)?;
+         let image_id = Self::build_disk_image_id(&disk_image);
+-        let (file_engine, disk_size) = Self::from_disk_image(
++        let (mut file_engine, disk_size) = Self::from_disk_image(
+             disk_image_path,
+             disk_image,
+             is_disk_read_only,
+             file_engine_type,
+             image_format,
+         )?;
++        file_engine.set_direct(direct);
+ 
+         Ok(Self {
+             file_engine,
+             nsectors: disk_size >> SECTOR_SHIFT,
+             image_id,
++            direct,
+         })
+     }
+ 
+@@ -168,7 +175,10 @@ impl DiskProperties {
+         disk_image_path: String,
+         is_disk_read_only: bool,
+     ) -> Result<(), VirtioBlockError> {
+-        let mut disk_image = Self::open_file(&disk_image_path, is_disk_read_only)?;
++        let disk_image = Self::open_file(&disk_image_path, is_disk_read_only)?;
++        let (mut disk_image, direct) =
++            block_io::direct::open_drive(&disk_image_path, disk_image, is_disk_read_only)
++                .map_err(VirtioBlockError::DirectIo)?;
+         let image_id = Self::build_disk_image_id(&disk_image);
+ 
+         // A raw image is a single file the engine can be pointed at. Formatted images
+@@ -181,6 +191,7 @@ impl DiskProperties {
+             self.file_engine
+                 .update_file_path(disk_image)
+                 .map_err(VirtioBlockError::FileEngine)?;
++            self.file_engine.set_direct(direct);
+             disk_size
+         } else {
+             let (file_engine, disk_size) = Self::from_disk_image(
+@@ -196,6 +207,7 @@ impl DiskProperties {
+ 
+         self.image_id = image_id;
+         self.nsectors = disk_size >> SECTOR_SHIFT;
++        self.direct = direct;
+ 
+         Ok(())
+     }
+@@ -619,6 +631,8 @@ impl VirtioBlock {
+             }
+         }
+ 
++        block_io::direct::check_blk_size(resources[0].disk.direct, config_space.blk_size)
++            .map_err(VirtioBlockError::DirectIo)?;
+         config.blk_size = Some(config_space.blk_size);
+         config.topology = Some(config_space.topology);
+ 
+@@ -733,6 +747,8 @@ impl VirtioBlock {
+ 
+     /// Update the backing file and the config space of the block device.
+     pub fn update_disk_image(&mut self, disk_image_path: String) -> Result<(), VirtioBlockError> {
++        block_io::direct::check_update(&disk_image_path, self.config_space.blk_size)
++            .map_err(VirtioBlockError::DirectIo)?;
+         let config_path = disk_image_path.clone();
+         let read_only = self.config.is_read_only;
+         let nsectors = match &mut self.state {
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs b/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
+index f343633..5c7bfca 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
+@@ -17,6 +17,8 @@ use crate::io_uring::{IoUring, IoUringError};
+ use crate::logger::log_dev_preview_warning;
+ use crate::vstate::memory::{GuestAddress, GuestMemoryExtension, GuestMemoryMmap};
+ 
++mod bounce;
++
+ #[derive(Debug, thiserror::Error, displaydoc::Display)]
+ pub enum AsyncIoError {
+     /// Not implemented
+@@ -40,23 +42,30 @@ pub struct AsyncFileEngine {
+     file: File,
+     ring: IoUring<WrappedRequest>,
+     completion_evt: EventFd,
++    direct: Option<bounce::AsyncDirect>,
+ }
+ 
+ #[derive(Debug)]
+ pub struct WrappedRequest {
+     addr: Option<GuestAddress>,
+     req: PendingRequest,
++    bounce: Option<bounce::Lent>,
+ }
+ 
+ impl WrappedRequest {
+     fn new(req: PendingRequest) -> Self {
+-        WrappedRequest { addr: None, req }
++        WrappedRequest {
++            addr: None,
++            req,
++            bounce: None,
++        }
+     }
+ 
+     fn new_with_dirty_tracking(addr: GuestAddress, req: PendingRequest) -> Self {
+         WrappedRequest {
+             addr: Some(addr),
+             req,
++            bounce: None,
+         }
+     }
+ 
+@@ -100,10 +109,12 @@ impl AsyncFileEngine {
+             file,
+             ring,
+             completion_evt,
++            direct: None,
+         })
+     }
+ 
+     pub fn update_file(&mut self, file: File) -> Result<(), AsyncIoError> {
++        self.barrier();
+         let ring = Self::new_ring(&file, self.completion_evt.as_raw_fd())
+             .map_err(AsyncIoError::IoUring)?;
+ 
+@@ -128,6 +139,10 @@ impl AsyncFileEngine {
+         count: u32,
+         req: PendingRequest,
+     ) -> Result<(), RequestError<AsyncIoError>> {
++        let req = match self.bounce_read(offset, mem, addr, count, req) {
++            bounce::Bounced::Direct(req) => req,
++            bounce::Bounced::Done(result) => return result,
++        };
+         let buf = match mem.get_slice(addr, count as usize) {
+             Ok(slice) => slice.ptr_guard_mut().as_ptr(),
+             Err(err) => {
+@@ -162,6 +177,10 @@ impl AsyncFileEngine {
+         count: u32,
+         req: PendingRequest,
+     ) -> Result<(), RequestError<AsyncIoError>> {
++        let req = match self.bounce_write(offset, mem, addr, count, req) {
++            bounce::Bounced::Direct(req) => req,
++            bounce::Bounced::Done(result) => return result,
++        };
+         let buf = match mem.get_slice(addr, count as usize) {
+             Ok(slice) => slice.ptr_guard_mut().as_ptr(),
+             Err(err) => {
+@@ -220,6 +239,7 @@ impl AsyncFileEngine {
+         if discard_cqes {
+             // Drain the completion queue so that we may deallocate the user_data fields.
+             while self.do_pop()?.is_some() {}
++            self.drained();
+         }
+ 
+         Ok(())
+@@ -244,7 +264,7 @@ impl AsyncFileEngine {
+         &mut self,
+         mem: &GuestMemoryMmap,
+     ) -> Result<Option<Cqe<PendingRequest>>, AsyncIoError> {
+-        let cqe = self.do_pop()?.map(|cqe| {
++        let cqe = self.pop_bounced(mem)?.map(|cqe| {
+             let count = cqe.count();
+             cqe.map_user_data(|wrapped_user_data| {
+                 wrapped_user_data.mark_dirty_mem_and_unwrap(mem, count)
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/async_io/bounce.rs b/src/vmm/src/devices/virtio/block/virtio/io/async_io/bounce.rs
+new file mode 100644
+index 0000000..37c72df
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/block/virtio/io/async_io/bounce.rs
+@@ -0,0 +1,484 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! Direct I/O of the async engine: the bounce buffers it lends to requests in flight, the
++//! requests it transfers on the device's thread, and the barrier before its ring is replaced or
++//! dropped.
++//!
++//! A request whose guest buffer does not meet the alignment of an `O_DIRECT` file borrows one of
++//! seven bounce buffers of 2 MiB: a write copies the guest's bytes into it before it is pushed, a
++//! read copies the bytes it read out of it when it is popped (a copy that fails answers
++//! `-EFAULT`). A request larger than a buffer, or one that finds none free, is transferred on the
++//! device's thread through an eighth buffer, in 2 MiB pieces, and completes through a queue the
++//! engine pops before its ring.
++//!
++//! Before its ring is replaced or dropped, the engine submits and waits until no submission is in
++//! flight, at most sixteen times. If the wait fails, the buffers lent to requests in flight are
++//! leaked rather than freed while the kernel may still use them.
++
++use std::collections::VecDeque;
++
++use vm_memory::Bytes;
++
++use super::super::direct::{
++    Alignment, BARRIER_TRIES, BOUNCE_LEN, Buffer, LENT_BUFFERS, SyncDirect,
++};
++use super::{AsyncFileEngine, AsyncIoError, WrappedRequest};
++use crate::devices::virtio::block::virtio::PendingRequest;
++use crate::devices::virtio::block::virtio::io::RequestError;
++use crate::io_uring::operation::{Cqe, Operation};
++use crate::logger::error;
++use crate::vstate::memory::{GuestAddress, GuestMemoryMmap};
++
++/// The bounce buffer a request in flight borrowed.
++#[derive(Debug)]
++pub struct Lent {
++    index: usize,
++    addr: GuestAddress,
++    read: bool,
++}
++
++/// The direct I/O of an async engine.
++#[derive(Debug)]
++pub struct AsyncDirect {
++    sync: SyncDirect,
++    lent: Vec<Option<Buffer>>,
++    busy: [bool; LENT_BUFFERS],
++    /// Requests transferred on the device's thread, popped before the ring.
++    local: VecDeque<Cqe<WrappedRequest>>,
++}
++
++impl AsyncDirect {
++    fn new(align: Alignment) -> Self {
++        AsyncDirect {
++            sync: SyncDirect::new(align),
++            lent: (0..LENT_BUFFERS).map(|_| None).collect(),
++            busy: [false; LENT_BUFFERS],
++            local: VecDeque::new(),
++        }
++    }
++
++    /// A free buffer to lend, allocated on its first use.
++    fn borrow(&mut self) -> Option<usize> {
++        let index = self.busy.iter().position(|busy| !busy)?;
++        if self.lent[index].is_none() {
++            self.lent[index] = Some(Buffer::new().ok()?);
++        }
++        self.busy[index] = true;
++        Some(index)
++    }
++
++    fn buffer(&mut self, index: usize) -> &mut Buffer {
++        // A borrowed index always holds a buffer.
++        self.lent[index].as_mut().unwrap()
++    }
++
++    /// The number of buffers lent to requests in flight.
++    pub fn lent(&self) -> usize {
++        self.busy.iter().filter(|busy| **busy).count()
++    }
++}
++
++/// What the direct I/O of an engine made of a request.
++pub(super) enum Bounced {
++    /// The request takes direct I/O as it is: the upstream path pushes it.
++    Direct(PendingRequest),
++    /// The request was pushed through a bounce buffer, or transferred on the device's thread.
++    Done(Result<(), RequestError<AsyncIoError>>),
++}
++
++fn raw_result(cqe: &Cqe<WrappedRequest>) -> i32 {
++    match cqe.result() {
++        Ok(count) => i32::try_from(count).unwrap_or(i32::MAX),
++        // The ring's error carries the negative result as it came.
++        Err(err) => err.raw_os_error().unwrap_or(-libc::EIO),
++    }
++}
++
++impl AsyncFileEngine {
++    /// Sets the alignment of the engine's `O_DIRECT` file, or none for a buffered file. The
++    /// buffers already allocated are kept.
++    pub(crate) fn set_direct(&mut self, align: Option<Alignment>) {
++        match (align, self.direct.as_mut()) {
++            (None, _) => {
++                if self.direct.as_ref().is_some_and(|d| d.lent() == 0) {
++                    self.direct = None;
++                }
++            }
++            (Some(align), Some(direct)) if direct.sync.align() == align => {}
++            (Some(align), _) => {
++                let mut fresh = AsyncDirect::new(align);
++                if let Some(old) = self.direct.take() {
++                    fresh.lent = old.lent;
++                    fresh.busy = old.busy;
++                    fresh.local = old.local;
++                }
++                self.direct = Some(fresh);
++            }
++        }
++    }
++
++    fn complete_locally(&mut self, res: i32, req: PendingRequest) {
++        let Some(direct) = self.direct.as_mut() else {
++            return;
++        };
++        direct
++            .local
++            .push_back(Cqe::new(res, WrappedRequest::new(req)));
++        if let Err(err) = self.completion_evt.write(1) {
++            error!("Failed to signal a block request transferred on the device's thread: {err}");
++        }
++    }
++
++    fn fits(&self, mem: &GuestMemoryMmap, addr: GuestAddress, count: u32) -> bool {
++        self.direct
++            .as_ref()
++            .is_none_or(|direct| direct.sync.fits(mem, addr, count))
++    }
++
++    /// A read whose buffer does not fit the file's alignment: through a lent buffer, else on the
++    /// device's thread.
++    pub(super) fn bounce_read(
++        &mut self,
++        offset: u64,
++        mem: &GuestMemoryMmap,
++        addr: GuestAddress,
++        count: u32,
++        req: PendingRequest,
++    ) -> Bounced {
++        if self.fits(mem, addr, count) {
++            return Bounced::Direct(req);
++        }
++        let Some(direct) = self.direct.as_mut() else {
++            return Bounced::Direct(req);
++        };
++        let lent = (count as usize <= BOUNCE_LEN)
++            .then(|| direct.borrow())
++            .flatten();
++        let Some(index) = lent else {
++            let res = match direct.sync.read(&mut self.file, offset, mem, addr, count) {
++                Ok(count) => i32::try_from(count).unwrap_or(i32::MAX),
++                Err(err) => {
++                    error!("Failed to read a block request on the device's thread: {err}");
++                    -libc::EIO
++                }
++            };
++            self.complete_locally(res, req);
++            return Bounced::Done(Ok(()));
++        };
++        let buf = direct.buffer(index).addr();
++        let mut wrapped = WrappedRequest::new(req);
++        wrapped.bounce = Some(Lent {
++            index,
++            addr,
++            read: true,
++        });
++        let pushed = self
++            .ring
++            .push(Operation::read(0, buf, count, offset, wrapped))
++            .map_err(|(io_uring_error, data)| {
++                if let Some(direct) = self.direct.as_mut() {
++                    direct.busy[index] = false;
++                }
++                RequestError {
++                    req: data.req,
++                    error: AsyncIoError::IoUring(io_uring_error),
++                }
++            });
++        Bounced::Done(pushed)
++    }
++
++    /// A write whose buffer does not fit the file's alignment: through a lent buffer, else on the
++    /// device's thread.
++    pub(super) fn bounce_write(
++        &mut self,
++        offset: u64,
++        mem: &GuestMemoryMmap,
++        addr: GuestAddress,
++        count: u32,
++        req: PendingRequest,
++    ) -> Bounced {
++        if self.fits(mem, addr, count) {
++            return Bounced::Direct(req);
++        }
++        let Some(direct) = self.direct.as_mut() else {
++            return Bounced::Direct(req);
++        };
++        let lent = (count as usize <= BOUNCE_LEN)
++            .then(|| direct.borrow())
++            .flatten();
++        let Some(index) = lent else {
++            let res = match direct.sync.write(&mut self.file, offset, mem, addr, count) {
++                Ok(count) => i32::try_from(count).unwrap_or(i32::MAX),
++                Err(err) => {
++                    error!("Failed to write a block request on the device's thread: {err}");
++                    -libc::EIO
++                }
++            };
++            self.complete_locally(res, req);
++            return Bounced::Done(Ok(()));
++        };
++        let buffer = direct.buffer(index);
++        if let Err(err) = mem.read_slice(buffer.slice_mut(count as usize), addr) {
++            direct.busy[index] = false;
++            return Bounced::Done(Err(RequestError {
++                req,
++                error: AsyncIoError::GuestMemory(err),
++            }));
++        }
++        let buf = buffer.addr();
++        let mut wrapped = WrappedRequest::new(req);
++        wrapped.bounce = Some(Lent {
++            index,
++            addr,
++            read: false,
++        });
++        let pushed = self
++            .ring
++            .push(Operation::write(0, buf, count, offset, wrapped))
++            .map_err(|(io_uring_error, data)| {
++                if let Some(direct) = self.direct.as_mut() {
++                    direct.busy[index] = false;
++                }
++                RequestError {
++                    req: data.req,
++                    error: AsyncIoError::IoUring(io_uring_error),
++                }
++            });
++        Bounced::Done(pushed)
++    }
++
++    /// Pops the next completion: first a request transferred on the device's thread, then the
++    /// ring's. A request that borrowed a buffer gives it back, and a read copies what it read to
++    /// the guest (a copy that fails answers `-EFAULT`).
++    pub(super) fn pop_bounced(
++        &mut self,
++        mem: &GuestMemoryMmap,
++    ) -> Result<Option<Cqe<WrappedRequest>>, AsyncIoError> {
++        if let Some(cqe) = self.direct.as_mut().and_then(|d| d.local.pop_front()) {
++            return Ok(Some(cqe));
++        }
++        let Some(cqe) = self.do_pop()? else {
++            return Ok(None);
++        };
++        let mut res = raw_result(&cqe);
++        let mut wrapped = cqe.user_data();
++        if let Some(lent) = wrapped.bounce.take()
++            && let Some(direct) = self.direct.as_mut()
++        {
++            direct.busy[lent.index] = false;
++            if lent.read && res > 0 {
++                let len = usize::try_from(res).unwrap_or(0);
++                let buffer = direct.buffer(lent.index);
++                if mem.write_slice(buffer.slice(len), lent.addr).is_err() {
++                    res = -libc::EFAULT;
++                }
++            }
++        }
++        Ok(Some(Cqe::new(res, wrapped)))
++    }
++
++    /// After a drain that discarded every completion: no buffer is lent and no request waits.
++    pub(super) fn drained(&mut self) {
++        if let Some(direct) = self.direct.as_mut() {
++            direct.busy = [false; LENT_BUFFERS];
++            direct.local.clear();
++        }
++    }
++
++    /// Submits and waits until no submission is in flight, before the ring is replaced or
++    /// dropped. If the wait fails, the buffers lent to requests in flight are leaked.
++    pub(super) fn barrier(&mut self) {
++        if self.ring.num_ops() == 0 {
++            return;
++        }
++        let mut last = None;
++        for _ in 0..BARRIER_TRIES {
++            match self.ring.submit_and_wait_all() {
++                Ok(_) => return,
++                Err(err) => last = Some(err),
++            }
++        }
++        error!(
++            "Failed to wait for the block requests in flight before releasing their ring: {:?}; \
++             their buffers are leaked",
++            last
++        );
++        if let Some(direct) = self.direct.as_mut() {
++            for (index, busy) in direct.busy.iter_mut().enumerate() {
++                if *busy && let Some(buffer) = direct.lent[index].take() {
++                    std::mem::forget(buffer);
++                }
++                *busy = false;
++            }
++        }
++    }
++}
++
++impl Drop for AsyncFileEngine {
++    fn drop(&mut self) {
++        self.barrier();
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use std::io::{Read, Seek, SeekFrom};
++
++    use vm_memory::Bytes;
++    use vmm_sys_util::tempfile::TempFile;
++
++    use super::*;
++    use crate::vmm_config::machine_config::HugePageConfig;
++    use crate::vstate::memory::{self, GuestRegionMmapExt};
++
++    fn mem(len: usize) -> GuestMemoryMmap {
++        GuestMemoryMmap::from_regions(
++            memory::anonymous(&[(GuestAddress(0), len)], true, HugePageConfig::None)
++                .unwrap()
++                .into_iter()
++                .map(|region| GuestRegionMmapExt::dram_from_mmap_region(region, 0))
++                .collect(),
++        )
++        .unwrap()
++    }
++
++    fn engine(len: u64) -> (AsyncFileEngine, std::fs::File) {
++        let file = TempFile::new().unwrap().into_file();
++        file.set_len(len).unwrap();
++        let mut engine = AsyncFileEngine::from_file(file.try_clone().unwrap()).unwrap();
++        // The bounce path is the same whatever the file's flags: a buffered file shows it.
++        engine.set_direct(Some(Alignment {
++            logical: 512,
++            memory: 4096,
++        }));
++        (engine, file)
++    }
++
++    fn pop_all(engine: &mut AsyncFileEngine, mem: &GuestMemoryMmap) -> Vec<i32> {
++        engine.ring.submit_and_wait_all().unwrap();
++        let mut results = Vec::new();
++        while let Some(cqe) = engine.pop_bounced(mem).unwrap() {
++            results.push(raw_result(&cqe));
++        }
++        results
++    }
++
++    #[test]
++    fn test_lent_buffer_round_trip() {
++        let mem = mem(4 << 20);
++        let (mut engine, mut file) = engine(1 << 20);
++        let pattern: Vec<u8> = (0..4096u32).map(|i| (i % 253) as u8).collect();
++        mem.write_slice(&pattern, GuestAddress(0x200)).unwrap();
++
++        let done = engine.bounce_write(
++            8192,
++            &mem,
++            GuestAddress(0x200),
++            4096,
++            PendingRequest::default(),
++        );
++        assert!(matches!(done, Bounced::Done(Ok(()))));
++        assert_eq!(engine.direct.as_ref().unwrap().lent(), 1);
++        assert_eq!(pop_all(&mut engine, &mem), vec![4096]);
++        assert_eq!(engine.direct.as_ref().unwrap().lent(), 0);
++
++        let mut on_disk = vec![0u8; 4096];
++        file.seek(SeekFrom::Start(8192)).unwrap();
++        file.read_exact(&mut on_disk).unwrap();
++        assert_eq!(on_disk, pattern);
++
++        let done = engine.bounce_read(
++            8192,
++            &mem,
++            GuestAddress(0x10200),
++            4096,
++            PendingRequest::default(),
++        );
++        assert!(matches!(done, Bounced::Done(Ok(()))));
++        assert_eq!(pop_all(&mut engine, &mem), vec![4096]);
++        let mut back = vec![0u8; 4096];
++        mem.read_slice(&mut back, GuestAddress(0x10200)).unwrap();
++        assert_eq!(back, pattern);
++    }
++
++    #[test]
++    fn test_aligned_request_takes_the_upstream_path() {
++        let mem = mem(1 << 20);
++        let (mut engine, _file) = engine(1 << 20);
++        assert!(matches!(
++            engine.bounce_read(
++                0,
++                &mem,
++                GuestAddress(0x1000),
++                4096,
++                PendingRequest::default()
++            ),
++            Bounced::Direct(_)
++        ));
++    }
++
++    #[test]
++    fn test_large_request_transfers_on_the_device_thread() {
++        let mem = mem(8 << 20);
++        let (mut engine, _file) = engine(8 << 20);
++        let count = u32::try_from(BOUNCE_LEN + 4096).unwrap();
++        let done = engine.bounce_write(
++            0,
++            &mem,
++            GuestAddress(0x200),
++            count,
++            PendingRequest::default(),
++        );
++        assert!(matches!(done, Bounced::Done(Ok(()))));
++        assert_eq!(engine.direct.as_ref().unwrap().lent(), 0);
++        // Signalled through the completion eventfd and popped before the ring.
++        assert_eq!(engine.completion_evt.read().unwrap(), 1);
++        let cqe = engine.pop_bounced(&mem).unwrap().unwrap();
++        assert_eq!(raw_result(&cqe), i32::try_from(count).unwrap());
++    }
++
++    #[test]
++    fn test_requests_beyond_the_lent_buffers_transfer_on_the_device_thread() {
++        let mem = mem(4 << 20);
++        let (mut engine, _file) = engine(4 << 20);
++        for i in 0..LENT_BUFFERS + 2 {
++            let done = engine.bounce_write(
++                (i as u64) * 4096,
++                &mem,
++                GuestAddress(0x200),
++                4096,
++                PendingRequest::default(),
++            );
++            assert!(matches!(done, Bounced::Done(Ok(()))));
++        }
++        assert_eq!(engine.direct.as_ref().unwrap().lent(), LENT_BUFFERS);
++        assert_eq!(engine.direct.as_ref().unwrap().local.len(), 2);
++        let results = pop_all(&mut engine, &mem);
++        assert_eq!(results.len(), LENT_BUFFERS + 2);
++        assert!(results.iter().all(|&r| r == 4096));
++        assert_eq!(engine.direct.as_ref().unwrap().lent(), 0);
++    }
++
++    #[test]
++    fn test_drop_waits_for_requests_in_flight() {
++        let mem = mem(1 << 20);
++        let (mut engine, _file) = engine(1 << 20);
++        let done = engine.bounce_write(
++            0,
++            &mem,
++            GuestAddress(0x200),
++            4096,
++            PendingRequest::default(),
++        );
++        assert!(matches!(done, Bounced::Done(Ok(()))));
++        engine.ring.submit().unwrap();
++        engine.barrier();
++        assert_eq!(
++            engine.ring.num_ops(),
++            1,
++            "the completion waits in the queue, popped by nobody"
++        );
++        drop(engine);
++    }
++}
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/direct.rs b/src/vmm/src/devices/virtio/block/virtio/io/direct.rs
+new file mode 100644
+index 0000000..2000acc
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/block/virtio/io/direct.rs
+@@ -0,0 +1,565 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! Direct I/O of a drive.
++//!
++//! With the page cache in front of a host block device, a write the guest saw complete can still
++//! wait for writeback, and a failed writeback is lost. With `--direct-io-block-devices`, a
++//! process-wide policy that no snapshot records (the restoring process's flag decides), every
++//! drive whose file is a block device is reopened by path with `O_DIRECT` at each open, keeping
++//! its access mode; the buffered descriptor is closed. The reopened file must be a block device
++//! of the same `st_rdev`. Its logical block size comes from `BLKSSZGET`, and a buffer must be
++//! aligned to the larger of it and the page size. The guest's block size must be a non-zero
++//! multiple of the logical block size.
++//!
++//! A guest buffer that is not aligned goes through a bounce buffer of 2 MiB, aligned to 2 MiB:
++//! the sync engine transfers through one, in 2 MiB pieces; the async engine lends at most seven to
++//! the requests in flight, and transfers a larger request, or one that finds none free, on the
++//! device's thread through an eighth. A drive's engine holds at most eight (16 MiB), each
++//! allocated on its first use.
++//!
++//! `--direct-io-file <path>` selects one regular file for `O_DIRECT`, with the alignment
++//! `statx(STATX_DIOALIGN)` reports when the process starts. It serves benchmarks.
++
++use std::alloc::Layout;
++use std::fs::{File, OpenOptions};
++use std::io::{self, Read, Seek, SeekFrom, Write};
++use std::os::fd::AsRawFd;
++use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
++use std::path::Path;
++use std::ptr::NonNull;
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicBool, Ordering};
++
++use vm_memory::{Address, Bytes, GuestMemoryBackend};
++
++use super::FileEngine;
++use super::sync_io::SyncIoError;
++use crate::arch::host_page_size;
++use crate::vstate::memory::{GuestAddress, GuestMemoryMmap};
++
++/// The size and the alignment of a bounce buffer.
++pub const BOUNCE_LEN: usize = 2 << 20;
++/// The bounce buffers the async engine lends to requests in flight.
++pub const LENT_BUFFERS: usize = 7;
++/// The tries of a wait for every submission of a ring before it is replaced or dropped.
++pub const BARRIER_TRIES: usize = 16;
++
++/// `BLKSSZGET`: the logical block size of a block device.
++const BLKSSZGET: libc::Ioctl = 0x1268;
++const STATX_DIOALIGN: u32 = 0x2000;
++
++static BLOCK_DEVICES: AtomicBool = AtomicBool::new(false);
++static DIRECT_FILE: OnceLock<DirectFile> = OnceLock::new();
++
++/// Errors of direct I/O.
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum DirectError {
++    /// {0} was replaced while it was opened for direct I/O
++    Replaced(String),
++    /// Cannot open {0} for direct I/O: {1}
++    Open(String, io::Error),
++    /// Cannot query the logical block size of {0}: {1}
++    LogicalBlockSize(String, io::Error),
++    /// The guest's block size {blk_size} is not a non-zero multiple of the logical block size {logical}
++    BlkSize {
++        /// The guest's block size.
++        blk_size: u32,
++        /// The logical block size of the drive's file.
++        logical: u32,
++    },
++    /// {0} has no direct I/O alignment (statx STATX_DIOALIGN): {1}
++    DioAlign(String, String),
++    /// --direct-io-file was given twice
++    FileTwice,
++}
++
++/// The alignment direct I/O needs of a transfer.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Alignment {
++    /// The granularity of a transfer's offset and length.
++    pub logical: u32,
++    /// The alignment of a transfer's buffer.
++    pub memory: usize,
++}
++
++impl Alignment {
++    /// Whether a transfer of `len` bytes at `buf` meets the alignment.
++    pub fn fits(&self, buf: usize, len: u32) -> bool {
++        buf.is_multiple_of(self.memory) && len.is_multiple_of(self.logical)
++    }
++}
++
++#[derive(Debug)]
++struct DirectFile {
++    dev: u64,
++    ino: u64,
++    align: Alignment,
++}
++
++/// Opens every drive that is a block device with `O_DIRECT` from now on.
++pub fn set_block_devices() {
++    BLOCK_DEVICES.store(true, Ordering::Release);
++}
++
++/// Opens the regular file at `path` with `O_DIRECT` from now on, with the alignment
++/// `statx(STATX_DIOALIGN)` reports now.
++pub fn set_file(path: &Path) -> Result<(), DirectError> {
++    let name = path.display().to_string();
++    let file = File::open(path).map_err(|err| DirectError::Open(name.clone(), err))?;
++    let meta = file
++        .metadata()
++        .map_err(|err| DirectError::Open(name.clone(), err))?;
++    if !meta.file_type().is_file() {
++        return Err(DirectError::DioAlign(name, "not a regular file".into()));
++    }
++    let align = dio_align(&file).map_err(|reason| DirectError::DioAlign(name, reason))?;
++    DIRECT_FILE
++        .set(DirectFile {
++            dev: meta.dev(),
++            ino: meta.ino(),
++            align,
++        })
++        .map_err(|_| DirectError::FileTwice)
++}
++
++/// The direct I/O alignment of a regular file, from `statx(STATX_DIOALIGN)`.
++fn dio_align(file: &File) -> Result<Alignment, String> {
++    // `struct statx` is 256 bytes; `stx_mask` is at 0, `stx_dio_mem_align` at 0x98 and
++    // `stx_dio_offset_align` at 0x9c.
++    let mut buf = [0u64; 32];
++    // SAFETY: statx writes at most 256 bytes into the buffer it is given, which is 256 bytes, and
++    // reads the empty, nul-terminated path.
++    let ret = unsafe {
++        libc::syscall(
++            libc::SYS_statx,
++            file.as_raw_fd(),
++            c"".as_ptr(),
++            libc::AT_EMPTY_PATH,
++            STATX_DIOALIGN,
++            buf.as_mut_ptr(),
++        )
++    };
++    if ret < 0 {
++        return Err(io::Error::last_os_error().to_string());
++    }
++    let word = |byte: usize| {
++        let pair = buf[byte / 8];
++        u32::try_from(if byte % 8 == 0 {
++            pair & 0xffff_ffff
++        } else {
++            pair >> 32
++        })
++        .unwrap_or(0)
++    };
++    if word(0) & STATX_DIOALIGN == 0 {
++        return Err("the filesystem reports no alignment".into());
++    }
++    let (memory, logical) = (word(0x98), word(0x9c));
++    if memory == 0 || logical == 0 {
++        return Err("the filesystem does not support direct I/O of this file".into());
++    }
++    Ok(Alignment {
++        logical,
++        memory: usize::try_from(memory).unwrap_or(usize::MAX),
++    })
++}
++
++/// The logical block size of a block device.
++fn logical_block_size(file: &File) -> io::Result<u32> {
++    let mut size: libc::c_int = 0;
++    // SAFETY: BLKSSZGET writes one int into the pointer it is given.
++    if unsafe { libc::ioctl(file.as_raw_fd(), BLKSSZGET, &mut size) } < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    u32::try_from(size)
++        .ok()
++        .filter(|&size| size > 0)
++        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))
++}
++
++/// What the policy makes of a drive's file: whether it takes direct I/O, and the open to apply.
++fn policy(file: &File) -> io::Result<Option<(bool, Option<Alignment>)>> {
++    let meta = file.metadata()?;
++    if meta.file_type().is_block_device() && BLOCK_DEVICES.load(Ordering::Acquire) {
++        return Ok(Some((true, None)));
++    }
++    if let Some(direct) = DIRECT_FILE.get()
++        && meta.file_type().is_file()
++        && meta.dev() == direct.dev
++        && meta.ino() == direct.ino
++    {
++        return Ok(Some((false, Some(direct.align))));
++    }
++    Ok(None)
++}
++
++/// Reopens the drive at `path`, which the caller opened as `file`, with `O_DIRECT` where the
++/// policy says, keeping its access mode; the buffered descriptor is closed. Answers the file the
++/// drive uses and the alignment of its transfers (none where it is buffered).
++pub fn open_drive(
++    path: &str,
++    file: File,
++    read_only: bool,
++) -> Result<(File, Option<Alignment>), DirectError> {
++    let open_err = |err| DirectError::Open(path.to_string(), err);
++    let Some((block_device, file_align)) = policy(&file).map_err(open_err)? else {
++        return Ok((file, None));
++    };
++    let direct = OpenOptions::new()
++        .read(true)
++        .write(!read_only)
++        .custom_flags(libc::O_DIRECT)
++        .open(path)
++        .map_err(open_err)?;
++    let (old, new) = (
++        file.metadata().map_err(open_err)?,
++        direct.metadata().map_err(open_err)?,
++    );
++    let same = if block_device {
++        new.file_type().is_block_device() && new.rdev() == old.rdev()
++    } else {
++        new.file_type().is_file() && new.dev() == old.dev() && new.ino() == old.ino()
++    };
++    if !same {
++        return Err(DirectError::Replaced(path.to_string()));
++    }
++    let align = match file_align {
++        Some(align) => align,
++        None => {
++            let logical = logical_block_size(&direct)
++                .map_err(|err| DirectError::LogicalBlockSize(path.to_string(), err))?;
++            Alignment {
++                logical,
++                memory: usize::try_from(logical)
++                    .unwrap_or(usize::MAX)
++                    .max(host_page_size()),
++            }
++        }
++    };
++    drop(file);
++    Ok((direct, Some(align)))
++}
++
++/// Checks that the guest's block size is a non-zero multiple of the logical block size of a drive
++/// that takes direct I/O.
++pub fn check_blk_size(direct: Option<Alignment>, blk_size: u32) -> Result<(), DirectError> {
++    match direct {
++        Some(align) if blk_size == 0 || !blk_size.is_multiple_of(align.logical) => {
++            Err(DirectError::BlkSize {
++                blk_size,
++                logical: align.logical,
++            })
++        }
++        _ => Ok(()),
++    }
++}
++
++/// Checks, before a drive moves to the file at `path`, that the guest's block size suits the
++/// direct I/O the file will take.
++pub fn check_update(path: &str, blk_size: u32) -> Result<(), DirectError> {
++    let file = File::open(path).map_err(|err| DirectError::Open(path.to_string(), err))?;
++    let align = match policy(&file).map_err(|err| DirectError::Open(path.to_string(), err))? {
++        None => return Ok(()),
++        Some((_, Some(align))) => align,
++        Some((_, None)) => {
++            let logical = logical_block_size(&file)
++                .map_err(|err| DirectError::LogicalBlockSize(path.to_string(), err))?;
++            Alignment {
++                logical,
++                memory: host_page_size(),
++            }
++        }
++    };
++    check_blk_size(Some(align), blk_size)
++}
++
++/// A bounce buffer: 2 MiB, aligned to 2 MiB.
++#[derive(Debug)]
++pub struct Buffer(NonNull<u8>);
++
++// SAFETY: the buffer owns its allocation, which no other object aliases.
++unsafe impl Send for Buffer {}
++
++impl Buffer {
++    fn layout() -> Layout {
++        // 2 MiB is a power of two.
++        Layout::from_size_align(BOUNCE_LEN, BOUNCE_LEN).unwrap()
++    }
++
++    /// Allocates a buffer.
++    pub fn new() -> io::Result<Self> {
++        // SAFETY: the layout has a non-zero size.
++        let ptr = unsafe { std::alloc::alloc(Self::layout()) };
++        NonNull::new(ptr)
++            .map(Buffer)
++            .ok_or_else(|| io::Error::from_raw_os_error(libc::ENOMEM))
++    }
++
++    /// The buffer's address.
++    pub fn addr(&self) -> usize {
++        self.0.as_ptr() as usize
++    }
++
++    /// The buffer's first `len` bytes.
++    pub fn slice(&self, len: usize) -> &[u8] {
++        // SAFETY: the buffer is BOUNCE_LEN bytes, initialized by the transfers that wrote it
++        // (a read from the file or a copy from the guest) before any slice of it is read.
++        unsafe { std::slice::from_raw_parts(self.0.as_ptr(), len.min(BOUNCE_LEN)) }
++    }
++
++    /// The buffer's first `len` bytes, to write.
++    pub fn slice_mut(&mut self, len: usize) -> &mut [u8] {
++        // SAFETY: as above; the buffer is borrowed mutably.
++        unsafe { std::slice::from_raw_parts_mut(self.0.as_ptr(), len.min(BOUNCE_LEN)) }
++    }
++}
++
++impl Drop for Buffer {
++    fn drop(&mut self) {
++        // SAFETY: allocated with the same layout.
++        unsafe { std::alloc::dealloc(self.0.as_ptr(), Self::layout()) }
++    }
++}
++
++/// The direct I/O of a drive's sync transfers: its alignment and the one buffer they bounce
++/// through.
++#[derive(Debug)]
++pub struct SyncDirect {
++    align: Alignment,
++    buffer: Option<Buffer>,
++}
++
++impl SyncDirect {
++    /// The direct I/O of a drive with `align`.
++    pub fn new(align: Alignment) -> Self {
++        SyncDirect {
++            align,
++            buffer: None,
++        }
++    }
++
++    /// The transfers' alignment.
++    pub fn align(&self) -> Alignment {
++        self.align
++    }
++
++    /// Whether the guest buffer of `count` bytes at `addr` can take direct I/O as it is.
++    pub fn fits(&self, mem: &GuestMemoryMmap, addr: GuestAddress, count: u32) -> bool {
++        match mem.get_slice(addr, count as usize) {
++            // A buffer of guest memory that a request names whole; any other is refused by the
++            // transfer itself.
++            Ok(slice) => self.align.fits(slice.ptr_guard().as_ptr() as usize, count),
++            Err(_) => true,
++        }
++    }
++
++    fn buffer(&mut self) -> Result<&mut Buffer, SyncIoError> {
++        if self.buffer.is_none() {
++            self.buffer = Some(Buffer::new().map_err(SyncIoError::Bounce)?);
++        }
++        Ok(self.buffer.as_mut().unwrap())
++    }
++
++    /// Reads `count` bytes at `offset` of `file` into the guest's memory at `addr` through the
++    /// bounce buffer, in 2 MiB pieces. A piece that cannot be copied answers `EFAULT`.
++    pub fn read(
++        &mut self,
++        file: &mut File,
++        offset: u64,
++        mem: &GuestMemoryMmap,
++        addr: GuestAddress,
++        count: u32,
++    ) -> Result<u32, SyncIoError> {
++        let buffer = self.buffer()?;
++        let mut done: u32 = 0;
++        while done < count {
++            let piece = (count - done).min(BOUNCE_LEN as u32);
++            file.seek(SeekFrom::Start(offset + u64::from(done)))
++                .map_err(SyncIoError::Seek)?;
++            read_exact(file, buffer.slice_mut(piece as usize)).map_err(SyncIoError::Bounce)?;
++            mem.write_slice(
++                buffer.slice(piece as usize),
++                addr.unchecked_add(u64::from(done)),
++            )
++            .map_err(|_| SyncIoError::Bounce(io::Error::from_raw_os_error(libc::EFAULT)))?;
++            done += piece;
++        }
++        Ok(count)
++    }
++
++    /// Writes `count` bytes of the guest's memory at `addr` to `offset` of `file` through the
++    /// bounce buffer, in 2 MiB pieces.
++    pub fn write(
++        &mut self,
++        file: &mut File,
++        offset: u64,
++        mem: &GuestMemoryMmap,
++        addr: GuestAddress,
++        count: u32,
++    ) -> Result<u32, SyncIoError> {
++        let buffer = self.buffer()?;
++        let mut done: u32 = 0;
++        while done < count {
++            let piece = (count - done).min(BOUNCE_LEN as u32);
++            mem.read_slice(
++                buffer.slice_mut(piece as usize),
++                addr.unchecked_add(u64::from(done)),
++            )
++            .map_err(SyncIoError::Transfer)?;
++            file.seek(SeekFrom::Start(offset + u64::from(done)))
++                .map_err(SyncIoError::Seek)?;
++            file.write_all(buffer.slice(piece as usize))
++                .map_err(SyncIoError::Bounce)?;
++            done += piece;
++        }
++        Ok(count)
++    }
++}
++
++/// Reads exactly `buf.len()` bytes, retrying an interrupted read.
++fn read_exact(file: &mut File, buf: &mut [u8]) -> io::Result<()> {
++    let mut filled = 0;
++    while filled < buf.len() {
++        match file.read(&mut buf[filled..]) {
++            Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
++            Ok(read) => filled += read,
++            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
++            Err(err) => return Err(err),
++        }
++    }
++    Ok(())
++}
++
++impl FileEngine {
++    /// Sets the direct I/O of the engine's file: its alignment where the file was opened with
++    /// `O_DIRECT`, none where it is buffered.
++    pub fn set_direct(&mut self, align: Option<Alignment>) {
++        match self {
++            FileEngine::Sync(engine) => engine.direct = align.map(SyncDirect::new),
++            FileEngine::Async(engine) => engine.set_direct(align),
++            FileEngine::Vmdk(_) => {}
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use vmm_sys_util::tempfile::TempFile;
++
++    use super::*;
++    use crate::vmm_config::machine_config::HugePageConfig;
++    use crate::vstate::memory::{self, GuestRegionMmapExt};
++
++    fn mem(len: usize) -> GuestMemoryMmap {
++        GuestMemoryMmap::from_regions(
++            memory::anonymous(&[(GuestAddress(0), len)], true, HugePageConfig::None)
++                .unwrap()
++                .into_iter()
++                .map(|region| GuestRegionMmapExt::dram_from_mmap_region(region, 0))
++                .collect(),
++        )
++        .unwrap()
++    }
++
++    #[test]
++    fn test_alignment_fits() {
++        let align = Alignment {
++            logical: 512,
++            memory: 4096,
++        };
++        assert!(align.fits(0x1000, 512));
++        assert!(!align.fits(0x1200, 512));
++        assert!(!align.fits(0x1000, 100));
++    }
++
++    #[test]
++    fn test_check_blk_size() {
++        let align = Alignment {
++            logical: 4096,
++            memory: 4096,
++        };
++        check_blk_size(None, 512).unwrap();
++        check_blk_size(Some(align), 4096).unwrap();
++        check_blk_size(Some(align), 8192).unwrap();
++        check_blk_size(Some(align), 512).unwrap_err();
++        check_blk_size(Some(align), 0).unwrap_err();
++    }
++
++    #[test]
++    fn test_buffered_drive_is_not_reopened() {
++        let file = TempFile::new().unwrap();
++        let path = file.as_path().to_str().unwrap().to_string();
++        let (_, align) = open_drive(&path, File::open(&path).unwrap(), true).unwrap();
++        assert_eq!(align, None);
++        check_update(&path, 512).unwrap();
++    }
++
++    #[test]
++    fn test_buffer_alignment() {
++        let buffer = Buffer::new().unwrap();
++        assert_eq!(buffer.addr() % BOUNCE_LEN, 0);
++    }
++
++    #[test]
++    fn test_sync_bounce_round_trip() {
++        // The bounce path is the same whatever the file's flags: a buffered file shows it.
++        let mem = mem(8 << 20);
++        let tmp = TempFile::new().unwrap();
++        let mut file = tmp.into_file();
++        file.set_len(6 << 20).unwrap();
++        let mut direct = SyncDirect::new(Alignment {
++            logical: 512,
++            memory: 4096,
++        });
++        let pattern: Vec<u8> = (0..(5u32 << 20) + 512).map(|i| (i % 251) as u8).collect();
++        let count = u32::try_from(pattern.len()).unwrap();
++        mem.write_slice(&pattern, GuestAddress(0x200)).unwrap();
++        assert!(!direct.fits(&mem, GuestAddress(0x200), count));
++        assert!(direct.fits(&mem, GuestAddress(0x1000), 4096));
++
++        direct
++            .write(&mut file, 4096, &mem, GuestAddress(0x200), count)
++            .unwrap();
++        mem.write_slice(&vec![0u8; pattern.len()], GuestAddress(0x200))
++            .unwrap();
++        direct
++            .read(&mut file, 4096, &mem, GuestAddress(0x200), count)
++            .unwrap();
++        let mut back = vec![0u8; pattern.len()];
++        mem.read_slice(&mut back, GuestAddress(0x200)).unwrap();
++        assert_eq!(back, pattern);
++        // One buffer serves every piece.
++        assert!(direct.buffer.is_some());
++    }
++
++    #[test]
++    fn test_sync_bounce_read_outside_guest_memory_faults() {
++        let mem = mem(1 << 20);
++        let tmp = TempFile::new().unwrap();
++        let mut file = tmp.into_file();
++        file.set_len(1 << 20).unwrap();
++        let mut direct = SyncDirect::new(Alignment {
++            logical: 512,
++            memory: 4096,
++        });
++        let err = direct
++            .read(&mut file, 0, &mem, GuestAddress((1 << 20) - 512), 4096)
++            .unwrap_err();
++        assert!(
++            matches!(&err, SyncIoError::Bounce(e) if e.raw_os_error() == Some(libc::EFAULT)),
++            "{err:?}"
++        );
++    }
++
++    #[cfg(target_os = "linux")]
++    #[test]
++    fn test_dio_align_of_a_regular_file() {
++        // tmpfs reports no direct I/O; a filesystem that does answers a non-zero alignment.
++        let file = TempFile::new().unwrap();
++        match dio_align(file.as_file()) {
++            Ok(align) => assert!(align.logical > 0 && align.memory > 0),
++            Err(reason) => assert!(!reason.is_empty()),
++        }
++    }
++}
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/mod.rs b/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
+index 1dc6e75..c4a432a 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: Apache-2.0
+ 
+ pub mod async_io;
++pub mod direct;
+ pub mod format;
+ pub mod sync_io;
+ 
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/sync_io.rs b/src/vmm/src/devices/virtio/block/virtio/io/sync_io.rs
+index 4a3531b..e3344e3 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/sync_io.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/sync_io.rs
+@@ -25,11 +25,14 @@ pub enum SyncIoError {
+     SyncAll(std::io::Error),
+     /// Transfer: {0}
+     Transfer(GuestMemoryError),
++    /// Bounce: {0}
++    Bounce(std::io::Error),
+ }
+ 
+ #[derive(Debug)]
+ pub struct SyncFileEngine {
+     file: File,
++    pub(super) direct: Option<super::direct::SyncDirect>,
+ }
+ 
+ // SAFETY: `File` is send and ultimately a POD.
+@@ -83,7 +86,7 @@ pub(super) fn file_discard_range(file: &File, range: (u64, u32)) -> Result<u32,
+ 
+ impl SyncFileEngine {
+     pub fn from_file(file: File) -> SyncFileEngine {
+-        SyncFileEngine { file }
++        SyncFileEngine { file, direct: None }
+     }
+ 
+     pub fn file(&self) -> &File {
+@@ -102,6 +105,11 @@ impl SyncFileEngine {
+         addr: GuestAddress,
+         count: u32,
+     ) -> Result<u32, SyncIoError> {
++        if let Some(direct) = self.direct.as_mut()
++            && !direct.fits(mem, addr, count)
++        {
++            return direct.read(&mut self.file, offset, mem, addr, count);
++        }
+         self.file
+             .seek(SeekFrom::Start(offset))
+             .map_err(SyncIoError::Seek)?;
+@@ -151,6 +159,11 @@ impl SyncFileEngine {
+         addr: GuestAddress,
+         count: u32,
+     ) -> Result<u32, SyncIoError> {
++        if let Some(direct) = self.direct.as_mut()
++            && !direct.fits(mem, addr, count)
++        {
++            return direct.write(&mut self.file, offset, mem, addr, count);
++        }
+         self.file
+             .seek(SeekFrom::Start(offset))
+             .map_err(SyncIoError::Seek)?;
+diff --git a/src/vmm/src/devices/virtio/block/virtio/mod.rs b/src/vmm/src/devices/virtio/block/virtio/mod.rs
+index 93d4a81..57d19fa 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/mod.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/mod.rs
+@@ -16,6 +16,7 @@ mod zeroes;
+ use vm_memory::GuestMemoryError;
+ 
+ pub use self::device::VirtioBlock;
++pub use self::io::direct;
+ pub use self::request::*;
+ pub use crate::devices::virtio::block::CacheType;
+ use crate::devices::virtio::queue::FIRECRACKER_MAX_QUEUE_SIZE;
+@@ -77,4 +78,6 @@ pub enum VirtioBlockError {
+     Persist(crate::devices::virtio::persist::PersistError),
+     /// Error spawning the block worker thread: {0}
+     ThreadSpawn(std::io::Error),
++    /// Direct I/O: {0}
++    DirectIo(io::direct::DirectError),
+ }
+diff --git a/src/vmm/src/devices/virtio/block/virtio/persist.rs b/src/vmm/src/devices/virtio/block/virtio/persist.rs
+index 95b5e30..d0a2220 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/persist.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/persist.rs
+@@ -183,6 +183,9 @@ impl Persist<'_> for VirtioBlock {
+         let config_space =
+             zeroes::write_zeroes_config(config_space, state.virtio_state.avail_features);
+ 
++        io::direct::check_blk_size(resources[0].disk.direct, state.blk_size)
++            .map_err(VirtioBlockError::DirectIo)?;
++
+         Ok(VirtioBlock {
+             avail_features: state.virtio_state.avail_features,
+             acked_features: state.virtio_state.acked_features,

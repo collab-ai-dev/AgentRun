@@ -17,6 +17,8 @@ use crate::io_uring::{IoUring, IoUringError};
 use crate::logger::log_dev_preview_warning;
 use crate::vstate::memory::{GuestAddress, GuestMemoryExtension, GuestMemoryMmap};
 
+mod bounce;
+
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum AsyncIoError {
     /// Not implemented
@@ -40,23 +42,30 @@ pub struct AsyncFileEngine {
     file: File,
     ring: IoUring<WrappedRequest>,
     completion_evt: EventFd,
+    direct: Option<bounce::AsyncDirect>,
 }
 
 #[derive(Debug)]
 pub struct WrappedRequest {
     addr: Option<GuestAddress>,
     req: PendingRequest,
+    bounce: Option<bounce::Lent>,
 }
 
 impl WrappedRequest {
     fn new(req: PendingRequest) -> Self {
-        WrappedRequest { addr: None, req }
+        WrappedRequest {
+            addr: None,
+            req,
+            bounce: None,
+        }
     }
 
     fn new_with_dirty_tracking(addr: GuestAddress, req: PendingRequest) -> Self {
         WrappedRequest {
             addr: Some(addr),
             req,
+            bounce: None,
         }
     }
 
@@ -84,6 +93,10 @@ impl AsyncFileEngine {
                 Restriction::AllowOpCode(OpCode::Read),
                 Restriction::AllowOpCode(OpCode::Write),
                 Restriction::AllowOpCode(OpCode::Fsync),
+                // A request of several segments, which a drive restored from a local COW drive
+                // takes.
+                Restriction::AllowOpCode(OpCode::Readv),
+                Restriction::AllowOpCode(OpCode::Writev),
             ],
             Some(completion_fd),
         )
@@ -100,10 +113,12 @@ impl AsyncFileEngine {
             file,
             ring,
             completion_evt,
+            direct: None,
         })
     }
 
     pub fn update_file(&mut self, file: File) -> Result<(), AsyncIoError> {
+        self.barrier();
         let ring = Self::new_ring(&file, self.completion_evt.as_raw_fd())
             .map_err(AsyncIoError::IoUring)?;
 
@@ -128,6 +143,10 @@ impl AsyncFileEngine {
         count: u32,
         req: PendingRequest,
     ) -> Result<(), RequestError<AsyncIoError>> {
+        let req = match self.bounce_read(offset, mem, addr, count, req) {
+            bounce::Bounced::Direct(req) => req,
+            bounce::Bounced::Done(result) => return result,
+        };
         let buf = match mem.get_slice(addr, count as usize) {
             Ok(slice) => slice.ptr_guard_mut().as_ptr(),
             Err(err) => {
@@ -162,6 +181,10 @@ impl AsyncFileEngine {
         count: u32,
         req: PendingRequest,
     ) -> Result<(), RequestError<AsyncIoError>> {
+        let req = match self.bounce_write(offset, mem, addr, count, req) {
+            bounce::Bounced::Direct(req) => req,
+            bounce::Bounced::Done(result) => return result,
+        };
         let buf = match mem.get_slice(addr, count as usize) {
             Ok(slice) => slice.ptr_guard_mut().as_ptr(),
             Err(err) => {
@@ -199,8 +222,10 @@ impl AsyncFileEngine {
             })
     }
 
-    pub fn discard(&mut self, _range: (u64, u32)) -> Result<u32, AsyncIoError> {
-        Err(AsyncIoError::NotImplemented)
+    /// Discards `range` on the device's thread with the sync engine's calls: a punched hole for
+    /// a regular file, `BLKDISCARD` for a block device. Reads, writes and flushes stay on the ring.
+    pub fn discard(&mut self, range: (u64, u32)) -> Result<u32, AsyncIoError> {
+        super::sync_io::file_discard_range(&self.file, range).map_err(AsyncIoError::IO)
     }
 
     pub fn kick_submission_queue(&mut self) -> Result<(), AsyncIoError> {
@@ -218,6 +243,7 @@ impl AsyncFileEngine {
         if discard_cqes {
             // Drain the completion queue so that we may deallocate the user_data fields.
             while self.do_pop()?.is_some() {}
+            self.drained();
         }
 
         Ok(())
@@ -242,7 +268,7 @@ impl AsyncFileEngine {
         &mut self,
         mem: &GuestMemoryMmap,
     ) -> Result<Option<Cqe<PendingRequest>>, AsyncIoError> {
-        let cqe = self.do_pop()?.map(|cqe| {
+        let cqe = self.pop_bounced(mem)?.map(|cqe| {
             let count = cqe.count();
             cqe.map_user_data(|wrapped_user_data| {
                 wrapped_user_data.mark_dirty_mem_and_unwrap(mem, count)

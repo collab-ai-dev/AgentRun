@@ -186,7 +186,8 @@ impl PmemMmap {
             .write(!read_only)
             .open(path)
             .map_err(PmemError::BackingFile)?;
-        let file_len = file.metadata().unwrap().len();
+        let file_len =
+            crate::utils::file_size::backing_size(&file).map_err(PmemError::BackingFile)?;
         if file_len == 0 {
             return Err(PmemError::BackingFileZeroSize);
         }

@@ -70,6 +70,7 @@ impl ApiServerAdapter {
             event_manager
                 .run()
                 .expect("EventManager events driver fatal error");
+            vmm.lock().expect("Poisoned lock").end_turn(event_manager);
             api_adapter
                 .lock()
                 .expect("Poisoned lock")

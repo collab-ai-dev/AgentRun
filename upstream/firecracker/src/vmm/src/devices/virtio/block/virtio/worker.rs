@@ -24,6 +24,8 @@ use crate::rate_limiter::RateLimiter;
 use crate::seccomp::{BpfProgram, apply_filter};
 use crate::snapshot::Persist;
 
+pub(crate) mod ahead;
+
 /// Runtime state and processing logic for an active block device.
 #[derive(Debug)]
 pub(crate) struct BlockWorker {
@@ -98,6 +100,11 @@ macro_rules! unwrap_async_file_engine_or_return {
         match $file_engine {
             FileEngine::Async(engine) => engine,
             FileEngine::Sync(_) | FileEngine::Vmdk(_) => {
+                error!("The block device doesn't use an async IO engine");
+                return;
+            }
+            #[cfg(feature = "local-cow")]
+            FileEngine::LocalCow(_) => {
                 error!("The block device doesn't use an async IO engine");
                 return;
             }
@@ -343,6 +350,20 @@ impl WorkerHandle {
 
         let (to_worker, from_vmm) = channel::<ControlMsg>();
         let (to_vmm, from_worker) = channel::<ControlResponse>();
+
+        // The first worker takes the thread made ahead, where one waits.
+        let (control_evt, from_vmm, to_vmm) = match ahead::hand(control_evt, from_vmm, to_vmm) {
+            Ok(join) => {
+                return Ok(Self {
+                    to_worker,
+                    from_worker,
+                    control_evt: handle_evt,
+                    join,
+                    queue_evt,
+                });
+            }
+            Err(back) => back,
+        };
 
         let join = thread::Builder::new().name(name).spawn(move || {
             // Create epoll before applying the filter, which does not allow epoll_create1.

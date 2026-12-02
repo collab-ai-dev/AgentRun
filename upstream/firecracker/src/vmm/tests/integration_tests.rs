@@ -321,6 +321,8 @@ fn verify_create_snapshot(
         snapshot_path: snapshot_file.as_path().to_path_buf(),
         mem_file_path: memory_file.as_path().to_path_buf(),
         sync_snapshot_files: true,
+        mem_file_offset: None,
+        mem_file_direct: false,
     };
 
     controller
@@ -389,6 +391,7 @@ fn verify_load_snapshot(
             vsock_override: None,
             clock_realtime: false,
             huge_pages,
+            mem_runs: None,
         }))
         .unwrap();
 
@@ -461,6 +464,7 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             vsock_override: None,
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
+            mem_runs: None,
         }))
         .unwrap_err();
 
@@ -534,6 +538,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
         vsock_override: None,
         clock_realtime: false,
         huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+        mem_runs: None,
     });
     let err = preboot_api_controller.handle_preboot_request(req);
     assert!(

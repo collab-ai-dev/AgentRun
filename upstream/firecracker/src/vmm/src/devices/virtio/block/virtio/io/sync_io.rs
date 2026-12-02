@@ -25,11 +25,14 @@ pub enum SyncIoError {
     SyncAll(std::io::Error),
     /// Transfer: {0}
     Transfer(GuestMemoryError),
+    /// Bounce: {0}
+    Bounce(std::io::Error),
 }
 
 #[derive(Debug)]
 pub struct SyncFileEngine {
     file: File,
+    pub(super) direct: Option<super::direct::SyncDirect>,
 }
 
 // SAFETY: `File` is send and ultimately a POD.
@@ -83,7 +86,7 @@ pub(super) fn file_discard_range(file: &File, range: (u64, u32)) -> Result<u32, 
 
 impl SyncFileEngine {
     pub fn from_file(file: File) -> SyncFileEngine {
-        SyncFileEngine { file }
+        SyncFileEngine { file, direct: None }
     }
 
     pub fn file(&self) -> &File {
@@ -102,6 +105,11 @@ impl SyncFileEngine {
         addr: GuestAddress,
         count: u32,
     ) -> Result<u32, SyncIoError> {
+        if let Some(direct) = self.direct.as_mut()
+            && !direct.fits(mem, addr, count)
+        {
+            return direct.read(&mut self.file, offset, mem, addr, count);
+        }
         self.file
             .seek(SeekFrom::Start(offset))
             .map_err(SyncIoError::Seek)?;
@@ -151,6 +159,11 @@ impl SyncFileEngine {
         addr: GuestAddress,
         count: u32,
     ) -> Result<u32, SyncIoError> {
+        if let Some(direct) = self.direct.as_mut()
+            && !direct.fits(mem, addr, count)
+        {
+            return direct.write(&mut self.file, offset, mem, addr, count);
+        }
         self.file
             .seek(SeekFrom::Start(offset))
             .map_err(SyncIoError::Seek)?;

@@ -130,6 +130,8 @@ pub enum VmError {
     ResourceAllocator(#[from] vm_allocator::Error),
     /// MemoryError error: {0}
     MemoryError(#[from] MemoryError),
+    /// Written pages: {0}
+    WrittenPages(#[from] crate::vstate::written_pages::WrittenPagesError),
 }
 
 /// VM abstraction: either a KVM-based VM or a Nitro Enclave.
@@ -611,6 +613,9 @@ impl KvmVm {
 
     /// Retrieves the KVM dirty bitmap for each of the guest's memory regions.
     pub fn get_dirty_bitmap(&self) -> Result<DirtyBitmap, VmError> {
+        if let Some(bitmap) = crate::vstate::written_pages::pagemap_dirty_bitmap(self)? {
+            return Ok(bitmap);
+        }
         self.guest_memory()
             .iter()
             .flat_map(|region| region.plugged_slots())

@@ -738,7 +738,7 @@ impl VirtioPciDevice {
             let io_addr =
                 IoEventAddress::Mmio(notify_base + i as u64 * u64::from(NOTIFY_OFF_MULTIPLIER));
             if assign {
-                vm.fd().register_ioevent(queue_evt, &io_addr, NoDatamatch)?;
+                crate::vstate::ioevents::register_or_keep(vm, queue_evt, &io_addr)?;
             } else {
                 vm.fd()
                     .unregister_ioevent(queue_evt, &io_addr, NoDatamatch)?;

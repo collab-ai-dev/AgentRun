@@ -147,6 +147,10 @@ pub fn simulate_queue_and_async_completion_events(b: &mut VirtioBlock, expected_
         FileEngine::Sync(_) | FileEngine::Vmdk(_) => {
             simulate_queue_event(b, Some(expected_irq));
         }
+        #[cfg(feature = "local-cow")]
+        FileEngine::LocalCow(_) => {
+            simulate_queue_event(b, Some(expected_irq));
+        }
     }
 }
 

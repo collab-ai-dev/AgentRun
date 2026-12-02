@@ -164,10 +164,12 @@ pub enum CreateSnapshotError {
     SerializeMicrovmState(#[from] crate::snapshot::SnapshotError),
     /// Cannot perform {0} on the snapshot backing file: {1}
     SnapshotBackingFile(&'static str, io::Error),
+    /// Cannot write the memory into a layer: {0}
+    Layer(crate::vstate::snapshot_layer::SnapshotLayerError),
 }
 
 /// Snapshot version
-pub const SNAPSHOT_VERSION: Version = Version::new(13, 0, 0);
+pub const SNAPSHOT_VERSION: Version = Version::new(14, 0, 0);
 
 /// Creates a Microvm snapshot.
 pub fn create_snapshot(
@@ -194,6 +196,9 @@ pub fn create_snapshot(
     // when asked, to keep the data path free of contention on the bitmap.
     vmm.device_manager.commit_dirty();
 
+    if crate::vstate::snapshot_layer::into_layer(params) {
+        return crate::vstate::snapshot_layer::snapshot_memory_into_layer(kvm_vm, params);
+    }
     kvm_vm.snapshot_memory_to_file(
         &params.mem_file_path,
         params.snapshot_type,
@@ -364,6 +369,10 @@ pub enum RestoreFromSnapshotError {
     GuestMemory(#[from] RestoreFromSnapshotGuestMemoryError),
     /// Failed to build microVM from snapshot: {0}
     Build(#[from] BuildMicrovmFromSnapshotError),
+    /// Written pages: {0}
+    WrittenPages(#[from] crate::vstate::written_pages::WrittenPagesError),
+    /// Memory layers: {0}
+    Layers(#[from] crate::vstate::memory::layers::MemoryLayersError),
 }
 /// Sub-Error type for [`restore_from_snapshot`] to contain either [`GuestMemoryFromFileError`] or
 /// [`GuestMemoryFromUffdError`] within [`RestoreFromSnapshotError`].
@@ -383,6 +392,10 @@ pub fn restore_from_snapshot(
     params: &LoadSnapshotParams,
     vm_resources: &mut VmResources,
 ) -> Result<Arc<Mutex<Vmm>>, RestoreFromSnapshotError> {
+    // The load takes the layers lent before it, whether it succeeds or not.
+    let layers = crate::vstate::memory::layers::take_pending();
+    // And the read advice armed before it.
+    crate::vstate::memory::read_advice::begin_load();
     let mut microvm_state = snapshot_state_from_file(&params.snapshot_path)?;
     for entry in &params.network_overrides {
         // Only the active transport carries virtio device state, so we look at whichever
@@ -428,6 +441,7 @@ pub fn restore_from_snapshot(
     }
 
     let track_dirty_pages = params.track_dirty_pages;
+    crate::vstate::written_pages::check_load(track_dirty_pages)?;
 
     let vcpu_count = microvm_state
         .vcpu_states
@@ -469,8 +483,15 @@ pub fn restore_from_snapshot(
     // Some sanity checks before building the microvm.
     snapshot_state_sanity_check(&microvm_state)?;
 
+    // The VM exists before any guest memory is mapped: creating it takes every lock of the
+    // process's mappings under a host-wide mutex.
+    crate::vstate::vm_ahead::keep_for(&microvm_state.kvm_state.kvm_cap_modifiers);
+
     let mem_backend_path = &params.mem_backend.backend_path;
     let mem_state = &microvm_state.vm_state.memory;
+    if layers.is_some() && params.mem_backend.backend_type != MemBackendType::File {
+        return Err(crate::vstate::memory::layers::MemoryLayersError::NotFile.into());
+    }
 
     let (guest_memory, uffd) = match params.mem_backend.backend_type {
         MemBackendType::File => {
@@ -486,6 +507,8 @@ pub fn restore_from_snapshot(
                     mem_state,
                     track_dirty_pages,
                     vm_resources.machine_config.huge_pages,
+                    params.mem_runs.as_deref(),
+                    layers.as_ref(),
                 )
                 .map_err(RestoreFromSnapshotGuestMemoryError::File)?,
                 None,
@@ -550,13 +573,17 @@ fn guest_memory_from_file(
     mem_state: &GuestMemoryState,
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
+    mem_runs: Option<&[[u64; 2]]>,
+    layers: Option<&crate::vstate::memory::layers::MemoryLayers>,
 ) -> Result<Vec<GuestRegionMmap>, GuestMemoryFromFileError> {
     let mem_file = File::open(mem_file_path)?;
-    let guest_mem = memory::snapshot_file(
+    let guest_mem = memory::pieces::snapshot_file_in_pieces(
         mem_file,
         &mem_state.regions(),
         track_dirty_pages,
-        huge_pages,
+        huge_pages.madvise_flags(),
+        mem_runs,
+        layers,
     )?;
     Ok(guest_mem)
 }

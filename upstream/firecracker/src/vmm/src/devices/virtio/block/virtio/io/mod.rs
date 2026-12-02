@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod async_io;
+pub mod direct;
 pub mod format;
+#[cfg(feature = "local-cow")]
+pub mod local_cow;
 pub mod sync_io;
 
 use std::fmt::Debug;
@@ -35,6 +38,9 @@ pub enum BlockIoError {
     Async(AsyncIoError),
     /// VMDK error: {0}
     Vmdk(VmdkIoError),
+    /// Local COW error: {0}
+    #[cfg(feature = "local-cow")]
+    LocalCow(local_cow::LocalCowError),
 }
 
 impl BlockIoError {
@@ -59,6 +65,8 @@ pub enum FileEngine {
     Async(AsyncFileEngine),
     Sync(SyncFileEngine),
     Vmdk(VmdkFileEngine),
+    #[cfg(feature = "local-cow")]
+    LocalCow(local_cow::LocalCowEngine),
 }
 
 impl From<&FileEngine> for DiskImageFormat {
@@ -66,6 +74,8 @@ impl From<&FileEngine> for DiskImageFormat {
         match engine {
             FileEngine::Vmdk(_) => DiskImageFormat::Vmdk,
             FileEngine::Async(_) | FileEngine::Sync(_) => DiskImageFormat::Raw,
+            #[cfg(feature = "local-cow")]
+            FileEngine::LocalCow(_) => DiskImageFormat::Raw,
         }
     }
 }
@@ -77,6 +87,11 @@ impl FileEngine {
                 AsyncFileEngine::from_file(file).map_err(BlockIoError::Async)?,
             )),
             FileEngineType::Sync => Ok(FileEngine::Sync(SyncFileEngine::from_file(file))),
+            // A local COW engine opens its drive by path.
+            #[cfg(feature = "local-cow")]
+            FileEngineType::LocalCow => Err(BlockIoError::LocalCow(
+                local_cow::LocalCowError::Unsupported("open from a descriptor"),
+            )),
         }
     }
 
@@ -86,6 +101,12 @@ impl FileEngine {
             FileEngine::Sync(engine) => engine.update_file(file),
             FileEngine::Vmdk(_) => {
                 return Err(BlockIoError::Vmdk(VmdkIoError::UnsupportedOperation));
+            }
+            #[cfg(feature = "local-cow")]
+            FileEngine::LocalCow(_) => {
+                return Err(BlockIoError::LocalCow(
+                    local_cow::LocalCowError::Unsupported("file replacement"),
+                ));
             }
         };
 
@@ -99,6 +120,8 @@ impl FileEngine {
             FileEngine::Vmdk(_) => {
                 panic!("file() is not supported for VMDK engine")
             }
+            #[cfg(feature = "local-cow")]
+            FileEngine::LocalCow(engine) => engine.file(),
         }
     }
 
@@ -130,6 +153,14 @@ impl FileEngine {
                 Err(err) => Err(RequestError {
                     req,
                     error: BlockIoError::Vmdk(err),
+                }),
+            },
+            #[cfg(feature = "local-cow")]
+            FileEngine::LocalCow(engine) => match engine.read(offset, mem, &[(addr, count)]) {
+                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
+                Err(err) => Err(RequestError {
+                    req,
+                    error: BlockIoError::LocalCow(err),
                 }),
             },
         }
@@ -165,6 +196,14 @@ impl FileEngine {
                     error: BlockIoError::Vmdk(err),
                 }),
             },
+            #[cfg(feature = "local-cow")]
+            FileEngine::LocalCow(engine) => match engine.write(offset, mem, &[(addr, count)]) {
+                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
+                Err(err) => Err(RequestError {
+                    req,
+                    error: BlockIoError::LocalCow(err),
+                }),
+            },
         }
     }
 
@@ -194,6 +233,14 @@ impl FileEngine {
                     error: BlockIoError::Vmdk(err),
                 }),
             },
+            #[cfg(feature = "local-cow")]
+            FileEngine::LocalCow(engine) => match engine.flush() {
+                Ok(()) => Ok(FileEngineOk::Executed(RequestOk { req, count: 0 })),
+                Err(err) => Err(RequestError {
+                    req,
+                    error: BlockIoError::LocalCow(err),
+                }),
+            },
         }
     }
 
@@ -221,6 +268,14 @@ impl FileEngine {
                 req,
                 error: BlockIoError::Vmdk(VmdkIoError::WriteNotSupported),
             }),
+            #[cfg(feature = "local-cow")]
+            FileEngine::LocalCow(engine) => match engine.zero(range.0, range.1, true) {
+                Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
+                Err(err) => Err(RequestError {
+                    req,
+                    error: BlockIoError::LocalCow(err),
+                }),
+            },
         }
     }
 
@@ -229,6 +284,9 @@ impl FileEngine {
             FileEngine::Async(engine) => engine.drain(discard).map_err(BlockIoError::Async),
             FileEngine::Sync(_engine) => Ok(()),
             FileEngine::Vmdk(_engine) => Ok(()),
+            // Requests run whole on the queue's thread: nothing is in flight.
+            #[cfg(feature = "local-cow")]
+            FileEngine::LocalCow(_engine) => Ok(()),
         }
     }
 
@@ -239,6 +297,8 @@ impl FileEngine {
             }
             FileEngine::Sync(engine) => engine.flush().map_err(BlockIoError::Sync),
             FileEngine::Vmdk(engine) => engine.flush().map_err(BlockIoError::Vmdk),
+            #[cfg(feature = "local-cow")]
+            FileEngine::LocalCow(engine) => engine.flush().map_err(BlockIoError::LocalCow),
         }
     }
 }
@@ -582,5 +642,38 @@ pub mod tests {
             engine.update_file_path(File::open(descriptor).unwrap()),
             Err(BlockIoError::Vmdk(VmdkIoError::UnsupportedOperation))
         ));
+    }
+}
+
+#[cfg(test)]
+mod async_discard_tests {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    use vmm_sys_util::tempfile::TempFile;
+
+    use super::*;
+
+    #[test]
+    fn test_async_discard_punches_a_hole() {
+        let mut file = TempFile::new().unwrap().into_file();
+        file.write_all(&[0x5a; 8192]).unwrap();
+        let mut engine =
+            FileEngine::from_file(file.try_clone().unwrap(), FileEngineType::Async).unwrap();
+
+        match engine.discard((4096, 4096), PendingRequest::default()) {
+            Ok(FileEngineOk::Executed(RequestOk { count, .. })) => assert_eq!(count, 4096),
+            // A filesystem without hole punching refuses; that is the host's, not the engine's.
+            Err(RequestError {
+                error: BlockIoError::Async(AsyncIoError::IO(err)),
+                ..
+            }) if err.raw_os_error() == Some(libc::EOPNOTSUPP) => return,
+            other => panic!("unexpected discard result: {other:?}"),
+        }
+
+        let mut data = vec![0u8; 8192];
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_exact(&mut data).unwrap();
+        assert!(data[..4096].iter().all(|&b| b == 0x5a));
+        assert!(data[4096..].iter().all(|&b| b == 0));
     }
 }

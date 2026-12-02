@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 07:35:36 +0800
+Subject: [PATCH] vmm: limit the vCPU IDs of an x86_64 VM to its vCPU count
+
+Before its first vCPU exists, an x86_64 VM enables `KVM_CAP_MAX_VCPU_ID`
+with its vCPU count. Without the limit KVM sizes a VM for
+`KVM_MAX_VCPU_IDS` IDs, and with IPI virtualization the first vCPU
+allocates a physically contiguous table of 128 KiB (order 5) for them,
+which fails `KVM_CREATE_VCPU` with `ENOMEM` on a fragmented host. With
+the limit the table is one page.
+
+A kernel without the capability (before 5.19) answers `EINVAL`, which is
+accepted; any other error fails the boot or the restore.
+
+Logic in `src/vmm/src/arch/x86_64/vcpu_ids.rs`.
+---
+ src/vmm/src/arch/x86_64/mod.rs      |  2 ++
+ src/vmm/src/arch/x86_64/vcpu_ids.rs | 54 +++++++++++++++++++++++++++++
+ src/vmm/src/arch/x86_64/vm.rs       |  6 +++-
+ 3 files changed, 61 insertions(+), 1 deletion(-)
+ create mode 100644 src/vmm/src/arch/x86_64/vcpu_ids.rs
+
+diff --git a/src/vmm/src/arch/x86_64/mod.rs b/src/vmm/src/arch/x86_64/mod.rs
+index 7e71b22..1585d82 100644
+--- a/src/vmm/src/arch/x86_64/mod.rs
++++ b/src/vmm/src/arch/x86_64/mod.rs
+@@ -25,6 +25,8 @@ pub mod regs;
+ pub mod vcpu;
+ /// Architecture specific VM state code
+ pub mod vm;
++/// The vCPU IDs of a VM, limited to its vCPU count.
++pub mod vcpu_ids;
+ /// Logic for configuring XSTATE features.
+ pub mod xstate;
+ 
+diff --git a/src/vmm/src/arch/x86_64/vcpu_ids.rs b/src/vmm/src/arch/x86_64/vcpu_ids.rs
+new file mode 100644
+index 0000000..9002d88
+--- /dev/null
++++ b/src/vmm/src/arch/x86_64/vcpu_ids.rs
+@@ -0,0 +1,54 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! The vCPU IDs of a VM, limited to its vCPU count.
++//!
++//! Without a limit KVM sizes a VM's per-VM tables for `KVM_MAX_VCPU_IDS` IDs. With IPI
++//! virtualization the first vCPU allocates a physically contiguous table for all of them (128
++//! KiB, order 5), which fails with `ENOMEM` on a fragmented host. With the limit the table is one
++//! page.
++
++use kvm_bindings::{KVM_CAP_MAX_VCPU_ID, kvm_enable_cap};
++use kvm_ioctls::VmFd;
++
++/// Enables `KVM_CAP_MAX_VCPU_ID` with `count`, before the VM's first vCPU exists.
++///
++/// A kernel without the capability (before 5.19) answers `EINVAL`, which is accepted: the VM then
++/// pays the larger tables. Any other error is the caller's.
++pub fn limit_vcpu_ids(fd: &VmFd, count: u8) -> Result<(), kvm_ioctls::Error> {
++    let mut cap = kvm_enable_cap {
++        cap: KVM_CAP_MAX_VCPU_ID,
++        ..Default::default()
++    };
++    cap.args[0] = u64::from(count);
++    match fd.enable_cap(&cap) {
++        Ok(()) => Ok(()),
++        Err(err) if err.errno() == libc::EINVAL => Ok(()),
++        Err(err) => Err(err),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::vstate::kvm::Kvm;
++    use crate::vstate::vm::KvmVm;
++
++    #[test]
++    fn test_limit_vcpu_ids_before_the_first_vcpu() {
++        let kvm = Kvm::new(vec![]).unwrap();
++        let vm = KvmVm::new(kvm).unwrap();
++        limit_vcpu_ids(vm.fd(), 2).unwrap();
++        // The same limit again is accepted.
++        limit_vcpu_ids(vm.fd(), 2).unwrap();
++    }
++
++    #[test]
++    fn test_create_vcpus_within_the_limit() {
++        // `create_vcpus` limits the IDs to the count before the first vCPU, and every vCPU of the
++        // count is still created.
++        let kvm = Kvm::new(vec![]).unwrap();
++        let mut vm = KvmVm::new(kvm).unwrap();
++        assert_eq!(vm.create_vcpus(2).unwrap().len(), 2);
++    }
++}
+diff --git a/src/vmm/src/arch/x86_64/vm.rs b/src/vmm/src/arch/x86_64/vm.rs
+index c480164..56ace88 100644
+--- a/src/vmm/src/arch/x86_64/vm.rs
++++ b/src/vmm/src/arch/x86_64/vm.rs
+@@ -53,6 +53,8 @@ pub enum KvmVmError {
+     SetTssAddress(kvm_ioctls::Error),
+     /// Failed to restore resource allocator: {0}
+     ResourceAllocator(#[from] vm_allocator::Error),
++    /// Failed to limit the vCPU IDs to the vCPU count: {0}
++    LimitVcpuIds(kvm_ioctls::Error),
+ }
+ 
+ /// Structure representing the current architecture's understand of what a "virtual machine" is.
+@@ -114,7 +116,9 @@ impl KvmVm {
+     }
+ 
+     /// Pre-vCPU creation setup.
+-    pub fn arch_pre_create_vcpus(&mut self, _: u8) -> Result<(), KvmVmError> {
++    pub fn arch_pre_create_vcpus(&mut self, vcpu_count: u8) -> Result<(), KvmVmError> {
++        crate::arch::x86_64::vcpu_ids::limit_vcpu_ids(self.fd(), vcpu_count)
++            .map_err(KvmVmError::LimitVcpuIds)?;
+         // For x86_64 we need to create the interrupt controller before calling `KVM_CREATE_VCPUS`
+         self.setup_irqchip()
+     }

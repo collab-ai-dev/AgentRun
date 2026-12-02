@@ -28,14 +28,12 @@ pub struct Kvm {
 }
 
 impl Kvm {
-    pub(crate) const DEFAULT_CAPABILITIES: [u32; 14] = [
+    pub(crate) const DEFAULT_CAPABILITIES: [u32; 12] = [
         kvm_bindings::KVM_CAP_IRQCHIP,
         kvm_bindings::KVM_CAP_IOEVENTFD,
         kvm_bindings::KVM_CAP_IRQFD,
         kvm_bindings::KVM_CAP_USER_MEMORY,
         kvm_bindings::KVM_CAP_SET_TSS_ADDR,
-        kvm_bindings::KVM_CAP_PIT2,
-        kvm_bindings::KVM_CAP_PIT_STATE2,
         kvm_bindings::KVM_CAP_ADJUST_CLOCK,
         kvm_bindings::KVM_CAP_DEBUGREGS,
         kvm_bindings::KVM_CAP_MP_STATE,

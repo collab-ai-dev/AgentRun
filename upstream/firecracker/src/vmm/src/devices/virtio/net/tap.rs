@@ -16,6 +16,8 @@ use vmm_sys_util::ioctl_iow_nr;
 
 use crate::devices::virtio::net::generated;
 
+mod inherited;
+
 // As defined in the Linux UAPI:
 // https://elixir.bootlin.com/linux/v4.17/source/include/uapi/linux/if.h#L33
 const IFACE_NAME_MAX_LEN: usize = 16;
@@ -34,6 +36,8 @@ pub enum TapError {
     SetOffloadFlags(IoError),
     /// Error while setting size of the vnet header: {0}
     SetSizeOfVnetHdr(IoError),
+    /// Invalid inherited TAP descriptor {0}
+    InheritedDescriptor(String),
 }
 
 const TUNTAP: ::std::os::raw::c_uint = 84;

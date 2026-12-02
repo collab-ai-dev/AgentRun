@@ -1,0 +1,469 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:34:44 +0800
+Subject: [PATCH] vmm: a process started with --threads-ahead starts the
+ threads every microVM has
+
+Each seccomp install builds a program and takes per-CPU memory under one
+host-wide mutex: a restore of a 2-vCPU guest with a two-queue root drive
+installed five filters on its path.
+
+`--threads-ahead` (no value): as the process starts, after the VM made
+ahead and before any filter is installed, it starts the first vCPU's
+thread, which registers the vCPU kick signal handler, and one block
+worker's thread, which creates its epoll. Each then installs the filter
+of its kind and waits on a condition variable; the process answers no
+request until both filters stand. Both start before any filter exists
+in the process, so neither inherits one and each carries only its
+kind's.
+
+The first vCPU and the first block worker take the waiting thread and
+hand it their work; every other vCPU and worker spawns its own. The
+first vCPU's first action on its VM is its move into the vCPU cgroup,
+under the filter it installed at start. The worker made ahead keeps the
+thread name it started with, because its filter forbids renaming
+itself. A thread nobody takes waits until the process ends. A thread
+that does not start, or whose step or filter fails, ends the process at
+start. No seccomp rule changes; the VMM thread's filter is installed
+after the build as before. Two threads and about 97 KB of kernel memory
+per waiting process.
+
+Logic in `src/vmm/src/vstate/threads_ahead.rs`,
+`src/vmm/src/vstate/vcpu/ahead.rs` and
+`src/vmm/src/devices/virtio/block/virtio/worker/ahead.rs`.
+---
+ src/firecracker/src/main.rs                   |  10 ++
+ .../src/devices/virtio/block/virtio/mod.rs    |   1 +
+ .../src/devices/virtio/block/virtio/worker.rs |  16 ++
+ .../virtio/block/virtio/worker/ahead.rs       |  52 ++++++
+ src/vmm/src/vstate/mod.rs                     |   2 +
+ src/vmm/src/vstate/threads_ahead.rs           | 148 ++++++++++++++++++
+ src/vmm/src/vstate/vcpu.rs                    |  11 ++
+ src/vmm/src/vstate/vcpu/ahead.rs              |  81 ++++++++++
+ 8 files changed, 321 insertions(+)
+ create mode 100644 src/vmm/src/devices/virtio/block/virtio/worker/ahead.rs
+ create mode 100644 src/vmm/src/vstate/threads_ahead.rs
+ create mode 100644 src/vmm/src/vstate/vcpu/ahead.rs
+
+diff --git a/src/firecracker/src/main.rs b/src/firecracker/src/main.rs
+index 0b45cd0..2bea9f9 100644
+--- a/src/firecracker/src/main.rs
++++ b/src/firecracker/src/main.rs
+@@ -84,6 +84,8 @@ enum MainError {
+     DirectIo(vmm::devices::virtio::block::virtio::direct::DirectError),
+     /// vCPU cgroup: {0}
+     VcpuCgroup(vmm::vstate::vcpu_cgroup::VcpuCgroupError),
++    /// Threads made ahead: {0}
++    ThreadsAhead(vmm::vstate::threads_ahead::ThreadsAheadError),
+ }
+ 
+ #[derive(Debug, thiserror::Error, displaydoc::Display)]
+@@ -302,6 +304,11 @@ fn main_exec() -> Result<(), MainError> {
+                 Argument::new("create-vm-ahead")
+                     .takes_value(false)
+                     .help("Creates the KVM VM as the process starts, before the API serves."),
++            )
++            .arg(
++                Argument::new("threads-ahead")
++                    .takes_value(false)
++                    .help("Starts the first vCPU's and one block worker's threads at start."),
+             );
+ 
+     arg_parser.parse_from_cmdline()?;
+@@ -421,6 +428,9 @@ fn main_exec() -> Result<(), MainError> {
+     )
+     .and_then(seccomp::get_filters)
+     .map_err(MainError::SeccompFilter)?;
++    if arguments.flag_present("threads-ahead") {
++        vmm::vstate::threads_ahead::start(&seccomp_filters).map_err(MainError::ThreadsAhead)?;
++    }
+ 
+     let vmm_config_json = arguments
+         .single_value("config-file")
+diff --git a/src/vmm/src/devices/virtio/block/virtio/mod.rs b/src/vmm/src/devices/virtio/block/virtio/mod.rs
+index 57d19fa..66fcf54 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/mod.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/mod.rs
+@@ -17,6 +17,7 @@ use vm_memory::GuestMemoryError;
+ 
+ pub use self::device::VirtioBlock;
+ pub use self::io::direct;
++pub(crate) use self::worker::ahead as worker_ahead;
+ pub use self::request::*;
+ pub use crate::devices::virtio::block::CacheType;
+ use crate::devices::virtio::queue::FIRECRACKER_MAX_QUEUE_SIZE;
+diff --git a/src/vmm/src/devices/virtio/block/virtio/worker.rs b/src/vmm/src/devices/virtio/block/virtio/worker.rs
+index ba9b51b..7c6bc21 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/worker.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/worker.rs
+@@ -24,6 +24,8 @@ use crate::rate_limiter::RateLimiter;
+ use crate::seccomp::{BpfProgram, apply_filter};
+ use crate::snapshot::Persist;
+ 
++pub(crate) mod ahead;
++
+ /// Runtime state and processing logic for an active block device.
+ #[derive(Debug)]
+ pub(crate) struct BlockWorker {
+@@ -344,6 +346,20 @@ impl WorkerHandle {
+         let (to_worker, from_vmm) = channel::<ControlMsg>();
+         let (to_vmm, from_worker) = channel::<ControlResponse>();
+ 
++        // The first worker takes the thread made ahead, where one waits.
++        let (control_evt, from_vmm, to_vmm) = match ahead::hand(control_evt, from_vmm, to_vmm) {
++            Ok(join) => {
++                return Ok(Self {
++                    to_worker,
++                    from_worker,
++                    control_evt: handle_evt,
++                    join,
++                    queue_evt,
++                });
++            }
++            Err(back) => back,
++        };
++
+         let join = thread::Builder::new().name(name).spawn(move || {
+             // Create epoll before applying the filter, which does not allow epoll_create1.
+             let event_manager =
+diff --git a/src/vmm/src/devices/virtio/block/virtio/worker/ahead.rs b/src/vmm/src/devices/virtio/block/virtio/worker/ahead.rs
+new file mode 100644
+index 0000000..2966ed9
+--- /dev/null
++++ b/src/vmm/src/devices/virtio/block/virtio/worker/ahead.rs
+@@ -0,0 +1,52 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! One block worker's thread, made ahead of the build.
++//!
++//! It creates its epoll and installs the block worker filter as the process starts, then waits for
++//! the first worker. It keeps the thread name it started with: its filter forbids renaming itself.
++
++use std::sync::mpsc::{Receiver, Sender};
++use std::sync::{Arc, Mutex};
++use std::thread::JoinHandle;
++
++use vmm_sys_util::eventfd::EventFd;
++
++use super::{ControlMsg, ControlResponse, run_worker_loop};
++use crate::EventManager;
++use crate::seccomp::BpfProgram;
++use crate::vstate::threads_ahead::{ThreadsAheadError, Waiting, spawn_waiting};
++
++type Work = Box<dyn FnOnce(EventManager) + Send>;
++
++static WAITING: Mutex<Option<Waiting<Work>>> = Mutex::new(None);
++
++/// Starts the block worker's thread: it creates its epoll and installs `filter`.
++pub(crate) fn start(
++    filter: Arc<BpfProgram>,
++) -> Result<Receiver<Result<(), String>>, ThreadsAheadError> {
++    let (waiting, ready) = spawn_waiting(
++        "fc_blk_worker",
++        filter,
++        || EventManager::new().map_err(|err| format!("epoll: {err}")),
++        |event_manager, work: Work| work(event_manager),
++    )?;
++    *WAITING.lock().expect("Poisoned lock") = Some(waiting);
++    Ok(ready)
++}
++
++/// Runs the worker loop on the thread made ahead, where one waits: answers the thread's handle,
++/// or gives the worker's channels back.
++#[allow(clippy::type_complexity)]
++pub(super) fn hand(
++    control_evt: EventFd,
++    from_vmm: Receiver<ControlMsg>,
++    to_vmm: Sender<ControlResponse>,
++) -> Result<JoinHandle<()>, (EventFd, Receiver<ControlMsg>, Sender<ControlResponse>)> {
++    let Some(waiting) = WAITING.lock().expect("Poisoned lock").take() else {
++        return Err((control_evt, from_vmm, to_vmm));
++    };
++    Ok(waiting.hand(Box::new(move |event_manager| {
++        run_worker_loop(event_manager, control_evt, from_vmm, to_vmm)
++    })))
++}
+diff --git a/src/vmm/src/vstate/mod.rs b/src/vmm/src/vstate/mod.rs
+index 2c71b35..c52b09f 100644
+--- a/src/vmm/src/vstate/mod.rs
++++ b/src/vmm/src/vstate/mod.rs
+@@ -19,6 +19,8 @@ pub mod memory_slice;
+ pub mod resources;
+ /// A diff snapshot written into a memory layer at an offset.
+ pub mod snapshot_layer;
++/// Threads a process makes ahead of its build.
++pub mod threads_ahead;
+ /// Module with Vcpu implementation.
+ pub mod vcpu;
+ /// vCPU threads in a cgroup the process's parent prepared.
+diff --git a/src/vmm/src/vstate/threads_ahead.rs b/src/vmm/src/vstate/threads_ahead.rs
+new file mode 100644
+index 0000000..b080de3
+--- /dev/null
++++ b/src/vmm/src/vstate/threads_ahead.rs
+@@ -0,0 +1,148 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! Threads a process makes ahead of its build.
++//!
++//! Each seccomp install builds a program and takes per-CPU memory under one host-wide mutex; a
++//! restore of a 2-vCPU guest with a two-queue root drive installed five filters on its path. A
++//! process started with `--threads-ahead`, after the VM made ahead and before any filter is
++//! installed, starts the first vCPU's thread, which registers the vCPU kick signal handler, and
++//! one block worker's thread, which creates its epoll. Each then installs the filter of its kind
++//! and waits on a condition variable; the process answers no request until both filters stand.
++//! The first vCPU and the first block worker take the waiting thread and hand it their work; every
++//! other vCPU and worker spawns its own. A thread nobody takes waits until the process ends. A
++//! thread whose step or filter fails ends the process at start.
++
++use std::sync::mpsc::{Receiver, channel};
++use std::sync::{Arc, Condvar, Mutex};
++use std::thread::{self, JoinHandle};
++
++use crate::seccomp::{BpfProgram, BpfThreadMap, apply_filter};
++
++/// Errors of the threads made ahead.
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum ThreadsAheadError {
++    /// No seccomp filter of kind {0}
++    NoFilter(&'static str),
++    /// Cannot start the {0} thread: {1}
++    Spawn(&'static str, std::io::Error),
++    /// The {0} thread failed its step or its filter: {1}
++    Step(&'static str, String),
++}
++
++/// A thread made ahead, waiting for its work.
++#[derive(Debug)]
++pub(crate) struct Waiting<W> {
++    cell: Arc<(Mutex<Option<W>>, Condvar)>,
++    join: JoinHandle<()>,
++}
++
++impl<W: Send + 'static> Waiting<W> {
++    /// Hands the thread its work, and answers the thread's handle.
++    pub(crate) fn hand(self, work: W) -> JoinHandle<()> {
++        let (slot, ready) = &*self.cell;
++        *slot.lock().expect("Poisoned lock") = Some(work);
++        ready.notify_one();
++        self.join
++    }
++}
++
++/// Spawns a thread named `name` that runs `step`, installs `filter`, tells `ready`, then waits for
++/// its work and runs `run` with what `step` made and the work.
++pub(crate) fn spawn_waiting<S, T, W, R>(
++    name: &'static str,
++    filter: Arc<BpfProgram>,
++    step: S,
++    run: R,
++) -> Result<(Waiting<W>, Receiver<Result<(), String>>), ThreadsAheadError>
++where
++    S: FnOnce() -> Result<T, String> + Send + 'static,
++    W: Send + 'static,
++    R: FnOnce(T, W) + Send + 'static,
++{
++    let cell: Arc<(Mutex<Option<W>>, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
++    let (tell, ready) = channel();
++    let waiting = cell.clone();
++    let join = thread::Builder::new()
++        .name(name.to_string())
++        .spawn(move || {
++            let made = match step() {
++                Ok(made) => made,
++                Err(err) => {
++                    let _ = tell.send(Err(err));
++                    return;
++                }
++            };
++            if let Err(err) = apply_filter(&filter) {
++                let _ = tell.send(Err(format!("seccomp: {err}")));
++                return;
++            }
++            let _ = tell.send(Ok(()));
++            let (slot, notified) = &*waiting;
++            let mut work = slot.lock().expect("Poisoned lock");
++            let work = loop {
++                match work.take() {
++                    Some(work) => break work,
++                    None => work = notified.wait(work).expect("Poisoned lock"),
++                }
++            };
++            run(made, work);
++        })
++        .map_err(|err| ThreadsAheadError::Spawn(name, err))?;
++    Ok((Waiting { cell, join }, ready))
++}
++
++/// `--threads-ahead`: starts the first vCPU's thread and one block worker's, and waits until both
++/// filters stand.
++pub fn start(filters: &BpfThreadMap) -> Result<(), ThreadsAheadError> {
++    let vcpu_filter = filters
++        .get("vcpu")
++        .cloned()
++        .ok_or(ThreadsAheadError::NoFilter("vcpu"))?;
++    let worker_filter = filters
++        .get("blk_worker")
++        .cloned()
++        .ok_or(ThreadsAheadError::NoFilter("blk_worker"))?;
++    let vcpu_ready = crate::vstate::vcpu::ahead::start(vcpu_filter)?;
++    let worker_ready = crate::devices::virtio::block::virtio::worker_ahead::start(worker_filter)?;
++    for (kind, ready) in [("vCPU", vcpu_ready), ("block worker", worker_ready)] {
++        match ready.recv() {
++            Ok(Ok(())) => {}
++            Ok(Err(err)) => return Err(ThreadsAheadError::Step(kind, err)),
++            Err(_) => return Err(ThreadsAheadError::Step(kind, "the thread ended".into())),
++        }
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_waiting_thread_runs_its_work() {
++        let (waiting, ready) = spawn_waiting(
++            "fc_ahead_test",
++            Arc::new(vec![]),
++            || Ok(40),
++            |made, work: u32| {
++                assert_eq!(made + work, 42);
++            },
++        )
++        .unwrap();
++        ready.recv().unwrap().unwrap();
++        waiting.hand(2).join().unwrap();
++    }
++
++    #[test]
++    fn test_failed_step_is_reported() {
++        let (_waiting, ready) = spawn_waiting(
++            "fc_ahead_test",
++            Arc::new(vec![]),
++            || Err::<(), _>("no epoll".to_string()),
++            |(), _work: ()| {},
++        )
++        .unwrap();
++        assert_eq!(ready.recv().unwrap(), Err("no epoll".to_string()));
++    }
++}
+diff --git a/src/vmm/src/vstate/vcpu.rs b/src/vmm/src/vstate/vcpu.rs
+index a340418..ed8d741 100644
+--- a/src/vmm/src/vstate/vcpu.rs
++++ b/src/vmm/src/vstate/vcpu.rs
+@@ -29,6 +29,8 @@ use crate::utils::signal::{Killable, register_signal_handler, sigrtmin};
+ use crate::vstate::bus::Bus;
+ use crate::vstate::vm::KvmVm;
+ 
++pub(crate) mod ahead;
++
+ /// Signal number (SIGRTMIN) used to kick Vcpus.
+ pub const VCPU_RTSIG_OFFSET: i32 = 0;
+ 
+@@ -190,6 +192,15 @@ impl Vcpu {
+         let vcpu_fd = self
+             .copy_kvm_vcpu_fd(vm)
+             .map_err(StartThreadedError::CopyFd)?;
++        if ahead::takes(&self) {
++            let vcpu_thread = self.start_on_thread_ahead(barrier);
++            return Ok(VcpuHandle::new(
++                event_sender,
++                response_receiver,
++                vcpu_fd,
++                vcpu_thread,
++            ));
++        }
+         let vcpu_thread = thread::Builder::new()
+             .name(format!("fc_vcpu {}", self.kvm_vcpu.index))
+             .spawn(move || {
+diff --git a/src/vmm/src/vstate/vcpu/ahead.rs b/src/vmm/src/vstate/vcpu/ahead.rs
+new file mode 100644
+index 0000000..f8988d2
+--- /dev/null
++++ b/src/vmm/src/vstate/vcpu/ahead.rs
+@@ -0,0 +1,81 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! The first vCPU's thread, made ahead of the build.
++//!
++//! It registers the vCPU kick signal handler and installs the vCPU filter as the process starts,
++//! then waits for the first vCPU. That vCPU's thread makes no second install: its first action on
++//! its VM is its move into the vCPU cgroup, under the filter, then it runs.
++
++use std::sync::mpsc::Receiver;
++use std::sync::{Arc, Barrier, Mutex};
++use std::thread::JoinHandle;
++
++use super::{VCPU_RTSIG_OFFSET, Vcpu, VcpuRunState};
++use crate::seccomp::BpfProgram;
++use crate::utils::signal::{register_signal_handler, sigrtmin};
++use crate::vstate::threads_ahead::{ThreadsAheadError, Waiting, spawn_waiting};
++
++type Work = Box<dyn FnOnce() + Send>;
++
++static WAITING: Mutex<Option<Waiting<Work>>> = Mutex::new(None);
++
++/// Starts the first vCPU's thread: it registers the kick signal handler and installs `filter`.
++pub(crate) fn start(
++    filter: Arc<BpfProgram>,
++) -> Result<Receiver<Result<(), String>>, ThreadsAheadError> {
++    let (waiting, ready) = spawn_waiting(
++        "fc_vcpu 0",
++        filter,
++        || {
++            extern "C" fn handle_signal(
++                _: libc::c_int,
++                _: *mut libc::siginfo_t,
++                _: *mut libc::c_void,
++            ) {
++                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
++            }
++            register_signal_handler(sigrtmin() + VCPU_RTSIG_OFFSET, handle_signal)
++                .map_err(|err| format!("kick signal handler: {err}"))
++        },
++        |(), work: Work| work(),
++    )?;
++    *WAITING.lock().expect("Poisoned lock") = Some(waiting);
++    Ok(ready)
++}
++
++/// Whether `vcpu` takes the thread made ahead: it is the first, and a thread waits.
++pub(crate) fn takes(vcpu: &Vcpu) -> bool {
++    vcpu.kvm_vcpu.index == 0 && WAITING.lock().expect("Poisoned lock").is_some()
++}
++
++impl Vcpu {
++    /// Runs the vCPU on the thread made ahead, which [`takes`] said waits: the thread's filter and
++    /// kick handler stand already. Answers the thread's handle.
++    pub(super) fn start_on_thread_ahead(self, barrier: Arc<Barrier>) -> JoinHandle<()> {
++        let waiting = WAITING
++            .lock()
++            .expect("Poisoned lock")
++            .take()
++            .expect("a vCPU thread made ahead waits");
++        let mut vcpu = self;
++        waiting.hand(Box::new(move || {
++            crate::vstate::vcpu_cgroup::move_current_thread();
++            // Synchronization to make sure thread local data is initialized.
++            barrier.wait();
++            vcpu.run_under_filter();
++        }))
++    }
++
++    /// The vCPU's run loop, under a filter that stands already.
++    fn run_under_filter(&mut self) {
++        let mut state = VcpuRunState::Paused;
++        loop {
++            state = match state {
++                VcpuRunState::Running => self.running(),
++                VcpuRunState::Paused => self.paused(),
++                VcpuRunState::Finished => break,
++            };
++        }
++    }
++}

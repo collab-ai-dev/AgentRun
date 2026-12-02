@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:10:55 +0800
+Subject: [PATCH] vmm: start the dirty log of a paused guest after a diff
+ snapshot
+
+A VM on its pagemap has no record that a capture clears, so each diff
+snapshot of a guest that runs on after another held every page written
+since the restore.
+
+`PUT /written-pages {"source": "dirty_log"}` with no descriptor, after
+boot and while the VM is paused, moves every slot to KVM's dirty log,
+with no scan: started right after a diff snapshot took every page the
+pagemap holds, the next capture holds only the pages written from then
+on. A VM already on the log is left as it is. The switch is all or
+nothing: where KVM refuses a slot, the slots switched before it go
+back and the VM stays on its pagemap. No seccomp rule changes.
+---
+ src/vmm/src/rpc_interface.rs        | 11 ++++-
+ src/vmm/src/vstate/written_pages.rs | 65 +++++++++++++++++++++++++++++
+ 2 files changed, 75 insertions(+), 1 deletion(-)
+
+diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
+index 6214dda..59c4fd3 100644
+--- a/src/vmm/src/rpc_interface.rs
++++ b/src/vmm/src/rpc_interface.rs
+@@ -857,6 +857,16 @@ impl RuntimeApiController {
+                 .hot_unplug_device(device_id, event_manager, force)
+                 .map(|()| VmmData::Empty),
+             Pause => self.pause(),
++            SetWrittenPages(request) => {
++                let vmm = self.vmm.lock().expect("Poisoned lock");
++                let paused = vmm.instance_info.state == crate::vmm_config::instance_info::VmState::Paused;
++                match vmm.vm.as_kvm() {
++                    Some(vm) => crate::vstate::written_pages::set_after_boot(vm, paused, request)
++                        .map(|()| VmmData::Empty)
++                        .map_err(VmmActionError::WrittenPages),
++                    None => Err(VmmActionError::NotSupported("written pages need KVM".into())),
++                }
++            }
+             HarvestDirtyPages(config) => crate::vstate::dirty_rounds::harvest(
+                 &self.vmm.lock().expect("Poisoned lock"),
+                 &config,
+@@ -951,7 +961,6 @@ impl RuntimeApiController {
+             | SetMemoryHotplugDevice(_)
+             | StartMicroVm
+             | ConfineVcpus(_)
+-            | SetWrittenPages(_)
+             | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
+         }
+     }
+diff --git a/src/vmm/src/vstate/written_pages.rs b/src/vmm/src/vstate/written_pages.rs
+index 7074785..07a29b5 100644
+--- a/src/vmm/src/vstate/written_pages.rs
++++ b/src/vmm/src/vstate/written_pages.rs
+@@ -105,6 +105,8 @@ pub enum WrittenPagesError {
+     SetSlot(u32, String),
+     /// A VM that finds its written pages in its pagemap must load with dirty tracking on
+     NoTracking,
++    /// The dirty log starts only while the VM is paused
++    NotPaused,
+ }
+ 
+ #[repr(C)]
+@@ -225,6 +227,40 @@ pub fn set_before_load(request: WrittenPagesRequest) -> Result<(), WrittenPagesE
+     }
+ }
+ 
++/// `PUT /written-pages {"source": "dirty_log"}` after boot, while the VM is paused: every slot
++/// moves to the log, with no scan, so the next capture holds only the pages written from now on.
++/// A VM already on the log is left as it is. All or nothing: where KVM refuses a slot, the slots
++/// switched before it go back, and the VM stays on its pagemap.
++pub fn set_after_boot(
++    vm: &KvmVm,
++    paused: bool,
++    request: WrittenPagesRequest,
++) -> Result<(), WrittenPagesError> {
++    match request.config.source {
++        WrittenPagesSource::Pagemap => {
++            Err(WrittenPagesError::WrongTime(WrittenPagesSource::Pagemap))
++        }
++        WrittenPagesSource::DirtyLog => {
++            if !request.files.is_empty() {
++                return Err(WrittenPagesError::Descriptors(
++                    WrittenPagesSource::DirtyLog,
++                    0,
++                    request.files.len(),
++                ));
++            }
++            if !paused {
++                return Err(WrittenPagesError::NotPaused);
++            }
++            if !on_pagemap() {
++                return Ok(());
++            }
++            set_slots_log(vm, true)?;
++            SOURCE.store(DIRTY_LOG, Ordering::Release);
++            Ok(())
++        }
++    }
++}
++
+ /// Whether the VM takes its written pages from its pagemap (and not yet from the log).
+ pub fn on_pagemap() -> bool {
+     SOURCE.load(Ordering::Acquire) == PAGEMAP
+@@ -439,6 +475,35 @@ mod tests {
+         ));
+     }
+ 
++    #[test]
++    fn test_start_dirty_log_while_paused() {
++        reset_for_tests();
++        let vm = crate::vstate::vm::tests::setup_vm_with_memory(1 << 20);
++        let request = |files| WrittenPagesRequest {
++            config: WrittenPagesConfig {
++                source: WrittenPagesSource::DirtyLog,
++            },
++            files,
++        };
++        assert!(matches!(
++            set_after_boot(&vm, false, request(vec![])),
++            Err(WrittenPagesError::NotPaused)
++        ));
++        assert!(matches!(
++            set_after_boot(&vm, true, request(vec![File::open("/dev/null").unwrap()])),
++            Err(WrittenPagesError::Descriptors(..))
++        ));
++        // A VM already on the log is left as it is.
++        set_after_boot(&vm, true, request(vec![])).unwrap();
++        assert!(slots_log());
++
++        // A VM on its pagemap moves every slot to the log.
++        SOURCE.store(PAGEMAP, Ordering::Release);
++        set_after_boot(&vm, true, request(vec![])).unwrap();
++        assert!(!on_pagemap());
++        reset_for_tests();
++    }
++
+     #[test]
+     fn test_config_parse() {
+         let config: WrittenPagesConfig = serde_json::from_str(r#"{"source": "pagemap"}"#).unwrap();

@@ -1,0 +1,846 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:22:28 +0800
+Subject: [PATCH] vmm: map runs of memory layers over a snapshot memory file
+
+A restore that maps one file of a checkpoint's own memory reads each
+template page its guest touches into that file's page cache, so every
+restored VM held a copy of the pages every other one held. With the
+template's memory file as the base and only the pages written since in
+layers, every VM over one template shares one page cache.
+
+`PUT /memory-layers {"layers": N}`, pre-boot only, with exactly N + 1
+descriptors (`SCM_RIGHTS`): a run table first, then layers 1..N in the
+table's order.
+
+- The table (magic `ARRUN001`, CRC32C, the first-party format of
+  `agentrun-cow`) is read and checked on the API thread from its
+  descriptor's start, with `read` alone; its layer count must equal N.
+- The descriptors are kept close-on-exec until the next load; a second
+  request replaces the first. The next `PUT /snapshot/load` takes the
+  layers whether it succeeds or not; any memory backend but `File`
+  refuses the load.
+- The load maps in pieces: it reserves each region, then maps in place
+  each layer run from its layer (a memory delta at its payload offsets,
+  or a part's block device), each zero run as private anonymous memory
+  advised `MADV_NOHUGEPAGE`, and between the runs the base's own pieces
+  and holes. No mapping of the base is split.
+- A table that does not parse, a count mismatch, a table shorter than
+  the memory, a run past its layer, or a mapping failure fails the
+  request or the load. The mappings keep the files; the descriptors are
+  dropped after the load.
+
+No seccomp rule changes: the mappings happen at load, before the VMM
+thread's filter.
+
+Logic in `src/vmm/src/vstate/memory/layers.rs` and
+`src/vmm/src/vstate/memory/pieces.rs`.
+---
+ .../src/api_server/parsed_request.rs          |   4 +
+ .../src/api_server/request/memory_layers.rs   |  46 ++++
+ src/firecracker/src/api_server/request/mod.rs |   1 +
+ src/vmm/src/persist.rs                        |  10 +
+ src/vmm/src/rpc_interface.rs                  |   7 +
+ src/vmm/src/vstate/memory.rs                  |   4 +
+ src/vmm/src/vstate/memory/layers.rs           | 247 +++++++++++++++++
+ src/vmm/src/vstate/memory/pieces.rs           | 250 +++++++++++++++++-
+ 8 files changed, 563 insertions(+), 6 deletions(-)
+ create mode 100644 src/firecracker/src/api_server/request/memory_layers.rs
+ create mode 100644 src/vmm/src/vstate/memory/layers.rs
+
+diff --git a/src/firecracker/src/api_server/parsed_request.rs b/src/firecracker/src/api_server/parsed_request.rs
+index 6789b7b..540c7c1 100644
+--- a/src/firecracker/src/api_server/parsed_request.rs
++++ b/src/firecracker/src/api_server/parsed_request.rs
+@@ -24,6 +24,7 @@ use super::request::logger::parse_put_logger;
+ use super::request::machine_configuration::{
+     parse_get_machine_config, parse_patch_machine_config, parse_put_machine_config,
+ };
++use super::request::memory_layers::parse_put_memory_layers;
+ use super::request::metrics::parse_put_metrics;
+ use super::request::mmds::{parse_get_mmds, parse_patch_mmds, parse_put_mmds};
+ use super::request::net::{parse_patch_net, parse_put_net};
+@@ -123,6 +124,9 @@ impl TryFrom<&Request> for ParsedRequest {
+             (Method::Put, "written-pages", Some(body)) => {
+                 parse_put_written_pages(body, &request.files)
+             }
++            (Method::Put, "memory-layers", Some(body)) => {
++                parse_put_memory_layers(body, &request.files)
++            }
+             (Method::Put, "entropy", Some(body)) => parse_put_entropy(body),
+             (Method::Put, "hotplug", Some(body)) if path_tokens.next() == Some("memory") => {
+                 parse_put_memory_hotplug(body)
+diff --git a/src/firecracker/src/api_server/request/memory_layers.rs b/src/firecracker/src/api_server/request/memory_layers.rs
+new file mode 100644
+index 0000000..be014d7
+--- /dev/null
++++ b/src/firecracker/src/api_server/request/memory_layers.rs
+@@ -0,0 +1,46 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++use std::fs::File;
++
++use micro_http::StatusCode;
++use serde::Deserialize;
++use vmm::rpc_interface::VmmAction;
++use vmm::vstate::memory::layers::MemoryLayers;
++
++use super::super::parsed_request::{ParsedRequest, RequestError};
++use super::Body;
++use super::written_pages::keep_lent;
++
++/// The body of `PUT /memory-layers`.
++#[derive(Debug, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct MemoryLayersBody {
++    layers: u32,
++}
++
++/// `PUT /memory-layers`: the run table is read and checked here, on the API thread.
++pub(crate) fn parse_put_memory_layers(
++    body: &Body,
++    files: &[File],
++) -> Result<ParsedRequest, RequestError> {
++    let body = serde_json::from_slice::<MemoryLayersBody>(body.raw())?;
++    let layers = MemoryLayers::from_lent(body.layers, keep_lent(files)?)
++        .map_err(|err| RequestError::Generic(StatusCode::BadRequest, err.to_string()))?;
++    Ok(ParsedRequest::new_sync(VmmAction::SetMemoryLayers(layers)))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_parse_put_memory_layers_refusals() {
++        parse_put_memory_layers(&Body::new(r#"{"layers": 0, "x": 1}"#), &[]).unwrap_err();
++        // One descriptor is missing.
++        parse_put_memory_layers(&Body::new(r#"{"layers": 0}"#), &[]).unwrap_err();
++        // A table that does not parse.
++        let file = File::open("/dev/null").unwrap();
++        parse_put_memory_layers(&Body::new(r#"{"layers": 0}"#), &[file]).unwrap_err();
++    }
++}
+diff --git a/src/firecracker/src/api_server/request/mod.rs b/src/firecracker/src/api_server/request/mod.rs
+index 32f25d3..ddb41f6 100644
+--- a/src/firecracker/src/api_server/request/mod.rs
++++ b/src/firecracker/src/api_server/request/mod.rs
+@@ -13,6 +13,7 @@ pub mod hotplug;
+ pub mod instance_info;
+ pub mod logger;
+ pub mod machine_configuration;
++pub mod memory_layers;
+ pub mod metrics;
+ pub mod mmds;
+ pub mod net;
+diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
+index 9d0391c..51d78b6 100644
+--- a/src/vmm/src/persist.rs
++++ b/src/vmm/src/persist.rs
+@@ -371,6 +371,8 @@ pub enum RestoreFromSnapshotError {
+     Build(#[from] BuildMicrovmFromSnapshotError),
+     /// Written pages: {0}
+     WrittenPages(#[from] crate::vstate::written_pages::WrittenPagesError),
++    /// Memory layers: {0}
++    Layers(#[from] crate::vstate::memory::layers::MemoryLayersError),
+ }
+ /// Sub-Error type for [`restore_from_snapshot`] to contain either [`GuestMemoryFromFileError`] or
+ /// [`GuestMemoryFromUffdError`] within [`RestoreFromSnapshotError`].
+@@ -390,6 +392,8 @@ pub fn restore_from_snapshot(
+     params: &LoadSnapshotParams,
+     vm_resources: &mut VmResources,
+ ) -> Result<Arc<Mutex<Vmm>>, RestoreFromSnapshotError> {
++    // The load takes the layers lent before it, whether it succeeds or not.
++    let layers = crate::vstate::memory::layers::take_pending();
+     let mut microvm_state = snapshot_state_from_file(&params.snapshot_path)?;
+     for entry in &params.network_overrides {
+         // Only the active transport carries virtio device state, so we look at whichever
+@@ -479,6 +483,9 @@ pub fn restore_from_snapshot(
+ 
+     let mem_backend_path = &params.mem_backend.backend_path;
+     let mem_state = &microvm_state.vm_state.memory;
++    if layers.is_some() && params.mem_backend.backend_type != MemBackendType::File {
++        return Err(crate::vstate::memory::layers::MemoryLayersError::NotFile.into());
++    }
+ 
+     let (guest_memory, uffd) = match params.mem_backend.backend_type {
+         MemBackendType::File => {
+@@ -495,6 +502,7 @@ pub fn restore_from_snapshot(
+                     track_dirty_pages,
+                     vm_resources.machine_config.huge_pages,
+                     params.mem_runs.as_deref(),
++                    layers.as_ref(),
+                 )
+                 .map_err(RestoreFromSnapshotGuestMemoryError::File)?,
+                 None,
+@@ -560,6 +568,7 @@ fn guest_memory_from_file(
+     track_dirty_pages: bool,
+     huge_pages: HugePageConfig,
+     mem_runs: Option<&[[u64; 2]]>,
++    layers: Option<&crate::vstate::memory::layers::MemoryLayers>,
+ ) -> Result<Vec<GuestRegionMmap>, GuestMemoryFromFileError> {
+     let mem_file = File::open(mem_file_path)?;
+     let guest_mem = memory::pieces::snapshot_file_in_pieces(
+@@ -568,6 +577,7 @@ fn guest_memory_from_file(
+         track_dirty_pages,
+         huge_pages.madvise_flags(),
+         mem_runs,
++        layers,
+     )?;
+     Ok(guest_mem)
+ }
+diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
+index 073d595..477a5fe 100644
+--- a/src/vmm/src/rpc_interface.rs
++++ b/src/vmm/src/rpc_interface.rs
+@@ -169,6 +169,8 @@ pub enum VmmAction {
+     RestoreDirtyPages(crate::vstate::dirty_rounds::DirtyPagesConfig),
+     /// Choose where the VM finds the pages its guest wrote.
+     SetWrittenPages(crate::vstate::written_pages::WrittenPagesRequest),
++    /// Lend the memory layers the next load maps. Pre-boot only.
++    SetMemoryLayers(crate::vstate::memory::layers::MemoryLayers),
+ }
+ 
+ /// Wrapper for all errors associated with VMM actions.
+@@ -544,6 +546,10 @@ impl<'a> PrebootApiController<'a> {
+             SetWrittenPages(request) => crate::vstate::written_pages::set_before_load(request)
+                 .map(|()| VmmData::Empty)
+                 .map_err(VmmActionError::WrittenPages),
++            SetMemoryLayers(layers) => {
++                crate::vstate::memory::layers::set_pending(layers);
++                Ok(VmmData::Empty)
++            }
+             // Operations not allowed pre-boot.
+             CreateSnapshot(_)
+             | FlushMetrics
+@@ -961,6 +967,7 @@ impl RuntimeApiController {
+             | SetMemoryHotplugDevice(_)
+             | StartMicroVm
+             | ConfineVcpus(_)
++            | SetMemoryLayers(_)
+             | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
+         }
+     }
+diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
+index 878fd6c..ea62806 100644
+--- a/src/vmm/src/vstate/memory.rs
++++ b/src/vmm/src/vstate/memory.rs
+@@ -41,6 +41,8 @@ pub type GuestMemoryMmap = vm_memory::GuestRegionCollection<GuestRegionMmapExt>;
+ /// Chosen to enable optimizations on host kernel, e.g. allow huge pages at the beginning of the memory space.
+ const GUEST_MEMORY_ALIGNMENT: usize = mib_to_bytes(2);
+ /// A mask to extract mmap's flags related to HUGETLB
++/// Memory layers a restore maps over its memory file.
++pub mod layers;
+ /// Guest memory restored from a snapshot file, mapped in pieces.
+ pub mod pieces;
+ 
+@@ -63,6 +65,8 @@ pub enum MemoryError {
+     OffsetTooLarge,
+     /// The data runs of the memory file: {0}
+     DataRuns(String),
++    /// Memory layers: {0}
++    Layers(String),
+     /// Memory region has zero size
+     ZeroSize,
+     /// Guest memory size of {0} bytes exceeds the architectural maximum of {1} bytes
+diff --git a/src/vmm/src/vstate/memory/layers.rs b/src/vmm/src/vstate/memory/layers.rs
+new file mode 100644
+index 0000000..c5ea003
+--- /dev/null
++++ b/src/vmm/src/vstate/memory/layers.rs
+@@ -0,0 +1,247 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! Memory layers a restore maps over its memory file.
++//!
++//! A restore that maps a checkpoint's own memory file reads template pages into that file's page
++//! cache, so every VM holds its own copy. With the template's file as the base and only the pages
++//! written since in layers, every VM over one template shares one page cache.
++//!
++//! `PUT /memory-layers {"layers": N}`, before a load, lends exactly N + 1 descriptors: a run table
++//! first, then layers 1..N in the table's order. The table is read and checked on the API thread
++//! from its descriptor's start, and its layer count must equal N. The layers are kept close-on-exec
++//! until the next `File` load, which takes them whether it succeeds or not, maps each layer run
++//! from its layer and each zero run as anonymous memory, in pieces with the file's own, and drops
++//! the descriptors: the mappings keep the files. A second request replaces the first.
++
++use std::fs::File;
++use std::io::{self, Read};
++use std::os::fd::AsRawFd;
++use std::sync::Mutex;
++
++use agentrun_cow::{Run, RunSource, RunTable};
++
++use crate::utils::file_size::backing_size;
++
++/// The longest run table: its header and `MAX_RUNS` entries.
++const MAX_TABLE: usize = 32 + 32 * (agentrun_cow::run_table::MAX_RUNS as usize);
++
++static PENDING: Mutex<Option<MemoryLayers>> = Mutex::new(None);
++
++/// Errors of memory layers.
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum MemoryLayersError {
++    /// {0} layers take {1} descriptors, and the request lent {2}
++    Descriptors(u32, usize, usize),
++    /// The run table cannot be read: {0}
++    ReadTable(io::Error),
++    /// The run table does not parse: {0}
++    Table(String),
++    /// The run table names {0} layers, and the request {1}
++    Count(u32, u32),
++    /// Layers are mapped over a `File` memory backend only
++    NotFile,
++    /// The run table covers {0} bytes, fewer than the memory's {1}
++    Short(u64, u64),
++    /// Run {0} ends past its layer, of {1} bytes
++    PastLayer(usize, u64),
++    /// The size of layer {0}: {1}
++    LayerSize(u32, io::Error),
++}
++
++/// A run table and the layers its runs map from.
++#[derive(Debug)]
++pub struct MemoryLayers {
++    /// The run table.
++    pub table: RunTable,
++    /// Layer k of the table is `files[k - 1]`.
++    pub files: Vec<File>,
++}
++
++impl PartialEq for MemoryLayers {
++    fn eq(&self, other: &Self) -> bool {
++        self.table == other.table
++            && self.files.len() == other.files.len()
++            && self
++                .files
++                .iter()
++                .zip(&other.files)
++                .all(|(a, b)| a.as_raw_fd() == b.as_raw_fd())
++    }
++}
++
++impl Eq for MemoryLayers {}
++
++/// Reads a whole run table from its descriptor's current position (a fresh descriptor's start),
++/// with `read` alone.
++fn read_table(mut file: &File) -> Result<Vec<u8>, MemoryLayersError> {
++    let mut bytes = Vec::new();
++    let mut chunk = vec![0u8; 64 << 10];
++    loop {
++        match file.read(&mut chunk) {
++            Ok(0) => return Ok(bytes),
++            Ok(n) => {
++                if bytes.len() + n > MAX_TABLE {
++                    return Err(MemoryLayersError::Table(
++                        "longer than a table can be".into(),
++                    ));
++                }
++                bytes.extend_from_slice(&chunk[..n]);
++            }
++            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
++            Err(err) => return Err(MemoryLayersError::ReadTable(err)),
++        }
++    }
++}
++
++impl MemoryLayers {
++    /// The layers a request lent: `layers` layers, with `files` the table's descriptor then each
++    /// layer's, each already kept close-on-exec.
++    pub fn from_lent(layers: u32, files: Vec<File>) -> Result<Self, MemoryLayersError> {
++        let wanted = layers as usize + 1;
++        if files.len() != wanted {
++            return Err(MemoryLayersError::Descriptors(layers, wanted, files.len()));
++        }
++        let mut files = files.into_iter();
++        let table_file = files.next().expect("one descriptor at least");
++        let bytes = read_table(&table_file)?;
++        let table =
++            RunTable::decode(&bytes).map_err(|err| MemoryLayersError::Table(err.to_string()))?;
++        if table.layers != layers {
++            return Err(MemoryLayersError::Count(table.layers, layers));
++        }
++        Ok(MemoryLayers {
++            table,
++            files: files.collect(),
++        })
++    }
++
++    /// Checks the layers against the memory of `memory` bytes they will map over: the table covers
++    /// the memory, and no run ends past its layer.
++    pub fn check(&self, memory: u64) -> Result<(), MemoryLayersError> {
++        if self.table.file_size < memory {
++            return Err(MemoryLayersError::Short(self.table.file_size, memory));
++        }
++        let mut sizes = Vec::with_capacity(self.files.len());
++        for (i, file) in self.files.iter().enumerate() {
++            let k = u32::try_from(i + 1).unwrap_or(u32::MAX);
++            sizes.push(backing_size(file).map_err(|err| MemoryLayersError::LayerSize(k, err))?);
++        }
++        for (i, run) in self.table.runs.iter().enumerate() {
++            if let RunSource::Layer(k) = run.source {
++                let size = sizes[k as usize - 1];
++                if run
++                    .offset
++                    .checked_add(run.length)
++                    .is_none_or(|end| end > size)
++                {
++                    return Err(MemoryLayersError::PastLayer(i, size));
++                }
++            }
++        }
++        Ok(())
++    }
++
++    /// The runs of the table.
++    pub fn runs(&self) -> &[Run] {
++        &self.table.runs
++    }
++}
++
++/// `PUT /memory-layers`: the layers the next load maps; a second request replaces the first.
++pub fn set_pending(layers: MemoryLayers) {
++    *PENDING.lock().expect("Poisoned lock") = Some(layers);
++}
++
++/// Takes the layers a load maps: every load takes them, whether it succeeds or not.
++pub fn take_pending() -> Option<MemoryLayers> {
++    PENDING.lock().expect("Poisoned lock").take()
++}
++
++#[cfg(test)]
++pub(crate) mod tests {
++    use std::io::Write;
++
++    use agentrun_cow::run_table::MAX_RUNS;
++    use vmm_sys_util::tempfile::TempFile;
++
++    use super::*;
++
++    pub(crate) fn table_file(table: &RunTable) -> File {
++        let mut file = TempFile::new().unwrap().into_file();
++        file.write_all(&table.encode().unwrap()).unwrap();
++        // A lent table is read from its descriptor's start.
++        std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap()
++    }
++
++    fn layer(len: u64) -> File {
++        let file = TempFile::new().unwrap().into_file();
++        file.set_len(len).unwrap();
++        file
++    }
++
++    #[test]
++    fn test_from_lent_checks_the_count() {
++        let table = RunTable {
++            layers: 1,
++            file_size: 1 << 20,
++            runs: vec![Run {
++                first: 0,
++                length: 4096,
++                source: RunSource::Layer(1),
++                offset: 8192,
++            }],
++        };
++        assert!(MAX_TABLE > MAX_RUNS as usize);
++        MemoryLayers::from_lent(1, vec![table_file(&table), layer(1 << 20)]).unwrap();
++        assert!(matches!(
++            MemoryLayers::from_lent(2, vec![table_file(&table), layer(1), layer(1)]),
++            Err(MemoryLayersError::Count(1, 2))
++        ));
++        assert!(matches!(
++            MemoryLayers::from_lent(1, vec![table_file(&table)]),
++            Err(MemoryLayersError::Descriptors(1, 2, 1))
++        ));
++        assert!(matches!(
++            MemoryLayers::from_lent(0, vec![layer(64)]),
++            Err(MemoryLayersError::Table(_))
++        ));
++    }
++
++    #[test]
++    fn test_check_refuses_a_run_past_its_layer() {
++        let table = RunTable {
++            layers: 1,
++            file_size: 1 << 20,
++            runs: vec![Run {
++                first: 0,
++                length: 8192,
++                source: RunSource::Layer(1),
++                offset: 4096,
++            }],
++        };
++        let layers = MemoryLayers::from_lent(1, vec![table_file(&table), layer(8192)]).unwrap();
++        assert!(matches!(
++            layers.check(1 << 20),
++            Err(MemoryLayersError::PastLayer(0, 8192))
++        ));
++        let layers = MemoryLayers::from_lent(1, vec![table_file(&table), layer(16384)]).unwrap();
++        layers.check(1 << 20).unwrap();
++        assert!(matches!(
++            layers.check(2 << 20),
++            Err(MemoryLayersError::Short(..))
++        ));
++    }
++
++    #[test]
++    fn test_pending_is_taken_once() {
++        let table = RunTable {
++            layers: 0,
++            file_size: 4096,
++            runs: vec![],
++        };
++        set_pending(MemoryLayers::from_lent(0, vec![table_file(&table)]).unwrap());
++        assert!(take_pending().is_some());
++        assert!(take_pending().is_none());
++    }
++}
+diff --git a/src/vmm/src/vstate/memory/pieces.rs b/src/vmm/src/vstate/memory/pieces.rs
+index 4a194c5..17778cd 100644
+--- a/src/vmm/src/vstate/memory/pieces.rs
++++ b/src/vmm/src/vstate/memory/pieces.rs
+@@ -11,6 +11,10 @@
+ //! keeps no page of zeros. No mapping of the file is split, so each piece takes the file's
+ //! `i_mmap_rwsem` once.
+ //!
++//! A load may also map memory layers ([`super::layers`]): each layer run of their run table maps
++//! from its layer, and each zero run as anonymous memory, in place of the file's own pieces and
++//! holes.
++//!
+ //! A load may name the data runs of its memory file (`mem_runs`: byte offset and length, in order,
+ //! apart); outside them the file is holes, and the VMM seeks nothing. Otherwise the holes are sought
+ //! with `lseek(SEEK_DATA)` and `lseek(SEEK_HOLE)` over each region's range of the file (`ENXIO`:
+@@ -41,8 +45,15 @@ pub const MAX_HOLES: usize = 256;
+ pub enum PieceSource {
+     /// The memory file, at the piece's own offset.
+     Base,
+-    /// Private anonymous memory: a hole of the file.
++    /// Private anonymous memory: a hole of the file, or a zero run of a layer.
+     Anonymous,
++    /// Layer `index` of a run table (counted from 0), from byte `offset` of its descriptor.
++    Layer {
++        /// The layer, counted from 0.
++        index: usize,
++        /// The byte of the layer the piece's first byte maps from.
++        offset: u64,
++    },
+ }
+ 
+ /// A piece of the memory file, by byte offset and length.
+@@ -148,9 +159,71 @@ pub fn select_holes(holes: &[(u64, u64)], ranges: &[(u64, u64)], page: u64) -> V
+     kept
+ }
+ 
+-/// The pieces of the region at `start` of the file, `len` bytes long, with `holes` (sorted, apart)
++/// The pieces of the region at `start` of the file, `len` bytes long: each run of `runs` (sorted,
++/// apart) from its layer or as anonymous zero, and between them the file's own pieces with
++/// `holes` (sorted, apart) mapped as anonymous memory.
++pub fn region_pieces(
++    start: u64,
++    len: u64,
++    holes: &[(u64, u64)],
++    runs: &[agentrun_cow::Run],
++) -> Vec<Piece> {
++    let end = start + len;
++    let mut pieces: Vec<Piece> = Vec::new();
++    let mut push = |piece: Piece| {
++        if let Some(last) = pieces.last_mut()
++            && last.start + last.len == piece.start
++            && match (last.source, piece.source) {
++                (PieceSource::Anonymous, PieceSource::Anonymous) => true,
++                (
++                    PieceSource::Layer { index, offset },
++                    PieceSource::Layer {
++                        index: next,
++                        offset: next_offset,
++                    },
++                ) => index == next && offset + last.len == next_offset,
++                _ => false,
++            }
++        {
++            last.len += piece.len;
++        } else {
++            pieces.push(piece);
++        }
++    };
++    let first = runs.partition_point(|run| run.end() <= start);
++    let mut at = start;
++    for run in runs[first..].iter().take_while(|run| run.first < end) {
++        let from = run.first.max(start);
++        let to = run.end().min(end);
++        if from > at {
++            base_pieces(at, from - at, holes)
++                .into_iter()
++                .for_each(&mut push);
++        }
++        push(Piece {
++            start: from,
++            len: to - from,
++            source: match run.source {
++                agentrun_cow::RunSource::Zero => PieceSource::Anonymous,
++                agentrun_cow::RunSource::Layer(k) => PieceSource::Layer {
++                    index: k as usize - 1,
++                    offset: run.offset + (from - run.first),
++                },
++            },
++        });
++        at = to;
++    }
++    if at < end {
++        base_pieces(at, end - at, holes)
++            .into_iter()
++            .for_each(&mut push);
++    }
++    pieces
++}
++
++/// The pieces of the file's own range at `start`, `len` bytes long, with `holes` (sorted, apart)
+ /// mapped as anonymous memory.
+-pub fn region_pieces(start: u64, len: u64, holes: &[(u64, u64)]) -> Vec<Piece> {
++fn base_pieces(start: u64, len: u64, holes: &[(u64, u64)]) -> Vec<Piece> {
+     let end = start + len;
+     let mut pieces = Vec::new();
+     let mut at = start;
+@@ -220,12 +293,14 @@ fn madvise(addr: usize, len: u64, advice: libc::c_int) -> Result<(), MemoryError
+ }
+ 
+ /// Maps the region of `size` bytes at `guest_base` from `file` at `file_start`, in `pieces`.
++#[allow(clippy::too_many_arguments)]
+ fn map_region(
+     guest_base: GuestAddress,
+     size: usize,
+     file: &Arc<File>,
+     file_start: u64,
+     pieces: &[Piece],
++    layers: &[File],
+     track_dirty_pages: bool,
+     madvise_flags: libc::c_int,
+ ) -> Result<GuestRegionMmap, MemoryError> {
+@@ -249,6 +324,16 @@ fn map_region(
+                 -1,
+                 0,
+             )?,
++            PieceSource::Layer { index, offset } => {
++                let layer = layers.get(index).ok_or(MemoryError::OffsetTooLarge)?;
++                mmap_fixed(
++                    addr,
++                    piece.len,
++                    libc::MAP_PRIVATE,
++                    layer.as_raw_fd(),
++                    offset,
++                )?
++            }
+         }
+     }
+     madvise(base, size as u64, madvise_flags)?;
+@@ -300,9 +385,16 @@ pub fn snapshot_file_in_pieces(
+     track_dirty_pages: bool,
+     madvise_flags: libc::c_int,
+     mem_runs: Option<&[[u64; 2]]>,
++    layers: Option<&super::layers::MemoryLayers>,
+ ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
+     let ranges = file_ranges(regions);
+     let end = ranges.last().map_or(0, |(start, len)| start + len);
++    if let Some(layers) = layers {
++        layers
++            .check(end)
++            .map_err(|err| MemoryError::Layers(err.to_string()))?;
++    }
++    let (runs, layer_files) = layers.map_or((&[][..], &[][..]), |l| (l.runs(), &l.files[..]));
+     let file_size = backing_size(&file).map_err(MemoryError::SeekError)?;
+     if end > file_size {
+         return Err(MemoryError::OffsetTooLarge);
+@@ -334,7 +426,8 @@ pub fn snapshot_file_in_pieces(
+                 size,
+                 &file,
+                 start,
+-                &region_pieces(start, len, &holes),
++                &region_pieces(start, len, &holes, runs),
++                layer_files,
+                 track_dirty_pages,
+                 madvise_flags,
+             )
+@@ -385,7 +478,7 @@ mod tests {
+ 
+     #[test]
+     fn test_region_pieces() {
+-        let pieces = region_pieces(0, 16 * MIB, &[(2 * MIB, 2 * MIB), (12 * MIB, 4 * MIB)]);
++        let pieces = region_pieces(0, 16 * MIB, &[(2 * MIB, 2 * MIB), (12 * MIB, 4 * MIB)], &[]);
+         assert_eq!(
+             pieces,
+             vec![
+@@ -431,7 +524,7 @@ mod tests {
+             (GuestAddress(1 << 32), u64_to_usize(8 * MIB)),
+         ];
+         let mapped =
+-            snapshot_file_in_pieces(file, &regions, true, libc::MADV_NORMAL, None).unwrap();
++            snapshot_file_in_pieces(file, &regions, true, libc::MADV_NORMAL, None, None).unwrap();
+         assert_eq!(mapped.len(), 2);
+         let mut byte = [0u8; 1];
+         mapped[0]
+@@ -463,6 +556,7 @@ mod tests {
+                 &[(GuestAddress(0), u64_to_usize(2 * MIB))],
+                 false,
+                 0,
++                None,
+                 None
+             ),
+             Err(MemoryError::OffsetTooLarge)
+@@ -506,6 +600,7 @@ mod tests {
+             false,
+             libc::MADV_NORMAL,
+             Some(&[[0, MIB]]),
++            None,
+         )
+         .unwrap();
+         let mut byte = [0u8; 1];
+@@ -518,4 +613,147 @@ mod tests {
+             .unwrap();
+         assert_eq!(byte[0], 0);
+     }
++
++    #[test]
++    fn test_region_pieces_with_runs() {
++        use agentrun_cow::{Run, RunSource};
++        let runs = [
++            Run {
++                first: 2 * MIB,
++                length: MIB,
++                source: RunSource::Layer(1),
++                offset: 4096,
++            },
++            Run {
++                first: 3 * MIB,
++                length: MIB,
++                source: RunSource::Layer(1),
++                offset: 4096 + MIB,
++            },
++            Run {
++                first: 5 * MIB,
++                length: 4 * MIB,
++                source: RunSource::Zero,
++                offset: 0,
++            },
++            Run {
++                first: 9 * MIB,
++                length: MIB,
++                source: RunSource::Layer(2),
++                offset: 0,
++            },
++        ];
++        // A hole under a run maps the run; a hole beside a zero run joins it.
++        let pieces = region_pieces(
++            0,
++            16 * MIB,
++            &[(4 * MIB, MIB), (6 * MIB, 2 * MIB), (12 * MIB, 4 * MIB)],
++            &runs,
++        );
++        assert_eq!(
++            pieces,
++            vec![
++                Piece {
++                    start: 0,
++                    len: 2 * MIB,
++                    source: PieceSource::Base
++                },
++                Piece {
++                    start: 2 * MIB,
++                    len: 2 * MIB,
++                    source: PieceSource::Layer {
++                        index: 0,
++                        offset: 4096
++                    }
++                },
++                Piece {
++                    start: 4 * MIB,
++                    len: 5 * MIB,
++                    source: PieceSource::Anonymous
++                },
++                Piece {
++                    start: 9 * MIB,
++                    len: MIB,
++                    source: PieceSource::Layer {
++                        index: 1,
++                        offset: 0
++                    }
++                },
++                Piece {
++                    start: 10 * MIB,
++                    len: 2 * MIB,
++                    source: PieceSource::Base
++                },
++                Piece {
++                    start: 12 * MIB,
++                    len: 4 * MIB,
++                    source: PieceSource::Anonymous
++                },
++            ]
++        );
++        // A region that starts inside a run maps the run from the right offset.
++        let pieces = region_pieces(3 * MIB + 4096, MIB, &[], &runs);
++        assert_eq!(
++            pieces[0],
++            Piece {
++                start: 3 * MIB + 4096,
++                len: MIB - 4096,
++                source: PieceSource::Layer {
++                    index: 0,
++                    offset: 4096 + MIB + 4096
++                }
++            }
++        );
++    }
++
++    #[test]
++    fn test_layers_map_over_the_file() {
++        use agentrun_cow::{Run, RunSource, RunTable};
++        let base = sparse_file(8 * MIB, &[(0, 8 * MIB)]);
++        let mut layer = TempFile::new().unwrap().into_file();
++        layer.write_all(&vec![0x11; u64_to_usize(MIB)]).unwrap();
++        let table = RunTable {
++            layers: 1,
++            file_size: 8 * MIB,
++            runs: vec![
++                Run {
++                    first: MIB,
++                    length: MIB,
++                    source: RunSource::Layer(1),
++                    offset: 0,
++                },
++                Run {
++                    first: 4 * MIB,
++                    length: MIB,
++                    source: RunSource::Zero,
++                    offset: 0,
++                },
++            ],
++        };
++        let layers = super::super::layers::MemoryLayers::from_lent(
++            1,
++            vec![super::super::layers::tests::table_file(&table), layer],
++        )
++        .unwrap();
++        let mapped = snapshot_file_in_pieces(
++            base,
++            &[(GuestAddress(0), u64_to_usize(8 * MIB))],
++            false,
++            libc::MADV_NORMAL,
++            None,
++            Some(&layers),
++        )
++        .unwrap();
++        let read = |at: u64| {
++            let mut byte = [0u8; 1];
++            mapped[0]
++                .read_slice(&mut byte, vm_memory::MemoryRegionAddress(at))
++                .unwrap();
++            byte[0]
++        };
++        assert_eq!(read(0), 0x5a);
++        assert_eq!(read(MIB + 17), 0x11);
++        assert_eq!(read(4 * MIB), 0);
++        assert_eq!(read(6 * MIB), 0x5a);
++    }
+ }

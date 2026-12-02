@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use kvm_bindings::{
     KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
-    KVM_PIT_SPEAKER_DUMMY, MsrList, kvm_clock_data, kvm_irqchip, kvm_pit_config, kvm_pit_state2,
+    MsrList, kvm_clock_data, kvm_irqchip,
 };
 use kvm_ioctls::Cap;
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,8 @@ pub enum KvmVmError {
     SetTssAddress(kvm_ioctls::Error),
     /// Failed to restore resource allocator: {0}
     ResourceAllocator(#[from] vm_allocator::Error),
+    /// Failed to limit the vCPU IDs to the vCPU count: {0}
+    LimitVcpuIds(kvm_ioctls::Error),
 }
 
 /// Structure representing the current architecture's understand of what a "virtual machine" is.
@@ -114,9 +116,11 @@ impl KvmVm {
     }
 
     /// Pre-vCPU creation setup.
-    pub fn arch_pre_create_vcpus(&mut self, _: u8) -> Result<(), KvmVmError> {
+    pub fn arch_pre_create_vcpus(&mut self, vcpu_count: u8) -> Result<(), KvmVmError> {
+        crate::arch::x86_64::vcpu_ids::limit_vcpu_ids(self.fd(), vcpu_count)
+            .map_err(KvmVmError::LimitVcpuIds)?;
         // For x86_64 we need to create the interrupt controller before calling `KVM_CREATE_VCPUS`
-        self.setup_irqchip()
+        crate::arch::x86_64::irqchip_ahead::setup_irqchip_where_absent(self)
     }
 
     /// Post-vCPU creation setup.
@@ -139,9 +143,6 @@ impl KvmVm {
         state: &VmState,
         clock_realtime: bool,
     ) -> Result<(), KvmVmError> {
-        self.fd()
-            .set_pit2(&state.pitstate)
-            .map_err(KvmVmError::SetPit2)?;
         let mut clock = state.clock;
         clock.flags = if clock_realtime {
             // clock_realtime needs to be present in the snapshot
@@ -167,26 +168,16 @@ impl KvmVm {
         Ok(())
     }
 
-    /// Creates the irq chip and an in-kernel device model for the PIT.
+    /// Creates the irq chip. The VM has no in-kernel PIT: a guest on kvm-clock and the local
+    /// APIC's timer uses none, and `KVM_CREATE_PIT2` starts a kernel thread for each VM.
     pub fn setup_irqchip(&self) -> Result<(), KvmVmError> {
         self.fd()
             .create_irq_chip()
-            .map_err(KvmVmError::VmSetIrqChip)?;
-        // We need to enable the emulation of a dummy speaker port stub so that writing to port 0x61
-        // (i.e. KVM_SPEAKER_BASE_ADDRESS) does not trigger an exit to user space.
-        let pit_config = kvm_pit_config {
-            flags: KVM_PIT_SPEAKER_DUMMY,
-            ..Default::default()
-        };
-        self.fd()
-            .create_pit2(pit_config)
             .map_err(KvmVmError::VmSetIrqChip)
     }
 
     /// Saves and returns the KVM VM state.
     pub fn save_state(&self) -> Result<VmState, KvmVmError> {
-        let pitstate = self.fd().get_pit2().map_err(KvmVmError::VmGetPit2)?;
-
         let clock = self.fd().get_clock().map_err(KvmVmError::VmGetClock)?;
 
         let mut pic_master = kvm_irqchip {
@@ -216,7 +207,6 @@ impl KvmVm {
         Ok(VmState {
             memory: self.common.guest_memory.describe(),
             resource_allocator: self.resource_allocator().save(),
-            pitstate,
             clock,
             pic_master,
             pic_slave,
@@ -242,7 +232,6 @@ pub struct VmState {
     pub memory: GuestMemoryState,
     /// resource allocator
     pub resource_allocator: ResourceAllocatorState,
-    pitstate: kvm_pit_state2,
     clock: kvm_clock_data,
     // TODO: rename this field to adopt inclusive language once Linux updates it, too.
     pic_master: kvm_irqchip,
@@ -254,7 +243,6 @@ pub struct VmState {
 impl fmt::Debug for VmState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VmState")
-            .field("pitstate", &self.pitstate)
             .field("clock", &self.clock)
             .field("pic_master", &"?")
             .field("pic_slave", &"?")
@@ -267,7 +255,6 @@ impl fmt::Debug for VmState {
 mod tests {
     use kvm_bindings::{
         KVM_CLOCK_REALTIME, KVM_IRQCHIP_IOAPIC, KVM_IRQCHIP_PIC_MASTER, KVM_IRQCHIP_PIC_SLAVE,
-        KVM_PIT_SPEAKER_DUMMY,
     };
     use kvm_ioctls::Cap;
     use std::time::SystemTime;
@@ -280,17 +267,15 @@ mod tests {
     #[test]
     fn test_vm_save_restore_state() {
         let vm = setup_vm();
-        // Irqchips, clock and pitstate are not configured so trying to save state should fail.
+        // Irqchips and clock are not configured so trying to save state should fail.
         vm.save_state().unwrap_err();
 
         let vm = setup_vm_with_memory(0x1000);
         vm.setup_irqchip().unwrap();
+        // The VM has no in-kernel PIT.
+        vm.fd().get_pit2().unwrap_err();
 
         let vm_state = vm.save_state().unwrap();
-        assert_eq!(
-            vm_state.pitstate.flags | KVM_PIT_SPEAKER_DUMMY,
-            KVM_PIT_SPEAKER_DUMMY
-        );
         assert_eq!(vm_state.pic_master.chip_id, KVM_IRQCHIP_PIC_MASTER);
         assert_eq!(vm_state.pic_slave.chip_id, KVM_IRQCHIP_PIC_SLAVE);
         assert_eq!(vm_state.ioapic.chip_id, KVM_IRQCHIP_IOAPIC);

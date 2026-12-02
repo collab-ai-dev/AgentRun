@@ -16,8 +16,8 @@
 //!   (`clone3` into the cgroup leaf, Landlock, `close_range`, the VMM account), which runs only on
 //!   Linux.
 //! - [`slow_steps`]: the watch of slow restore steps.
-//! - [`proofs`]: the start-up proofs a node asks of its binary: the data runs of a load and the
-//!   direct I/O of a host block device.
+//! - [`proofs`]: the start-up proofs a node asks of its binary that need no guest: the data runs of
+//!   a load, the discard of an `Async` drive and the direct I/O of a host block device.
 
 #![deny(unsafe_code)]
 

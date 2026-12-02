@@ -50,6 +50,13 @@ pub struct CreateSnapshotParams {
     /// Activated virtio-block devices are always fsync'd, independently of this.
     #[serde(default = "default_sync_snapshot_files")]
     pub sync_snapshot_files: bool,
+    /// Where the guest memory starts in an existing memory file: a diff snapshot writes into it
+    /// at this offset, and never creates, truncates or resizes it.
+    #[serde(default)]
+    pub mem_file_offset: Option<u64>,
+    /// Whether the memory file is written with direct I/O.
+    #[serde(default)]
+    pub mem_file_direct: bool,
 }
 
 /// Default value for [CreateSnapshotParams::sync_snapshot_files].
@@ -124,6 +131,9 @@ pub struct LoadSnapshotParams {
     pub clock_realtime: bool,
     /// Selects the huge-page configuration to use for the restored microVM.
     pub huge_pages: SnapshotLoadHugePageConfig,
+    /// The data runs of the memory file (byte offset and length, in order); outside them the
+    /// file is holes. Absent, the load seeks the holes.
+    pub mem_runs: Option<Vec<[u64; 2]>>,
 }
 
 /// Stores the configuration for loading a snapshot that is provided by the user.
@@ -162,6 +172,9 @@ pub struct LoadSnapshotConfig {
     /// Selects the huge-page configuration to use for the restored microVM.
     #[serde(default)]
     pub huge_pages: SnapshotLoadHugePageConfig,
+    /// The data runs of the memory file, `[offset, length]` pairs in order.
+    #[serde(default)]
+    pub mem_runs: Option<Vec<[u64; 2]>>,
 }
 
 /// Stores the configuration used for managing snapshot memory.

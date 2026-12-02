@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 07:49:00 +0800
+Subject: [PATCH] virtio-block: discard on the async engine
+
+Upstream refuses `discard` on an `Async` drive (`DiscardAsyncUnsupported`),
+so a guest whose drives run on io_uring could not trim at all: `fstrim`
+answered unsupported, and the blocks it freed stayed allocated on the
+host.
+
+`PUT /drives/{id}` now accepts `{"io_engine": "Async", "discard": true}`.
+A discard runs on the device's thread with the sync engine's calls (a
+punched hole, `FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE`, for a
+regular file; `BLKDISCARD` for a block device); reads, writes and
+flushes stay on io_uring. A discard covers at most 128 MiB, as before.
+No seccomp rule changes: `fallocate` and `BLKDISCARD` are already
+allowed.
+---
+ .../src/devices/virtio/block/virtio/device.rs | 16 ++++-----
+ .../virtio/block/virtio/io/async_io.rs        |  6 ++--
+ .../src/devices/virtio/block/virtio/io/mod.rs | 33 +++++++++++++++++++
+ 3 files changed, 44 insertions(+), 11 deletions(-)
+
+diff --git a/src/vmm/src/devices/virtio/block/virtio/device.rs b/src/vmm/src/devices/virtio/block/virtio/device.rs
+index af0601b..93dfc3f 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/device.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/device.rs
+@@ -536,10 +536,6 @@ impl VirtioBlock {
+             return Err(VirtioBlockError::DiscardReadOnlyUnsupported);
+         }
+ 
+-        if config.discard && config.file_engine_type == FileEngineType::Async {
+-            return Err(VirtioBlockError::DiscardAsyncUnsupported);
+-        }
+-
+         let num_queues = config
+             .num_queues
+             .map_or(DEFAULT_BLOCK_NUM_QUEUES, NonZeroU16::get);
+@@ -1455,7 +1451,7 @@ mod tests {
+         assert_eq!(block.config_space.discard_sector_alignment, 8);
+ 
+         let async_config = VirtioBlockConfig {
+-            drive_id: "discard_async_unsupported".to_string(),
++            drive_id: "discard_async".to_string(),
+             path_on_host: path,
+             is_root_device: false,
+             partuuid: None,
+@@ -1470,10 +1466,12 @@ mod tests {
+             blk_size: None,
+             topology: None,
+         };
+-        assert!(matches!(
+-            VirtioBlock::new(async_config),
+-            Err(VirtioBlockError::DiscardAsyncUnsupported)
+-        ));
++        // An async drive discards on the device's thread.
++        let async_block = VirtioBlock::new(async_config).unwrap();
++        assert_eq!(
++            async_block.avail_features & (1u64 << VIRTIO_BLK_F_DISCARD),
++            1u64 << VIRTIO_BLK_F_DISCARD
++        );
+ 
+         let f = TempFile::new().unwrap();
+         f.as_file().set_len(0x1000).unwrap();
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs b/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
+index 570c8b1..f343633 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/async_io.rs
+@@ -199,8 +199,10 @@ impl AsyncFileEngine {
+             })
+     }
+ 
+-    pub fn discard(&mut self, _range: (u64, u32)) -> Result<u32, AsyncIoError> {
+-        Err(AsyncIoError::NotImplemented)
++    /// Discards `range` on the device's thread with the sync engine's calls: a punched hole for
++    /// a regular file, `BLKDISCARD` for a block device. Reads, writes and flushes stay on the ring.
++    pub fn discard(&mut self, range: (u64, u32)) -> Result<u32, AsyncIoError> {
++        super::sync_io::file_discard_range(&self.file, range).map_err(AsyncIoError::IO)
+     }
+ 
+     pub fn kick_submission_queue(&mut self) -> Result<(), AsyncIoError> {
+diff --git a/src/vmm/src/devices/virtio/block/virtio/io/mod.rs b/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
+index 543916c..1dc6e75 100644
+--- a/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
++++ b/src/vmm/src/devices/virtio/block/virtio/io/mod.rs
+@@ -584,3 +584,36 @@ pub mod tests {
+         ));
+     }
+ }
++
++#[cfg(test)]
++mod async_discard_tests {
++    use std::io::{Read, Seek, SeekFrom, Write};
++
++    use vmm_sys_util::tempfile::TempFile;
++
++    use super::*;
++
++    #[test]
++    fn test_async_discard_punches_a_hole() {
++        let mut file = TempFile::new().unwrap().into_file();
++        file.write_all(&[0x5a; 8192]).unwrap();
++        let mut engine =
++            FileEngine::from_file(file.try_clone().unwrap(), FileEngineType::Async).unwrap();
++
++        match engine.discard((4096, 4096), PendingRequest::default()) {
++            Ok(FileEngineOk::Executed(RequestOk { count, .. })) => assert_eq!(count, 4096),
++            // A filesystem without hole punching refuses; that is the host's, not the engine's.
++            Err(RequestError {
++                error: BlockIoError::Async(AsyncIoError::IO(err)),
++                ..
++            }) if err.raw_os_error() == Some(libc::EOPNOTSUPP) => return,
++            other => panic!("unexpected discard result: {other:?}"),
++        }
++
++        let mut data = vec![0u8; 8192];
++        file.seek(SeekFrom::Start(0)).unwrap();
++        file.read_exact(&mut data).unwrap();
++        assert!(data[..4096].iter().all(|&b| b == 0x5a));
++        assert!(data[4096..].iter().all(|&b| b == 0));
++    }
++}

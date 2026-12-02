@@ -161,6 +161,19 @@ pub enum VmmAction {
     UpdateMachineConfiguration(MachineConfigUpdate),
     /// Hot-unplug a device.
     HotUnplugDevice(VirtioDeviceId, bool),
+    /// Move each vCPU thread into the cgroup the process was lent. Pre-boot only.
+    ConfineVcpus(crate::vstate::vcpu_cgroup::VcpuCgroupConfig),
+    /// Take and clear the pages the guest wrote, into a dirty set file. Post-boot only.
+    HarvestDirtyPages(crate::vstate::dirty_rounds::DirtyPagesConfig),
+    /// Give the pages of a dirty set file back to the device dirty record. Post-boot only.
+    RestoreDirtyPages(crate::vstate::dirty_rounds::DirtyPagesConfig),
+    /// Choose where the VM finds the pages its guest wrote.
+    SetWrittenPages(crate::vstate::written_pages::WrittenPagesRequest),
+    /// Lend the memory layers the next load maps. Pre-boot only.
+    SetMemoryLayers(crate::vstate::memory::layers::MemoryLayers),
+    /// Advise how the kernel reads guest memory in: armed for the next load before boot,
+    /// applied at once after.
+    SetMemoryReadAdvice(crate::vstate::memory::read_advice::ReadAdviceConfig),
 }
 
 /// Wrapper for all errors associated with VMM actions.
@@ -210,6 +223,14 @@ pub enum VmmActionError {
     NotSupported(String),
     /// The requested operation is not supported after starting the microVM.
     OperationNotSupportedPostBoot,
+    /// vCPU cgroup error: {0}
+    VcpuCgroup(#[from] crate::vstate::vcpu_cgroup::VcpuCgroupError),
+    /// Dirty pages error: {0}
+    DirtyRounds(#[from] crate::vstate::dirty_rounds::DirtyRoundsError),
+    /// Written pages error: {0}
+    WrittenPages(#[from] crate::vstate::written_pages::WrittenPagesError),
+    /// Memory read advice error: {0}
+    ReadAdvice(#[from] crate::vstate::memory::read_advice::ReadAdviceError),
     /// The requested operation is not supported before starting the microVM.
     OperationNotSupportedPreBoot,
     /// Start microvm error: {0}
@@ -524,6 +545,20 @@ impl<'a> PrebootApiController<'a> {
                 )),
             SetEntropyDevice(config) => self.set_entropy_device(config),
             SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
+            ConfineVcpus(config) => crate::vstate::vcpu_cgroup::confine(&config)
+                .map(|()| VmmData::Empty)
+                .map_err(VmmActionError::VcpuCgroup),
+            SetWrittenPages(request) => crate::vstate::written_pages::set_before_load(request)
+                .map(|()| VmmData::Empty)
+                .map_err(VmmActionError::WrittenPages),
+            SetMemoryLayers(layers) => {
+                crate::vstate::memory::layers::set_pending(layers);
+                Ok(VmmData::Empty)
+            }
+            SetMemoryReadAdvice(config) => {
+                crate::vstate::memory::read_advice::arm(config.advice);
+                Ok(VmmData::Empty)
+            }
             // Operations not allowed pre-boot.
             CreateSnapshot(_)
             | FlushMetrics
@@ -541,6 +576,8 @@ impl<'a> PrebootApiController<'a> {
             | GetFreePageHintingStatus
             | StopFreePageHinting
             | HotUnplugDevice(..)
+            | HarvestDirtyPages(_)
+            | RestoreDirtyPages(_)
             | SendCtrlAltDel => Err(VmmActionError::OperationNotSupportedPreBoot),
         }
     }
@@ -835,6 +872,34 @@ impl RuntimeApiController {
                 .hot_unplug_device(device_id, event_manager, force)
                 .map(|()| VmmData::Empty),
             Pause => self.pause(),
+            SetMemoryReadAdvice(config) => crate::vstate::memory::read_advice::advise_vm(
+                &self.vmm.lock().expect("Poisoned lock"),
+                config.advice,
+            )
+            .map(|()| VmmData::Empty)
+            .map_err(VmmActionError::ReadAdvice),
+            SetWrittenPages(request) => {
+                let vmm = self.vmm.lock().expect("Poisoned lock");
+                let paused = vmm.instance_info.state == crate::vmm_config::instance_info::VmState::Paused;
+                match vmm.vm.as_kvm() {
+                    Some(vm) => crate::vstate::written_pages::set_after_boot(vm, paused, request)
+                        .map(|()| VmmData::Empty)
+                        .map_err(VmmActionError::WrittenPages),
+                    None => Err(VmmActionError::NotSupported("written pages need KVM".into())),
+                }
+            }
+            HarvestDirtyPages(config) => crate::vstate::dirty_rounds::harvest(
+                &self.vmm.lock().expect("Poisoned lock"),
+                &config,
+            )
+            .map(|()| VmmData::Empty)
+            .map_err(VmmActionError::DirtyRounds),
+            RestoreDirtyPages(config) => crate::vstate::dirty_rounds::restore(
+                &self.vmm.lock().expect("Poisoned lock"),
+                &config,
+            )
+            .map(|()| VmmData::Empty)
+            .map_err(VmmActionError::DirtyRounds),
             PutMMDS(value) => mmds_put_data(
                 self.vmm
                     .lock()
@@ -916,6 +981,8 @@ impl RuntimeApiController {
             | SetEntropyDevice(_)
             | SetMemoryHotplugDevice(_)
             | StartMicroVm
+            | ConfineVcpus(_)
+            | SetMemoryLayers(_)
             | UpdateMachineConfiguration(_) => Err(VmmActionError::OperationNotSupportedPostBoot),
         }
     }
@@ -1328,6 +1395,8 @@ mod tests {
                 snapshot_path: PathBuf::new(),
                 mem_file_path: PathBuf::new(),
                 sync_snapshot_files: true,
+                mem_file_offset: None,
+                mem_file_direct: false,
             },
         )));
         check_unsupported(preboot_request(VmmAction::SendCtrlAltDel));
@@ -1423,6 +1492,7 @@ mod tests {
                 vsock_override: None,
                 clock_realtime: false,
                 huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+                mem_runs: None,
             },
         )));
         check_unsupported(runtime_request(VmmAction::SetEntropyDevice(

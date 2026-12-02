@@ -1,0 +1,421 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AgentRun <agentrun@invalid>
+Date: Wed, 2 Dec 2026 08:25:12 +0800
+Subject: [PATCH] vmm: advise how the kernel reads guest memory in from its
+ files
+
+A restored guest faults its first touches in from its memory file, and
+the kernel reads a window of the device's read-ahead around each: in a
+burst of restores from uncached files that multiplies the disk's reads
+several times over, while a guest restored alone is 50 to 80 % slower
+reading a page at a time. Guests of one image read the same windows of
+a DAX pmem file into one page cache too.
+
+`PUT /memory-read-advice {"advice": "random"}` or `{"advice":
+"normal"}` (unknown fields refused):
+
+- Before a load, the advice is armed and taken by the next `File` load,
+  which advises each range it maps from a file, a piece of the memory
+  file or of a layer (`MADV_RANDOM` or `MADV_NORMAL`), and the file each
+  restored pmem device maps.
+- After it, running or paused, all guest memory and every pmem device's
+  file are advised at once.
+- A failed advice fails the load; at run time the request answers 400.
+
+No seccomp rule changes: the VMM thread already allows `madvise`.
+
+Logic in `src/vmm/src/vstate/memory/read_advice.rs`.
+---
+ .../src/api_server/parsed_request.rs          |   2 +
+ .../api_server/request/memory_read_advice.rs  |  36 ++++
+ src/firecracker/src/api_server/request/mod.rs |   1 +
+ src/vmm/src/devices/virtio/pmem/persist.rs    |   2 +
+ src/vmm/src/persist.rs                        |   2 +
+ src/vmm/src/rpc_interface.rs                  |  15 ++
+ src/vmm/src/vstate/memory.rs                  |   2 +
+ src/vmm/src/vstate/memory/pieces.rs           |  12 +-
+ src/vmm/src/vstate/memory/read_advice.rs      | 183 ++++++++++++++++++
+ 9 files changed, 252 insertions(+), 3 deletions(-)
+ create mode 100644 src/firecracker/src/api_server/request/memory_read_advice.rs
+ create mode 100644 src/vmm/src/vstate/memory/read_advice.rs
+
+diff --git a/src/firecracker/src/api_server/parsed_request.rs b/src/firecracker/src/api_server/parsed_request.rs
+index 540c7c1..be86367 100644
+--- a/src/firecracker/src/api_server/parsed_request.rs
++++ b/src/firecracker/src/api_server/parsed_request.rs
+@@ -25,6 +25,7 @@ use super::request::machine_configuration::{
+     parse_get_machine_config, parse_patch_machine_config, parse_put_machine_config,
+ };
+ use super::request::memory_layers::parse_put_memory_layers;
++use super::request::memory_read_advice::parse_put_memory_read_advice;
+ use super::request::metrics::parse_put_metrics;
+ use super::request::mmds::{parse_get_mmds, parse_patch_mmds, parse_put_mmds};
+ use super::request::net::{parse_patch_net, parse_put_net};
+@@ -127,6 +128,7 @@ impl TryFrom<&Request> for ParsedRequest {
+             (Method::Put, "memory-layers", Some(body)) => {
+                 parse_put_memory_layers(body, &request.files)
+             }
++            (Method::Put, "memory-read-advice", Some(body)) => parse_put_memory_read_advice(body),
+             (Method::Put, "entropy", Some(body)) => parse_put_entropy(body),
+             (Method::Put, "hotplug", Some(body)) if path_tokens.next() == Some("memory") => {
+                 parse_put_memory_hotplug(body)
+diff --git a/src/firecracker/src/api_server/request/memory_read_advice.rs b/src/firecracker/src/api_server/request/memory_read_advice.rs
+new file mode 100644
+index 0000000..8de5e93
+--- /dev/null
++++ b/src/firecracker/src/api_server/request/memory_read_advice.rs
+@@ -0,0 +1,36 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++use vmm::rpc_interface::VmmAction;
++use vmm::vstate::memory::read_advice::ReadAdviceConfig;
++
++use super::super::parsed_request::{ParsedRequest, RequestError};
++use super::Body;
++
++pub(crate) fn parse_put_memory_read_advice(body: &Body) -> Result<ParsedRequest, RequestError> {
++    let config = serde_json::from_slice::<ReadAdviceConfig>(body.raw())?;
++    Ok(ParsedRequest::new_sync(VmmAction::SetMemoryReadAdvice(
++        config,
++    )))
++}
++
++#[cfg(test)]
++mod tests {
++    use vmm::vstate::memory::read_advice::ReadAdvice;
++
++    use super::*;
++    use crate::api_server::parsed_request::tests::vmm_action_from_request;
++
++    #[test]
++    fn test_parse_put_memory_read_advice() {
++        assert_eq!(
++            vmm_action_from_request(
++                parse_put_memory_read_advice(&Body::new(r#"{"advice": "random"}"#)).unwrap()
++            ),
++            VmmAction::SetMemoryReadAdvice(ReadAdviceConfig {
++                advice: ReadAdvice::Random
++            })
++        );
++        parse_put_memory_read_advice(&Body::new(r#"{"advice": "willneed"}"#)).unwrap_err();
++    }
++}
+diff --git a/src/firecracker/src/api_server/request/mod.rs b/src/firecracker/src/api_server/request/mod.rs
+index ddb41f6..57e4155 100644
+--- a/src/firecracker/src/api_server/request/mod.rs
++++ b/src/firecracker/src/api_server/request/mod.rs
+@@ -14,6 +14,7 @@ pub mod instance_info;
+ pub mod logger;
+ pub mod machine_configuration;
+ pub mod memory_layers;
++pub mod memory_read_advice;
+ pub mod metrics;
+ pub mod mmds;
+ pub mod net;
+diff --git a/src/vmm/src/devices/virtio/pmem/persist.rs b/src/vmm/src/devices/virtio/pmem/persist.rs
+index 0f945a2..ce1ced9 100644
+--- a/src/vmm/src/devices/virtio/pmem/persist.rs
++++ b/src/vmm/src/devices/virtio/pmem/persist.rs
+@@ -76,6 +76,8 @@ impl<'a> Persist<'a> for Pmem {
+         )?;
+         pmem.rate_limiter = RateLimiter::restore((), &state.rate_limiter_state)
+             .map_err(PmemPersistError::RateLimiter)?;
++        crate::vstate::memory::read_advice::advise_pmem_at_load(&pmem.mmap)
++            .map_err(|err| PmemPersistError::Pmem(PmemError::BackingFile(err)))?;
+ 
+         Ok(pmem)
+     }
+diff --git a/src/vmm/src/persist.rs b/src/vmm/src/persist.rs
+index 51d78b6..88e7a39 100644
+--- a/src/vmm/src/persist.rs
++++ b/src/vmm/src/persist.rs
+@@ -394,6 +394,8 @@ pub fn restore_from_snapshot(
+ ) -> Result<Arc<Mutex<Vmm>>, RestoreFromSnapshotError> {
+     // The load takes the layers lent before it, whether it succeeds or not.
+     let layers = crate::vstate::memory::layers::take_pending();
++    // And the read advice armed before it.
++    crate::vstate::memory::read_advice::begin_load();
+     let mut microvm_state = snapshot_state_from_file(&params.snapshot_path)?;
+     for entry in &params.network_overrides {
+         // Only the active transport carries virtio device state, so we look at whichever
+diff --git a/src/vmm/src/rpc_interface.rs b/src/vmm/src/rpc_interface.rs
+index 477a5fe..b657f20 100644
+--- a/src/vmm/src/rpc_interface.rs
++++ b/src/vmm/src/rpc_interface.rs
+@@ -171,6 +171,9 @@ pub enum VmmAction {
+     SetWrittenPages(crate::vstate::written_pages::WrittenPagesRequest),
+     /// Lend the memory layers the next load maps. Pre-boot only.
+     SetMemoryLayers(crate::vstate::memory::layers::MemoryLayers),
++    /// Advise how the kernel reads guest memory in: armed for the next load before boot,
++    /// applied at once after.
++    SetMemoryReadAdvice(crate::vstate::memory::read_advice::ReadAdviceConfig),
+ }
+ 
+ /// Wrapper for all errors associated with VMM actions.
+@@ -226,6 +229,8 @@ pub enum VmmActionError {
+     DirtyRounds(#[from] crate::vstate::dirty_rounds::DirtyRoundsError),
+     /// Written pages error: {0}
+     WrittenPages(#[from] crate::vstate::written_pages::WrittenPagesError),
++    /// Memory read advice error: {0}
++    ReadAdvice(#[from] crate::vstate::memory::read_advice::ReadAdviceError),
+     /// The requested operation is not supported before starting the microVM.
+     OperationNotSupportedPreBoot,
+     /// Start microvm error: {0}
+@@ -550,6 +555,10 @@ impl<'a> PrebootApiController<'a> {
+                 crate::vstate::memory::layers::set_pending(layers);
+                 Ok(VmmData::Empty)
+             }
++            SetMemoryReadAdvice(config) => {
++                crate::vstate::memory::read_advice::arm(config.advice);
++                Ok(VmmData::Empty)
++            }
+             // Operations not allowed pre-boot.
+             CreateSnapshot(_)
+             | FlushMetrics
+@@ -863,6 +872,12 @@ impl RuntimeApiController {
+                 .hot_unplug_device(device_id, event_manager, force)
+                 .map(|()| VmmData::Empty),
+             Pause => self.pause(),
++            SetMemoryReadAdvice(config) => crate::vstate::memory::read_advice::advise_vm(
++                &self.vmm.lock().expect("Poisoned lock"),
++                config.advice,
++            )
++            .map(|()| VmmData::Empty)
++            .map_err(VmmActionError::ReadAdvice),
+             SetWrittenPages(request) => {
+                 let vmm = self.vmm.lock().expect("Poisoned lock");
+                 let paused = vmm.instance_info.state == crate::vmm_config::instance_info::VmState::Paused;
+diff --git a/src/vmm/src/vstate/memory.rs b/src/vmm/src/vstate/memory.rs
+index ea62806..28948dd 100644
+--- a/src/vmm/src/vstate/memory.rs
++++ b/src/vmm/src/vstate/memory.rs
+@@ -45,6 +45,8 @@ const GUEST_MEMORY_ALIGNMENT: usize = mib_to_bytes(2);
+ pub mod layers;
+ /// Guest memory restored from a snapshot file, mapped in pieces.
+ pub mod pieces;
++/// How the kernel reads guest memory in from its files.
++pub mod read_advice;
+ 
+ const HUGETLB_FLAG_MASK: libc::c_int = libc::MAP_HUGETLB | (0x3F << libc::MAP_HUGE_SHIFT);
+ 
+diff --git a/src/vmm/src/vstate/memory/pieces.rs b/src/vmm/src/vstate/memory/pieces.rs
+index 17778cd..1c7c2d8 100644
+--- a/src/vmm/src/vstate/memory/pieces.rs
++++ b/src/vmm/src/vstate/memory/pieces.rs
+@@ -11,6 +11,8 @@
+ //! keeps no page of zeros. No mapping of the file is split, so each piece takes the file's
+ //! `i_mmap_rwsem` once.
+ //!
++//! A load that took read advice ([`super::read_advice`]) advises each range it maps from a file.
++//!
+ //! A load may also map memory layers ([`super::layers`]): each layer run of their run table maps
+ //! from its layer, and each zero run as anonymous memory, in place of the file's own pieces and
+ //! holes.
+@@ -337,10 +339,14 @@ fn map_region(
+         }
+     }
+     madvise(base, size as u64, madvise_flags)?;
++    let read_advice = super::read_advice::load_advice();
+     for piece in pieces {
+-        if piece.source == PieceSource::Anonymous {
+-            let addr = base + u64_to_usize(piece.start - file_start);
+-            madvise(addr, piece.len, libc::MADV_NOHUGEPAGE)?;
++        let addr = base + u64_to_usize(piece.start - file_start);
++        match (piece.source, read_advice) {
++            (PieceSource::Anonymous, _) => madvise(addr, piece.len, libc::MADV_NOHUGEPAGE)?,
++            // The advice a load takes covers each range it maps from a file.
++            (_, Some(advice)) => madvise(addr, piece.len, advice.flag())?,
++            (_, None) => {}
+         }
+     }
+ 
+diff --git a/src/vmm/src/vstate/memory/read_advice.rs b/src/vmm/src/vstate/memory/read_advice.rs
+new file mode 100644
+index 0000000..ca8a664
+--- /dev/null
++++ b/src/vmm/src/vstate/memory/read_advice.rs
+@@ -0,0 +1,183 @@
++// Copyright 2026 AgentRun authors.
++// SPDX-License-Identifier: Apache-2.0
++
++//! How the kernel reads guest memory in from its files.
++//!
++//! A restored guest faults its first touches in from its memory file, and the kernel reads a
++//! window of the device's read-ahead around each: in a burst of restores from uncached files that
++//! multiplies the disk's reads, while a guest restored alone is much slower reading a page at a
++//! time. `PUT /memory-read-advice {"advice": "random" | "normal"}` chooses:
++//!
++//! - before a load, the advice is armed, and the next `File` load takes it: it advises each range
++//!   it maps from a file (`MADV_RANDOM` or `MADV_NORMAL`), and the file each pmem device maps;
++//! - after it, running or paused, all guest memory and every pmem device's file are advised at
++//!   once.
++//!
++//! A failed advice fails the load; at run time the request answers 400.
++
++use std::sync::Mutex;
++
++use serde::{Deserialize, Serialize};
++use vm_memory::GuestMemoryBackend;
++
++use crate::Vmm;
++use crate::devices::virtio::device::VirtioDeviceType;
++use crate::devices::virtio::pmem::device::{Pmem, PmemMmap};
++use crate::utils::u64_to_usize;
++
++/// The advice armed for the next load.
++static ARMED: Mutex<Option<ReadAdvice>> = Mutex::new(None);
++/// The advice of the load in progress.
++static LOAD: Mutex<Option<ReadAdvice>> = Mutex::new(None);
++
++/// How the kernel reads guest memory in.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
++#[serde(rename_all = "snake_case")]
++pub enum ReadAdvice {
++    /// A page at a time (`MADV_RANDOM`).
++    Random,
++    /// With the read-ahead around each fault (`MADV_NORMAL`).
++    Normal,
++}
++
++impl ReadAdvice {
++    /// The `madvise` advice.
++    pub fn flag(self) -> libc::c_int {
++        match self {
++            ReadAdvice::Random => libc::MADV_RANDOM,
++            ReadAdvice::Normal => libc::MADV_NORMAL,
++        }
++    }
++}
++
++/// The body of `PUT /memory-read-advice`.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
++#[serde(deny_unknown_fields)]
++pub struct ReadAdviceConfig {
++    /// The advice.
++    pub advice: ReadAdvice,
++}
++
++/// Errors of the read advice.
++#[derive(Debug, thiserror::Error, displaydoc::Display)]
++pub enum ReadAdviceError {
++    /// madvise of guest memory: {0}
++    Memory(std::io::Error),
++    /// madvise of a pmem device's file: {0}
++    Pmem(std::io::Error),
++}
++
++/// Advises `len` bytes at `addr`.
++pub fn advise(addr: usize, len: usize, advice: ReadAdvice) -> std::io::Result<()> {
++    if len == 0 {
++        return Ok(());
++    }
++    // SAFETY: the caller names a range it mapped.
++    if unsafe { libc::madvise(addr as *mut libc::c_void, len, advice.flag()) } != 0 {
++        return Err(std::io::Error::last_os_error());
++    }
++    Ok(())
++}
++
++/// Advises the file a pmem device maps.
++pub fn advise_pmem(mmap: &PmemMmap, advice: ReadAdvice) -> std::io::Result<()> {
++    let page = crate::arch::host_page_size() as u64;
++    let len = mmap.file_len.div_ceil(page) * page;
++    advise(
++        u64_to_usize(mmap.mmap_ptr),
++        u64_to_usize(len.min(mmap.mmap_len)),
++        advice,
++    )
++}
++
++/// Arms the advice of the next load.
++pub fn arm(advice: ReadAdvice) {
++    *ARMED.lock().expect("Poisoned lock") = Some(advice);
++}
++
++/// At the start of a load: the advice armed becomes the load's; the load takes it.
++pub fn begin_load() -> Option<ReadAdvice> {
++    let advice = ARMED.lock().expect("Poisoned lock").take();
++    *LOAD.lock().expect("Poisoned lock") = advice;
++    advice
++}
++
++/// The advice of the load in progress.
++pub fn load_advice() -> Option<ReadAdvice> {
++    *LOAD.lock().expect("Poisoned lock")
++}
++
++/// Advises, while a load takes advice, the file a restored pmem device maps.
++pub fn advise_pmem_at_load(mmap: &PmemMmap) -> std::io::Result<()> {
++    match load_advice() {
++        Some(advice) => advise_pmem(mmap, advice),
++        None => Ok(()),
++    }
++}
++
++/// `PUT /memory-read-advice` after boot: advises all guest memory and every pmem device's file.
++pub fn advise_vm(vmm: &Vmm, advice: ReadAdvice) -> Result<(), ReadAdviceError> {
++    if let Some(vm) = vmm.vm.as_kvm() {
++        for region in vm.guest_memory().iter() {
++            advise(region.as_ptr() as usize, region.size(), advice)
++                .map_err(ReadAdviceError::Memory)?;
++        }
++    }
++    let mut result = Ok(());
++    vmm.device_manager.for_each_virtio_device(|kind, device| {
++        if kind != VirtioDeviceType::Pmem || result.is_err() {
++            return;
++        }
++        if let Some(pmem) = device.as_any().downcast_ref::<Pmem>() {
++            result = advise_pmem(&pmem.mmap, advice).map_err(ReadAdviceError::Pmem);
++        }
++    });
++    result
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_config_parse() {
++        let config: ReadAdviceConfig = serde_json::from_str(r#"{"advice": "random"}"#).unwrap();
++        assert_eq!(config.advice, ReadAdvice::Random);
++        assert_eq!(config.advice.flag(), libc::MADV_RANDOM);
++        let config: ReadAdviceConfig = serde_json::from_str(r#"{"advice": "normal"}"#).unwrap();
++        assert_eq!(config.advice.flag(), libc::MADV_NORMAL);
++        serde_json::from_str::<ReadAdviceConfig>(r#"{"advice": "sequential"}"#).unwrap_err();
++        serde_json::from_str::<ReadAdviceConfig>(r#"{"advice": "random", "x": 1}"#).unwrap_err();
++    }
++
++    #[test]
++    fn test_armed_advice_is_taken_by_one_load() {
++        arm(ReadAdvice::Random);
++        assert_eq!(begin_load(), Some(ReadAdvice::Random));
++        assert_eq!(load_advice(), Some(ReadAdvice::Random));
++        assert_eq!(begin_load(), None);
++        assert_eq!(load_advice(), None);
++    }
++
++    #[test]
++    fn test_advise_a_mapping() {
++        let page = crate::arch::host_page_size();
++        // SAFETY: a fresh anonymous mapping, unmapped below.
++        let addr = unsafe {
++            libc::mmap(
++                std::ptr::null_mut(),
++                4 * page,
++                libc::PROT_READ,
++                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                -1,
++                0,
++            )
++        };
++        assert_ne!(addr, libc::MAP_FAILED);
++        advise(addr as usize, 4 * page, ReadAdvice::Random).unwrap();
++        advise(addr as usize, 4 * page, ReadAdvice::Normal).unwrap();
++        // SAFETY: the mapping made above.
++        unsafe { libc::munmap(addr, 4 * page) };
++        advise(addr as usize, page, ReadAdvice::Random).unwrap_err();
++    }
++}

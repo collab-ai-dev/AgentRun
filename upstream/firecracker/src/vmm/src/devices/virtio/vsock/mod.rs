@@ -14,8 +14,10 @@
 mod csm;
 mod device;
 mod event_handler;
+mod event_loop;
 pub mod metrics;
 mod packet;
+mod restore_reset;
 pub mod persist;
 pub mod test_utils;
 mod unix;
@@ -196,4 +198,10 @@ pub trait VsockBackend: VsockChannel + VsockEpollListener + Send {
     /// Reset the backend, dropping all active connections and removing its listeners
     /// from the poll set.
     fn reset(&mut self);
+
+    /// The interest of a backend whose descriptors the VMM's event loop watches one by one; none
+    /// for a backend that owns an epoll.
+    fn loop_interest(&mut self) -> Option<&mut unix::LoopInterest> {
+        None
+    }
 }
