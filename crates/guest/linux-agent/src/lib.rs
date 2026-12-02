@@ -6,6 +6,7 @@
 #![deny(unsafe_code)]
 
 pub mod android;
+pub mod application;
 pub mod cgroup;
 pub mod env_exec;
 pub mod env_file;

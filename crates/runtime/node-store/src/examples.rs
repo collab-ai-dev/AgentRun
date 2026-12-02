@@ -235,6 +235,7 @@ pub(crate) fn record(draw: &mut Draw, tenant: TenantId, state: NodeState) -> San
         archive_target: draw.chance(30).then(|| "s3://agentrun-archive/cell-a".to_owned()),
         archive_after_secs: draw.chance(30).then(|| 600 + draw.below(3_600)),
         replica_period_secs: draw.chance(10).then_some(60),
+        diagnostics: None,
         network: section(json!({
             "policy_digest": format!("sha256:{:064x}", u128::from(draw.next())),
             "slot": draw.below(4_096),

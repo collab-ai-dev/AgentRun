@@ -548,6 +548,19 @@ impl<D: Driver + 'static> Engine<D> {
                     }
                 };
                 match vm {
+                    Some(vm)
+                        if vm.manifest.owner_lease.generation == generation
+                            && crate::entry::disk_pause::is_cold(entry) =>
+                    {
+                        // A boot over a checkpoint's disks interrupted after its VM started: the
+                        // guest never received its environment and application, so nothing
+                        // finalizes it.
+                        if let Some(live) = self.adopt(&vm, generation) {
+                            core.launched(sandbox, live.generation, &live.vm, None, None);
+                            core.live.file(sandbox, live);
+                        }
+                        self.quarantine(entry, Some(vm.backend_id), Some(&operation), report)
+                    }
                     Some(vm) if vm.manifest.owner_lease.generation == generation => {
                         let Some(live) = self.adopt(&vm, generation) else {
                             return self.quarantine(

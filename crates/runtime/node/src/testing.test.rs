@@ -75,6 +75,8 @@ pub enum FakeFault {
     ResizeFails(Disposition),
     /// The next started guest never answers.
     GuestSilent,
+    /// Every checkpoint holds its memory whole as one image (a flag, never taken).
+    WholeMemory,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -103,6 +105,8 @@ struct HostState {
     procs: BTreeMap<BackendId, Proc>,
     faults: Vec<FakeFault>,
     calls: Vec<&'static str>,
+    /// The CPU time every VMM reads, in microseconds past its 1 ms start.
+    cpu_usec: u64,
 }
 
 /// The fake host: its VMMs outlive every engine built over it.
@@ -113,6 +117,12 @@ pub struct FakeHost {
 }
 
 impl FakeHost {
+    /// Every VMM uses `usec` more CPU time.
+    pub fn burn_cpu(&self, usec: u64) {
+        let mut state = self.state.lock();
+        state.cpu_usec = state.cpu_usec.saturating_add(usec);
+    }
+
     /// Arms a fault for the next call of its kind.
     pub fn inject(&self, fault: FakeFault) {
         self.state.lock().faults.push(fault);
@@ -393,9 +403,18 @@ impl Driver for FakeDriver {
         let state = self.host.state.lock();
         let spec = state.procs.get(&vm.backend_id)?.description.spec();
         Some(agentrun_vmm_driver::VmUsage {
-            cpu_usec: 1_000,
+            cpu_usec: 1_000 + state.cpu_usec,
             memory_bytes: spec.size.mem_mib() << 20,
         })
+    }
+
+    fn vm_description(&self, vm: &FakeVm) -> Option<VmDescription> {
+        self.host
+            .state
+            .lock()
+            .procs
+            .get(&vm.backend_id)
+            .map(|proc| proc.description.clone())
     }
 
     fn vm_oom_kills(&self, vm: &FakeVm) -> Option<u64> {
@@ -609,28 +628,69 @@ impl Driver for FakeDriver {
         Ok(Checkpointed { capture, exit })
     }
 
+    fn end_keeping_disks(
+        &self,
+        op: OperationId,
+        vm: FakeVm,
+    ) -> std::result::Result<Ended, HandleBack<FakeVm>> {
+        self.call("end_keeping_disks");
+        if let Err(error) = self.live(&vm, "end_keeping_disks") {
+            return Err(HandleBack::lost(error));
+        }
+        if let Some(FakeFault::CaptureFails(disposition)) = self
+            .host
+            .take(|fault| matches!(fault, FakeFault::CaptureFails(_)))
+        {
+            if disposition == Disposition::Gone {
+                self.host.exit(vm.backend_id);
+                return Err(HandleBack::lost(failed("end_keeping_disks", disposition)));
+            }
+            return Err(HandleBack::keep(
+                vm,
+                failed("end_keeping_disks", disposition),
+            ));
+        }
+        self.kill(op, vm)
+    }
+
     fn checkpoint_held(
         &self,
         _op: OperationId,
-        _vm: &FakeVm,
-        _request: CaptureRequest<'_>,
+        vm: &FakeVm,
+        request: CaptureRequest<'_>,
     ) -> agentrun_vmm_driver::Result<Capture> {
-        Err(DriverError::unsupported(
-            "checkpoint_held",
-            "the fake holds no VM",
-        ))
+        self.call("checkpoint_held");
+        self.live(vm, "checkpoint_held")?;
+        if let Some(FakeFault::CaptureFails(disposition)) = self
+            .host
+            .take(|fault| matches!(fault, FakeFault::CaptureFails(_)))
+        {
+            if disposition == Disposition::Gone {
+                self.host.exit(vm.backend_id);
+            }
+            return Err(failed("checkpoint_held", disposition));
+        }
+        let (mut capture, _) = self.write_checkpoint(vm, request.dir);
+        capture.form = CaptureForm::Held;
+        Ok(capture)
     }
 
     fn resume_held(
         &self,
         _op: OperationId,
-        _vm: &FakeVm,
-        _capture: &Capture,
+        vm: &FakeVm,
+        capture: &Capture,
     ) -> agentrun_vmm_driver::Result<()> {
-        Err(DriverError::unsupported(
-            "resume_held",
-            "the fake holds no VM",
-        ))
+        self.call("resume_held");
+        self.live(vm, "resume_held")?;
+        if let Some(FakeFault::CaptureFails(disposition)) = self
+            .host
+            .take(|fault| matches!(fault, FakeFault::CaptureFails(_)))
+        {
+            return Err(failed("resume_held", disposition));
+        }
+        let _ = std::fs::remove_dir_all(&capture.dir);
+        Ok(())
     }
 
     fn describe_snapshot(
@@ -645,6 +705,30 @@ impl Driver for FakeDriver {
                 template: checkpoint.template,
             }),
         )
+    }
+
+    fn memory_image(
+        &self,
+        dir: &Path,
+    ) -> agentrun_vmm_driver::Result<Option<agentrun_vmm_driver::MemoryImageLayout>> {
+        let whole = self
+            .host
+            .state
+            .lock()
+            .faults
+            .iter()
+            .any(|fault| matches!(fault, FakeFault::WholeMemory));
+        let Some(checkpoint) = FakeDriver::read_checkpoint(dir).filter(|_| whole) else {
+            return Ok(None);
+        };
+        Ok(Some(agentrun_vmm_driver::MemoryImageLayout {
+            image: MEMORY_FILE.to_owned(),
+            state: CHECKPOINT_FILE.to_owned(),
+            page_size: 4096,
+            regions: vec![(0, checkpoint.description.memory_bytes())],
+            backend: "fake".to_owned(),
+            snapshot_format: "fake-v1".to_owned(),
+        }))
     }
 
     fn validate_snapshot(&self, dir: &Path) -> agentrun_vmm_driver::Result<()> {
@@ -798,6 +882,36 @@ pub struct Script {
     pub guards: Vec<(SandboxId, bool)>,
     /// Guests whose replaced application fails its readiness check.
     pub fail_readiness: Vec<SandboxId>,
+    /// Every drain of diagnostics: the sandbox and the offer it confirmed.
+    pub drains: Vec<(SandboxId, Option<u64>)>,
+    /// Every application a boot launched: the sandbox and its argv.
+    pub launched: Vec<(SandboxId, Vec<String>)>,
+    /// Applications whose readiness probe never passes, by the first argument of their argv.
+    pub never_ready: Vec<String>,
+    /// The readiness probes asked.
+    pub probes: usize,
+    /// Every freeze and thaw of a guest's filesystems: the sandbox and whether it froze.
+    pub freezes: Vec<(SandboxId, bool)>,
+    /// Guests whose agent freezes no filesystem.
+    pub no_freeze: Vec<SandboxId>,
+}
+
+/// A fake guest's diagnostic sample of sequence `seq`, taken by the timer.
+pub fn fake_sample(seq: u64) -> agentrun_guest_wire::operations::DiagnosticSample {
+    serde_json::from_value(serde_json::json!({
+        "seq": seq, "at_unix_ms": 1_000 + seq, "uptime_ms": seq, "trigger": "timer",
+        "period_ms": 5_000, "top_n": 10, "online_cpus": 1, "load1_milli": 0,
+        "load5_milli": 0, "load15_milli": 0, "procs_running": 1, "procs_blocked": 0,
+        "process_count": 1, "thread_count": 1, "truncated": false,
+        "cpu": {"busy_permille": 900, "iowait_permille": 0, "steal_permille": 0},
+        "memory": {"anon_bytes": 1, "available_bytes": 1, "buffers_bytes": 0, "cached_bytes": 0,
+            "dirty_bytes": 0, "free_bytes": 1, "mapped_bytes": 0, "page_tables_bytes": 0,
+            "shmem_bytes": 0, "slab_bytes": 0, "slab_reclaimable_bytes": 0, "total_bytes": 2,
+            "writeback_bytes": 0},
+        "guard": {"early_kills": 0, "rescues": 0, "rescued": false, "early_kill": true},
+        "top": [], "kills": []
+    }))
+    .unwrap()
 }
 
 /// The epoch of a fake guest's run: its generation.
@@ -887,6 +1001,32 @@ impl GuestAgent for FakeGuest {
         _drop_page_cache: bool,
         _bound: Duration,
     ) -> Result<(), GuestError> {
+        Ok(())
+    }
+
+    fn freeze_filesystems(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        let mut script = self.script.lock();
+        if script.no_freeze.contains(&target.sandbox_id) {
+            return Err(GuestError::Unanswered {
+                reason: "this guest does not run `quiesce_guest` yet".into(),
+            });
+        }
+        script.freezes.push((target.sandbox_id, true));
+        Ok(())
+    }
+
+    fn thaw_filesystems(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        self.script.lock().freezes.push((target.sandbox_id, false));
         Ok(())
     }
 
@@ -1035,6 +1175,57 @@ impl GuestAgent for FakeGuest {
         })
     }
 
+    fn start_application(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        request: &agentrun_guest_wire::operations::StartApplicationRequest,
+        _bound: Duration,
+    ) -> Result<crate::subsystems::GuestApplication, GuestError> {
+        if !self.host.answers(target.backend_id) {
+            return Err(GuestError::Unanswered {
+                reason: "the guest is silent".into(),
+            });
+        }
+        let mut script = self.script.lock();
+        script
+            .launched
+            .push((target.sandbox_id, request.command.argv.clone()));
+        script
+            .applications
+            .insert(target.sandbox_id, (1, "running".to_owned()));
+        let (epoch, revision) = script
+            .environments
+            .get(&target.sandbox_id)
+            .map(|(epoch, revision, _)| (epoch.clone(), *revision))
+            .unwrap_or_else(|| (fake_epoch(target), 0));
+        Ok(crate::subsystems::GuestApplication {
+            generation: 1,
+            phase: "running".to_owned(),
+            environment_epoch: epoch,
+            environment_revision: revision,
+            failure: None,
+        })
+    }
+
+    fn probe_application(
+        &self,
+        target: &GuestTarget,
+        _probe: &agentrun_guest_wire::operations::ApplicationProbe,
+        _bound: Duration,
+    ) -> Result<bool, GuestError> {
+        let mut script = self.script.lock();
+        script.probes += 1;
+        let argv0 = script
+            .launched
+            .iter()
+            .rev()
+            .find(|(sandbox, _)| *sandbox == target.sandbox_id)
+            .and_then(|(_, argv)| argv.first().cloned())
+            .unwrap_or_default();
+        Ok(!script.never_ready.contains(&argv0))
+    }
+
     fn replace_application(
         &self,
         target: &GuestTarget,
@@ -1131,6 +1322,34 @@ impl GuestAgent for FakeGuest {
                 .map(|name| sentry(SentryLauncher::Oci, Some(name)))
                 .collect(),
             None => vec![sentry(SentryLauncher::Agent, None)],
+        })
+    }
+
+    fn diagnostics(
+        &self,
+        target: &GuestTarget,
+        request: &agentrun_guest_wire::operations::GetDiagnosticsRequest,
+        _bound: Duration,
+    ) -> Result<agentrun_guest_wire::operations::GetDiagnosticsResponse, GuestError> {
+        if !self.host.answers(target.backend_id) {
+            return Err(GuestError::Unanswered {
+                reason: "the guest is silent".into(),
+            });
+        }
+        let mut script = self.script.lock();
+        script.drains.push((target.sandbox_id, request.ack_offer));
+        // One new sample a drain; what the last confirmed offer named is not offered again.
+        let asked = script
+            .drains
+            .iter()
+            .filter(|(sandbox, _)| *sandbox == target.sandbox_id)
+            .count() as u64;
+        let confirmed = request.ack_offer.unwrap_or(0);
+        Ok(agentrun_guest_wire::operations::GetDiagnosticsResponse {
+            samples: (confirmed + 1..=asked).map(fake_sample).collect(),
+            overwritten: 0,
+            offer: asked,
+            sentries: None,
         })
     }
 
@@ -2110,6 +2329,14 @@ pub struct FakeArchives {
     pub failures: Mutex<Vec<(SandboxId, String)>>,
     /// The node reaches no control store: a standalone node.
     pub unavailable: std::sync::atomic::AtomicBool,
+    /// Every handoff failure told.
+    pub handoff_failures: Mutex<Vec<(SandboxId, crate::HandoffFailure)>>,
+    /// Every replica round committed.
+    pub rounds: Mutex<Vec<crate::subsystems::ReplicaRound>>,
+    /// The next replica answers; `None` is no answer.
+    pub replica_answers: Mutex<Vec<Option<crate::subsystems::ReplicaAnswer>>>,
+    /// Every release sent.
+    pub releases: Mutex<Vec<(SandboxId, u64)>>,
 }
 
 impl FakeArchives {
@@ -2159,5 +2386,48 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
             .lock()
             .push((attempt.sandbox, reason.to_owned()));
         Ok(())
+    }
+
+    fn handoff(
+        &self,
+        attempt: &crate::subsystems::ArchiveAttempt,
+    ) -> Result<crate::subsystems::ArchiveAnswer, BoxError> {
+        self.commits.lock().push(attempt.clone());
+        self.answer()
+    }
+
+    fn fail_handoff(
+        &self,
+        attempt: &crate::subsystems::ArchiveAttempt,
+        failure: crate::HandoffFailure,
+    ) -> Result<(), BoxError> {
+        self.handoff_failures
+            .lock()
+            .push((attempt.sandbox, failure));
+        Ok(())
+    }
+
+    fn replica_commit(
+        &self,
+        round: &crate::subsystems::ReplicaRound,
+    ) -> Result<crate::subsystems::ReplicaAnswer, BoxError> {
+        self.rounds.lock().push(round.clone());
+        let mut answers = self.replica_answers.lock();
+        if answers.is_empty() {
+            return Ok(crate::subsystems::ReplicaAnswer::Committed);
+        }
+        answers.remove(0).ok_or_else(|| {
+            BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a replica commit".to_owned(),
+                reason: "the control store did not answer".to_owned(),
+                retryable: true,
+                location: snafu::location!(),
+            })
+        })
+    }
+
+    fn replica_release(&self, sandbox: SandboxId, tenancy: u64) -> Result<bool, BoxError> {
+        self.releases.lock().push((sandbox, tenancy));
+        Ok(true)
     }
 }

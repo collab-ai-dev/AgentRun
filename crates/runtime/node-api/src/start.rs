@@ -85,15 +85,32 @@ fn refuse_some<T>(value: &Option<T>, what: &str) -> Result<()> {
     }
 }
 
-/// A recording of the guest's diagnostics is refused where a create turns it on: the node runs
-/// no recorder yet. A request that turns it off asks for nothing.
-fn refuse_diagnostics(enabled: Option<bool>) -> Result<()> {
-    if enabled == Some(true) {
-        return Err(NodeApiError::unsupported(
-            "a recording of guest diagnostics is not offered by this node",
+/// The recording of the guest's diagnostics a create turns on; a request that turns it off,
+/// or names none, asks for nothing.
+fn diagnostics_ask(
+    enabled: bool,
+    period_secs: Option<u32>,
+    top_n: Option<u32>,
+    watermark_percent: Option<u32>,
+    include_cmdline: Option<bool>,
+) -> Result<Option<agentrun_node::DiagnosticsAsk>> {
+    if !enabled {
+        return Ok(None);
+    }
+    if period_secs.is_some_and(|secs| !(1..=60).contains(&secs))
+        || top_n.is_some_and(|n| !(1..=32).contains(&n))
+        || watermark_percent.is_some_and(|percent| percent > 100)
+    {
+        return Err(NodeApiError::invalid(
+            "diagnostics: a period of 1 to 60 s, a list of 1 to 32 and a watermark of at most 100",
         ));
     }
-    Ok(())
+    Ok(Some(agentrun_node::DiagnosticsAsk {
+        period_secs,
+        top_n,
+        watermark_percent,
+        include_cmdline: include_cmdline == Some(true),
+    }))
 }
 
 /// A start's environment, checked against the environment's bounds.
@@ -385,8 +402,24 @@ pub(crate) fn workload_start(
     max_budget: Duration,
     native: impl Into<Native>,
 ) -> Result<WorkloadStart> {
-    refuse_diagnostics(workload.diagnostics.as_ref().map(|d| d.enabled))?;
-    refuse_some(&workload.replica_period_secs, "protection replicas")?;
+    let diagnostics = match &workload.diagnostics {
+        Some(d) => diagnostics_ask(
+            d.enabled,
+            d.period_secs,
+            d.top_n,
+            d.watermark_percent,
+            d.include_cmdline,
+        )?,
+        None => None,
+    };
+    if workload
+        .replica_period_secs
+        .is_some_and(|period| period < crate::mobility::MIN_REPLICA_PERIOD_SECS)
+    {
+        return Err(NodeApiError::invalid(
+            "a replica period is at least 30 seconds",
+        ));
+    }
     let environment = environment_of(workload.env.as_ref())?;
     let tenant = attempt.sandbox.tenant();
     let network = network_binding(&workload.network, &tenant, &native.into())?;
@@ -554,6 +587,8 @@ pub(crate) fn workload_start(
             archive_after_secs: workload.archive_after_secs.filter(|secs| *secs > 0),
             early_kill: workload.memory_guard.as_ref().map(|guard| guard.early_kill),
             restart_application: workload.restart_application == Some(true),
+            diagnostics,
+            replica_period_secs: workload.replica_period_secs,
             ..StartOptions::default()
         },
         registered,
@@ -681,7 +716,16 @@ pub(crate) fn public_start(
 ) -> Result<PublicStart> {
     let native = native.into();
     refuse_some(&request.exports, "an export")?;
-    refuse_diagnostics(request.diagnostics.as_ref().map(|d| d.enabled))?;
+    let diagnostics = match &request.diagnostics {
+        Some(d) => diagnostics_ask(
+            d.enabled,
+            d.period_secs,
+            d.top_n,
+            d.watermark_percent,
+            d.include_cmdline,
+        )?,
+        None => None,
+    };
     refuse_some(&request.source_policy, "a source policy")?;
     refuse_items(&request.toolkits, "a toolkit")?;
     let environment = environment_of(request.env.as_ref())?;
@@ -793,6 +837,7 @@ pub(crate) fn public_start(
             environment,
             early_kill: request.memory_guard.as_ref().map(|guard| guard.early_kill),
             restart_application,
+            diagnostics,
             ..StartOptions::default()
         },
         network: request.network.clone(),

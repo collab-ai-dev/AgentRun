@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use agentrun_agent_link::{AgentLink, Connected, Error as LinkError, LinkConfig, VsockTarget};
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, ApplicationStatus, EnvironmentApplyMode, HookFailure,
-    HookOutcome as WireOutcome, HookPoint as WirePoint, HookReason, RestartApplicationRequest,
-    RunHookRequest, SetEnvironmentRequest, SetMemoryGuardRequest, SetOnlineMemoryRequest,
-    SetOnlineVcpusRequest,
+    HookOutcome as WireOutcome, HookPoint as WirePoint, HookReason, QuiesceGuestRequest,
+    RestartApplicationRequest, RunHookRequest, SetEnvironmentRequest, SetMemoryGuardRequest,
+    SetOnlineMemoryRequest, SetOnlineVcpusRequest, ThawGuestRequest,
 };
 use agentrun_guest_wire::{
     Hello, HelloAck, IdempotencyKey, ReclaimGuestRequest, ReclaimStep, RestoreSeed,
@@ -146,6 +146,18 @@ fn application_of(status: ApplicationStatus) -> GuestApplication {
     }
 }
 
+/// Whether an HTTP status line's start names a 2xx status.
+fn http_success(head: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(head) else {
+        return false;
+    };
+    let mut words = text.split(' ');
+    matches!(words.next(), Some(version) if version.starts_with("HTTP/"))
+        && words
+            .next()
+            .is_some_and(|code| code.len() == 3 && code.starts_with('2'))
+}
+
 /// A bound in whole milliseconds a wire field holds.
 fn millis_u32(bound: Duration) -> u32 {
     u32::try_from(bound.as_millis()).unwrap_or(u32::MAX)
@@ -249,6 +261,37 @@ impl GuestAgent for LinkedGuest {
         let key = format!("{}:{}:reclaim", target.sandbox_id, target.generation.0);
         self.ask(target, &key, AgentRequest::ReclaimGuest(request), bound)
             .map(|_| ())
+    }
+
+    fn freeze_filesystems(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        bound: Duration,
+    ) -> Result<(), GuestError> {
+        let request = AgentRequest::QuiesceGuest(QuiesceGuestRequest {
+            generation: target.generation.0,
+        });
+        match self.ask(target, &format!("{key}:quiesce"), request, bound)? {
+            // An empty list is no proof of a freeze.
+            AgentResponse::GuestQuiesced(quiesced) if !quiesced.frozen.is_empty() => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn thaw_filesystems(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        bound: Duration,
+    ) -> Result<(), GuestError> {
+        let request = AgentRequest::ThawGuest(ThawGuestRequest {
+            generation: target.generation.0,
+        });
+        match self.ask(target, &format!("{key}:thaw"), request, bound)? {
+            AgentResponse::GuestThawed(_) => Ok(()),
+            other => Err(unexpected(&other)),
+        }
     }
 
     fn apply_size(
@@ -430,6 +473,156 @@ impl GuestAgent for LinkedGuest {
             });
         match self.ask(target, &key, request, bound)? {
             AgentResponse::SentryDumps(dumps) => Ok(dumps.sentries),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn start_application(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        request: &agentrun_guest_wire::operations::StartApplicationRequest,
+        bound: Duration,
+    ) -> Result<GuestApplication, GuestError> {
+        match self.ask(
+            target,
+            key,
+            AgentRequest::StartApplication(request.clone()),
+            bound,
+        )? {
+            AgentResponse::Application(status) => Ok(application_of(status)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn probe_application(
+        &self,
+        target: &GuestTarget,
+        probe: &agentrun_guest_wire::operations::ApplicationProbe,
+        bound: Duration,
+    ) -> Result<bool, GuestError> {
+        use agentrun_guest_wire::operations::ApplicationProbe;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let link = self.link(target);
+        match probe {
+            ApplicationProbe::Tcp(tcp) => {
+                let Ok(port) = u16::try_from(tcp.port) else {
+                    return Ok(false);
+                };
+                let opened = self.runtime.block_on(async {
+                    tokio::time::timeout(
+                        bound,
+                        link.forward(agentrun_guest_wire::ForwardPrelude {
+                            port,
+                            wait_ms: None,
+                        }),
+                    )
+                    .await
+                });
+                Ok(matches!(opened, Ok(Ok(_))))
+            }
+            ApplicationProbe::Http(http) => {
+                let Ok(port) = u16::try_from(http.port) else {
+                    return Ok(false);
+                };
+                let path = http.path.clone();
+                let passed = self.runtime.block_on(async {
+                    tokio::time::timeout(bound, async {
+                        let Ok(mut stream) = link
+                            .forward(agentrun_guest_wire::ForwardPrelude {
+                                port,
+                                wait_ms: None,
+                            })
+                            .await
+                        else {
+                            return false;
+                        };
+                        let request = format!(
+                            "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                        );
+                        if stream.write_all(request.as_bytes()).await.is_err() {
+                            return false;
+                        }
+                        let mut head = [0u8; 12];
+                        let mut read = 0;
+                        while read < head.len() {
+                            match stream.read(&mut head[read..]).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => read += n,
+                            }
+                        }
+                        http_success(&head[..read])
+                    })
+                    .await
+                    .unwrap_or(false)
+                });
+                Ok(passed)
+            }
+            ApplicationProbe::Exec(exec) => {
+                static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let key = format!(
+                    "{}:{}:readiness:{}",
+                    target.sandbox_id,
+                    target.generation.0,
+                    PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                );
+                let key =
+                    IdempotencyKey::try_from(key).map_err(|reason| GuestError::Unanswered {
+                        reason: format!("the probe's key is refused: {reason}"),
+                    })?;
+                let started = Instant::now();
+                let connected = self.connect(target, bound)?;
+                let session = connected.session;
+                let left = bound.saturating_sub(started.elapsed());
+                let deadline = tokio::time::Instant::now() + left;
+                let exec = agentrun_guest_wire::operations::ExecRequest {
+                    argv: exec.argv.clone(),
+                    cwd: None,
+                    env: None,
+                    run_as: None,
+                    confinement: None,
+                    name: None,
+                    supervision: None,
+                    oom_score_adj: None,
+                };
+                let passed = self.runtime.block_on(async {
+                    let Ok((_, mut stream)) = session.execute(key, exec, deadline).await else {
+                        return false;
+                    };
+                    let ended = tokio::time::timeout_at(deadline, async {
+                        while let Some(event) = stream.next().await {
+                            if let agentrun_agent_link::ProcessEvent::Exit(result) = event {
+                                return result.exit_code == 0;
+                            }
+                        }
+                        false
+                    })
+                    .await;
+                    ended.unwrap_or(false)
+                });
+                session.close();
+                Ok(passed)
+            }
+        }
+    }
+
+    fn diagnostics(
+        &self,
+        target: &GuestTarget,
+        request: &agentrun_guest_wire::operations::GetDiagnosticsRequest,
+        bound: Duration,
+    ) -> Result<agentrun_guest_wire::operations::GetDiagnosticsResponse, GuestError> {
+        // Each drain is a new ask, never answered from an earlier one's record.
+        static DRAINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let key = format!(
+            "{}:{}:diagnostics:{}:{}",
+            target.sandbox_id,
+            target.generation.0,
+            request.ack_offer.unwrap_or(0),
+            DRAINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        match self.ask(target, &key, AgentRequest::GetDiagnostics(*request), bound)? {
+            AgentResponse::Diagnostics(answer) => Ok(answer),
             other => Err(unexpected(&other)),
         }
     }

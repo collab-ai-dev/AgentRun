@@ -122,3 +122,30 @@ fn the_checks_refuse_what_breaks_a_rule() {
     bad.backend = "cloud-hypervisor".into();
     assert!(bad.check().is_err());
 }
+
+#[test]
+fn only_a_checkpoint_holding_every_page_in_its_own_file_has_a_memory_image() {
+    let description = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
+    let layout = crate::memory_layout::MemoryLayout::of(&description).unwrap();
+    let mut whole = manifest(&description);
+    whole.memory_form = MemoryForm::Image;
+    whole.memory_size = layout.image_bytes;
+    let image = memory_image_of(&whole).unwrap();
+    assert_eq!(image.image, MEMORY_FILE);
+    assert_eq!(image.state, STATE_FILE);
+    assert_eq!(image.page_size, 4096);
+    assert_eq!(
+        image.regions.iter().map(|(_, len)| len).sum::<u64>(),
+        layout.image_bytes
+    );
+    assert_eq!(image.backend, BACKEND);
+    assert_eq!(image.snapshot_format, SNAPSHOT_FORMAT);
+    // A diff, a file of another size, and a file outside the directory have none.
+    assert!(memory_image_of(&manifest(&description)).is_none());
+    let mut short = whole.clone();
+    short.memory_size -= 4096;
+    assert!(memory_image_of(&short).is_none());
+    let mut outside = whole;
+    outside.memory_path = "/elsewhere/memory".into();
+    assert!(memory_image_of(&outside).is_none());
+}

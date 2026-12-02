@@ -49,9 +49,10 @@ pub struct ServerConfig {
     /// The warm controller's service tokens.
     #[serde(default)]
     pub warm_controller: Option<ServiceSection>,
-    /// The migrator's service tokens; absent, the server admits no migration.
+    /// The migrator's service tokens and the migration settings; absent, the server admits no
+    /// migration.
     #[serde(default)]
-    pub migration: Option<ServiceSection>,
+    pub migration: Option<MigrationSection>,
     /// The metrics scraper's tokens; absent, nobody reaches the metrics route.
     #[serde(default)]
     pub metrics_scraper: Option<ServiceSection>,
@@ -339,6 +340,126 @@ pub struct TicketSection {
 pub struct ServiceSection {
     /// The token file.
     pub token_file: PathBuf,
+}
+
+/// `[migration]`: the migrator's tokens and the cell's migration settings. None of the
+/// settings has a built-in default: a cell that states none admits the migrator's calls and
+/// refuses every move, and one that states some states them all.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MigrationSection {
+    /// The token file.
+    pub token_file: PathBuf,
+    /// How long a migration is observed before the admin worker looks at it.
+    #[serde(default)]
+    pub deadline_secs: Option<u64>,
+    /// How long after the source stops its commit may still be sent.
+    #[serde(default)]
+    pub stop_timeout_secs: Option<u64>,
+    /// How long a restore stays admissible at its target.
+    #[serde(default)]
+    pub restore_lease_secs: Option<u64>,
+    /// Attempts in all, the source's own included.
+    #[serde(default)]
+    pub retry_attempts: Option<u32>,
+    /// How long after the commit a recovery may go on giving attempts.
+    #[serde(default)]
+    pub retry_window_secs: Option<u64>,
+    /// The most memory rounds before the stop, 0 to 32.
+    #[serde(default)]
+    pub rounds: Option<u32>,
+    /// A round of at most this many MiB ...
+    #[serde(default)]
+    pub round_residual_mib: Option<u32>,
+    /// ... that took at most this long is the last.
+    #[serde(default)]
+    pub round_residual_ms: Option<u32>,
+    /// How long the rounds may run in all.
+    #[serde(default)]
+    pub rounds_secs: Option<u64>,
+    /// How much longer than the deadline the target's hold of room lives.
+    #[serde(default)]
+    pub hold_margin_secs: Option<u64>,
+}
+
+/// The migration settings a cell states, checked against each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MigrationSettings {
+    pub deadline_secs: u64,
+    pub stop_timeout_secs: u64,
+    pub restore_lease_secs: u64,
+    pub retry_attempts: u32,
+    pub retry_window_secs: u64,
+    pub rounds: u32,
+    pub round_residual_mib: u32,
+    pub round_residual_ms: u32,
+    pub rounds_secs: u64,
+    pub hold_margin_secs: u64,
+}
+
+impl MigrationSection {
+    /// The section's service tokens.
+    pub fn service(&self) -> ServiceSection {
+        ServiceSection {
+            token_file: self.token_file.clone(),
+        }
+    }
+
+    /// The settings, where the section states them; a section that states some and not all,
+    /// or values that contradict each other, is refused.
+    pub fn settings(&self) -> Result<Option<MigrationSettings>> {
+        let stated = [
+            self.deadline_secs.is_some(),
+            self.stop_timeout_secs.is_some(),
+            self.restore_lease_secs.is_some(),
+            self.retry_attempts.is_some(),
+            self.retry_window_secs.is_some(),
+            self.rounds.is_some(),
+            self.round_residual_mib.is_some(),
+            self.round_residual_ms.is_some(),
+            self.rounds_secs.is_some(),
+            self.hold_margin_secs.is_some(),
+        ];
+        if stated.iter().all(|s| !s) {
+            return Ok(None);
+        }
+        let missing = || ApiError::config("[migration] states some settings and not all");
+        let settings = MigrationSettings {
+            deadline_secs: self.deadline_secs.ok_or_else(missing)?,
+            stop_timeout_secs: self.stop_timeout_secs.ok_or_else(missing)?,
+            restore_lease_secs: self.restore_lease_secs.ok_or_else(missing)?,
+            retry_attempts: self.retry_attempts.ok_or_else(missing)?,
+            retry_window_secs: self.retry_window_secs.ok_or_else(missing)?,
+            rounds: self.rounds.ok_or_else(missing)?,
+            round_residual_mib: self.round_residual_mib.ok_or_else(missing)?,
+            round_residual_ms: self.round_residual_ms.ok_or_else(missing)?,
+            rounds_secs: self.rounds_secs.ok_or_else(missing)?,
+            hold_margin_secs: self.hold_margin_secs.ok_or_else(missing)?,
+        };
+        let refuse = |reason: &str| Err(ApiError::config(format!("[migration]: {reason}")));
+        if settings.rounds > 32 {
+            return refuse("rounds is at most 32");
+        }
+        if settings.rounds_secs + settings.stop_timeout_secs >= settings.deadline_secs {
+            return refuse("rounds_secs + stop_timeout_secs is below deadline_secs");
+        }
+        if settings.hold_margin_secs < settings.restore_lease_secs {
+            return refuse("hold_margin_secs is at least restore_lease_secs");
+        }
+        if !(2..=16).contains(&settings.retry_attempts) {
+            return refuse("retry_attempts is 2 to 16");
+        }
+        if !(60..=3_600).contains(&settings.restore_lease_secs) {
+            return refuse("restore_lease_secs is 60 to 3,600");
+        }
+        if !(1..=3_600).contains(&settings.stop_timeout_secs) {
+            return refuse("stop_timeout_secs is 1 to 3,600");
+        }
+        if !(1..=86_400).contains(&settings.retry_window_secs) {
+            return refuse("retry_window_secs is 1 to 86,400");
+        }
+        Ok(Some(settings))
+    }
 }
 
 /// `[e2b]`.
@@ -646,6 +767,9 @@ impl ServerConfig {
         if !(self.store.url.starts_with("http://") || self.store.url.starts_with("https://")) {
             return refuse("store.url is not an http or https origin".into());
         }
+        if let Some(migration) = &self.migration {
+            migration.settings()?;
+        }
         let s = &self.api_server;
         if s.replica_id.is_empty() {
             return refuse("api_server.replica_id is empty".into());
@@ -913,7 +1037,11 @@ impl ServerConfig {
                 &self.warm_controller,
                 &running.warm_controller,
             ),
-            ("migration", &self.migration, &running.migration),
+            (
+                "migration",
+                &self.migration.as_ref().map(MigrationSection::service),
+                &running.migration.as_ref().map(MigrationSection::service),
+            ),
             (
                 "metrics_scraper",
                 &self.metrics_scraper,

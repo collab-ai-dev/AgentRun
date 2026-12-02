@@ -12,12 +12,17 @@
 //! | A directory with `trusted.overlay.opaque=y` | An opaque directory |
 //! | A file with `trusted.overlay.metacopy` | The file, whole, with its data from the version |
 //! | A directory with `trusted.overlay.redirect` | The directory, whole and opaque, from the version |
+//! | A copied-up file whose lower inode has other names | Each name the guest still sees, linked to the copy |
 //! | Any other entry | The entry and its attributes, without `trusted.overlay.*` |
 //!
-//! Names of one disk inode keep their link: the second name is a hard link to the first. The
-//! encode is bounded by the disk's inode count and size and by its own bounds.
+//! Names of one disk inode keep their link: the second name is a hard link to the first. A file
+//! copied up (it carries `trusted.overlay.origin`, or is a metadata copy) from a version's file of
+//! several names takes each other name the merged view still shows (no upper entry at it, no upper
+//! ancestor of it opaque, redirected or no directory) as a hard link to the copy, after the walk,
+//! each parent the layer does not name yet written with the version's attributes. The encode is
+//! bounded by the disk's inode count and size and by its own bounds.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -37,6 +42,8 @@ use crate::tree::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG};
 const METACOPY: &[u8] = b"trusted.overlay.metacopy";
 /// `trusted.overlay.redirect`: the upper directory or file stands for another lower path.
 const REDIRECT: &[u8] = b"trusted.overlay.redirect";
+/// `trusted.overlay.origin`: the upper file was copied up from a lower one.
+const ORIGIN: &[u8] = b"trusted.overlay.origin";
 /// The most bytes of one file the encode reads at once.
 const PIECE: usize = 1 << 20;
 /// The longest symbolic link target.
@@ -440,8 +447,12 @@ impl SandboxLayer {
                 stream: &mut stream,
                 stats: &mut stats,
                 links: HashMap::new(),
+                upper: upper.clone(),
+                emitted: HashSet::new(),
+                copied: Vec::new(),
             };
             walk.upper_dir(&upper, &[])?;
+            walk.link_lower_names()?;
             stats.layer_entries = stream.entries;
             stats.layer_bytes = stream.bytes;
             stream.out.finish().context(TarSnafu)?;
@@ -512,6 +523,13 @@ struct Walk<'a, 'w, S, L> {
     stats: &'a mut SandboxLayerStats,
     /// The first path of each disk inode with more than one name.
     links: HashMap<u32, Vec<u8>>,
+    /// `upper/`.
+    upper: Ext4Inode,
+    /// Every path the layer names so far.
+    emitted: HashSet<Vec<u8>>,
+    /// Each copy of a version's file of several names: the copy's path and the version's
+    /// file (its layer and node).
+    copied: Vec<(Vec<u8>, (usize, u64))>,
 }
 
 impl<S: ByteSource, L: ByteSource> Walk<'_, '_, S, L> {
@@ -526,6 +544,7 @@ impl<S: ByteSource, L: ByteSource> Walk<'_, '_, S, L> {
     }
 
     fn upper_entry(&mut self, inode: &Ext4Inode, path: &[u8]) -> Result<()> {
+        self.emitted.insert(path.to_vec());
         let xattrs = self.disk.xattrs(inode)?;
         match inode.kind() {
             S_IFCHR if inode.device() == (0, 0) => {
@@ -593,7 +612,22 @@ impl<S: ByteSource, L: ByteSource> Walk<'_, '_, S, L> {
                             ),
                         );
                     };
+                    if lower.nlink > 1 {
+                        self.copied.push((path.to_vec(), (layer, lower.nid)));
+                    }
                     return self.lower_file(layer, &lower, path, &attrs);
+                }
+                if xattrs.contains_key(ORIGIN) {
+                    let from = match xattrs.get(REDIRECT) {
+                        Some(target) => redirect_path(target, path),
+                        None => components(path),
+                    };
+                    if let Some((layer, lower)) = self.lowers.lookup(&from)?
+                        && lower.mode & S_IFMT == S_IFREG
+                        && lower.nlink > 1
+                    {
+                        self.copied.push((path.to_vec(), (layer, lower.nid)));
+                    }
                 }
                 self.stream.count(self.bounds, inode.size)?;
                 let extents = self.disk.extents(inode)?;
@@ -617,6 +651,125 @@ impl<S: ByteSource, L: ByteSource> Walk<'_, '_, S, L> {
                 other_entry(self.disk, self.bounds, self.stream, inode, path, &attrs)
             }
         }
+    }
+
+    /// Links each other name of a copied-up file's version inode that the merged view still
+    /// shows to the copy.
+    fn link_lower_names(&mut self) -> Result<()> {
+        if self.copied.is_empty() {
+            return Ok(());
+        }
+        let wanted: HashSet<(usize, u64)> = self.copied.iter().map(|(_, key)| *key).collect();
+        let mut names: HashMap<(usize, u64), Vec<Vec<Vec<u8>>>> = HashMap::new();
+        let mut visited = 0u64;
+        let mut pending: Vec<Vec<Vec<u8>>> = vec![Vec::new()];
+        while let Some(dir) = pending.pop() {
+            for (name, (layer, inode)) in self.lowers.list(&dir)? {
+                visited += 1;
+                if visited > self.bounds.entries {
+                    return LimitSnafu {
+                        what: "a sandbox layer's walk of the version",
+                        limit: self.bounds.entries,
+                    }
+                    .fail();
+                }
+                let mut path = dir.clone();
+                path.push(name);
+                if inode.is_dir() {
+                    pending.push(path);
+                } else if wanted.contains(&(layer, inode.nid)) {
+                    names.entry((layer, inode.nid)).or_default().push(path);
+                }
+            }
+        }
+        let copied = std::mem::take(&mut self.copied);
+        for (copy, key) in copied {
+            let Some(others) = names.get(&key) else {
+                continue;
+            };
+            for other in others {
+                let joined = other.join(&b'/');
+                if joined == copy || self.emitted.contains(&joined) || !self.lower_shows(other)? {
+                    continue;
+                }
+                self.lower_parents(other)?;
+                let (layer, nid) = key;
+                let lower = self.lowers.layers[layer].inode(nid)?;
+                let attrs = Attrs::of_lower(&lower, Vec::new());
+                self.stream.count(self.bounds, 0)?;
+                self.stream
+                    .put_link(&joined, &attrs, EntryType::Link, &copy)?;
+                self.emitted.insert(joined);
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the merged view still shows the version's name `path`: no upper entry at it,
+    /// and every upper ancestor of it a plain directory (not opaque, not redirected).
+    fn lower_shows(&self, path: &[Vec<u8>]) -> Result<bool> {
+        let mut dir = self.upper.clone();
+        for (depth, name) in path.iter().enumerate() {
+            let Some(entry) = self
+                .disk
+                .read_dir(&dir)?
+                .into_iter()
+                .find(|entry| &entry.name == name)
+            else {
+                return Ok(true);
+            };
+            if depth + 1 == path.len() {
+                return Ok(false);
+            }
+            let inode = self.disk.inode(entry.ino)?;
+            if !inode.is_dir() {
+                return Ok(false);
+            }
+            let xattrs = self.disk.xattrs(&inode)?;
+            if xattrs.contains_key(REDIRECT)
+                || xattrs
+                    .get(OVERLAY_OPAQUE)
+                    .is_some_and(|value| value == b"y")
+            {
+                return Ok(false);
+            }
+            dir = inode;
+        }
+        Ok(true)
+    }
+
+    /// Writes each parent of `path` the layer does not name yet, with the version's
+    /// attributes.
+    fn lower_parents(&mut self, path: &[Vec<u8>]) -> Result<()> {
+        for depth in 1..path.len() {
+            let parent = &path[..depth];
+            let joined = parent.join(&b'/');
+            if self.emitted.contains(&joined) {
+                continue;
+            }
+            let Some((layer, inode)) = self.lowers.lookup(parent)? else {
+                return refuse(
+                    "a sandbox layer",
+                    "a name of the version under no directory of the version",
+                );
+            };
+            let image = &self.lowers.layers[layer];
+            let attrs = Attrs::of_lower(&inode, image.xattrs(&inode)?);
+            let attrs = Attrs {
+                xattrs: plain_xattrs(&attrs.xattrs, false),
+                ..attrs
+            };
+            self.stream.count(self.bounds, 0)?;
+            self.stream.put(
+                &joined,
+                &attrs,
+                EntryType::Directory,
+                &mut std::io::empty(),
+                0,
+            )?;
+            self.emitted.insert(joined);
+        }
+        Ok(())
     }
 
     /// A file of the version, whole, under `path` with `attrs`.
@@ -655,6 +808,7 @@ impl<S: ByteSource, L: ByteSource> Walk<'_, '_, S, L> {
         path: &[u8],
         lower_path: &[Vec<u8>],
     ) -> Result<()> {
+        self.emitted.insert(path.to_vec());
         let image = &self.lowers.layers[layer];
         let attrs = Attrs::of_lower(lower, image.xattrs(lower)?);
         let attrs = Attrs {

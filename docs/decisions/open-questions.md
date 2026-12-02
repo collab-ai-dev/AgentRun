@@ -1187,12 +1187,17 @@ builds on. The filter also refuses a name a layer would read as a whiteout (`.wh
 reads a JSON plan (the cut's chain directory, its newest sealed delta, the base image, the version's layers top first); both take
 `--netns PATH --user UID:GID --heap-mib N` and print one JSON line.
 
-### A layer from a sandbox: the rows it does not resolve yet
+### A layer from a sandbox: a copied-up file's other names
 
 [artifacts/template-images.md](../artifacts/template-images.md#layers-from-a-sandbox) resolves "a copied-up file whose lower inode has
-other names" to each name the guest still sees, linked to the copy. **Meanwhile**: the encoder keeps the links among the upper's own names
-(a second name of one disk inode is a hard link to the first) but does not look for the lower inode's other names, so such a name keeps
-the version's file. A file's redirect is honored only beside a metadata copy.
+other names" to each name the guest still sees, linked to the copy, without saying how the encoder knows a file was copied up.
+**Reading taken**: an upper file is a copy-up where it carries `trusted.overlay.origin` (overlayfs writes it at a copy-up) or is a
+metadata copy; one written anew over a removed name carries neither, and links nothing. After the walk of `upper/`, the encoder walks the
+version's merged view once (bounded by the encode's entry bound) for the other names of each such version inode, and writes each name the
+merged view still shows (no upper entry at it; every upper ancestor a plain directory, neither opaque nor redirected) as a hard link to
+the copy, first writing each parent the layer does not name with the version's attributes. The encoder keeps the links among the upper's
+own names (a second name of one disk inode is a hard link to the first). A file's redirect is honored only beside a metadata copy or a
+copy-up's origin.
 
 ### The warm-up's two forms
 
@@ -1218,4 +1223,176 @@ join "only the local layers above the newest remote part", without saying which 
 layered guest's 31st restore left a chain of 32 layers that no writer could stand on. **Reading taken**: once the held chain is 32 sealed
 layers deep, the pause folds the local layers above the newest remote or filled part by the hold's tiers (`fold_fanin`, `hold_most`), as a
 disk hold's are; the first such fold takes every local layer (one level), later ones only the layers sealed since, so a block is copied
-about once per tier. The background fold at `FOLD_AT` is not built yet, so this is the only memory fold.
+about once per tier. The background fold at `FOLD_AT` (below) keeps a running chain short, so this fold is the backstop.
+
+## Found while building mobility and protection
+
+### The handoff's closure between the peers
+
+[decisions/migration.md](migration.md#mg-3-peers-only) moves a handoff's bytes only over the peer transport, and the target imports the
+closure from the source (`artifacts/{id}:hold`). The remote process carries the import (`import_peer`) and the provider, but a node does not
+state its peer endpoint to the cell yet (the range provider section of its facts, `ranges:discover`), so no target can name the source as a
+peer. **Meanwhile**, for availability (a move that works where the peers are not stated, and a closure that outlives its source): the
+handoff's publication is the archive's (the handoff class, ahead of every background job) and stores its objects in the origin; the
+commit carries the durable location beside the holders; the target's hold checks the closure's CPU template and deadline; the restore
+reads the closure through the origin, as an archived resume does. The cost is the origin's write on the stop's path, which MG-3 removed;
+what changes when the peers are stated is the hold (an import from the named holder) and the restore's read (the imported attempt).
+
+### A paused handoff's target and its activation
+
+[lifecycle/migration.md](../lifecycle/migration.md#paused-transfer) has the target of a paused transfer install the checkpoint and keep
+the sandbox paused "and start no VM". **Meanwhile**: the target restores the checkpoint and pauses the run at once on its own checkpoint
+(its archive delay armed from the restore's plan), so it briefly runs the guest; a restore answered `paused` at the attempt's tenancy is
+`running` to `restore-status`, which is what the handoff's confirm reads. Installing a paused row from the fetched closure without a VM
+needs the start path's row to be written from a remote checkpoint's record.
+
+### Which operations a handoff's attempts restore under
+
+The handoff plan names one `restore_operation_id`, and a later attempt of the recovery is assigned an operation of its own, but no page
+derives either. **Reading taken**: the `n`-th attempt (from 0) restores under the resume attempt of the migration's operation at `n + 1`,
+and its execution is that attempt's resume execution, so any replica's `advance` names the same attempt and a confirm names its run.
+
+### When an evacuation's node counts as drained by its operator
+
+[lifecycle/migration.md](../lifecycle/migration.md#evacuation) refuses an evacuation unless the API server "sees it drained by its
+operator", but an API server holds no fact stream. **Reading taken**: the API server refuses an evacuation only for a cell that states no
+migration settings or a node it does not admit; the admin worker's sweep starts no migration while the node's held stream shows its
+admission open (and records since when), which is where the drain is seen.
+
+### The migration settings of a cell
+
+[operations/configuration.md](../operations/configuration.md#migration) lists the settings with start values and "none has a built-in
+default". **Reading taken**: they are keys of the API server's `[migration]` section beside its token file; a section that states none
+admits the migrator and refuses every migration and evacuation as not offered; one that states some must state all, and a contradiction
+(`rounds_secs + stop_timeout_secs >= deadline_secs`, `hold_margin_secs < restore_lease_secs`, more than 32 rounds) refuses the start.
+
+### What tells a migration that a handoff rolled back
+
+The rollback reports an outcome (`archives:fail`'s `outcome`), while `archives:fail` names an archived pause's operation and a failure from
+the archive's list. **Reading taken**: a handoff's `archives:fail` names the migration as its operation; the API server ends that
+migration with the reason its failure maps to (`expired` is `stop_timeout`, `publication_failed` is `source_failed`, `target_failed` is
+`target_failed`, `resumed` is `aborted`, `not_converging` is `not_converging`) and the outcome given; a migration whose handoff committed
+stays the store's to settle.
+
+### Whether a record says it survives a node failure
+
+The public `survives_node_failure` follows the sandbox's replica period, which a node record did not carry. **Reading taken**: the node
+record carries the run's `replica_period_secs` (added to the internal schema), and the public record answers `true` where it is set.
+
+## Found while building the pause of the disks alone and the memory folds
+
+### What a checkpoint of the disks alone holds, and its boot fingerprint
+
+[lifecycle/pause-resume.md](../lifecycle/pause-resume.md#local-resume) has the node check "the checkpoint's boot fingerprint against its
+own boot of the template" and calls a checkpoint sealed on disk when "the manifest exists and decodes", but a pause of the disks alone has
+no VMM to write a manifest, and no page defines the fingerprint. **Reading taken**: the node writes the manifest itself,
+`disk-checkpoint.json` (mode 0400) in the checkpoint directory: the VM's description at the pause (from the driver, else the VM's owner
+manifest), the template reference, and the fingerprint, a SHA-256 of the template's kernel, command line, guest runtime, agent wire and
+network profile. It is staged before the driver ends the VM, so a crash after the end finds a checkpoint whose manifest decodes and
+recovery seals it (ending an adopted VM first), as it does a memory checkpoint. A resume whose fingerprint differs from the node's boot of
+the template now is refused `artifact_unavailable` and the row stays paused. The disks' bases are linked as `drive-<i>.img` and the
+sealed writers held as a memory pause's are; nothing of memory is written.
+
+### A guest whose agent does not freeze before a pause of its disks
+
+Step 10 of a local pause has a filesystem-only pause freeze the guest's filesystems, and its failure column rolls the pause back. No
+guest agent of this round answers `quiesce_guest` yet (the Linux agent answers `unsupported`), so read strictly every such pause would be
+refused, an expiry's included, which retries without end. **Reading taken**, for availability: the node asks for the freeze; where the
+agent does not freeze, it thaws (in case part froze), asks the guest to sync (the reclaim's `sync` step, as a memory pause's shed does),
+logs it, and takes the disks as a power cut after the sync leaves them. A freeze that succeeds is thawed only where the VM runs on (a
+failed end); a VM that ends frozen needs no thaw.
+
+### What a cold boot restarts
+
+The local resume of a checkpoint of the disks alone "starts the application from the row's boot record", and the agent's environment page
+has "a disk-only boot applies the boot record again", but the row's `boot` section is written by nothing and the row keeps the
+environment's names, never its values. **Meanwhile**: a cold boot boots the template's kernel and command line over a new writer on each
+disk's sealed chain, waits for the agent, and commits `running` with no environment record (the guest's own map, as after a restore). It
+delivers no environment and launches no template start command yet: both wait for the boot record, which the create of a registered
+template's start would write. The resume answers `application_start: started`.
+
+### The limits of a cold boot that names vCPUs
+
+[lifecycle/resize.md](../lifecycle/resize.md#a-resume-that-names-a-size) has a cold boot's vCPU change "need limits (400), which replace the
+row's"; the row keeps no limits and the node's resume carries none. **Reading taken**: the cold boot keeps the limits of the VM the
+checkpoint recorded; the API server's re-derived limits reach the VM by the ordinary resize after, which finds the size already reached.
+An archive of a pause of the disks alone is refused `unsupported` for now (its publication would carry no memory and no VMM manifest).
+
+### The run plan's given-back pages and a chain over a part
+
+The run plan of [node/memory/capture.md](../node/memory/capture.md#the-run-plan) hands spans of given-back pages over base data back to
+the base first, and copies a merge's pages from a part's device. The VMMs report no given-back ranges to the node yet, and the node's
+engine reads no part device. **Meanwhile**: the plan classifies each page as the writer's, a lower layer's (data or zero) or the base's
+(data or hole), merges the cheapest pair first (lower pages, zeros and the gap's base pages and holes are its cost; two zero spans over a
+gap with no base data merge for nothing), and fills the writer's spans through the engine (a read through the chain, a write; a discard
+for each covered zero) before the writer is sealed; a chain that stands on a remote or filled part is sealed as the VMM wrote it. The
+table counts a layer's zero pages between its data in the layer's run, and zero runs apart only by holes of the base as one, as the
+derivation's rules say; the node seeks the base's data at each seal (no cache yet).
+
+### Where a running guest's memory fold waits
+
+[node/memory/layers.md](../node/memory/layers.md#memory-chain-folds) has "one worker of the driver" fold a restored chain of `FOLD_AT` local
+layers into `memory.fold.<name>` while the guest runs. **Reading taken**: the local assembly (which lays the chain out) runs that worker,
+one thread started at the first fold, queued in restore order; the fold is written in `merging/` and renamed to `memory.fold.<head>` in
+the VM's directory, changing no name the VMM was lent. The next capture renames it onto the head's name and removes the other folded
+names before it plans and seals the writer, so the hold links the fold in place of the layers. A capture that comes before the fold ends
+seals over the layers; the late fold is left in the directory, which goes with the VM.
+
+## Found while building diagnostics, the application at boot and toolkit builds
+
+### Where the diagnostics store's statements live
+
+[node/store.md](../node/store.md#the-diagnostics-store) keeps `diagnostics.sqlite` apart from the node stores, while
+[architecture/crates.md](../architecture/crates.md) confines SQL to the stores' backend modules. **Reading taken**: the diagnostics
+store is a module of `agentrun-node-store` (its statements in the backend module, its one writer thread beside them), opened by the
+engine at its start; the engine's drain, its offers and the range read are the engine's. A store that does not open leaves the node
+recording nothing: a drain and a read then answer `unsupported_combination`, and every other path runs on.
+
+### What a drain asks of a guest the node cannot tell runs a sentry
+
+[guest/linux-agent.md](../guest/linux-agent.md#diagnostics) asks the sentry's report with each drain of a sentry guest. **Reading
+taken**: the row's `diagnostics` section records whether the boot's template runs the sentry, and only then does a drain ask for
+`sentry`; a restore records no sentry (its checkpoint names none), so a restored sentry guest's reports are not drained. A batch the
+writer's full queue drops leaves its offer unconfirmed; the offers of runs no longer drained are forgotten at the next listing.
+**Meanwhile**: the node record answers no `diagnostics` (the field stays absent), so a restore specification carried to another node
+does not carry the recording.
+
+### Who checks an application's readiness at a boot
+
+[lifecycle/create.md](../lifecycle/create.md#create-by-boot) has step 18 start the template's application and wait for its readiness
+check, and the agent's wire has a launch answer `running` "whose readiness the node owns", without saying how the node checks. **Reading
+taken**: the node runs the start's probe itself, every `period_ms` within the readiness timeout and the attempt's deadline: a `tcp` probe
+is a forward to the guest's port, an `http` probe a `GET` over such a forward that answers 2xx, an `exec` probe an execution through the
+agent that exits 0. An unanswered probe is tried again; a probe that does not pass in time fails the start as a guest fault. The start's
+`env` is delivered as the sandbox's environment beneath the create's own (the agent launches the application with it); a node-configured
+template whose start names an `argv` must name its readiness (registration refuses one without), and warm stock starts the application
+under no environment, which a take's restart replaces.
+
+### The Linux agent's application beside the core's processes
+
+[guest/linux-agent.md](../guest/linux-agent.md#the-application-and-its-replacement) keeps the application under the reserved name
+`template-start` of the agent's executions. **Meanwhile**: the Linux agent launches it on its birth threads outside the core's process
+table, so an execute naming `template-start` is not refused, the metrics' `supervised` list does not name it, and its output is read
+and dropped; its restart policy runs (10 s doubling to 300 s, reset by a run of 600 s) and its liveness does not. A reseed after a restore
+keeps the environment's epoch.
+
+### A toolkit build's fetch, formats and stored copy
+
+[node/toolkits-and-exports.md](../node/toolkits-and-exports.md#build) fetches the source "through a resolver that answers no denied
+address" without naming the denied set, and stores the image "in the durable origin under its digest". **Reading taken**: a build
+refuses a host off its allow list (the endpoint's too), and a host that resolves to any loopback, link-local (the instance metadata
+address included), unspecified, multicast or broadcast address, checked before the origin client resolves it again; no redirect is
+followed; an S3 source is read path-style at its endpoint and signed with SigV4 where it carries a key. The image is stored as a new
+physical copy, `objects/sha256:<hex>.<copy>`, whose key the build answers as `origin`; at most 2 builds run at once (a third answers
+`capacity_unavailable`, retryable) and an ended build's result is kept an hour. **Meanwhile**: a `directory` source (an S3 prefix) and a
+`zip` source are refused; the child runs with a bounded heap and enters no network namespace nor account the node names.
+
+### Which publications encode their memory
+
+[artifacts/encode.md](../artifacts/encode.md#what-is-encoded-and-when) encodes a standalone memory image as a seed at publication, and a
+layered checkpoint's memory as one generation over its lineage, which the control process encodes into the publication store.
+**Reading taken**: a publication's order whose memory plan nobody settled asks the backend whether the checkpoint holds every page in its
+own memory file; where it does (a Firecracker checkpoint of the `image` form, whose regions the driver derives from its description and
+lay back to back to the file's size), the memory is encoded as a seed under `snapshot.memory_object_compression`. **Meanwhile**: the
+memory of a `diff` or `layered` checkpoint is still published as a blob of the closure; the control process's encode of a lineage into
+the publication store is not built.

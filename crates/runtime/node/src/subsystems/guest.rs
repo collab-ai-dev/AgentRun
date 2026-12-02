@@ -235,6 +235,32 @@ pub trait GuestAgent: Send + Sync {
         step_budget: Duration,
     ) -> Result<(), GuestError>;
 
+    /// Has the guest freeze its filesystems under `key`, bounded by `bound`: a capture of its
+    /// disks alone, which keeps no page cache, then reads whole filesystems. A link that speaks
+    /// no freeze answers that it has no answer.
+    fn freeze_filesystems(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link freezes no filesystem".to_owned(),
+        })
+    }
+
+    /// Thaws what a freeze under `key` froze, bounded by `bound`.
+    fn thaw_filesystems(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link thaws no filesystem".to_owned(),
+        })
+    }
+
     /// Has the guest online exactly `vcpus` vCPUs and at least `plugged_mib` of plugged memory
     /// before `deadline`.
     fn apply_size(
@@ -297,6 +323,33 @@ pub trait GuestAgent: Send + Sync {
         })
     }
 
+    /// Declares and launches the template's application under `key`, bounded by `bound`;
+    /// answers it `running`, whose readiness the node owns.
+    fn start_application(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _request: &agentrun_guest_wire::operations::StartApplicationRequest,
+        _bound: Duration,
+    ) -> Result<GuestApplication, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link starts no application".to_owned(),
+        })
+    }
+
+    /// Runs one try of the application's readiness probe from the host, bounded by `bound`:
+    /// a TCP or HTTP probe through the guest's port forward, a command through the agent.
+    fn probe_application(
+        &self,
+        _target: &GuestTarget,
+        _probe: &agentrun_guest_wire::operations::ApplicationProbe,
+        _bound: Duration,
+    ) -> Result<bool, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link probes no application".to_owned(),
+        })
+    }
+
     /// Replaces the template's application under `key`, under the environment version
     /// `restart` expects, and waits for its readiness check before `deadline`; answers the
     /// application as it then stands.
@@ -334,6 +387,19 @@ pub trait GuestAgent: Send + Sync {
     ) -> Result<Vec<agentrun_guest_wire::operations::SentryDiagnostics>, GuestError> {
         Err(GuestError::Unanswered {
             reason: "the agent link reads no sentry dump".to_owned(),
+        })
+    }
+
+    /// Takes what the guest recorded since the offer `request` confirms and renews the
+    /// recording's lease, bounded by `bound`.
+    fn diagnostics(
+        &self,
+        _target: &GuestTarget,
+        _request: &agentrun_guest_wire::operations::GetDiagnosticsRequest,
+        _bound: Duration,
+    ) -> Result<agentrun_guest_wire::operations::GetDiagnosticsResponse, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link records no diagnostics".to_owned(),
         })
     }
 

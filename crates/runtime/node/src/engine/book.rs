@@ -101,6 +101,17 @@ impl EngineBook {
         }
     }
 
+    /// The charge of a demand in a state: an inbound move's room before it has a row.
+    pub fn charge_demand(&self, demand: &SandboxDemand, state: ChargedState) -> Charge {
+        match self.policy.charge(demand, state) {
+            Ok(charge) => charge,
+            Err(error) => {
+                tracing::error!(%error, "a demand's charge overflows; it is charged nothing");
+                Charge::ZERO
+            }
+        }
+    }
+
     /// The ledger.
     pub fn ledger(&self) -> &CapacityLedger {
         &self.ledger

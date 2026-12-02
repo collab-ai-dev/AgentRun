@@ -265,6 +265,73 @@ mod tests {
         apply(&mut engine, &update).unwrap_err();
         assert_eq!(engine.writer_path(), child.canonicalize().unwrap());
     }
+
+    /// The descriptors of this process open on the file at `path`.
+    fn open_descriptors(path: &std::path::Path) -> usize {
+        use std::os::unix::fs::MetadataExt;
+        let want = std::fs::metadata(path).unwrap();
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| std::fs::metadata(entry.path()).ok())
+            .filter(|meta| meta.dev() == want.dev() && meta.ino() == want.ino())
+            .count()
+    }
+
+    #[test]
+    fn test_the_drive_descriptor_follows_a_switch() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (dir, drive) = delta_drive(4 << 20);
+        let writer = dir.as_path().join("disk.cow");
+        let mut engine = LocalCowEngine::open(&drive, File::open(&drive).unwrap()).unwrap();
+        let mut second = engine.attach().unwrap();
+        assert_eq!(
+            engine.file().metadata().unwrap().ino(),
+            std::fs::metadata(&writer).unwrap().ino()
+        );
+        // The writer's lock is the only descriptor the drive holds of it (one per engine), not
+        // the file the device opened.
+        assert_eq!(open_descriptors(&writer), 2);
+
+        let child = dir.as_path().join("disk.1.cow");
+        let header = DeltaHeader {
+            size: 4 << 20,
+            sealed: false,
+            parent_kind: ParentKind::SealedDelta,
+            parent_name: "disk.cow".into(),
+            flush_policy: FlushPolicy::Order,
+            payload_cache: PayloadCache::PageCache,
+            level: 0,
+            part_kind: PartKind::Payload,
+            allocate_ahead: 0,
+            rebase: false,
+            remote: None,
+        };
+        agentrun_cow::file::create_delta(&child, &header).unwrap();
+        let CowUpdate::Switch(path) = cow_update(engine.writer_path(), child.to_str().unwrap()).unwrap()
+        else {
+            panic!("the child's path is not a switch");
+        };
+        // Both engines join; the last applies, and each serves the child at its next request.
+        let asked = agentrun_cow::DriveUpdate::Switch { child: path };
+        engine.engine().join(&asked).unwrap();
+        second.engine().join(&asked).unwrap();
+        let mut buf = [0u8; 512];
+        engine.engine().read(0, &mut buf).unwrap();
+        second.engine().read(0, &mut buf).unwrap();
+
+        let child_ino = std::fs::metadata(&child).unwrap().ino();
+        assert_eq!(engine.file().metadata().unwrap().ino(), child_ino);
+        assert_eq!(second.file().metadata().unwrap().ino(), child_ino);
+        // The left writer is open only for the chain that reads it (once per engine), never
+        // for the drive's descriptor.
+        let held = open_descriptors(&writer);
+        drop(engine);
+        drop(second);
+        assert_eq!(open_descriptors(&writer), 0);
+        assert!(held <= 2, "{held} descriptors of the left writer");
+    }
 }
 
 /// The engine a restored drive runs on: a drive saved on the local COW engine whose path is now a

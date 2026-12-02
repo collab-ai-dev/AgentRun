@@ -33,6 +33,7 @@ pub mod cell;
 mod control;
 mod error;
 mod facts;
+pub mod mobility;
 mod placement;
 mod profiles;
 mod public;
@@ -43,6 +44,7 @@ mod server;
 mod settings;
 mod start;
 mod targets;
+pub mod toolkits;
 
 pub use admin::OperatorRoutes;
 pub use answer::{IDEMPOTENCY_REPLAYED, WireAnswer, node_answer, public_answer};

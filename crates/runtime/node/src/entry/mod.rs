@@ -9,8 +9,11 @@ pub(crate) mod condemn;
 pub(crate) mod create;
 mod death;
 mod delete;
+pub(crate) mod diagnostics;
+pub(crate) mod disk_pause;
 pub(crate) mod environment;
 pub(crate) mod fork;
+pub(crate) mod handoff;
 mod kill;
 mod patch;
 pub(crate) mod pause;
@@ -20,6 +23,7 @@ pub(crate) mod pull;
 mod reads;
 mod register;
 pub(crate) mod remote;
+pub(crate) mod replica;
 mod resize;
 pub(crate) mod resume;
 mod rollback;
@@ -47,11 +51,13 @@ pub use admit::NetworkBinding;
 pub use archive::{ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage};
 pub use cancel::CancelOutcome;
 pub use condemn::{CondemnationMode, HeldCondemnation};
+pub use diagnostics::{DiagnosticsAsk, DrainReport};
 pub use environment::{
     ApplicationRestartRequest, ApplicationView, EnvironmentChange, EnvironmentUpdate,
     EnvironmentView, check_entries as check_environment,
 };
 pub use fork::{ForkOutcome, ForkRequest};
+pub use handoff::{HandoffFailure, HandoffOutcome};
 pub use kill::KillOutcome;
 pub use patch::PatchRequest;
 pub use probe::ProbeReport;
@@ -67,6 +73,7 @@ pub use register::{
     sentry_boot_line, sentry_of,
 };
 pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk};
+pub use replica::{ReplicaReport, ReplicaStage};
 pub use resume::{ResumeRequest, resume_size};
 pub use startup::{StartupCheckpoint, node_tenant};
 pub use sweep::SweepReport;
@@ -273,6 +280,13 @@ pub struct StartOptions {
     /// A restore replaces the template's application once its guest is ready, under the
     /// start's environment: a replacement that is not ready fails the start.
     pub restart_application: bool,
+    /// The period of the run's replica rounds; none protects the run by no replica.
+    pub replica_period_secs: Option<u64>,
+    /// An archived restore installs the checkpoint and keeps the sandbox paused (a paused
+    /// handoff's target).
+    pub activation_pause: bool,
+    /// The recording of the guest's diagnostics the create asks for; none records nothing.
+    pub diagnostics: Option<DiagnosticsAsk>,
 }
 
 /// The tenancy and the lease of an archived resume's restore on its target node.
@@ -297,6 +311,7 @@ impl StartOptions {
             && self.archive_after_secs.is_none()
             && self.early_kill.is_none()
             && !self.restart_application
+            && self.diagnostics.is_none()
     }
 }
 

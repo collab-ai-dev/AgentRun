@@ -1201,6 +1201,10 @@ impl Driver for CloudHypervisorDriver {
         }
     }
 
+    fn vm_description(&self, vm: &ChVm) -> Option<VmDescription> {
+        Some(vm.description())
+    }
+
     fn vm_shape(&self, vm: &ChVm) -> VmShape {
         let description = vm.description();
         VmShape {
@@ -1389,6 +1393,15 @@ impl Driver for CloudHypervisorDriver {
     fn resume_held(&self, op: OperationId, vm: &ChVm, capture: &Capture) -> Result<()> {
         let _ = op;
         self.inner.resume_held(vm, capture)
+    }
+
+    fn end_keeping_disks(
+        &self,
+        op: OperationId,
+        vm: ChVm,
+    ) -> std::result::Result<Ended, HandleBack<ChVm>> {
+        // The run directory holds no disk: the writers stay in their chains.
+        self.kill(op, vm)
     }
 
     fn cut_root(&self, op: OperationId, vm: &ChVm) -> Result<agentrun_vmm_driver::RootCut> {

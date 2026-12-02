@@ -120,6 +120,7 @@ pub(crate) fn record(
         toolkit_mounts: None,
         export_path: None,
         exports: None,
+        replica_period_secs: None,
         created_at: 1_000,
         updated_at: 2_000,
         expires_at: 3_000,

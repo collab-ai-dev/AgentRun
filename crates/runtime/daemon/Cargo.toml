@@ -33,6 +33,7 @@ agentrun-node-api.workspace = true
 agentrun-node-channel.workspace = true
 agentrun-node-config.workspace = true
 agentrun-node-store.workspace = true
+agentrun-origin.workspace = true
 agentrun-owner-ingress.workspace = true
 agentrun-remote.workspace = true
 agentrun-ticket.workspace = true
@@ -45,6 +46,7 @@ agentrun-vmm-simulated.workspace = true
 ahash.workspace = true
 axum.workspace = true
 bytes.workspace = true
+flate2.workspace = true
 hex.workspace = true
 http.workspace = true
 http-body-util.workspace = true
@@ -59,10 +61,10 @@ snafu.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
+tar.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-tar.workspace = true
 agentrun-vmm-ir = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 

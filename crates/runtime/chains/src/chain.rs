@@ -13,7 +13,7 @@ use agentrun_cow::delta::{
 use agentrun_cow::file::{check_length, load_sealed_map, read_header, rebuild_writer_map};
 use snafu::{ResultExt, ensure};
 
-use crate::error::{ChainFullSnafu, DeltaSnafu, IoSnafu, RefusedSnafu, Result};
+use crate::error::{ChainFullSnafu, CopySnafu, DeltaSnafu, IoSnafu, RefusedSnafu, Result};
 
 /// A sealed delta of a chain directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,6 +174,28 @@ impl DiskChain {
 fn check_depth(sealed: usize) -> Result<()> {
     ensure!(sealed < MAX_LAYERS, ChainFullSnafu { sealed });
     Ok(())
+}
+
+/// The blocks of `size` bytes of the file at `path` that hold data, in order and apart, found
+/// with `SEEK_DATA` and `SEEK_HOLE` (the whole file where the filesystem seeks for no data): a
+/// base's data, which a memory chain's run plan pays to copy and its holes do not.
+pub fn data_blocks(path: &Path, size: u64) -> Result<Vec<std::ops::Range<u64>>> {
+    let file = File::open(path).context(IoSnafu {
+        op: "open a base",
+        path,
+    })?;
+    let runs = agentrun_block_sys::DataExtents::collect(&file, 0..size).context(CopySnafu)?;
+    let block = agentrun_cow::delta::BLOCK;
+    let mut blocks: Vec<std::ops::Range<u64>> = Vec::with_capacity(runs.len());
+    for run in runs {
+        let first = run.start / block;
+        let end = run.end.div_ceil(block);
+        match blocks.last_mut() {
+            Some(last) if last.end >= first => last.end = last.end.max(end),
+            _ => blocks.push(first..end),
+        }
+    }
+    Ok(blocks)
 }
 
 /// The header of the delta at `path`.

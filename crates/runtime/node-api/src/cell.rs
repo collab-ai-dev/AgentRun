@@ -384,6 +384,136 @@ impl<D: Driver + 'static> NodeApi<D> {
     }
 }
 
+impl<D: Driver + 'static> NodeApi<D> {
+    /// `archives:handoff` of a handoff's `attempt`: the archive's commit, the plan carried
+    /// unchanged, the closure held by this node, and the stop as the source measured it.
+    pub fn handoff_commit(
+        &self,
+        attempt: &ArchiveAttempt,
+        attempt_id: Uuid,
+    ) -> Result<internal::HandoffCommitRequest> {
+        let handoff = attempt
+            .handoff
+            .as_ref()
+            .ok_or_else(|| NodeApiError::invalid("the attempt carries no handoff"))?;
+        let plan = crate::mobility::handoff_plan(handoff)?;
+        let mut commit = self.archive_commit(attempt, attempt_id)?;
+        commit.operation_id = None;
+        let identity = self.shared().engine.identity();
+        let source = internal::NodeInstanceKey {
+            node_id: identity.node_id().to_string(),
+            instance_uid: identity.instance().uuid(),
+        };
+        // The root's name: `origin://<origin>/roots/sha256:<hex>.<copy>` names it.
+        let root = attempt
+            .location
+            .as_deref()
+            .and_then(|location| location.split_once("/roots/"))
+            .and_then(|(_, key)| key.split_once('.'))
+            .map(|(name, _)| name.to_owned())
+            .ok_or_else(|| NodeApiError::invalid("the handoff's publication names no root"))?;
+        let source_ms = (handoff.running && handoff.stopped_at_ms > 0).then(|| {
+            u64::try_from(
+                self.shared()
+                    .engine
+                    .now_ms()
+                    .saturating_sub(handoff.stopped_at_ms),
+            )
+            .unwrap_or(0)
+        });
+        Ok(internal::HandoffCommitRequest {
+            commit,
+            handoff: plan,
+            peers: internal::PeerHeld {
+                root,
+                holders: vec![source],
+            },
+            source_ms,
+        })
+    }
+
+    /// `replicas:commit` of a replica round.
+    pub fn replica_commit(
+        &self,
+        round: &agentrun_node::subsystems::ReplicaRound,
+    ) -> Result<internal::ReplicaCommitRequest> {
+        let shared = self.shared();
+        let engine = &shared.engine;
+        let view = engine.get(round.sandbox)?;
+        let record = node_record(&view, &shared.owner, disk_mib(engine, &view))?;
+        let status = engine.publication_status(round.artifact)?;
+        let attempt = ArchiveAttempt {
+            sandbox: round.sandbox,
+            artifact: round.artifact,
+            tenancy: round.tenancy,
+            attempt: 1,
+            operation: None,
+            commit_not_after_ms: 0,
+            location: round.location.clone(),
+            copies: round.copies.clone(),
+            manifest_digest: round.manifest_digest,
+            handoff: None,
+        };
+        Ok(internal::ReplicaCommitRequest {
+            sandbox_id: round.sandbox.to_string(),
+            tenancy: round.tenancy.to_string(),
+            round: round.round,
+            network_policy_content: None,
+            artifact: archive_artifact(engine, &shared.owner, &attempt, status.as_ref())?,
+            resume_mode: record
+                .resume_mode
+                .unwrap_or(internal::ResumeMode::MemoryRestore),
+            restore_spec: restore_spec(&record)?,
+            expires_at: record.expires_at,
+        })
+    }
+}
+
+/// `archives:fail` of a handoff that did not move its sandbox: the migration is told why and
+/// where the sandbox is.
+pub fn handoff_fail(
+    attempt: &ArchiveAttempt,
+    failure: agentrun_node::HandoffFailure,
+) -> Option<internal::ArchiveFailRequest> {
+    let handoff = attempt.handoff.as_ref()?;
+    let reason = match failure.reason {
+        "stop_timeout" => internal::ArchiveFailure::Expired,
+        "source_failed" => internal::ArchiveFailure::PublicationFailed,
+        "not_converging" => internal::ArchiveFailure::NotConverging,
+        "aborted" => internal::ArchiveFailure::Resumed,
+        _ => internal::ArchiveFailure::TargetFailed,
+    };
+    Some(internal::ArchiveFailRequest {
+        operation_id: handoff.migration,
+        sandbox_id: attempt.sandbox.to_string(),
+        failure: reason,
+        outcome: Some(match failure.outcome {
+            agentrun_node::HandoffOutcome::RunningOnSource => {
+                internal::HandoffOutcome::RunningOnSource
+            }
+            agentrun_node::HandoffOutcome::PausedOnSource => {
+                internal::HandoffOutcome::PausedOnSource
+            }
+            agentrun_node::HandoffOutcome::Ended => internal::HandoffOutcome::Ended,
+        }),
+        message: format!("the handoff did not commit: {}", failure.reason),
+    })
+}
+
+/// The engine's reading of a `replicas:commit` answer.
+pub fn replica_answer(
+    answer: &internal::ReplicaCommitAnswer,
+) -> agentrun_node::subsystems::ReplicaAnswer {
+    use agentrun_node::subsystems::ReplicaAnswer as A;
+    match answer.outcome {
+        internal::ReplicaCommitOutcome::Committed => A::Committed,
+        internal::ReplicaCommitOutcome::Stale => A::Stale,
+        internal::ReplicaCommitOutcome::Pending => A::Pending,
+        internal::ReplicaCommitOutcome::Superseded => A::Superseded,
+        internal::ReplicaCommitOutcome::Deleted => A::Deleted,
+    }
+}
+
 /// `archives:abandon` of `attempt`, whose attempt the node names `attempt_id`.
 pub fn archive_abandon(
     attempt: &ArchiveAttempt,
@@ -424,7 +554,8 @@ pub fn commit_answer(
         internal::ArchiveCommitOutcome::Deleted => A::Deleted,
         internal::ArchiveCommitOutcome::Abandoned => A::Abandoned,
         internal::ArchiveCommitOutcome::Expired => A::Expired,
-        // A refusal is no answer the archive moves on: the node asks again.
+        // A refusal is no answer an archive moves on (the node asks again); a handoff reads
+        // it as the target's refusal to hold.
         internal::ArchiveCommitOutcome::Refused => return None,
     })
 }

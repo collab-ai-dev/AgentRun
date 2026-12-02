@@ -50,9 +50,16 @@ mod linux {
         let agent_start_uptime_us = uptime_us(started);
         let pid1 = rustix::process::getpid().is_init();
         let boot = crate::boot_arguments()?;
+        let uuid = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+            .map_err(system("read a random UUID"))?;
+        // This boot's environment epoch.
+        let epoch: String = uuid
+            .trim()
+            .chars()
+            .filter(char::is_ascii_hexdigit)
+            .collect::<String>()
+            .to_ascii_lowercase();
         if pid1 {
-            let uuid = std::fs::read_to_string("/proc/sys/kernel/random/uuid")
-                .map_err(system("read a random UUID"))?;
             let id = machine_id_of_uuid(&uuid).ok_or_else(|| {
                 UnsupportedSnafu {
                     action: "read a machine ID from the kernel's random UUID",
@@ -62,14 +69,9 @@ mod linux {
             write_machine_id(std::path::Path::new(MACHINE_ID_FILE), &id)
                 .map_err(system("write the machine ID"))?;
             // The environment file is present even when empty, under this boot's epoch.
-            let epoch: String = uuid
-                .trim()
-                .chars()
-                .filter(char::is_ascii_hexdigit)
-                .collect();
             crate::env_file::publish(
                 std::path::Path::new(crate::env_file::ENVIRONMENT_FILE),
-                &crate::env_file::EnvFile::empty(epoch.to_ascii_lowercase()),
+                &crate::env_file::EnvFile::empty(epoch.clone()),
             )
             .map_err(system("publish the environment file"))?;
         }
@@ -95,7 +97,14 @@ mod linux {
             .enable_all()
             .build()
             .map_err(system("build the runtime"))?;
-        runtime.block_on(serve(boot, rootfs, started, agent_start_uptime_us, pid1))
+        runtime.block_on(serve(
+            boot,
+            rootfs,
+            started,
+            agent_start_uptime_us,
+            pid1,
+            epoch,
+        ))
     }
 
     fn raise_descriptor_limit(need: u64) -> Result<(), Error> {
@@ -121,24 +130,36 @@ mod linux {
         started: Instant,
         agent_start_uptime_us: u64,
         pid1: bool,
+        epoch: String,
     ) -> Result<(), Error> {
         let children = Arc::new(Mutex::new(std::collections::HashSet::new()));
         let reaped = Arc::new(Notify::new());
         let oom = Arc::new(OomRecord::default());
         let guard_shared = Arc::new(GuardShared::default());
+        let births = Births::start().map_err(system("start the birth threads"))?;
+        let launcher = Launcher {
+            passwd_path: "/etc/passwd".to_string(),
+            group_path: "/etc/group".to_string(),
+            children: Arc::clone(&children),
+            privileged: rustix::process::geteuid().is_root(),
+            reaped: Arc::clone(&reaped),
+        };
+        let application = Arc::new(crate::application::Application::new(Arc::new(
+            crate::application::LinuxAppHost {
+                births: births.clone(),
+                launcher: launcher.clone(),
+            },
+        )));
         let guest = Arc::new(LinuxGuest {
             rootfs,
             vm_generation_device: vm_generation_device("/sys/bus/platform/drivers/vmgenid"),
             agent_start_uptime_us,
             ready_uptime_us: AtomicU64::new(0),
-            births: Births::start().map_err(system("start the birth threads"))?,
-            launcher: Launcher {
-                passwd_path: "/etc/passwd".to_string(),
-                group_path: "/etc/group".to_string(),
-                children: Arc::clone(&children),
-                privileged: rustix::process::geteuid().is_root(),
-                reaped: Arc::clone(&reaped),
-            },
+            births,
+            launcher,
+            environment: parking_lot::Mutex::new(crate::application::Environment::new(epoch)),
+            environment_file: crate::env_file::ENVIRONMENT_FILE.into(),
+            application,
             seed: SeedTaker {
                 machine_id_file: MACHINE_ID_FILE.into(),
                 reclaim_hold: Arc::new(AtomicBool::new(false)),

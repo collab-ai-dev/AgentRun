@@ -1,6 +1,7 @@
 //! Every statement of the node store. SQL text appears only in this module; the rest of the
 //! crate calls these functions with typed values.
 
+pub(crate) mod diagnostics_sql;
 pub(crate) mod node_sql;
 pub(crate) mod schema;
 pub(crate) mod shard_sql;

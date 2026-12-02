@@ -77,6 +77,10 @@ pub fn resume_size(
     vcpus: Option<u32>,
     mem_mib: Option<u64>,
 ) -> Result<Option<Size>> {
+    if crate::entry::disk_pause::is_cold(entry) {
+        // A cold boot runs at the size it names: nothing is resized after.
+        return crate::entry::disk_pause::cold_size(entry, vcpus, mem_mib).map(|_| None);
+    }
     let current = entry.record.size;
     let boot = entry.record.boot_shape;
     let target_vcpus = vcpus.unwrap_or(current.vcpus());
@@ -135,7 +139,8 @@ impl<D: Driver + 'static> Engine<D> {
                 resume_size(&entry, request.vcpus, request.mem_mib)?;
             }
         }
-        let resumed = self.resume(sandbox, request.mutation)?;
+        let resumed =
+            self.resume_sized(sandbox, request.mutation, request.vcpus, request.mem_mib)?;
         if !request.restart_application || resumed.state() != NodeState::Running {
             return Ok(resumed);
         }
@@ -169,6 +174,18 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Resumes a paused sandbox from its checkpoint.
     pub fn resume(&self, sandbox: SandboxId, mutation: Mutation) -> Result<SandboxView> {
+        self.resume_sized(sandbox, mutation, None, None)
+    }
+
+    /// Resumes a paused sandbox from its checkpoint; a cold boot of a checkpoint of the disks
+    /// alone boots at the size `vcpus` and `mem_mib` name.
+    fn resume_sized(
+        &self,
+        sandbox: SandboxId,
+        mutation: Mutation,
+        vcpus: Option<u32>,
+        mem_mib: Option<u64>,
+    ) -> Result<SandboxView> {
         let core = &self.core;
         core.check_alive()?;
         let _lock = core.lock(sandbox, Access::Mutate)?;
@@ -197,6 +214,14 @@ impl<D: Driver + 'static> Engine<D> {
         let Some(saved) = describe(core, &directory) else {
             return Err(EngineError::conflict(sandbox, entry.state, "resume"));
         };
+        // A cold boot checks its size and its boot before anything is written.
+        let cold = crate::entry::disk_pause::is_cold(&entry);
+        let (size, boot_shape) = if cold {
+            crate::entry::disk_pause::cold_size(&entry, vcpus, mem_mib)?
+                .unwrap_or((entry.record.size, entry.record.boot_shape))
+        } else {
+            (entry.record.size, entry.record.boot_shape)
+        };
         let generation = next_generation(entry.record.execution_generation)?;
         let request = OperationRequest::Resume {
             artifact_id: snapshot.artifact_id,
@@ -208,14 +233,22 @@ impl<D: Driver + 'static> Engine<D> {
             &request,
             Some(mutation.digest),
         )?;
-        let size = entry.record.size;
+        if cold
+            && let Err(error) = crate::entry::disk_pause::DiskCheckpoint::read(&directory)
+                .ok_or_else(|| EngineError::conflict(sandbox, entry.state, "resume"))
+                .and_then(|checkpoint| crate::entry::disk_pause::check_boot(core, &checkpoint))
+        {
+            refuse_before_commit(core, &operation, &error)?;
+            return Err(error);
+        }
+        let start = if cold {
+            PlanStart::Boot
+        } else {
+            PlanStart::Restore
+        };
         let mut guard = StartGuard::new(core);
         let planned = core
-            .plan_launch_of(
-                PlanStart::Restore,
-                size.mem_mib(),
-                entry.record.network.is_some(),
-            )
+            .plan_launch_of(start, size.mem_mib(), entry.record.network.is_some())
             .and_then(|lease| {
                 guard.hold_lease(lease);
                 core.reserve_memory(saved.spec().priority, size.mem_mib())
@@ -237,6 +270,9 @@ impl<D: Driver + 'static> Engine<D> {
         resuming.state = NodeState::Resuming;
         resuming.updated_at_ms = core.now_ms();
         resuming.record.execution_generation = generation;
+        // A cold boot commits at its size: the charge rises at this commit.
+        resuming.record.size = size;
+        resuming.record.boot_shape = boot_shape;
         let restoring = advance(&operation, OperationPhase::Restoring);
         let resuming = match core.commit_admitted(
             &mutation.operation_id,
@@ -247,7 +283,12 @@ impl<D: Driver + 'static> Engine<D> {
             Ok(row) => row,
             Err(refusal) => {
                 let error = EngineError::refused(refusal);
-                refuse_before_commit(core, &operation, &error)?;
+                if size != entry.record.size {
+                    // A cold boot refused after it was prepared keeps the size it named.
+                    refuse_resized(core, &entry, &operation, size, boot_shape, &error)?;
+                } else {
+                    refuse_before_commit(core, &operation, &error)?;
+                }
                 return Err(error);
             }
         };
@@ -262,6 +303,38 @@ impl<D: Driver + 'static> Engine<D> {
         let running = restore_own(core, &restore, guard)?;
         Ok(self.view(running))
     }
+}
+
+/// A cold boot at another size refused at its `resuming` commit: the row is written back
+/// `paused` at the size the resume named, which it keeps, and the operation `not_applied`.
+fn refuse_resized<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &Arc<SandboxEntry>,
+    operation: &OperationDraft,
+    size: Size,
+    boot_shape: agentrun_domain::BootShape,
+    error: &EngineError,
+) -> Result<()> {
+    let now = core.now_ms();
+    let mut paused = entry.to_draft();
+    paused.updated_at_ms = now;
+    paused.record.size = size;
+    paused.record.boot_shape = boot_shape;
+    let record = failed(
+        operation,
+        Disposition::NotApplied,
+        &ErrorRecord::of(error),
+        now,
+    )?;
+    core.commit(
+        &operation.operation_id,
+        WriterUse::Step,
+        entry.sandbox_id,
+        Some(paused),
+        &[record],
+        None,
+    )?;
+    Ok(())
 }
 
 /// A refusal before the `resuming` commit writes the operation as `not_applied`.
@@ -327,6 +400,29 @@ pub(crate) fn restore_own<D: Driver + 'static>(
         .template_version
         .clone()
         .unwrap_or_default();
+    // A checkpoint of the disks alone is booted, not restored.
+    if let Some(checkpoint) = crate::entry::disk_pause::DiskCheckpoint::read(&restore.directory) {
+        let boot = crate::entry::disk_pause::ColdBoot {
+            row,
+            operation: operation_id,
+            checkpoint: &checkpoint,
+            directory: &restore.directory,
+            execution: restore.execution,
+            deadline: restore.deadline,
+        };
+        let live = match crate::entry::disk_pause::cold_boot_vm(core, &boot, guard) {
+            Ok(live) => live,
+            Err(failure) => {
+                return Err(settle_failed_restore(
+                    core,
+                    row,
+                    restore.operation,
+                    failure,
+                )?);
+            }
+        };
+        return commit_restored(core, row, restore.operation, restore.execution, live);
+    }
     let cancel = CancelFlag::new();
     let input = RestoreInput {
         sandbox,

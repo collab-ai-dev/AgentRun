@@ -5,7 +5,8 @@
 use agentrun_api::models as public;
 use agentrun_internal_api::models as internal;
 use agentrun_node::{
-    BindingPhase, BindingView, ExportsView, GuestMetrics, GuestSentry, SnapshotView, UsageView,
+    BindingPhase, BindingView, DiagnosticsRange, ExportsView, GuestMetrics, GuestSentry,
+    SnapshotView, UsageView,
 };
 
 use crate::error::Result;
@@ -190,6 +191,59 @@ pub(crate) fn snapshot_answer(view: &SnapshotView) -> public::Snapshot {
 }
 
 /// An internal answer in its public shape.
+/// The range of a diagnostics read: `from_ms` (0), `to_ms` (the largest value) and `limit`
+/// (2,000, clamped to it), each an int64 of at least 0 (the limit at least 1).
+pub(crate) fn diagnostics_query(params: &[(String, String)]) -> Result<(i64, i64, usize)> {
+    let number = |name: &str, default: i64, least: i64| -> Result<i64> {
+        match crate::control::param(params, name) {
+            None => Ok(default),
+            Some(text) => text
+                .parse::<i64>()
+                .ok()
+                .filter(|value| *value >= least)
+                .ok_or_else(|| {
+                    crate::error::NodeApiError::invalid(format!(
+                        "{name}: an integer of at least {least}"
+                    ))
+                }),
+        }
+    };
+    let from_ms = number("from_ms", 0, 0)?;
+    let to_ms = number("to_ms", i64::MAX, 0)?;
+    let limit = number("limit", 2_000, 1)?.min(2_000);
+    Ok((from_ms, to_ms, usize::try_from(limit).unwrap_or(2_000)))
+}
+
+/// The wire answer of a diagnostics read.
+pub(crate) fn diagnostics_status(
+    sandbox: agentrun_identity::SandboxId,
+    range: &DiagnosticsRange,
+) -> Result<internal::SandboxDiagnostics> {
+    let samples: Vec<serde_json::Value> = range
+        .samples
+        .iter()
+        .map(|sample| {
+            serde_json::json!({
+                "execution_id": sample.execution_id,
+                "stored_at_ms": sample.stored_ms.max(0),
+                "instance": sample.instance,
+                "sample": sample.body,
+            })
+        })
+        .collect();
+    let sentries: Vec<&serde_json::Value> =
+        range.sentries.iter().map(|sentry| &sentry.body).collect();
+    let mut answer = serde_json::json!({
+        "sandbox_id": sandbox.to_string(),
+        "samples": samples,
+        "truncated": range.truncated,
+    });
+    if !sentries.is_empty() {
+        answer["sentries"] = serde_json::json!(sentries);
+    }
+    same_shape("a diagnostics read", &answer)
+}
+
 pub(crate) fn public_of<T: serde::Serialize, U: serde::de::DeserializeOwned>(
     what: &'static str,
     value: &T,

@@ -140,6 +140,9 @@ pub struct SandboxRecord {
     /// The protection period.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replica_period_secs: Option<u64>,
+    /// The recording of the guest's diagnostics the create asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Section>,
     /// The policy digest, slot, slot generation and admission mark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<Section>,

@@ -59,6 +59,10 @@ pub(crate) fn describe<D: Driver + 'static>(
     core: &Core<D>,
     checkpoint: &Path,
 ) -> Option<VmDescription> {
+    // A checkpoint of the disks alone describes itself in the node's own manifest.
+    if let Some(disks) = crate::entry::disk_pause::DiskCheckpoint::read(checkpoint) {
+        return Some(disks.description);
+    }
     match core.driver.describe_snapshot(checkpoint) {
         Ok(Some(described)) => Some(described.description),
         Ok(None) => None,

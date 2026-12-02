@@ -1024,6 +1024,28 @@ impl<B: Backend> ControlProcess<B> {
                 registration,
             )));
         }
+        // Toolkit builds: a node that keeps toolkit images and is launched by absolute path
+        // runs them as confined children of its own binary.
+        if let (Some(root), Some(program)) = (
+            configuration.artifact_storage.root.as_ref(),
+            std::env::args_os()
+                .next()
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute()),
+        ) {
+            let toolkits = root.join("toolkits");
+            api_settings.toolkit_builds = Some(agentrun_node_api::toolkits::ToolkitBuilds::new(
+                Arc::new(crate::toolkit_builds::DaemonToolkitBuilder {
+                    fetch: Arc::new(crate::toolkit_builds::HttpSourceFetch),
+                    child: crate::toolkit_builds::ChildCommand {
+                        program,
+                        confinement: vec!["--heap-mib".to_owned(), "512".to_owned()],
+                    },
+                    toolkits,
+                    remote: Some(RemoteChannel::new(node.run_dir.join("remote.sock"))),
+                }),
+            ));
+        }
         api_settings.resolver = Some(Arc::new(
             PublishedResolver::new(published)
                 .with_node(&api_settings.agent_wires, &api_settings.cpu_template),

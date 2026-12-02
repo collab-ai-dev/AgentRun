@@ -8,7 +8,7 @@
 //! it otherwise.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use agentrun_domain::BootShape;
 use agentrun_identity::{
@@ -298,10 +298,20 @@ impl<D: Driver + 'static> Engine<D> {
         // the replacement delivers.
         let replaces = options.restart_application
             && admitted.entry.record.start.kind == agentrun_node_store::StartKind::Restore;
+        // A boot of a template whose start runs a command launches it once the environment is
+        // delivered; the start's own environment is every sandbox's defaults beneath the
+        // create's.
+        let start = (admitted.entry.record.start.kind == agentrun_node_store::StartKind::Boot)
+            .then(|| admitted.entry.record.start.template_version.as_deref())
+            .flatten()
+            .and_then(|reference| self.template_start(reference));
+        let mut environment = start
+            .as_ref()
+            .map(crate::entry::register::start_environment)
+            .unwrap_or_default();
+        environment.extend(options.environment.clone());
         // Stock carries no tenant's environment or guard: its take delivers them.
-        if warm.is_none()
-            && (!options.environment.is_empty() || options.early_kill.is_some() || replaces)
-        {
+        if warm.is_none() && (!environment.is_empty() || options.early_kill.is_some() || replaces) {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
                 return Err(self.end_failed(
                     admitted,
@@ -314,7 +324,7 @@ impl<D: Driver + 'static> Engine<D> {
                 core,
                 &target,
                 admitted.operation,
-                &options.environment,
+                &environment,
                 deadline,
             ) {
                 Ok(delivered) => *admitted.environment.lock() = delivered,
@@ -345,6 +355,28 @@ impl<D: Driver + 'static> Engine<D> {
                     };
                     return Err(self.end_failed(admitted, live, error));
                 }
+            }
+        }
+        let application = match start
+            .as_ref()
+            .map(crate::entry::register::application_of)
+            .transpose()
+        {
+            Ok(application) => application.flatten(),
+            Err(error) => return Err(self.end_failed(admitted, live, error)),
+        };
+        if let Some(application) = application {
+            let Some(target) = target_of(core, &admitted.entry, &live) else {
+                return Err(self.end_failed(
+                    admitted,
+                    live,
+                    EngineError::invalid("a started row names no execution"),
+                ));
+            };
+            if let Err(error) =
+                start_application(core, &target, admitted.operation, &application, deadline)
+            {
+                return Err(self.end_failed(admitted, live, error));
             }
         }
         Ok(live)
@@ -473,6 +505,16 @@ impl<D: Driver + 'static> Engine<D> {
         )?;
         record.archive_target = options.archive_target.clone();
         record.archive_after_secs = options.archive_after_secs;
+        record.replica_period_secs = options.replica_period_secs;
+        record.diagnostics = options.diagnostics.as_ref().and_then(|ask| {
+            crate::entry::diagnostics::DiagnosticsSection::of(
+                ask,
+                template.spec.sentry,
+                request.class,
+                &template.reference,
+                disk_mib,
+            )
+        });
         let _building = self.reserve_warm(request, &record, warm)?;
         let mut guard = StartGuard::new(core);
         guard.hold_lease(
@@ -685,6 +727,16 @@ impl<D: Driver + 'static> Engine<D> {
         record.cpu_template = checkpoint.cpu_template.clone();
         record.archive_target = options.archive_target.clone();
         record.archive_after_secs = options.archive_after_secs;
+        record.replica_period_secs = options.replica_period_secs;
+        record.diagnostics = options.diagnostics.as_ref().and_then(|ask| {
+            crate::entry::diagnostics::DiagnosticsSection::of(
+                ask,
+                false,
+                request.class,
+                checkpoint.template.as_deref().unwrap_or_default(),
+                disk_mib,
+            )
+        });
         if let Some(lease) = &options.archived {
             record.tenancy = lease.tenancy;
             if let Some(execution) = lease.execution {
@@ -1383,6 +1435,7 @@ fn new_record<D: Driver + 'static>(
         archive_target: None,
         archive_after_secs: None,
         replica_period_secs: None,
+        diagnostics: None,
         network: None,
         mounts: None,
         toolkits: None,
@@ -1486,6 +1539,65 @@ fn mount_refusal(mounts: &crate::subsystems::LiveMounts, refusal: MountRefusal) 
 
 fn millis(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The longest one try of an application's readiness probe.
+const PROBE_BOUND: Duration = Duration::from_secs(5);
+
+/// Launches a boot's application and waits for its readiness check: the probe every period,
+/// within the readiness timeout and the start's deadline. A guest that answers the launch
+/// `failed`, or whose probe does not pass in time, fails the start.
+fn start_application<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &crate::subsystems::GuestTarget,
+    operation: OperationId,
+    application: &agentrun_guest_wire::operations::StartApplicationRequest,
+    deadline: Instant,
+) -> Result<()> {
+    let sandbox = target.sandbox_id;
+    let bound = deadline.saturating_duration_since(Instant::now());
+    let launched = core
+        .guest
+        .start_application(
+            target,
+            &format!("{operation}:start-application"),
+            application,
+            bound,
+        )
+        .map_err(|error| guest_failure(sandbox, error))?;
+    if launched.phase == "failed" {
+        return Err(EngineError::StartFailed {
+            sandbox,
+            reason: format!(
+                "the application did not launch: {}",
+                launched.failure.unwrap_or_default()
+            ),
+            location: snafu::location!(),
+        });
+    }
+    let readiness = &application.readiness;
+    let period = Duration::from_millis(u64::from(readiness.period_ms.max(1)));
+    let until =
+        deadline.min(Instant::now() + Duration::from_millis(u64::from(readiness.timeout_ms)));
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(EngineError::StartFailed {
+                sandbox,
+                reason: "the application's readiness check did not pass in time".to_owned(),
+                location: snafu::location!(),
+            });
+        }
+        match core
+            .guest
+            .probe_application(target, &readiness.probe, left.min(PROBE_BOUND))
+        {
+            Ok(true) => return Ok(()),
+            Ok(false) | Err(crate::subsystems::GuestError::Unanswered { .. }) => {}
+            Err(error) => return Err(guest_failure(sandbox, error)),
+        }
+        std::thread::sleep(period.min(until.saturating_duration_since(Instant::now())));
+    }
 }
 
 #[cfg(test)]

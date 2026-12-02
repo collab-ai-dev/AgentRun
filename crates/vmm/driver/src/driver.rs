@@ -308,6 +308,24 @@ pub struct SnapshotDescription {
     pub memory_bytes: u64,
 }
 
+/// A checkpoint's memory held whole as one image of its directory: the files a publication
+/// encodes as a seed, and the guest regions the image holds back to back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryImageLayout {
+    /// The image's file name in the checkpoint's directory.
+    pub image: String,
+    /// The VMM's state file name in it.
+    pub state: String,
+    /// The page size.
+    pub page_size: u64,
+    /// Each region's first guest address and length, in the image's order.
+    pub regions: Vec<(u64, u64)>,
+    /// The backend's name.
+    pub backend: String,
+    /// The restore format.
+    pub snapshot_format: String,
+}
+
 /// A jail's TAP queues lent to a stocked process.
 #[derive(Debug)]
 pub struct JailClaim<'a> {
@@ -380,6 +398,13 @@ pub trait Driver: Send + Sync {
 
     /// The VM's boot shape and current size.
     fn vm_shape(&self, vm: &Self::Vm) -> VmShape;
+
+    /// The VM's description at its current size, where the driver keeps it; none where the
+    /// caller reads it from the VM's owner manifest instead.
+    fn vm_description(&self, vm: &Self::Vm) -> Option<VmDescription> {
+        let _ = vm;
+        None
+    }
 
     /// A descriptor that becomes readable when the VMM exits (a pidfd).
     fn exit_fd<'a>(&self, vm: &'a Self::Vm) -> Option<BorrowedFd<'a>> {
@@ -531,6 +556,13 @@ pub trait Driver: Send + Sync {
 
     /// Describes a checkpoint the backend wrote.
     fn describe_snapshot(&self, dir: &Path) -> Result<Option<SnapshotDescription>> {
+        let _ = dir;
+        Ok(None)
+    }
+
+    /// The layout of a checkpoint's memory where the checkpoint holds it whole as one image;
+    /// none for a checkpoint whose memory is a diff or layers, or a backend that says nothing.
+    fn memory_image(&self, dir: &Path) -> Result<Option<MemoryImageLayout>> {
         let _ = dir;
         Ok(None)
     }

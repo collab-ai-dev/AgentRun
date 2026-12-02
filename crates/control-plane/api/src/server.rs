@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use crate::auth::{Auth, Tables};
 use crate::catalog::Catalog;
 use crate::clock::Clock;
-use crate::config::{ServerConfig, TenantSection};
+use crate::config::{MigrationSection, ServerConfig, TenantSection};
 use crate::create::{CreateBoundary, CreateSettings};
 use crate::derived::{AnyBackend, Derived};
 use crate::error::{ApiError, Result};
@@ -198,10 +198,11 @@ fn read_secrets(config: &ServerConfig, source: &dyn SecretSource) -> Result<Secr
         nodes.push((identity, control));
     }
     let mut services = Vec::new();
+    let migration = config.migration.as_ref().map(MigrationSection::service);
     for (role, section) in [
         (Role::DataPlane, &config.data_plane),
         (Role::WarmController, &config.warm_controller),
-        (Role::Migrator, &config.migration),
+        (Role::Migrator, &migration),
         (Role::MetricsScraper, &config.metrics_scraper),
         (Role::Operator, &config.operator),
     ] {
@@ -575,7 +576,11 @@ impl ApiServer {
                 concurrency: config.api_server.list_concurrency,
                 deadline: Duration::from_millis(config.api_server.list_deadline_ms),
             },
-        ));
+        )
+        .with_migration(match &config.migration {
+            Some(section) => section.settings()?,
+            None => None,
+        }));
         let state = Arc::new(Shared {
             resources: Arc::new(Resources::new(Arc::clone(&store), Arc::clone(&policies))),
             service,

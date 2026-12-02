@@ -61,6 +61,10 @@ impl<D: Driver + 'static> Engine<D> {
             return report;
         }
         let now = core.now_ms();
+        let inbound = self.sweep_inbound();
+        if inbound > 0 {
+            tracing::info!(inbound, "inbound holds ended at their ceiling or a drain");
+        }
         let probe = core.store.write_probe(now);
         match probe {
             ProbeOutcome::Landed => {
@@ -417,8 +421,22 @@ impl<D: Driver + 'static> Engine<D> {
             .map_or(0, |retry| retry.attempt);
         let operation = OperationId::own_pause(sandbox, cause, anchor, attempt);
         let outcome = (|| -> Result<()> {
-            let plan = crate::entry::archive::row_plan(core, entry);
-            let run = prepare_pause(core, entry, operation, None, false, None, true, plan)?;
+            // An expiry whose pause kind keeps the disks alone pauses them alone, archived by
+            // no one.
+            let disks_alone = cause == OwnPauseCause::ExpiryDiskPause
+                || (cause == OwnPauseCause::ExpiryPause
+                    && entry.record.lifecycle.expiry_pause_kind.as_deref()
+                        == Some(crate::entry::disk_pause::FILESYSTEM_ONLY));
+            let plan = if disks_alone {
+                None
+            } else {
+                crate::entry::archive::row_plan(core, entry)
+            };
+            let mut run =
+                prepare_pause(core, entry, operation, None, false, None, true, plan, None)?;
+            if disks_alone {
+                crate::entry::disk_pause::keep_disks_alone(&mut run)?;
+            }
             let begun = core.journal(WriterUse::Step, &run.operation, None)?;
             if begun.is_replay() {
                 replay(begun.entry())?;

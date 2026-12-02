@@ -310,6 +310,14 @@ pub async fn run<P: Ports>(
             .iter()
             .any(|h| h.source.node_id == row.node_id && h.source.instance_uid == row.instance_uid);
         let decision = decide(row, admitted, view, &migrations, peer_handoff, now);
+        tracing::debug!(
+            node = %row.node_id,
+            ?decision,
+            seen = view.is_some(),
+            fresh = view.and_then(|v| v.fresh_roster(now)).is_some(),
+            drain = ?view.map(|v| v.drain),
+            "an evacuation's round"
+        );
         let (state, start, remaining, observed, admission_open_since) = match decision {
             Decision::Nothing if failures.is_empty() => continue,
             Decision::Nothing => (

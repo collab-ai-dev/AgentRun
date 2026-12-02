@@ -120,6 +120,22 @@ pub trait StartAssembly: Send + Sync {
         saved: &VmDescription,
     ) -> Result<LaidOutRestore, BoxError>;
 
+    /// Lays out a cold boot of the checkpoint of the disks alone in `checkpoint` for one run of
+    /// `sandbox`: `saved` is the checkpoint's VM at the boot's size, and the answer the VM the
+    /// driver boots, each writable disk a new writer over its sealed chain.
+    fn lay_out_cold_boot(
+        &self,
+        _sandbox: SandboxId,
+        _generation: ExecutionGeneration,
+        _checkpoint: &Path,
+        _saved: &VmDescription,
+    ) -> Result<VmSpec, BoxError> {
+        Err(BoxError::new(crate::error::EngineError::Unsupported {
+            what: "a boot over a checkpoint's disks on a node that lays out no chain".to_owned(),
+            location: snafu::location!(),
+        }))
+    }
+
     /// Retains what a capture of `sandbox` cut or sealed, under the checkpoint's hold; answers
     /// the disk chain the row records.
     fn seal(

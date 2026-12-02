@@ -37,11 +37,13 @@ use std::sync::{Arc, RwLock};
 use agentrun_chains::capture::link_base_into;
 use agentrun_chains::cut::{BaseSource, Cut, Drive, DriveUpdater};
 use agentrun_chains::index::{Owners, build_owners, write_index};
-use agentrun_chains::names::{image_name, sealed_name, writer_generation_name, writer_name};
+use agentrun_chains::names::{
+    image_name, memory_fold_name, sealed_name, writer_generation_name, writer_name,
+};
 use agentrun_chains::writer::{is_sealed, seal, unseal};
 use agentrun_chains::{
-    ChainError, DataDirectory, DeltaRoot, DiskChain, Fold, FoldPolicy, Hold, Rebase, VmDir,
-    WriterOptions, ensure_parent_index, fold::fold_window, lay_out,
+    ChainError, DataDirectory, DeltaRoot, DiskChain, Fold, FoldPolicy, FoldWindow, Hold, Rebase,
+    VmDir, WriterOptions, ensure_parent_index, fold::fold_window, fold_apart, lay_out,
 };
 use agentrun_cow::DriveUpdate;
 use agentrun_cow::delta::{MAX_LAYERS, ParentKind, PartKind};
@@ -186,6 +188,141 @@ pub struct LocalAssembly {
     root: DeltaRoot,
     templates: RwLock<AHashMap<String, Arc<TemplateRecord>>>,
     layered: Mutex<AHashMap<(SandboxId, u64), LayeredMemory>>,
+    folds: MemoryFolds,
+}
+
+/// A restore's memory chain holding this many local layers or more is folded while its guest
+/// runs.
+pub const FOLD_AT: usize = 8;
+
+/// The memory folds of running guests: one worker, started at the first fold, folds each
+/// restore's local layers apart in its chain directory, in the order the restores came.
+#[derive(Debug, Default)]
+struct MemoryFolds {
+    queue: Mutex<Option<std::sync::mpsc::Sender<FoldJob>>>,
+    pending: Arc<(Mutex<usize>, parking_lot::Condvar)>,
+}
+
+/// One fold of a running guest's memory chain.
+#[derive(Debug)]
+struct FoldJob {
+    merging: PathBuf,
+    dir: PathBuf,
+    head: String,
+}
+
+impl MemoryFolds {
+    /// Queues `job` for the worker, started where none runs.
+    fn submit(&self, job: FoldJob) {
+        let mut queue = self.queue.lock();
+        if queue.is_none() {
+            let (sender, receiver) = std::sync::mpsc::channel::<FoldJob>();
+            let pending = Arc::clone(&self.pending);
+            let started = std::thread::Builder::new()
+                .name("memory-fold".to_owned())
+                .spawn(move || {
+                    for job in receiver {
+                        fold_running(&job);
+                        let (count, done) = &*pending;
+                        let mut count = count.lock();
+                        *count = count.saturating_sub(1);
+                        done.notify_all();
+                    }
+                });
+            match started {
+                Ok(_) => *queue = Some(sender),
+                Err(error) => {
+                    tracing::warn!(%error, "no memory fold worker: the chain is folded at its limit only");
+                    return;
+                }
+            }
+        }
+        let Some(sender) = queue.as_ref() else {
+            return;
+        };
+        *self.pending.0.lock() += 1;
+        if sender.send(job).is_err() {
+            *self.pending.0.lock() -= 1;
+        }
+    }
+
+    /// Waits until every queued fold ran.
+    fn settle(&self) {
+        let (count, done) = &*self.pending;
+        let mut count = count.lock();
+        while *count > 0 {
+            done.wait(&mut count);
+        }
+    }
+}
+
+/// The local layers of `chain` (newest first): those above its newest remote or filled part.
+fn local_layers(chain: &DiskChain) -> usize {
+    chain
+        .sealed()
+        .iter()
+        .position(|s| s.header.part_kind != PartKind::Payload || s.header.remote.is_some())
+        .unwrap_or(chain.sealed().len())
+}
+
+/// Folds the local layers of the memory chain `job.head` heads in its VM's directory into
+/// `memory.fold.<head>`, apart: no name the VMM was given changes. A directory that went with
+/// its VM, or a chain folded already, is left as it is.
+fn fold_running(job: &FoldJob) {
+    let folded = DiskChain::from_head(&job.dir, &job.head).and_then(|chain| {
+        let local = local_layers(&chain);
+        if local < FOLD_AT {
+            return Ok(None);
+        }
+        let kept = job.dir.join(memory_fold_name(&job.head));
+        fold_apart(
+            &job.merging,
+            &job.dir,
+            &chain,
+            FoldWindow {
+                newest: 0,
+                oldest: local - 1,
+            },
+            &kept,
+        )
+        .map(Some)
+    });
+    match folded {
+        Ok(Some(fold)) => tracing::debug!(
+            dir = %job.dir.display(),
+            layers = fold.folded.len(),
+            copied = fold.copied_blocks,
+            "a running guest's memory chain folded"
+        ),
+        Ok(None) => {}
+        Err(error) => {
+            tracing::debug!(dir = %job.dir.display(), %error, "a running guest's memory chain was not folded");
+        }
+    }
+}
+
+/// The copy of a plan's blocks at once: 1 MiB.
+const PLAN_COPY_BLOCKS: u64 = 256;
+/// The owned zeros a plan marks at once: the most one request takes.
+const PLAN_ZERO_BLOCKS: u64 = (128 << 20) / agentrun_cow::delta::BLOCK;
+/// How long the node asks again for a writer an ended VMM's descriptors still hold.
+const WRITER_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Opens an engine over the writer at `path`, which no VMM serves any more, asking for its lock
+/// again for at most [`WRITER_LOCK_WAIT`].
+fn open_unheld(path: &Path) -> Result<CowEngine, agentrun_cow::EngineError> {
+    let until = std::time::Instant::now() + WRITER_LOCK_WAIT;
+    let mut wait = std::time::Duration::from_micros(100);
+    loop {
+        match CowEngine::open(path, EngineOptions::default()) {
+            Ok(engine) => return Ok(engine),
+            Err(error) if std::time::Instant::now() >= until => return Err(error),
+            Err(_) => {
+                std::thread::sleep(wait);
+                wait = (wait * 2).min(std::time::Duration::from_millis(10));
+            }
+        }
+    }
 }
 
 fn boxed(error: EngineError) -> BoxError {
@@ -408,6 +545,7 @@ impl LocalAssembly {
             root,
             templates: RwLock::new(AHashMap::new()),
             layered: Mutex::new(AHashMap::new()),
+            folds: MemoryFolds::default(),
         })
     }
 
@@ -593,6 +731,36 @@ impl LocalAssembly {
         checkpoint: &Path,
         saved: &VmDescription,
     ) -> Result<LaidOutRestore, BoxError> {
+        let spec = self.lay_out_disks(vm, checkpoint, saved)?;
+        let name = hold_name(checkpoint)?;
+        let hold = Hold::open(&self.root, &name).ok();
+        let image = checkpoint.join(&self.settings.memory_file);
+        if let Some(hold) = &hold {
+            let head = memory_head(&name);
+            if fs::symlink_metadata(hold.dir().join(&head)).is_ok() {
+                let layered = self.lay_out_memory(vm, hold, &head, checkpoint)?;
+                self.layered.lock().insert((sandbox, generation.0), layered);
+            }
+        }
+        Ok(LaidOutRestore {
+            spec,
+            memory: RestoreMemory {
+                image,
+                lineage: Vec::new(),
+            },
+            mode: RestoreMode::Mmap,
+        })
+    }
+
+    /// Lays out each writable disk of a checkpoint's VM `saved` in `vm`: a new writer over the
+    /// disk's sealed chain in the checkpoint's hold, or over a flat closure's image. Answers the
+    /// VM naming the new writers.
+    fn lay_out_disks(
+        &self,
+        vm: &VmDir,
+        checkpoint: &Path,
+        saved: &VmDescription,
+    ) -> Result<VmSpec, BoxError> {
         let name = hold_name(checkpoint)?;
         let slots = saved_slots(saved);
         let hold = Hold::open(&self.root, &name).ok();
@@ -644,22 +812,7 @@ impl LocalAssembly {
             .map_err(chain_error("lay out a held chain"))?;
             name_writer(&mut spec, slot, &writer.path)?;
         }
-        let image = checkpoint.join(&self.settings.memory_file);
-        if let Some(hold) = &hold {
-            let head = memory_head(&name);
-            if fs::symlink_metadata(hold.dir().join(&head)).is_ok() {
-                let layered = self.lay_out_memory(vm, hold, &head, checkpoint)?;
-                self.layered.lock().insert((sandbox, generation.0), layered);
-            }
-        }
-        Ok(LaidOutRestore {
-            spec,
-            memory: RestoreMemory {
-                image,
-                lineage: Vec::new(),
-            },
-            mode: RestoreMode::Mmap,
-        })
+        Ok(spec)
     }
 
     /// Links a held memory chain into `vm`: each layer, the run table, the base, and a new
@@ -701,7 +854,19 @@ impl LocalAssembly {
             self.settings.writer,
         )
         .map_err(chain_error("create a memory writer"))?;
+        if local_layers(&chain) >= FOLD_AT {
+            self.folds.submit(FoldJob {
+                merging: self.root.merging(),
+                dir: vm.path().to_path_buf(),
+                head: head.to_owned(),
+            });
+        }
         Ok(LayeredMemory { base, layers, runs })
+    }
+
+    /// Waits until every memory fold of a running guest queued so far ran.
+    pub fn settle_memory_folds(&self) {
+        self.folds.settle();
     }
 
     fn seal_in(&self, capture: &Capture) -> Result<Option<HeldChains>, BoxError> {
@@ -849,7 +1014,19 @@ impl LocalAssembly {
         let dir = writer
             .parent()
             .ok_or_else(|| invalid("a memory writer has no directory"))?;
+        let base_data = self.memory_base_data(dir, writer)?;
         if fs::symlink_metadata(hold.dir().join(&head)).is_err() {
+            if !is_sealed(writer).map_err(chain_error("read a memory writer"))? {
+                // A fold made while the guest ran takes the place of the layers it folds, then
+                // the plan keeps the chain's runs within the cap.
+                self.place_memory_fold(dir)?;
+                let join = if capture.form == agentrun_vmm_driver::CaptureForm::Held {
+                    0
+                } else {
+                    runs::JOIN_PAGES
+                };
+                self.plan_memory(dir, writer, &base_data, join)?;
+            }
             let mut updater = NodeUpdater {
                 writer: writer.to_path_buf(),
             };
@@ -861,8 +1038,8 @@ impl LocalAssembly {
         }
         self.fold_memory_at_the_limit(hold, &head)
             .map_err(chain_error("fold a memory chain"))?;
-        let (table, _, _) =
-            runs::of_chain(hold.dir(), &head).map_err(chain_error("derive a run table"))?;
+        let (table, _, _) = runs::of_chain(hold.dir(), &head, Some(&base_data))
+            .map_err(chain_error("derive a run table"))?;
         let bytes = table.encode().map_err(|error| invalid(error.to_string()))?;
         let runs = hold.dir().join(runs_name(&head));
         fs::write(&runs, bytes).map_err(io_error("write a run table", &runs))?;
@@ -885,16 +1062,128 @@ impl LocalAssembly {
         if chain.sealed().len() < MAX_LAYERS {
             return Ok(());
         }
-        let local = chain
-            .sealed()
-            .iter()
-            .position(|s| s.header.part_kind != PartKind::Payload || s.header.remote.is_some())
-            .unwrap_or(chain.sealed().len());
+        let local = local_layers(&chain);
         let levels: Vec<u8> = chain.sealed()[..local].iter().map(|s| s.level()).collect();
         for window in self.settings.fold.plan(&levels) {
             fold_window(&self.root.merging(), hold.dir(), &chain, window)?;
             chain = hold.chain(head)?;
         }
+        Ok(())
+    }
+
+    /// The data blocks of the memory base a writer in `dir` stands on; a device base is all
+    /// data.
+    fn memory_base_data(
+        &self,
+        dir: &Path,
+        writer: &Path,
+    ) -> Result<Vec<std::ops::Range<u64>>, BoxError> {
+        let mut header = vec![0u8; 4096];
+        fs::File::open(writer)
+            .and_then(|file| std::os::unix::fs::FileExt::read_exact_at(&file, &mut header, 0))
+            .map_err(io_error("read a memory writer", writer))?;
+        let size = agentrun_cow::DeltaHeader::decode(&header)
+            .map_err(|error| invalid(format!("a memory writer's header: {error}")))?
+            .size;
+        let blocks = size.div_ceil(agentrun_cow::delta::BLOCK);
+        let base = dir.join(MEMORY_BASE);
+        let Ok(meta) = fs::metadata(&base) else {
+            // No base in the directory: every page counts as data, the costliest reading.
+            return Ok(vec![0..blocks]);
+        };
+        if std::os::unix::fs::FileTypeExt::is_block_device(&meta.file_type()) {
+            return Ok(vec![0..blocks]);
+        }
+        agentrun_chains::data_blocks(&base, size).map_err(chain_error("find a base's data"))
+    }
+
+    /// Puts the fold a worker made of the memory chain below the writer in `dir` in place of
+    /// the layers it folds.
+    fn place_memory_fold(&self, dir: &Path) -> Result<(), BoxError> {
+        let chain = DiskChain::from_writer(dir, MEMORY_WRITER)
+            .map_err(chain_error("read a memory chain"))?;
+        let Some(parent) = chain.head() else {
+            return Ok(());
+        };
+        let kept = dir.join(memory_fold_name(&parent.name));
+        agentrun_chains::place_kept_fold(dir, &parent.name, &kept)
+            .map_err(chain_error("put a memory fold in place"))?;
+        Ok(())
+    }
+
+    /// Plans the runs of the memory writer in `dir` over the chain below it and writes the
+    /// plan into it: the pages its merges cover copied from the layer or the base that holds
+    /// them, the rest marked owned zero. A chain that stands on a remote part, whose pages
+    /// only its device serves, is sealed as the VMM wrote it.
+    fn plan_memory(
+        &self,
+        dir: &Path,
+        writer: &Path,
+        base: &[std::ops::Range<u64>],
+        join: u64,
+    ) -> Result<(), BoxError> {
+        let chain = DiskChain::from_writer(dir, MEMORY_WRITER)
+            .map_err(chain_error("read a memory chain"))?;
+        if local_layers(&chain) < chain.sealed().len() {
+            tracing::debug!(dir = %dir.display(), "a memory chain over a part is sealed unplanned");
+            return Ok(());
+        }
+        let below =
+            agentrun_chains::index::maps(&chain).map_err(chain_error("read a chain's maps"))?;
+        // The engine reads the chain below through its index, which the VMM does not need.
+        if let Some(parent) = chain.head() {
+            let parent = DiskChain::from_head(dir, &parent.name)
+                .map_err(chain_error("read a memory chain"))?;
+            agentrun_chains::index::ensure_index(&parent)
+                .map_err(chain_error("index a memory chain"))?;
+        }
+        let engine_error = |what: &'static str| {
+            move |error: agentrun_cow::EngineError| import_error(what)(BoxError::new(error))
+        };
+        let mut engine = open_unheld(writer).map_err(engine_error("open a memory writer"))?;
+        let size = engine.size();
+        let blocks = size.div_ceil(agentrun_cow::delta::BLOCK);
+        let map = engine
+            .ownership_map()
+            .map_err(engine_error("read a memory writer's map"))?;
+        let planned = runs::plan(&map, &below, base, blocks, runs::run_cap(size), join);
+        let block = agentrun_cow::delta::BLOCK;
+        let mut buffer = vec![0u8; usize::try_from(PLAN_COPY_BLOCKS * block).unwrap_or(1 << 20)];
+        for range in &planned.copy {
+            let mut at = range.start;
+            while at < range.end {
+                let step = (range.end - at).min(PLAN_COPY_BLOCKS);
+                let piece = buffer
+                    .get_mut(..usize::try_from(step * block).unwrap_or(0))
+                    .unwrap_or_default();
+                engine
+                    .read(at * block, piece)
+                    .map_err(engine_error("read a planned page"))?;
+                engine
+                    .write(at * block, piece)
+                    .map_err(engine_error("copy a planned page"))?;
+                at += step;
+            }
+        }
+        for range in &planned.zero {
+            let mut at = range.start;
+            while at < range.end {
+                let step = (range.end - at).min(PLAN_ZERO_BLOCKS);
+                engine
+                    .discard(at * block, step * block)
+                    .map_err(engine_error("mark a planned zero"))?;
+                at += step;
+            }
+        }
+        engine
+            .flush()
+            .map_err(engine_error("flush a memory writer"))?;
+        tracing::debug!(
+            dir = %dir.display(),
+            runs = planned.runs,
+            copied = planned.copy.iter().map(|range| range.end - range.start).sum::<u64>(),
+            "a memory layer's runs planned"
+        );
         Ok(())
     }
 
@@ -1180,6 +1469,24 @@ impl StartAssembly for LocalAssembly {
         let laid = self.lay_out_restore_in(&vm, sandbox, generation, checkpoint, saved);
         if laid.is_err() {
             self.layered.lock().remove(&(sandbox, generation.0));
+            self.discard_run(vm.path());
+        }
+        laid
+    }
+
+    fn lay_out_cold_boot(
+        &self,
+        sandbox: SandboxId,
+        generation: ExecutionGeneration,
+        checkpoint: &Path,
+        saved: &VmDescription,
+    ) -> Result<VmSpec, BoxError> {
+        let vm = self.fresh_run(sandbox, generation)?;
+        let laid = self.lay_out_disks(&vm, checkpoint, saved).and_then(|spec| {
+            VmDescription::new(spec.clone()).map_err(|error| invalid(error.to_string()))?;
+            Ok(spec)
+        });
+        if laid.is_err() {
             self.discard_run(vm.path());
         }
         laid

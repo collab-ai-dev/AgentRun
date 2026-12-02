@@ -15744,6 +15744,9 @@ fn check_node_sandbox_record(v: &Value, at: &At<'_>) -> R {
                     check_node_export(x793, at794)?;
                 }
             }
+            "replica_period_secs" => {
+                check_replica_period_secs(x784, at785)?;
+            }
             "created_at" => {
                 refuse(!(is_integer(x784)), at785, "not integer")?;
             }

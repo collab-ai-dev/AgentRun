@@ -239,3 +239,85 @@ fn a_disk_with_no_upper_is_no_overlay_root_and_bounds_hold() {
             .is_err()
     );
 }
+
+/// A version whose `/lib/one`, `/lib/two`, `/etc/three` and `/deep/x/four` are one file.
+fn linked_version(kit: &mut Kit) -> Vec<u8> {
+    let mut lower = tree();
+    put(&mut lower, "lib", dir(0o755));
+    let one = kit.file(b"original", 0o644);
+    put(&mut lower, "lib/one", one);
+    crate::testkit::link(&mut lower, "lib/two", "lib/one");
+    put(&mut lower, "etc", dir(0o755));
+    crate::testkit::link(&mut lower, "etc/three", "lib/one");
+    put(&mut lower, "deep", dir(0o711));
+    put(&mut lower, "deep/x", dir(0o750));
+    crate::testkit::link(&mut lower, "deep/x/four", "lib/one");
+    let options =
+        Recipe::new("sha256:linked", ImageRole::Layer(1), &[]).erofs_options(0, Vec::new());
+    let mut bytes = Vec::new();
+    write_image(
+        &lower,
+        &kit.store,
+        &options,
+        &mut bytes,
+        &kit.path("linked"),
+    )
+    .unwrap();
+    bytes
+}
+
+#[test]
+fn a_copied_up_file_takes_each_other_name_the_guest_still_sees() {
+    let mut kit = Kit::new();
+    let lower = ErofsImage::open(linked_version(&mut kit)).unwrap();
+    let mut disk = TinyExt4::new(0o755);
+    let upper = disk.add(ROOT_INO, b"upper", TinyExt4::dir(0o755, Vec::new()));
+    disk.add(ROOT_INO, b"work", TinyExt4::dir(0o700, Vec::new()));
+    let lib = disk.add(upper, b"lib", TinyExt4::dir(0o755, Vec::new()));
+    disk.add(
+        lib,
+        b"one",
+        TinyExt4::file(b"changed", vec![trusted(b"overlay.origin", b"\x00\xfb")]),
+    );
+    let etc = disk.add(upper, b"etc", TinyExt4::dir(0o755, Vec::new()));
+    disk.add(etc, b"three", TinyExt4::whiteout());
+    let disk = Ext4Reader::open(disk.build()).unwrap();
+    let mut layer = Vec::new();
+    let mut direct = Vec::new();
+    SandboxLayer::default()
+        .encode(&disk, &[lower], &mut layer, &mut direct)
+        .unwrap();
+    let layer = entries(&layer);
+    assert_eq!(layer["lib/one"].1, b"changed");
+    // A name the guest sees is linked to the copy; one the guest removed stays removed.
+    assert_eq!(layer["lib/two"].0, EntryType::Link);
+    assert_eq!(layer["lib/two"].1, b"lib/one");
+    assert_eq!(layer["etc/three"].0, EntryType::Char);
+    // A name under directories the upper never named takes them with the version's modes.
+    assert_eq!(layer["deep/x/four"].0, EntryType::Link);
+    assert_eq!(layer["deep/x/four"].1, b"lib/one");
+    assert_eq!(layer["deep"].0, EntryType::Directory);
+    assert_eq!(layer["deep/x"].0, EntryType::Directory);
+}
+
+#[test]
+fn a_file_written_anew_over_a_linked_name_links_nothing() {
+    let mut kit = Kit::new();
+    let lower = ErofsImage::open(linked_version(&mut kit)).unwrap();
+    let mut disk = TinyExt4::new(0o755);
+    let upper = disk.add(ROOT_INO, b"upper", TinyExt4::dir(0o755, Vec::new()));
+    disk.add(ROOT_INO, b"work", TinyExt4::dir(0o700, Vec::new()));
+    let lib = disk.add(upper, b"lib", TinyExt4::dir(0o755, Vec::new()));
+    // No origin: the guest removed the name and made a new file under it.
+    disk.add(lib, b"one", TinyExt4::file(b"new file", Vec::new()));
+    let disk = Ext4Reader::open(disk.build()).unwrap();
+    let mut layer = Vec::new();
+    let mut direct = Vec::new();
+    SandboxLayer::default()
+        .encode(&disk, &[lower], &mut layer, &mut direct)
+        .unwrap();
+    let layer = entries(&layer);
+    assert_eq!(layer["lib/one"].1, b"new file");
+    assert!(!layer.contains_key("lib/two"));
+    assert!(!layer.contains_key("deep"));
+}

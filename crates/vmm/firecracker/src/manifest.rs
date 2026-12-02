@@ -279,6 +279,47 @@ impl CheckpointManifest {
     }
 }
 
+/// The layout of a checkpoint's memory where the checkpoint holds every page in its own
+/// memory file, named in its directory: the regions back to back as the layout of its
+/// description places them. None for a diff or layers, a file named outside the directory, or a
+/// description no layout covers.
+pub fn memory_image_of(
+    manifest: &CheckpointManifest,
+) -> Option<agentrun_vmm_driver::MemoryImageLayout> {
+    let in_dir = |name: &str| !name.is_empty() && !name.contains('/');
+    if manifest.memory_form != MemoryForm::Image
+        || !in_dir(&manifest.memory_path)
+        || !in_dir(&manifest.state_path)
+    {
+        return None;
+    }
+    let description = manifest.description().ok()?;
+    let layout = crate::memory_layout::MemoryLayout::of(&description)?;
+    let mut regions = layout.regions.clone();
+    regions.sort_by_key(|region| region.file_offset);
+    let mut at = 0u64;
+    for region in &regions {
+        if region.file_offset != at {
+            return None;
+        }
+        at = at.checked_add(region.size)?;
+    }
+    if at != manifest.memory_size {
+        return None;
+    }
+    Some(agentrun_vmm_driver::MemoryImageLayout {
+        image: manifest.memory_path.clone(),
+        state: manifest.state_path.clone(),
+        page_size: manifest.page_size,
+        regions: regions
+            .iter()
+            .map(|region| (region.guest_address, region.size))
+            .collect(),
+        backend: manifest.backend.clone(),
+        snapshot_format: manifest.snapshot_format.clone(),
+    })
+}
+
 #[cfg(test)]
 #[path = "manifest.test.rs"]
 mod tests;

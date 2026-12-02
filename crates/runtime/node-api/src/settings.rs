@@ -147,6 +147,8 @@ pub struct NodeApiSettings {
     /// start's binding names a version the catalog does not hold; none refuses such a start
     /// `network_unavailable` at once.
     pub policy_sync: Option<Arc<dyn crate::start::PolicySync>>,
+    /// The node's toolkit builds; none refuses a build as not offered here.
+    pub toolkit_builds: Option<Arc<crate::toolkits::ToolkitBuilds>>,
 }
 
 impl NodeApiSettings {
@@ -183,6 +185,7 @@ impl Default for NodeApiSettings {
             peer_key: PeerKey::default(),
             policies: None,
             policy_sync: None,
+            toolkit_builds: None,
         }
     }
 }

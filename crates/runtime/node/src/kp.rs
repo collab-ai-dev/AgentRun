@@ -81,6 +81,22 @@ kill_points! {
     /// Publication job, after the row recorded the step's outcome and before the remote process
     /// is told to forget it.
     kp_pj3 => "PJ3";
+    /// Handoff target, after the inbound hold is held.
+    kp_h1 => "H1";
+    /// Handoff source, the VM held and sealed, the commit not sent.
+    kp_h3 => "H3";
+    /// Handoff source, the commit sent and its answer not yet acted on.
+    kp_h4 => "H4";
+    /// Handoff source, the abandon sent and its answer not yet acted on.
+    kp_h5 => "H5";
+    /// Handoff source, a decoded `committed`, before the local commit.
+    kp_hc => "HC";
+    /// Handoff source, the rollback's archive row gone, before the guest runs again.
+    kp_hr => "HR";
+    /// Replica round, the commit sent and its answer not yet acted on.
+    kp_rp1 => "RP1";
+    /// Replica release, before it is sent.
+    kp_rp2 => "RP2";
 }
 
 /// Just before a commit of a step of `operation`.

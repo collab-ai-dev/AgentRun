@@ -61,3 +61,134 @@ fn the_newest_owner_of_a_page_wins_and_runs_join() {
     let bytes = table.encode().unwrap();
     assert_eq!(RunTable::decode(&bytes).unwrap(), table);
 }
+
+fn runs_of(table: &RunTable) -> Vec<(u64, u64, RunSource)> {
+    table
+        .runs
+        .iter()
+        .map(|run| (run.first / BLOCK, run.length / BLOCK, run.source))
+        .collect()
+}
+
+#[test]
+fn a_layer_owns_its_zeros_between_its_data_and_zero_runs_join_over_base_holes() {
+    let layer = map(&[
+        (1, Ownership::Data),
+        (2, Ownership::Zero),
+        (3, Ownership::Data),
+        (6, Ownership::Zero),
+        (9, Ownership::Zero),
+    ]);
+    // Without the base's holes the zero runs stay apart.
+    let table = derive(std::slice::from_ref(&layer), &[0], SIZE);
+    assert_eq!(
+        runs_of(&table),
+        vec![
+            (1, 3, RunSource::Layer(1)),
+            (6, 1, RunSource::Zero),
+            (9, 1, RunSource::Zero),
+        ]
+    );
+    // Apart only by holes of the base, they are one zero run; base data keeps them apart.
+    let holes = super::derive_over(std::slice::from_ref(&layer), &[0], SIZE, Some(&[]));
+    assert_eq!(
+        runs_of(&holes),
+        vec![(1, 3, RunSource::Layer(1)), (6, 4, RunSource::Zero)]
+    );
+    let data = super::derive_over(std::slice::from_ref(&layer), &[0], SIZE, Some(&[8..9]));
+    assert_eq!(runs_of(&data).len(), 3);
+}
+
+#[test]
+fn the_run_cap_is_a_function_of_the_memory_size() {
+    assert_eq!(super::run_cap(512 << 20), 1024);
+    assert_eq!(super::run_cap(4 << 30), 1024);
+    assert_eq!(super::run_cap(8 << 30), 2048);
+    assert_eq!(super::run_cap(64 << 30), 16_384);
+}
+
+/// Applies `plan` to `writer` as a seal does: copies made data, zero marks made zero.
+fn applied(writer: &OwnershipMap, plan: &super::RunPlan) -> OwnershipMap {
+    let mut writer = writer.clone();
+    for range in &plan.copy {
+        writer.set_range(range.clone(), Ownership::Data).unwrap();
+    }
+    for range in &plan.zero {
+        writer.set_range(range.clone(), Ownership::Zero).unwrap();
+    }
+    writer
+}
+
+#[test]
+fn a_join_merges_the_writers_runs_over_a_cheap_gap_and_not_over_a_dear_one() {
+    // The writer's pages 0, 4 (three base pages apart) and 12 (seven apart).
+    let writer = map(&[
+        (0, Ownership::Data),
+        (4, Ownership::Data),
+        (12, Ownership::Data),
+    ]);
+    let base = [0..16];
+    let plan = super::plan(&writer, &[], &base, 16, 1024, super::JOIN_PAGES);
+    assert_eq!(plan.copy, vec![1..4]);
+    assert!(plan.zero.is_empty());
+    assert_eq!(plan.runs, 2);
+    let table = derive(&[applied(&writer, &plan)], &[0], SIZE);
+    assert_eq!(table.runs.len(), 2);
+    // A held capture joins nothing below the cap.
+    let held = super::plan(&writer, &[], &base, 16, 1024, 0);
+    assert_eq!(
+        held,
+        super::RunPlan {
+            runs: 3,
+            ..Default::default()
+        }
+    );
+    // Over holes of the base, the gap is marked zero, not copied.
+    let holes = super::plan(&writer, &[], &[], 16, 1024, super::JOIN_PAGES);
+    assert_eq!(holes.zero, vec![1..4]);
+    assert!(holes.copy.is_empty());
+}
+
+#[test]
+fn the_cap_merges_the_cheapest_first_and_copies_lower_layers_into_the_writer() {
+    // A lower layer's data at 2..4 and 10; the writer at 0, 6 and 14; base data everywhere.
+    let lower = map(&[
+        (2, Ownership::Data),
+        (3, Ownership::Data),
+        (10, Ownership::Data),
+    ]);
+    let writer = map(&[
+        (0, Ownership::Data),
+        (6, Ownership::Data),
+        (14, Ownership::Data),
+    ]);
+    let base = [0..16];
+    let lowers = std::slice::from_ref(&lower);
+    let before = derive(&[writer.clone(), lower.clone()], &[0, 0], SIZE);
+    assert_eq!(before.runs.len(), 5);
+    // A cap of 3 and no join: the two cheapest merges (two pages each: 0 with the lower 2..4
+    // over page 1, ...) take the count to the cap.
+    let plan = super::plan(&writer, lowers, &base, 16, 3, 0);
+    assert_eq!(plan.runs, 3);
+    let after = derive(&[applied(&writer, &plan), lower.clone()], &[0, 0], SIZE);
+    assert_eq!(after.runs.len(), 3);
+    let copied: u64 = plan.copy.iter().map(|range| range.end - range.start).sum();
+    assert!(copied <= 6, "{plan:?}");
+    // A cap of 1 makes one run of the writer's from its first page to its last.
+    let one = super::plan(&writer, lowers, &base, 16, 1, 0);
+    assert_eq!(one.runs, 1);
+    assert_eq!(one.copy, vec![1..6, 7..14]);
+    let after = derive(&[applied(&writer, &one), lower], &[0, 0], SIZE);
+    assert_eq!(runs_of(&after), vec![(0, 15, RunSource::Layer(1))]);
+}
+
+#[test]
+fn zero_runs_over_a_gap_without_base_data_merge_for_nothing_and_stay_zero() {
+    let lower = map(&[(3, Ownership::Zero), (9, Ownership::Zero)]);
+    let writer = map(&[(0, Ownership::Data)]);
+    // Data in the base only at page 1: the zero runs at 3 and 9 are apart by holes.
+    let base = [1..2];
+    let plan = super::plan(&writer, std::slice::from_ref(&lower), &base, 16, 1024, 0);
+    assert!(plan.copy.is_empty() && plan.zero.is_empty(), "{plan:?}");
+    assert_eq!(plan.runs, 2);
+}

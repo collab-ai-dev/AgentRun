@@ -25,6 +25,9 @@ pub const MEMORY_SAMPLE_PERIOD: Duration = Duration::from_secs(1);
 /// The tick of the stock probe and refill.
 pub const WARM_TICK: Duration = Duration::from_secs(1);
 
+/// The asks of the diagnostics drain that wait for a thread.
+pub const DRAIN_QUEUE: usize = 512;
+
 /// The tick of the publication schedule: each tick turns the due jobs while turns are free.
 pub const PUBLICATION_TICK: Duration = Duration::from_secs(1);
 
@@ -165,6 +168,21 @@ impl<D: Driver + 'static> Engine<D> {
             }
         })?);
 
+        threads.push(
+            self.spawn("engine-diagnostics", &stopper, |engine, stopper| {
+                engine.run_diagnostics_drain(&stopper);
+            })?,
+        );
+
+        threads.push(self.spawn("engine-replicas", &stopper, |engine, stopper| {
+            while !stopper.wait(PUBLICATION_TICK) {
+                let replicas = engine.run_replicas();
+                if replicas != crate::entry::ReplicaReport::default() {
+                    tracing::debug!(?replicas, "a replica pass ended");
+                }
+            }
+        })?);
+
         for index in 0..CHORE_THREADS {
             threads.push(self.spawn(
                 if index == 0 {
@@ -224,6 +242,73 @@ impl<D: Driver + 'static> Engine<D> {
             threads,
             checkpointer: Some(checkpointer),
         })
+    }
+
+    /// The drain of the guests that asked for diagnostics: every drain period it lists them
+    /// and spreads their asks over the period from a random offset, each ask a task of a pool of
+    /// `drain_threads`, at most [`DRAIN_QUEUE`] waiting; an ask that finds the queue full is
+    /// skipped until the next period.
+    fn run_diagnostics_drain(&self, stopper: &Stopper) {
+        let settings = &self.core.settings.diagnostics;
+        let period = settings.drain_period.max(Duration::from_millis(100));
+        let (queue, received) =
+            std::sync::mpsc::sync_channel::<crate::entry::diagnostics::DrainTarget>(DRAIN_QUEUE);
+        let received = Arc::new(Mutex::new(received));
+        let mut workers = Vec::new();
+        for _ in 0..settings.drain_threads.max(1) {
+            let engine = self.clone();
+            let received = Arc::clone(&received);
+            let worker = std::thread::Builder::new()
+                .name("engine-drain".to_owned())
+                .spawn(move || {
+                    loop {
+                        let next = received.lock().recv();
+                        let Ok(target) = next else {
+                            return;
+                        };
+                        if let Err(error) = engine.drain_one(&target) {
+                            tracing::debug!(%error, "a drain of a guest's diagnostics failed");
+                        }
+                    }
+                });
+            match worker {
+                Ok(worker) => workers.push(worker),
+                Err(error) => tracing::warn!(%error, "a diagnostics drain thread did not start"),
+            }
+        }
+        'periods: loop {
+            let targets = self.diagnostics_targets();
+            if targets.is_empty() {
+                if stopper.wait(period) {
+                    break;
+                }
+                continue;
+            }
+            let count = u32::try_from(targets.len()).unwrap_or(u32::MAX);
+            let slot = (period / count).max(Duration::from_millis(1));
+            let random = crate::engine::random_bytes::<8>().map_or(0, u64::from_le_bytes);
+            let offset = Duration::from_nanos(
+                random % u64::try_from(slot.as_nanos()).unwrap_or(u64::MAX).max(1),
+            );
+            if stopper.wait(offset) {
+                break;
+            }
+            for (index, target) in targets.into_iter().enumerate() {
+                if index > 0 && stopper.wait(slot) {
+                    break 'periods;
+                }
+                if queue.try_send(target).is_err() {
+                    tracing::debug!("the diagnostics drain's queue is full: an ask waits a period");
+                }
+            }
+            if stopper.wait(slot.saturating_sub(offset)) {
+                break;
+            }
+        }
+        drop(queue);
+        for worker in workers {
+            let _ = worker.join();
+        }
     }
 
     fn spawn(

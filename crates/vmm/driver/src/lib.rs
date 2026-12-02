@@ -33,8 +33,9 @@ pub use agentrun_error::Disposition;
 pub use driver::{
     BalloonRequest, ByteRun, Capture, CaptureForm, CaptureRequest, CapturedDisk, CapturedFile,
     Checkpointed, CreateRequest, DiskFate, Driver, Ended, HandleBack, JailClaim, MemoryForm,
-    MemorySource, MetricSample, ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest,
-    RootCut, Round, RoundRequest, SnapshotDescription, StartRequest, Vm, VmShape, VmUsage,
+    MemoryImageLayout, MemorySource, MetricSample, ProbeLine, ProbeReport, ResizeRequest, Resized,
+    RestoreRequest, RootCut, Round, RoundRequest, SnapshotDescription, StartRequest, Vm, VmShape,
+    VmUsage,
 };
 pub use endpoint::{
     BorrowedEndpoint, EndpointKind, EndpointOwner, FileIdentity, NetworkAttachment,

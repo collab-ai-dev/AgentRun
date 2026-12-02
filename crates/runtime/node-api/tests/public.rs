@@ -103,11 +103,35 @@ async fn a_create_of_what_the_node_cannot_run_is_refused() {
         "/v1/sandboxes",
         Some(TENANT_TOKEN),
         &[],
-        Some(json!({"source": {"kind": "boot", "template": TEMPLATE}, "diagnostics": {"enabled": true}})),
+        Some(json!({"source": {"kind": "boot", "template": TEMPLATE}, "diagnostics": {"enabled": true, "top_n": 4}})),
     )
     .await;
-    assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{:#}", answer.body);
-    assert_eq!(answer.code(), "unsupported_combination");
+    assert!(answer.status.is_success(), "{:#}", answer.body);
+    // A recorded sandbox's read answers what its node stored: nothing yet.
+    let id = answer.body["sandbox_id"].as_str().unwrap().to_owned();
+    let read = call(
+        &router,
+        "GET",
+        &format!("/v1/sandboxes/{id}/diagnostics?from_ms=0&limit=10"),
+        Some(TENANT_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(read.status, StatusCode::OK, "{:#}", read.body);
+    assert_eq!(read.body["sandbox_id"], id.as_str());
+    assert_eq!(read.body["samples"], json!([]));
+    assert_eq!(read.body["truncated"], false);
+    let bad = call(
+        &router,
+        "GET",
+        &format!("/v1/sandboxes/{id}/diagnostics?limit=0"),
+        Some(TENANT_TOKEN),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(bad.code(), "invalid_request", "{:#}", bad.body);
     let answer = call(
         &router,
         "POST",

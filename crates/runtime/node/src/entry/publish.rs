@@ -485,6 +485,44 @@ fn closure_row<D: Driver + 'static>(
     })
 }
 
+/// The memory's encode plan of a checkpoint whose memory the backend holds whole as one image:
+/// the image encoded as a seed under the node's memory compression. None leaves the memory a
+/// blob of the closure.
+fn memory_plan<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &crate::engine::CheckpointRecord,
+) -> Result<Option<agentrun_publication::MemoryPlan>> {
+    let directory = std::path::Path::new(&checkpoint.directory);
+    let layout = match core.driver.memory_image(directory) {
+        Ok(Some(layout)) => layout,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            tracing::warn!(checkpoint = %checkpoint.directory, %error, "a checkpoint's memory is published as a blob");
+            return Ok(None);
+        }
+    };
+    Ok(Some(agentrun_publication::MemoryPlan::Encode {
+        file: layout.image.clone(),
+        image: agentrun_publication::MemoryImage {
+            image: layout.image,
+            state: layout.state,
+            page_size: layout.page_size,
+            regions: layout
+                .regions
+                .iter()
+                .map(|(guest_base, len)| agentrun_artifact_format::Region {
+                    guest_base: *guest_base,
+                    len: *len,
+                })
+                .collect(),
+            backend: layout.backend,
+            snapshot_format: layout.snapshot_format,
+            cpu_template: checkpoint.cpu_template.clone(),
+            compression: core.settings.memory_object_compression,
+        },
+    }))
+}
+
 impl<D: Driver + 'static> Engine<D> {
     /// Ensures the publication of a checkpoint the node holds: the first ensure writes the job's
     /// row, every later one finds it. Never refused for want of a turn: the schedule turns the
@@ -504,6 +542,9 @@ impl<D: Driver + 'static> Engine<D> {
         let mut order = order;
         if order.encode.artifact.is_none() {
             order.encode.artifact = Some(closure_row(core, &checkpoint)?);
+        }
+        if order.encode.memory.is_none() {
+            order.encode.memory = memory_plan(core, &checkpoint)?;
         }
         let job = Job {
             artifact_id: order.artifact_id,

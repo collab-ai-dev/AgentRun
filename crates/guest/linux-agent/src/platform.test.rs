@@ -17,6 +17,20 @@ use crate::spawn::Launcher;
 fn guest(dir: &std::path::Path) -> LinuxGuest {
     std::fs::write(dir.join("passwd"), "root:x:0:0:root:/root:/bin/sh\n").unwrap();
     std::fs::write(dir.join("group"), "root:x:0:\n").unwrap();
+    let births = Births::start().unwrap();
+    let launcher = Launcher {
+        passwd_path: dir.join("passwd").to_str().unwrap().to_string(),
+        group_path: dir.join("group").to_str().unwrap().to_string(),
+        children: Arc::new(Mutex::new(HashSet::new())),
+        privileged: false,
+        reaped: Arc::new(tokio::sync::Notify::new()),
+    };
+    let application = Arc::new(crate::application::Application::new(Arc::new(
+        crate::application::LinuxAppHost {
+            births: births.clone(),
+            launcher: launcher.clone(),
+        },
+    )));
     LinuxGuest {
         rootfs: RootfsState {
             transport: RootfsTransport::Block,
@@ -30,14 +44,8 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         vm_generation_device: vm_generation_device("/no/such/driver"),
         agent_start_uptime_us: 10,
         ready_uptime_us: AtomicU64::new(20),
-        births: Births::start().unwrap(),
-        launcher: Launcher {
-            passwd_path: dir.join("passwd").to_str().unwrap().to_string(),
-            group_path: dir.join("group").to_str().unwrap().to_string(),
-            children: Arc::new(Mutex::new(HashSet::new())),
-            privileged: false,
-            reaped: Arc::new(tokio::sync::Notify::new()),
-        },
+        births,
+        launcher,
         seed: SeedTaker {
             machine_id_file: dir.join("machine-id"),
             reclaim_hold: Arc::new(AtomicBool::new(true)),
@@ -48,8 +56,13 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         oom: Arc::new(OomRecord::default()),
         metadata: Arc::new(Metadata::default()),
         started: Instant::now(),
+        environment: Mutex::new(crate::application::Environment::new(EPOCH.to_owned())),
+        environment_file: dir.join("environment.env"),
+        application,
     }
 }
+
+const EPOCH: &str = "0123456789abcdef0123456789abcdef";
 
 struct Host {
     stream: DuplexStream,
@@ -235,16 +248,99 @@ async fn the_guests_own_operations() {
     stream.read_to_string(&mut reply).await.unwrap();
     assert!(reply.ends_with("{\"envID\":\"e\"}"), "{reply}");
     let id = host.request("get_application", None).await;
-    match host.control().await {
-        GuestFrame::Error(error) => {
-            assert_eq!(error.request_id, Some(id));
-            assert_eq!(
-                error.error.code,
-                agentrun_guest_wire::AgentErrorCode::Unsupported
-            );
-        }
-        other => panic!("{other:?}"),
+    let AgentResponse::Application(application) = host.answer(id).await else {
+        panic!("no application");
+    };
+    assert_eq!(
+        application.phase,
+        agentrun_guest_wire::operations::ApplicationPhase::Absent
+    );
+}
+
+#[tokio::test]
+async fn the_environment_is_published_then_answered_and_the_application_launched() {
+    use agentrun_guest_wire::operations::ApplicationPhase;
+    let dir = tempfile::tempdir().unwrap();
+    let platform = Arc::new(guest(dir.path()));
+    let agent = Agent::new(Arc::clone(&platform), AgentBounds::DEFAULT);
+    let mut host = Host::connect(&agent);
+    host.hello(None).await;
+    let id = host
+        .request(
+            "set_environment",
+            Some(json!({"env": {"GREETING": "hi"}, "mode": "replace", "epoch": EPOCH})),
+        )
+        .await;
+    let AgentResponse::EnvironmentSet(set) = host.answer(id).await else {
+        panic!("no environment");
+    };
+    assert_eq!(set.revision, 1);
+    let file = std::fs::read_to_string(dir.path().join("environment.env")).unwrap();
+    assert!(file.contains("# revision=1"), "{file}");
+    assert!(file.contains("GREETING=\"hi\""), "{file}");
+    // Another run's epoch, and a reserved name, are refused.
+    for payload in [
+        json!({"env": {}, "mode": "replace", "epoch": "ffffffffffffffffffffffffffffffff"}),
+        json!({"env": {"AGENTRUN_INTERNAL_X": "1"}, "mode": "merge"}),
+    ] {
+        let id = host.request("set_environment", Some(payload)).await;
+        assert!(matches!(
+            host.control().await,
+            GuestFrame::Error(error) if error.request_id == Some(id)
+        ));
     }
+    // The application launches with the environment; the node owns its readiness.
+    let marker = dir.path().join("launched");
+    let start = json!({
+        "command": {"argv": ["/bin/sh", "-c", format!("echo $GREETING > {}; sleep 30", marker.display())]},
+        "readiness": {"probe": {"kind": "exec", "argv": ["/bin/sh", "-c", "true"]}, "period_ms": 100, "timeout_ms": 2000},
+    });
+    let id = host.request("start_application", Some(start.clone())).await;
+    let AgentResponse::Application(started) = host.answer(id).await else {
+        panic!("no application");
+    };
+    assert_eq!(started.phase, ApplicationPhase::Running);
+    assert_eq!(started.generation, 1);
+    assert_eq!(started.environment_revision, 1);
+    let id = host.request("start_application", Some(start)).await;
+    let AgentResponse::Application(again) = host.answer(id).await else {
+        panic!("no application");
+    };
+    assert_eq!(
+        again.execution_id, started.execution_id,
+        "the same declaration"
+    );
+    for _ in 0..100 {
+        if std::fs::read_to_string(&marker).is_ok_and(|text| text == "hi\n") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "hi\n");
+    // A replacement under the current environment waits for the readiness check.
+    let id = host
+        .request(
+            "restart_application",
+            Some(json!({"expected_epoch": EPOCH, "expected_revision": 1, "expected_generation": 1, "wait_ms": 20000})),
+        )
+        .await;
+    let AgentResponse::Application(replaced) = host.answer(id).await else {
+        panic!("no application");
+    };
+    assert_eq!(replaced.phase, ApplicationPhase::Ready, "{replaced:?}");
+    assert_eq!(replaced.generation, 2);
+    assert_ne!(replaced.execution_id, started.execution_id);
+    // An older generation asks no replacement.
+    let id = host
+        .request(
+            "restart_application",
+            Some(json!({"expected_epoch": EPOCH, "expected_revision": 1, "expected_generation": 1, "wait_ms": 1000})),
+        )
+        .await;
+    assert!(matches!(
+        host.control().await,
+        GuestFrame::Error(error) if error.request_id == Some(id)
+    ));
 }
 
 #[tokio::test]

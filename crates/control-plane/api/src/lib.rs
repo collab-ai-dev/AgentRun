@@ -31,6 +31,7 @@ pub mod events;
 pub mod facade;
 pub mod keyring;
 pub mod metrics;
+pub mod migration;
 pub mod nodes;
 pub mod owner;
 pub mod placement;

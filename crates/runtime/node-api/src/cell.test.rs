@@ -17,6 +17,7 @@ fn attempt(operation: Option<OperationId>) -> ArchiveAttempt {
         location: None,
         copies: Vec::new(),
         manifest_digest: None,
+        handoff: None,
     }
 }
 

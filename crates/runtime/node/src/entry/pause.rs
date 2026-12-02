@@ -45,6 +45,7 @@ pub(crate) struct PauseRun {
     pub hook_timeout_ms: Option<u64>,
     pub own: bool,
     pub archive: Option<crate::entry::archive::ArchivePlan>,
+    pub handoff: Option<Box<crate::engine::HandoffRecord>>,
 }
 
 impl PauseRun {
@@ -58,6 +59,7 @@ impl PauseRun {
                 artifact_id,
                 directory,
                 archive,
+                handoff,
                 ..
             } => {
                 let directory = PathBuf::from(directory);
@@ -71,6 +73,7 @@ impl PauseRun {
                     hook_timeout_ms,
                     own,
                     archive,
+                    handoff,
                 })
             }
             _ => Err(EngineError::ambiguous(format!(
@@ -143,9 +146,9 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             });
         }
-        if request.filesystem_only {
+        if request.filesystem_only && plan.is_some() {
             return Err(EngineError::Unsupported {
-                what: "a filesystem-only pause".into(),
+                what: "an archive of a pause of the disks alone".into(),
                 location: snafu::location!(),
             });
         }
@@ -166,6 +169,7 @@ impl<D: Driver + 'static> Engine<D> {
                     mutation.operation_id,
                     entry.record.tenancy.0,
                     plan,
+                    None,
                     core.now_ms(),
                 )?;
                 core.store
@@ -177,7 +181,7 @@ impl<D: Driver + 'static> Engine<D> {
         }
         check_accepts(&entry, Command::Pause)?;
         check_run(&entry, mutation.run)?;
-        let run = prepare_pause(
+        let mut run = prepare_pause(
             core,
             &entry,
             mutation.operation_id,
@@ -186,7 +190,11 @@ impl<D: Driver + 'static> Engine<D> {
             request.hook_timeout_ms,
             false,
             plan,
+            None,
         )?;
+        if request.filesystem_only {
+            crate::entry::disk_pause::keep_disks_alone(&mut run)?;
+        }
         let journaled = core.journal(WriterUse::Step, &run.operation, None)?;
         if journaled.is_replay() {
             replay(journaled.entry())?;
@@ -209,6 +217,7 @@ pub(crate) fn prepare_pause<D: Driver + 'static>(
     hook_timeout_ms: Option<u64>,
     own: bool,
     archive: Option<crate::entry::archive::ArchivePlan>,
+    handoff: Option<Box<crate::engine::HandoffRecord>>,
 ) -> Result<PauseRun> {
     let sandbox = entry.sandbox_id;
     if entry.state != NodeState::Running {
@@ -233,6 +242,7 @@ pub(crate) fn prepare_pause<D: Driver + 'static>(
         directory: directory.display().to_string(),
         generation: entry.record.execution_generation.0,
         archive,
+        handoff: handoff.clone(),
     };
     Ok(PauseRun {
         operation: begin(operation, sandbox, &request, digest)?,
@@ -243,6 +253,7 @@ pub(crate) fn prepare_pause<D: Driver + 'static>(
         hook_timeout_ms,
         own,
         archive,
+        handoff,
     })
 }
 
@@ -397,9 +408,13 @@ pub(crate) fn run_pause<D: Driver + 'static>(
                 .detach(sandbox)
                 .map_err(|error| Core::<D>::subsystem("mount plane", "detach mounts", error))
         });
-    // A guest that does not shed its memory is captured as it is: the shed only makes the
-    // capture smaller.
-    if prepared.is_ok()
+    // A pause of the disks alone freezes the guest's filesystems instead: it keeps no page
+    // cache. A guest that does not shed its memory is captured as it is: the shed only makes
+    // the capture smaller.
+    let disks_alone = run.filesystem_only();
+    if prepared.is_ok() && disks_alone {
+        crate::entry::disk_pause::quiesce(core, &target, operation);
+    } else if prepared.is_ok()
         && let Err(error) = core.guest.prepare_capture(
             &target,
             run.drop_page_cache,
@@ -412,11 +427,25 @@ pub(crate) fn run_pause<D: Driver + 'static>(
         return Err(runs_on(core, &pausing, &checkpointing, live, error)?);
     }
 
-    // Step 11: the VMM writes the checkpoint and ends.
+    // Step 11: the VMM writes the checkpoint and ends; a pause of the disks alone ends the VM
+    // keeping its disks and writes no memory.
+    if disks_alone {
+        return crate::entry::disk_pause::end_keeping_disks(
+            core,
+            &pausing,
+            &checkpointing,
+            run,
+            live,
+            &target,
+        );
+    }
     prepare_staging(&run.staging)?;
     kp::kp_p2(&operation);
     let backend = live.backend_id;
     let generation = live.generation;
+    if run.handoff.as_ref().is_some_and(|handoff| handoff.running) {
+        return crate::entry::handoff::hold_at_stop(core, &pausing, &checkpointing, run, live);
+    }
     // The VMM exits as the checkpoint ends it; its layout stays until the seal took the disks.
     let _release = core.hold_release(backend);
     let checkpointed = core.driver.checkpoint(
@@ -487,7 +516,13 @@ pub(crate) fn seal_pause<D: Driver + 'static>(
             return Err(seal_failed(core, pausing, &checkpointing, error)?);
         }
     };
-    let record = checkpoint_record(pausing, operation, captured, disk_chain.clone());
+    let memory_form = if run.filesystem_only() {
+        crate::entry::disk_pause::FILESYSTEM_ONLY
+    } else {
+        "image"
+    };
+    let mut record = checkpoint_record(pausing, operation, captured, disk_chain.clone());
+    memory_form.clone_into(&mut record.memory_form);
     let archive = run
         .archive
         .map(|plan| {
@@ -497,6 +532,11 @@ pub(crate) fn seal_pause<D: Driver + 'static>(
                 operation,
                 pausing.record.tenancy.0,
                 plan,
+                run.handoff.as_deref().map(|handoff| {
+                    let mut handoff = handoff.clone();
+                    handoff.stopped_at_ms = core.now_ms();
+                    handoff
+                }),
                 core.now_ms(),
             )
         })
@@ -532,7 +572,7 @@ pub(crate) fn seal_pause<D: Driver + 'static>(
     paused.record.snapshot = Some(SnapshotRecord {
         artifact_id: run.artifact_id,
         directory: captured.directory.display().to_string(),
-        memory_form: "image".to_owned(),
+        memory_form: memory_form.to_owned(),
         disk_chain: disk_chain.and_then(agentrun_node_store::Section::new),
         memory_chain: None,
     });
@@ -564,7 +604,7 @@ pub(crate) fn seal_pause<D: Driver + 'static>(
 
 /// A step before the VMM call failed with the guest running: egress and mounts go back, and the
 /// row returns to `running` with the operation `not_applied`.
-fn runs_on<D: Driver + 'static>(
+pub(crate) fn runs_on<D: Driver + 'static>(
     core: &Core<D>,
     pausing: &Arc<SandboxEntry>,
     operation: &OperationDraft,
@@ -670,7 +710,7 @@ fn quarantine<D: Driver + 'static>(
 
 /// A seal whose preparation failed after the capture: the pause's VMM is gone and no checkpoint
 /// can be named, so the run ends and the operation fails.
-fn seal_failed<D: Driver + 'static>(
+pub(crate) fn seal_failed<D: Driver + 'static>(
     core: &Core<D>,
     pausing: &Arc<SandboxEntry>,
     operation: &OperationDraft,

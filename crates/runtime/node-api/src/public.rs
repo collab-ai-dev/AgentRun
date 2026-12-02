@@ -83,7 +83,10 @@ impl PublicRoutes {
                 get(network_policy_read::<D>).put(sub_resource::<D>),
             )
             .route("/v1/sandboxes/{target}/usage", get(usage_read::<D>))
-            .route("/v1/sandboxes/{target}/diagnostics", any(sub_resource::<D>))
+            .route(
+                "/v1/sandboxes/{target}/diagnostics",
+                get(diagnostics_read::<D>),
+            )
             .route(
                 "/v1/sandboxes/{target}/diagnostics/sentry-dumps",
                 post(sentry_dumps::<D>),
@@ -1149,6 +1152,30 @@ async fn usage_read<D: Driver + 'static>(
         let usage: public::SandboxUsage =
             crate::reads::public_of("a usage reading", &crate::reads::usage_status(&view))?;
         Ok(replayable(StatusCode::OK, &usage, false))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn diagnostics_read<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    headers: HeaderMap,
+    Path(target): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let result = async {
+        let (_, sandbox) = sandbox_of(&shared, &headers, &target)?;
+        let (from_ms, to_ms, limit) =
+            crate::reads::diagnostics_query(&crate::control::query_params(raw.as_deref()))?;
+        let range = shared
+            .run(LaneKind::Reads, move |engine| {
+                Ok(engine.read_diagnostics(sandbox, from_ms, to_ms, limit)?)
+            })
+            .await?;
+        let read: public::SandboxDiagnostics = crate::reads::public_of(
+            "a diagnostics read",
+            &crate::reads::diagnostics_status(sandbox, &range)?,
+        )?;
+        Ok(replayable(StatusCode::OK, &read, false))
     };
     answer(result.await, OperationKind::Other)
 }

@@ -1466,6 +1466,15 @@ impl Driver for FirecrackerDriver {
         }))
     }
 
+    fn memory_image(&self, dir: &Path) -> Result<Option<agentrun_vmm_driver::MemoryImageLayout>> {
+        let Some(manifest) = CheckpointManifest::read(dir)
+            .map_err(|error| backend("memory_image", Disposition::NotApplied, error))?
+        else {
+            return Ok(None);
+        };
+        Ok(crate::manifest::memory_image_of(&manifest))
+    }
+
     fn validate_snapshot(&self, dir: &Path) -> Result<()> {
         let manifest = CheckpointManifest::read(dir)
             .map_err(|error| DriverError::unsupported("validate_snapshot", error.to_string()))?

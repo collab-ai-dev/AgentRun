@@ -38,6 +38,7 @@ pub mod remote;
 pub mod setup;
 pub mod start;
 pub mod systemd;
+pub mod toolkit_builds;
 pub mod topology;
 pub mod units;
 pub mod warmup;

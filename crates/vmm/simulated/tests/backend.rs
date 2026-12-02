@@ -898,9 +898,13 @@ fn optional_operations_keep_their_defaults() {
         assert_eq!(error.disposition(), Disposition::NotApplied);
         assert!(error.to_string().contains("unsupported"), "{error}");
     }
-    let back = node.backend.end_keeping_disks(op(), vm).unwrap_err();
-    assert_eq!(back.disposition(), Disposition::NotApplied);
-    node.backend.kill(op(), back.vm.unwrap()).unwrap();
+    // A pause of the disk alone ends the VM; its disks are the node's.
+    assert_eq!(
+        node.backend.vm_description(&vm).unwrap().spec().size,
+        node.description(linux_spec("/srv/x").unwrap()).spec().size
+    );
+    let ended = node.backend.end_keeping_disks(op(), vm).unwrap();
+    assert!(!ended.already_exited);
 }
 
 #[test]

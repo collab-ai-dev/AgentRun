@@ -165,7 +165,8 @@ pub fn record(
             .map(|m| same_shape("resume mode", &m))
             .transpose()?,
         checkpoint_artifact_id: node.checkpoint_artifact_id.clone(),
-        survives_node_failure: false,
+        // A run whose start named a replica period survives the loss of its node.
+        survives_node_failure: node.replica_period_secs.is_some(),
         served_from: None,
         connect_ticket: None,
         ticket_expires_at: None,

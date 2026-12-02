@@ -79,6 +79,11 @@ pub struct NodeSandboxRecord {
     pub export_path: Option<String>,
     #[serde(rename = "exports", skip_serializing_if = "Option::is_none")]
     pub exports: Option<Vec<models::NodeExport>>,
+    #[serde(
+        rename = "replica_period_secs",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub replica_period_secs: Option<u64>,
     #[serde(rename = "created_at")]
     pub created_at: i64,
     #[serde(rename = "updated_at")]
@@ -148,6 +153,7 @@ impl NodeSandboxRecord {
             toolkit_mounts: None,
             export_path: None,
             exports: None,
+            replica_period_secs: None,
             created_at,
             updated_at,
             expires_at,

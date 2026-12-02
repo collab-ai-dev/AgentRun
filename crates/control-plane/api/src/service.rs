@@ -176,6 +176,7 @@ pub struct ApiService {
     tickets: Arc<TicketIssue>,
     clock: Arc<dyn Clock>,
     list: ListSettings,
+    migration: Option<crate::config::MigrationSettings>,
 }
 
 fn digest_of<T: Serialize>(route: DigestRoute, body: &T) -> Result<String> {
@@ -269,7 +270,29 @@ impl ApiService {
             tickets,
             clock,
             list,
+            migration: None,
         }
+    }
+
+    /// The same service under the cell's migration settings.
+    pub fn with_migration(mut self, settings: Option<crate::config::MigrationSettings>) -> Self {
+        self.migration = settings;
+        self
+    }
+
+    /// The cell's migration settings, where it states them.
+    pub fn migration_settings(&self) -> Option<crate::config::MigrationSettings> {
+        self.migration
+    }
+
+    /// The node table.
+    pub fn nodes(&self) -> &Arc<NodeTable> {
+        &self.nodes
+    }
+
+    /// The node client.
+    pub fn client(&self) -> &Arc<NodeClient> {
+        &self.client
     }
 
     /// The create boundary.

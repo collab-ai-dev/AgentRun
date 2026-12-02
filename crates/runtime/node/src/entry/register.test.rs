@@ -12,8 +12,8 @@ use agentrun_vmm_driver::Driver as _;
 use agentrun_vmm_ir::{DiskAtime, GuestArch, GuestRuntime, HostPath, ImageFile, ToolsDrive};
 
 use super::{
-    GuestKit, RegisterOutcome, TemplateRegistration, check_template_name, sentry_boot_line,
-    sentry_of,
+    GuestKit, RegisterOutcome, TemplateRegistration, application_of, check_template_name,
+    sentry_boot_line, sentry_of,
 };
 use crate::subsystems::{StartAssembly, TemplateHooks};
 use crate::testing::{FakeNode, sandbox, tenant};
@@ -145,7 +145,10 @@ fn registration(node: &FakeNode, name: &str, manifest: PathBuf) -> TemplateRegis
             .to_owned(),
         manifest,
         mounts: Vec::new(),
-        start: Some(serde_json::json!({"argv": ["python3", "-m", "http.server"]})),
+        start: Some(serde_json::json!({
+            "argv": ["python3", "-m", "http.server"],
+            "readiness": {"probe": {"kind": "tcp", "port": 8000}, "period_ms": 100, "timeout_secs": 30},
+        })),
     }
 }
 
@@ -183,6 +186,89 @@ fn a_registered_template_boots_and_a_second_registration_is_idempotent() {
     let id = sandbox();
     let created = engine.create(node.template_request(id, "py")).unwrap();
     assert_eq!(created.sandbox.state(), NodeState::Running);
+    // The boot launched the start's command and waited for its readiness probe.
+    let script = node.guest.script.lock();
+    assert_eq!(
+        script.launched,
+        vec![(
+            id,
+            vec![
+                "python3".to_owned(),
+                "-m".to_owned(),
+                "http.server".to_owned()
+            ]
+        )]
+    );
+    assert!(script.probes >= 1);
+}
+
+#[test]
+fn a_boot_whose_application_is_never_ready_fails_within_its_readiness_timeout() {
+    let node = node();
+    let work = node.dir.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let manifest = overlay_root(&work, &work.join("origin"), 1, 0x41);
+    let engine = node.engine();
+    let mut asked = registration(&node, "slow", manifest);
+    asked.start = Some(serde_json::json!({
+        "argv": ["slow-server"],
+        "env": {"MODE": "test"},
+        "readiness": {"probe": {"kind": "http", "port": 80, "path": "/"}, "period_ms": 100, "timeout_secs": 1},
+    }));
+    engine.register_template(&asked).unwrap();
+    node.guest
+        .script
+        .lock()
+        .never_ready
+        .push("slow-server".to_owned());
+    let error = engine
+        .create(node.template_request(sandbox(), "slow"))
+        .unwrap_err();
+    assert!(error.to_string().contains("readiness"), "{error}");
+    // The start's environment was delivered as the sandbox's defaults.
+    let script = node.guest.script.lock();
+    assert!(
+        script
+            .environments
+            .values()
+            .any(|(_, _, map)| map.get("MODE").map(String::as_str) == Some("test"))
+    );
+}
+
+#[test]
+fn a_start_converts_to_the_agent_s_application() {
+    let application = application_of(&serde_json::json!({
+        "argv": ["srv", "--port", "8080"],
+        "user": "app",
+        "cwd": "/srv",
+        "restart": "on_failure",
+        "readiness": {"probe": {"kind": "exec", "argv": ["true"]}, "period_ms": 250, "timeout_secs": 7},
+        "stop": {"argv": ["srv", "--stop"], "timeout_ms": 5000},
+    }))
+    .unwrap()
+    .unwrap();
+    assert_eq!(application.command.argv, vec!["srv", "--port", "8080"]);
+    assert_eq!(application.command.cwd.as_deref(), Some("/srv"));
+    assert!(matches!(
+        application.command.run_as,
+        Some(agentrun_guest_wire::operations::RunAs::User(ref user)) if user.name == "app"
+    ));
+    assert_eq!(application.readiness.timeout_ms, 7_000);
+    assert_eq!(application.readiness.period_ms, 250);
+    assert!(application.stop.is_some());
+    assert!(
+        application_of(&serde_json::json!({"envd": true}))
+            .unwrap()
+            .is_none()
+    );
+    // A start that runs a command names its readiness.
+    let node = node();
+    let work = node.dir.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let manifest = overlay_root(&work, &work.join("origin"), 1, 0x41);
+    let mut asked = registration(&node, "bare", manifest);
+    asked.start = Some(serde_json::json!({"argv": ["srv"]}));
+    assert!(node.engine().register_template(&asked).is_err());
 }
 
 #[test]
@@ -376,7 +462,10 @@ fn a_sentry_template_registers_only_on_a_backend_that_runs_the_switcher() {
     fs::create_dir_all(&work).unwrap();
     let manifest = overlay_root(&work, &work.join("origin"), 1, 0x41);
     let mut asked = registration(&node, "sentry", manifest);
-    asked.start = Some(serde_json::json!({"argv": ["sh"], "sentry": true}));
+    asked.start = Some(serde_json::json!({
+        "argv": ["sh"], "sentry": true,
+        "readiness": {"probe": {"kind": "exec", "argv": ["true"]}, "period_ms": 100, "timeout_secs": 5},
+    }));
     let refused = node.engine().register_template(&asked).unwrap_err();
     assert!(
         refused.to_string().contains("offers none"),

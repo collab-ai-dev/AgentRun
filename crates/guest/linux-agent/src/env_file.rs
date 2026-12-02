@@ -191,7 +191,6 @@ impl EnvFile {
 
 /// Publishes `file` at `path`: the directory root's and 0700, the file 0600, written beside its
 /// name and renamed over it, with no sync.
-#[cfg(target_os = "linux")]
 pub fn publish(path: &std::path::Path, file: &EnvFile) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};

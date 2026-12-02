@@ -35,8 +35,8 @@ const BIRTH_THREADS: usize = 4;
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// The threads every child is born on.
-#[derive(Debug)]
+/// The threads every child is born on. Cloning it shares them.
+#[derive(Clone, Debug)]
 pub struct Births {
     jobs: mpsc::Sender<Job>,
 }

@@ -280,3 +280,88 @@ fn a_fold_interrupted_at_each_step_leaves_the_hold_reading_the_same() {
     .unwrap();
     assert_eq!(removed, ["h"]);
 }
+
+#[test]
+fn a_fold_apart_changes_no_name_and_its_placement_reads_the_same() {
+    let node = node(16);
+    let (hold, expected) = four_deltas(&node);
+    let dir = hold.dir();
+    let chain = hold.chain("d3.d0.cow").unwrap();
+    let names = |dir: &std::path::Path| {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = names(dir);
+    let kept = dir.join(crate::names::memory_fold_name("d3.d0.cow"));
+    let fold = fold_apart(
+        &node.root.merging(),
+        dir,
+        &chain,
+        FoldWindow {
+            newest: 0,
+            oldest: 3,
+        },
+        &kept,
+    )
+    .unwrap();
+    assert_eq!(fold.folded.len(), 4);
+    // Every name the chain had is still there, unchanged, beside the fold.
+    let mut with_fold = before.clone();
+    with_fold.push(crate::names::memory_fold_name("d3.d0.cow"));
+    with_fold.sort();
+    assert_eq!(names(dir), with_fold);
+    assert_eq!(read_hold(&node, &hold, "d3.d0.cow"), expected);
+    assert_eq!(hold.chain("d3.d0.cow").unwrap().sealed().len(), 4);
+    assert_eq!(fs::read_dir(node.root.merging()).unwrap().count(), 0);
+
+    // Placed: the fold stands in for the four deltas and reads the same.
+    assert!(place_kept_fold(dir, "d3.d0.cow", &kept).unwrap());
+    let chain = hold.chain("d3.d0.cow").unwrap();
+    assert_eq!(chain.sealed().len(), 1);
+    assert_eq!(chain.sealed()[0].inode, fold.inode);
+    assert_eq!(read_hold(&node, &hold, "d3.d0.cow"), expected);
+    for name in ["d0.d0.cow", "d1.d0.cow", "d2.d0.cow"] {
+        assert!(!dir.join(name).exists(), "{name}");
+    }
+    // Nothing is kept apart any more.
+    assert!(!place_kept_fold(dir, "d3.d0.cow", &kept).unwrap());
+}
+
+#[test]
+fn a_kept_fold_placed_part_way_or_of_another_chain_leaves_the_chain_reading_the_same() {
+    let node = node(16);
+    let (hold, expected) = four_deltas(&node);
+    let dir = hold.dir();
+    let chain = hold.chain("d3.d0.cow").unwrap();
+    let kept = dir.join(crate::names::memory_fold_name("d3.d0.cow"));
+    // A fold of the three newest: its parent is d0.
+    fold_apart(
+        &node.root.merging(),
+        dir,
+        &chain,
+        FoldWindow {
+            newest: 0,
+            oldest: 2,
+        },
+        &kept,
+    )
+    .unwrap();
+    // A crash after the rename, before the folded names went: they are names no chain walks.
+    fs::rename(&kept, dir.join("d3.d0.cow")).unwrap();
+    assert_eq!(read_hold(&node, &hold, "d3.d0.cow"), expected);
+    let chain = hold.chain("d3.d0.cow").unwrap();
+    assert_eq!(chain.sealed().len(), 2);
+    assert_eq!(chain.sealed()[1].name, "d0.d0.cow");
+
+    // A kept fold whose parent is no delta of the chain is removed, not placed.
+    let other = dir.join(crate::names::memory_fold_name("d3.d0.cow"));
+    fs::copy(dir.join("d3.d0.cow"), &other).unwrap();
+    assert!(!place_kept_fold(dir, "d0.d0.cow", &other).unwrap());
+    assert!(!other.exists());
+    assert_eq!(read_hold(&node, &hold, "d3.d0.cow"), expected);
+}

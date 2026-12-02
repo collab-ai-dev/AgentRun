@@ -72,6 +72,18 @@ impl<D: Driver + 'static> Engine<D> {
         sandbox: SandboxId,
         request: SnapshotRequest,
     ) -> Result<SnapshotOutcome> {
+        self.snapshot_as(sandbox, request, None, true)
+    }
+
+    /// An online capture named `artifact` where one is given (a replica round's recovery
+    /// checkpoint), running the guest's hooks only where `hooks` says.
+    pub(crate) fn snapshot_as(
+        &self,
+        sandbox: SandboxId,
+        request: SnapshotRequest,
+        artifact: Option<ArtifactId>,
+        hooks: bool,
+    ) -> Result<SnapshotOutcome> {
         let core = &self.core;
         core.check_alive()?;
         let _lock = core.lock(sandbox, Access::Mutate)?;
@@ -106,7 +118,9 @@ impl<D: Driver + 'static> Engine<D> {
             .target(&entry, backend, generation)
             .ok_or_else(|| EngineError::invalid("a running row names no execution"))?;
         let bound = hook_bound(core, request.hook_timeout_ms, false);
-        if let Err(reason) = before_checkpoint(core, &entry, &target, mutation.operation_id, bound)
+        if hooks
+            && let Err(reason) =
+                before_checkpoint(core, &entry, &target, mutation.operation_id, bound)
         {
             source_resumed(core, &entry, &target, mutation.operation_id);
             return Err(EngineError::HookAborted {
@@ -115,12 +129,14 @@ impl<D: Driver + 'static> Engine<D> {
                 location: snafu::location!(),
             });
         }
-        let artifact_id = ArtifactId::of_operation(
-            false,
-            sandbox.tenant(),
-            mutation.operation_id,
-            ArtifactPurpose::ForkSource,
-        );
+        let artifact_id = artifact.unwrap_or_else(|| {
+            ArtifactId::of_operation(
+                false,
+                sandbox.tenant(),
+                mutation.operation_id,
+                ArtifactPurpose::ForkSource,
+            )
+        });
         let (directory, staging) = capture_dirs(core, backend, mutation.operation_id);
         let request = OperationRequest::ForkSource {
             artifact_id,
@@ -146,7 +162,9 @@ impl<D: Driver + 'static> Engine<D> {
             staging,
         };
         let running = run_snapshot(core, &snapshotting, &run)?;
-        source_resumed(core, &running, &target, mutation.operation_id);
+        if hooks {
+            source_resumed(core, &running, &target, mutation.operation_id);
+        }
         Ok(SnapshotOutcome {
             artifact_id,
             sandbox: self.view(running),

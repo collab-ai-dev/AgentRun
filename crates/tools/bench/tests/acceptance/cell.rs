@@ -321,6 +321,16 @@ token_file = "{r}/s/warm"
 
 [migration]
 token_file = "{r}/s/migrator"
+deadline_secs = 120
+stop_timeout_secs = 20
+restore_lease_secs = 60
+retry_attempts = 3
+retry_window_secs = 120
+rounds = 0
+round_residual_mib = 32
+round_residual_ms = 200
+rounds_secs = 10
+hold_margin_secs = 60
 
 [[tenants]]
 name = "{ACME}"
@@ -695,6 +705,47 @@ impl Cell {
         });
         self.admin = Some(stop);
         Ok(())
+    }
+
+    /// An operator's retirement of node `index`'s incarnation in the control store: the
+    /// positive evidence that its host is lost.
+    pub fn retire(&self, index: usize) -> Result<(), String> {
+        let path = format!(
+            "/internal/v1/registry/nodes/{}/incarnations/{}",
+            node_name(index),
+            instance_of(index)
+        );
+        let answer = crate::raw::call(
+            self.store.address,
+            "DELETE",
+            &path,
+            STORE_ADMIN_TOKEN,
+            &[],
+            None,
+        )?;
+        if answer.status >= 300 {
+            return Err(format!(
+                "the retirement of node {index} is refused: {} {}",
+                answer.status, answer.body
+            ));
+        }
+        Ok(())
+    }
+
+    /// The anchor of sandbox `id` as the control store holds it.
+    pub fn anchor(&self, id: &str) -> Result<serde_json::Value, String> {
+        let answer = crate::raw::call(
+            self.store.address,
+            "GET",
+            &format!("/internal/v1/anchors/{id}"),
+            STORE_API_TOKEN,
+            &[],
+            None,
+        )?;
+        if answer.status >= 300 {
+            return Err(format!("the anchor read answers {}", answer.status));
+        }
+        Ok(answer.body)
     }
 
     /// The tenant's client of replica `index`.

@@ -394,8 +394,28 @@ fn cell(nodes: usize, replicas: usize) -> Result<Cell, String> {
     })
 }
 
-/// Starts an evacuation of `node` through replica 0's operator route.
+/// Starts an evacuation of `node` through replica 0's operator route, after the operator's
+/// drain closed the node's admission.
 fn evacuate(cell: &Cell, node: &str, deadline_secs: u64) -> Result<crate::raw::Answer, String> {
+    let held = cell
+        .nodes
+        .iter()
+        .find(|n| n.setup.name == node)
+        .ok_or_else(|| format!("no node {node}"))?;
+    let drained = crate::raw::call(
+        held.api,
+        "POST",
+        "/v1/drain",
+        crate::node::ADMIN_TOKEN,
+        &[],
+        None,
+    )?;
+    if drained.status >= 300 {
+        return Err(format!(
+            "the operator's drain of {node} is refused: {} {}",
+            drained.status, drained.body
+        ));
+    }
     crate::raw::call(
         cell.replicas[0].address,
         "POST",
@@ -435,14 +455,13 @@ fn migration_running() -> Outcome {
         answer.status,
         answer.body
     );
-    crate::node::until("the source empties", SETTLE, || {
-        cell.nodes[source].live_vmms() == 0
+    // Never two runs: the source's held VM ends only once the commit is decided.
+    let mut most = 0;
+    crate::node::until("the source empties and the target runs", SETTLE, || {
+        most = most.max(cell.live_vmms());
+        cell.nodes[source].live_vmms() == 0 && cell.live_vmms() == 1
     })?;
-    ensure!(
-        cell.live_vmms() == 1,
-        "{} VMMs run after the move",
-        cell.live_vmms()
-    );
+    ensure!(most <= 1, "{most} VMMs ran the sandbox at once");
     cell.block_on(async {
         until_state(&client, &id, &["running"], SETTLE).await?;
         let (code, _) = exec(&client, &id, &["/usr/bin/true"]).await?;
@@ -567,14 +586,40 @@ fn host_loss() -> Outcome {
     );
     let id = id_of(&created)?;
     let source = busy_node(&cell).ok_or("no node runs the sandbox")?;
+    // A round commits the sandbox's replica before the host is lost.
+    let replicated = Duration::from_secs(75);
+    crate::node::until("a replica round commits", replicated, || {
+        cell.block_on(replica_of(&cell, &id)).is_some()
+    })?;
     cell.nodes[source].stop();
     for backend in cell.nodes[source].host.live() {
         cell.nodes[source].host.crash(backend);
     }
+    // A node that is only silent: nothing restores.
+    std::thread::sleep(Duration::from_secs(12));
+    ensure!(
+        cell.live_vmms() == 0,
+        "a replica restored for a node that is only silent"
+    );
+    // The operator retires the incarnation: the replica restores elsewhere.
+    cell.retire(source)?;
     cell.block_on(async {
         until_state(&client, &id, &["running"], Duration::from_secs(90)).await?;
-        Ok(())
-    })
+        Ok::<_, String>(())
+    })?;
+    ensure!(
+        cell.live_vmms() == 1,
+        "{} VMMs run after the recovery",
+        cell.live_vmms()
+    );
+    Ok(())
+}
+
+/// The replica the anchor of `id` holds, as the store answers it.
+async fn replica_of(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Option<serde_json::Value> {
+    let anchor = cell.anchor(&id.to_string()).ok()?;
+    let replica = anchor.get("replica")?.clone();
+    (!replica.is_null()).then_some(replica)
 }
 
 fn delayed_collector_delete() -> Outcome {

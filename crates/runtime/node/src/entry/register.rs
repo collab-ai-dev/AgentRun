@@ -207,6 +207,74 @@ pub fn sentry_boot_line(base: &str, sentry: &SentryArguments) -> Result<String> 
     Ok(words.join(" "))
 }
 
+/// The application a template's start declares, as the agent takes it: the start's command
+/// (its user, its directory, its supervision), its readiness check and its stop; none for a
+/// start with no argv. The start's own environment is delivered as the sandbox's defaults, so
+/// the command names none.
+pub fn application_of(
+    start: &serde_json::Value,
+) -> Result<Option<agentrun_guest_wire::operations::StartApplicationRequest>> {
+    use serde_json::json;
+    let Some(argv) = start
+        .get("argv")
+        .filter(|argv| argv.as_array().is_some_and(|items| !items.is_empty()))
+    else {
+        return Ok(None);
+    };
+    let Some(readiness) = start.get("readiness") else {
+        return Err(invalid("a start that runs a command names its readiness"));
+    };
+    let mut command = json!({ "argv": argv });
+    if let Some(cwd) = start.get("cwd").filter(|cwd| !cwd.is_null()) {
+        command["cwd"] = cwd.clone();
+    }
+    match start.get("user").and_then(serde_json::Value::as_str) {
+        None | Some("root") => {}
+        Some(user) => command["run_as"] = json!({ "kind": "user", "name": user }),
+    }
+    let mut supervision = serde_json::Map::new();
+    if let Some(liveness) = start.get("liveness").filter(|value| !value.is_null()) {
+        supervision.insert("liveness".to_owned(), liveness.clone());
+    }
+    if let Some(restart) = start.get("restart").filter(|value| !value.is_null()) {
+        supervision.insert("restart".to_owned(), restart.clone());
+    }
+    if !supervision.is_empty() {
+        command["supervision"] = serde_json::Value::Object(supervision);
+    }
+    let timeout_secs = readiness
+        .get("timeout_secs")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| invalid("a start's readiness names its timeout_secs"))?;
+    let mut request = json!({
+        "command": command,
+        "readiness": {
+            "probe": readiness.get("probe").cloned().unwrap_or(serde_json::Value::Null),
+            "period_ms": readiness.get("period_ms").cloned().unwrap_or(serde_json::Value::Null),
+            "timeout_ms": timeout_secs.saturating_mul(1_000),
+        },
+    });
+    if let Some(stop) = start.get("stop").filter(|value| !value.is_null()) {
+        request["stop"] = stop.clone();
+    }
+    serde_json::from_value(request)
+        .map(Some)
+        .map_err(|error| invalid(format!("a start's application: {error}")))
+}
+
+/// The environment a start's `env` gives every sandbox of the template.
+pub fn start_environment(start: &serde_json::Value) -> std::collections::BTreeMap<String, String> {
+    start
+        .get("env")
+        .and_then(serde_json::Value::as_object)
+        .map(|env| {
+            env.iter()
+                .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The node's own tools drive as its attestation names it: the drive and its agent's wire, and
 /// the sentry revision it carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -490,6 +558,21 @@ fn check_start(start: Option<&serde_json::Value>) -> Result<()> {
     {
         return Err(invalid("a start's argv holds no empty argument"));
     }
+    let readiness = start.get("readiness").unwrap_or(&serde_json::Value::Null);
+    let period = readiness
+        .get("period_ms")
+        .and_then(serde_json::Value::as_u64);
+    let timeout = readiness
+        .get("timeout_secs")
+        .and_then(serde_json::Value::as_u64);
+    if !period.is_some_and(|ms| (100..=60_000).contains(&ms))
+        || !timeout.is_some_and(|secs| (1..=1_800).contains(&secs))
+    {
+        return Err(invalid(
+            "a start's readiness: a period of 100 to 60,000 ms and a timeout of 1 to 1,800 s",
+        ));
+    }
+    application_of(start)?;
     Ok(())
 }
 
@@ -778,6 +861,19 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         held
+    }
+
+    /// The start a node-configured template's registration kept, where it kept one.
+    pub(crate) fn template_start(&self, name: &str) -> Option<serde_json::Value> {
+        let row = self
+            .core
+            .store
+            .node()
+            .read(|view| view.template(name))
+            .ok()
+            .flatten()?;
+        let saved: RegisteredRow = row.body.decode("templates").ok()?;
+        saved.start
     }
 
     /// Registers a node-configured template: checked, its images decoded, its row saved, then

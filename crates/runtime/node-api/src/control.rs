@@ -104,7 +104,7 @@ impl ControlVerbs {
             )
             .route(
                 "/internal/v1/sandboxes/{target}/diagnostics",
-                get(read_unsupported),
+                get(diagnostics_read::<D>),
             )
             .route(
                 "/internal/v1/sandboxes/{target}/diagnostics/sentry-dumps",
@@ -118,10 +118,10 @@ impl ControlVerbs {
                 "/internal/v1/templates:prepare-startup",
                 post(prepare_startup),
             )
-            .route("/internal/v1/toolkits:build", post(toolkit_build))
+            .route("/internal/v1/toolkits:build", post(toolkit_build::<D>))
             .route(
                 "/internal/v1/toolkits/builds/{operation_id}",
-                get(toolkit_build_status),
+                get(toolkit_build_status::<D>),
             )
             .route(
                 "/internal/v1/operations/{operation_id}/disposition",
@@ -705,14 +705,8 @@ async fn action_inner<D: Driver + 'static>(
             Err(NodeApiError::unsupported("a root disk checkpoint"))
         }
         "fork-source" => fork_source(shared, sandbox, body).await,
-        "hold-inbound" => {
-            decode::<internal::NodeInboundHoldRequest>(body)?;
-            Err(NodeApiError::unsupported("an inbound hold of a migration"))
-        }
-        "release-inbound" => {
-            decode::<internal::NodeInboundReleaseRequest>(body)?;
-            Err(NodeApiError::unsupported("an inbound hold of a migration"))
-        }
+        "hold-inbound" => crate::mobility::hold_inbound(shared, sandbox, body).await,
+        "release-inbound" => crate::mobility::release_inbound(shared, body).await,
         "restore" => restore(shared, sandbox, body).await,
         "restore-status" => restore_status(shared, sandbox, body).await,
         "fence-restore" => fence_restore(shared, sandbox, body).await,
@@ -773,8 +767,8 @@ async fn pause<D: Driver + 'static>(
     body: &[u8],
 ) -> Result<Response> {
     let request: internal::NodePauseRequest = decode(body)?;
-    if request.handoff.is_some() {
-        return Err(NodeApiError::unsupported("a migration's handoff"));
+    if let Some(plan) = &request.handoff {
+        return crate::mobility::handoff_pause(shared, sandbox, &request, plan).await;
     }
     // `reuse` is a hint of how often the snapshot is restored, never a promise: the node prices
     // a clone of the checkpoint at its first restore either way.
@@ -1026,9 +1020,12 @@ async fn restore<D: Driver + 'static>(
             "a restore that restarts the application",
         ));
     }
-    if request.archive_after_secs.is_some() || request.replica_period_secs.is_some() {
-        return Err(NodeApiError::unsupported(
-            "an archive timer or protection replicas on a restore",
+    if request
+        .replica_period_secs
+        .is_some_and(|period| period < crate::mobility::MIN_REPLICA_PERIOD_SECS)
+    {
+        return Err(NodeApiError::invalid(
+            "a replica period is at least 30 seconds",
         ));
     }
     let lease = ArchivedLease {
@@ -1039,13 +1036,27 @@ async fn restore<D: Driver + 'static>(
     let spec = &request.restore_spec;
     let options = StartOptions {
         mounts: live_mounts(spec.mounts.as_ref(), spec.live_fs.as_ref())?,
+        archive_target: Some(request.archive_target.to_string()),
+        archive_after_secs: request.archive_after_secs.filter(|secs| *secs > 0),
+        replica_period_secs: request.replica_period_secs,
+        activation_pause: request.activation == Some(internal::RestoreActivation::Pause),
         ..StartOptions::default()
     };
     let resolver = shared.settings.resolver.clone();
     let owner = shared.owner.clone();
     let (ready, replayed) = shared
         .run(LaneKind::Starts, move |engine| {
-            let create = restore_create(engine, sandbox, &request)?;
+            let mut create = restore_create(engine, sandbox, &request)?;
+            if request.expiry == Some(internal::RestoreExpiry::Inherited) && request.expires_at > 0
+            {
+                // The deadline is kept, not restarted.
+                let left_ms = request
+                    .expires_at
+                    .saturating_sub(engine.now_ms())
+                    .max(1_000);
+                create.lifecycle.ttl_secs =
+                    Some(u64::try_from(left_ms).unwrap_or(u64::MAX).div_ceil(1_000));
+            }
             let artifact = descriptor_artifact(&request.source)?;
             // The kept copy restores as it lies; a checkpoint the node does not hold is
             // fetched from its publication.
@@ -1540,7 +1551,11 @@ fn sealed_of<D: Driver + 'static>(
                     .unwrap_or_else(|| entry.operation_id.uuid()),
                 tenancy: checkpoint.tenancy.to_string(),
                 state: internal::node_pause_sealed::State::PausedLocalReady,
-                resume_mode: internal::ResumeMode::MemoryRestore,
+                resume_mode: if checkpoint.memory_form == "filesystem_only" {
+                    internal::ResumeMode::ColdBoot
+                } else {
+                    internal::ResumeMode::MemoryRestore
+                },
                 artifact,
                 expires_at: record.map_or(0, |record| record.expires_at),
             };
@@ -1753,20 +1768,6 @@ fn refused_before_start(error: &NodeApiError) -> bool {
     }
 }
 
-// ---- verbs of subsystems the engine does not run yet
-
-async fn read_unsupported(Path(target): Path<String>, RawQuery(raw): RawQuery) -> Response {
-    let result = (|| {
-        let sandbox = sandbox_id(&target)?;
-        let params = query_params(raw.as_deref());
-        check_tenant(&sandbox, tenant_of(&params)?.as_str())?;
-        Err::<Response, _>(NodeApiError::unsupported(
-            "this sub-resource: its subsystem does not run on this node",
-        ))
-    })();
-    answer(result, OperationKind::Other)
-}
-
 // ---- reads of a sandbox's network binding, usage and exports
 
 /// The sandbox a read's path names, checked against the tenant its query names.
@@ -1804,6 +1805,28 @@ async fn usage_read<D: Driver + 'static>(
             .run(LaneKind::Reads, move |engine| Ok(engine.usage(sandbox)?))
             .await?;
         Ok(json(StatusCode::OK, &crate::reads::usage_status(&view)))
+    };
+    answer(result.await, OperationKind::Other)
+}
+
+async fn diagnostics_read<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(target): Path<String>,
+    RawQuery(raw): RawQuery,
+) -> Response {
+    let result = async {
+        let sandbox = read_target(&target, raw.as_deref())?;
+        let (from_ms, to_ms, limit) =
+            crate::reads::diagnostics_query(&query_params(raw.as_deref()))?;
+        let range = shared
+            .run(LaneKind::Reads, move |engine| {
+                Ok(engine.read_diagnostics(sandbox, from_ms, to_ms, limit)?)
+            })
+            .await?;
+        Ok(json(
+            StatusCode::OK,
+            &crate::reads::diagnostics_status(sandbox, &range)?,
+        ))
     };
     answer(result.await, OperationKind::Other)
 }
@@ -2089,14 +2112,47 @@ async fn prepare_startup(body: Bytes) -> Response {
     unsupported::<internal::NodeTemplatePrepareRequest>(&body, "a startup checkpoint")
 }
 
-async fn toolkit_build(body: Bytes) -> Response {
-    unsupported::<internal::NodeToolkitBuildRequest>(&body, "a toolkit build")
+async fn toolkit_build<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    body: Bytes,
+) -> Response {
+    let Some(builds) = shared.settings.toolkit_builds.clone() else {
+        return unsupported::<internal::NodeToolkitBuildRequest>(&body, "a toolkit build");
+    };
+    let result = (|| {
+        shared.serving()?;
+        let request: internal::NodeToolkitBuildRequest = decode(&body)?;
+        match builds.start(request) {
+            Ok(status) => Ok(json(StatusCode::ACCEPTED, &status)),
+            Err(crate::toolkits::NotStarted::Late) => Err(NodeApiError::refused(
+                agentrun_error::InternalCode::BudgetExhausted,
+                "the toolkit build's deadline passed",
+            )),
+            Err(crate::toolkits::NotStarted::Busy) => Err(NodeApiError::refused(
+                agentrun_error::InternalCode::CapacityUnavailable,
+                "every toolkit build place is taken: ask again",
+            )),
+        }
+    })();
+    answer(result, OperationKind::Other)
 }
 
-async fn toolkit_build_status(Path(operation): Path<String>) -> Response {
-    refused(NodeApiError::not_found(format!(
-        "toolkit build {operation}"
-    )))
+async fn toolkit_build_status<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(operation): Path<String>,
+) -> Response {
+    let result = (|| {
+        let id = agentrun_identity::Uuid::parse(&operation)
+            .map_err(|_| NodeApiError::invalid(format!("{operation:?} is no operation")))?;
+        shared
+            .settings
+            .toolkit_builds
+            .as_ref()
+            .and_then(|builds| builds.status(id))
+            .map(|status| json(StatusCode::OK, &status))
+            .ok_or_else(|| NodeApiError::not_found(format!("toolkit build {operation}")))
+    })();
+    answer(result, OperationKind::Other)
 }
 
 fn artifact_of(target: &str) -> Result<agentrun_identity::ArtifactId> {
@@ -2270,7 +2326,10 @@ async fn artifact_action<D: Driver + 'static>(
             artifact_release(&shared, id, &body).await,
             OperationKind::Other,
         ),
-        Some("hold") => unsupported::<internal::NodeArtifactHoldRequest>(&body, "an artifact hold"),
+        Some("hold") => answer(
+            crate::mobility::artifact_hold(&shared, id, &body).await,
+            OperationKind::Other,
+        ),
         Some("prefetch") => {
             unsupported::<internal::NodeArtifactPrefetchRequest>(&body, "an artifact prefetch")
         }

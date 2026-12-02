@@ -39,6 +39,7 @@ fn record() -> SandboxRecord {
         archive_target: None,
         archive_after_secs: None,
         replica_period_secs: None,
+        diagnostics: None,
         network: None,
         mounts: None,
         toolkits: None,

@@ -143,7 +143,6 @@ fn what_the_engine_does_not_run_is_unsupported_and_a_bad_field_invalid() {
         assert!(matches!(error, NodeApiError::Unsupported { .. }), "{error}");
     };
     unsupported(|w| w["replica_period_secs"] = json!(60));
-    unsupported(|w| w["diagnostics"] = json!({"enabled": true}));
     unsupported(|w| w["network"]["required_capabilities"] = json!(["dns"]));
     unsupported(|w| w["rootfs"] = json!(["served"]));
     unsupported(|w| w["start"]["export_path"] = json!("/out"));
@@ -164,6 +163,30 @@ fn what_the_engine_does_not_run_is_unsupported_and_a_bad_field_invalid() {
     invalid(|w| w["restart_application"] = json!(true));
     invalid(|w| w["archive_after_secs"] = json!(60));
     invalid(|w| w["env"] = json!({"1BAD": "x"}));
+}
+
+#[test]
+fn a_start_that_turns_diagnostics_on_carries_its_recording() {
+    let start = workload_start(
+        &workload(|w| {
+            w["diagnostics"] =
+                json!({"enabled": true, "period_secs": 2, "top_n": 4, "include_cmdline": true});
+        }),
+        Some(&resources()),
+        attempt(),
+        MAX,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        start.options.diagnostics,
+        Some(agentrun_node::DiagnosticsAsk {
+            period_secs: Some(2),
+            top_n: Some(4),
+            watermark_percent: None,
+            include_cmdline: true,
+        })
+    );
 }
 
 #[test]

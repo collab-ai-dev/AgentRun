@@ -202,6 +202,30 @@ pub(crate) fn disk_mib<D: Driver + 'static>(engine: &Engine<D>, view: &SandboxVi
         .max(1)
 }
 
+/// Whether the row stands on a checkpoint of its disks alone, which resumes by a cold boot.
+pub(crate) fn disks_alone(view: &SandboxView) -> bool {
+    view.entry()
+        .record
+        .snapshot
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.memory_form == "filesystem_only")
+}
+
+/// The pause kind and the resume mode of a checkpoint.
+fn pause_shape(view: &SandboxView) -> (internal::PauseKind, internal::ResumeMode) {
+    if disks_alone(view) {
+        (
+            internal::PauseKind::FilesystemOnly,
+            internal::ResumeMode::ColdBoot,
+        )
+    } else {
+        (
+            internal::PauseKind::Memory,
+            internal::ResumeMode::MemoryRestore,
+        )
+    }
+}
+
 /// The node record of a row.
 pub(crate) fn node_record(
     view: &SandboxView,
@@ -254,8 +278,8 @@ pub(crate) fn node_record(
         labels: record.labels.clone().into_iter().collect::<HashMap<_, _>>(),
         effective_lifecycle: lifecycle(&record.lifecycle),
         effective_network: no_network()?,
-        pause_kind: paused.then_some(internal::PauseKind::Memory),
-        resume_mode: paused.then_some(internal::ResumeMode::MemoryRestore),
+        pause_kind: paused.then_some(pause_shape(view).0),
+        resume_mode: paused.then_some(pause_shape(view).1),
         checkpoint_artifact_id: view.checkpoint().map(|id| id.to_string()),
         memory_base: None,
         application_start: None,
@@ -268,6 +292,7 @@ pub(crate) fn node_record(
         toolkit_mounts: None,
         export_path: None,
         exports: None,
+        replica_period_secs: record.replica_period_secs,
         created_at: entry.updated_at_ms,
         updated_at: entry.updated_at_ms,
         expires_at: expires_at(view),
@@ -294,7 +319,7 @@ pub(crate) fn resume_ready(
         execution_id,
         tenancy: record.tenancy,
         seq: record.seq,
-        resume_mode: internal::ResumeMode::MemoryRestore,
+        resume_mode: pause_shape(view).1,
         effective_lifecycle: record.effective_lifecycle,
         effective_network: record.effective_network,
         data_plane: internal::DataPlaneEndpoint {
@@ -303,7 +328,12 @@ pub(crate) fn resume_ready(
             protocol: internal::data_plane_endpoint::Protocol::SandboxVsockHttpUpgradeV1,
         },
         expires_at: record.expires_at,
-        application_start: internal::ApplicationStart::Restored,
+        // A cold boot starts the application as a boot does.
+        application_start: if disks_alone(view) {
+            internal::ApplicationStart::Started
+        } else {
+            internal::ApplicationStart::Restored
+        },
         resources: Some(record.resources),
     })
 }

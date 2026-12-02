@@ -10,6 +10,10 @@
 //! each map to one engine operation, run on the thread that serves the queue, each kernel call
 //! through that thread's ring. A read marks the guest pages it names dirty when the engine admits
 //! it and again when it completes, whether it succeeded or not.
+//!
+//! The drive's descriptor is its current writer's, the one that holds the writer's lock: after a
+//! switch the drive's queries name the new writer, and the drive keeps no descriptor of the writer
+//! it left, which only the chain reading it holds.
 
 use std::fs::File;
 use std::io::{IoSlice, IoSliceMut};
@@ -38,8 +42,6 @@ pub enum LocalCowError {
 #[derive(Debug)]
 pub struct LocalCowEngine {
     engine: CowEngine,
-    /// The writer as the drive opened it: its identity, and the queries of its file.
-    file: File,
 }
 
 fn engine_err(err: agentrun_cow::EngineError) -> LocalCowError {
@@ -106,20 +108,18 @@ fn total(segments: &[(GuestAddress, u32)]) -> u32 {
 }
 
 impl LocalCowEngine {
-    /// Opens the writer the drive at `path` names; `file` is the drive as the device opened it.
+    /// Opens the writer the drive at `path` names. `file` is the drive as the device opened it:
+    /// it is closed here, so the drive pins no writer but the one its engine serves.
     pub fn open(path: &Path, file: File) -> Result<Self, LocalCowError> {
         let engine = CowEngine::open(path, engine_options()?).map_err(engine_err)?;
-        Ok(LocalCowEngine { engine, file })
+        drop(file);
+        Ok(LocalCowEngine { engine })
     }
 
     /// The engine of another queue of the drive, over the same image.
     pub fn attach(&self) -> Result<Self, LocalCowError> {
         let engine = self.engine.attach().map_err(engine_err)?;
-        let file = self
-            .file
-            .try_clone()
-            .map_err(|err| LocalCowError::Engine(err.to_string()))?;
-        Ok(LocalCowEngine { engine, file })
+        Ok(LocalCowEngine { engine })
     }
 
     /// The drive's size in bytes: the delta header's.
@@ -132,9 +132,9 @@ impl LocalCowEngine {
         self.engine.writer_path()
     }
 
-    /// The drive as the device opened it.
+    /// The writer the engine serves now, as the descriptor that holds its lock.
     pub fn file(&self) -> &File {
-        &self.file
+        self.engine.writer_file()
     }
 
     /// The engine.

@@ -6047,6 +6047,7 @@ components:
           type: array
           maxItems: 16
           items: {$ref: "#/components/schemas/NodeExport"}
+        replica_period_secs: {$ref: "#/components/schemas/ReplicaPeriodSecs"}
         created_at: {type: integer, format: int64}
         updated_at: {type: integer, format: int64}
         expires_at: {type: integer, format: int64}

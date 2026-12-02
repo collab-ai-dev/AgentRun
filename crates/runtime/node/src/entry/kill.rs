@@ -62,6 +62,8 @@ impl<D: Driver + 'static> Engine<D> {
             };
         }
         check_run(&entry, mutation.run)?;
+        // A VM held at a handoff's stop ends with the run.
+        self.end_held(&sandbox, mutation.operation_id);
         if let Err(error) = core.publication.stop(sandbox) {
             tracing::warn!(%sandbox, %error, "a publication of a killed sandbox did not stop");
         }

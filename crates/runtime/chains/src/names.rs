@@ -71,6 +71,12 @@ pub fn fold_name(drive: u32, name: &str) -> String {
     format!("drive-{drive}.fold.{name}")
 }
 
+/// A fold of a memory chain made of `name` and the layers below it while the guest runs, kept
+/// in the VM's directory until its next capture puts it in their place.
+pub fn memory_fold_name(name: &str) -> String {
+    format!("memory.fold.{name}")
+}
+
 /// Distinguishes the temporary names of one process.
 static TEMPORARY: AtomicU64 = AtomicU64::new(0);
 

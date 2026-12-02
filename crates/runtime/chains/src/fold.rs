@@ -127,6 +127,52 @@ pub fn fold_window(
     chain: &DiskChain,
     window: FoldWindow,
 ) -> Result<Fold> {
+    let staged = stage_fold(merging, dir, chain, window)?;
+    let to = dir.join(&staged.fold.name);
+    let fold = staged.place(&to)?;
+    for name in &fold.folded[1..] {
+        remove_name(&dir.join(name))?;
+    }
+    Ok(fold)
+}
+
+/// Folds the deltas of `window` of `chain` (walked in `dir`) into one written apart, at `to`:
+/// nothing in `dir` changes, so a fold of the layers a running VMM maps leaves every name it
+/// was given. [`place_kept_fold`] later puts the fold in place of the deltas it folds.
+pub fn fold_apart(
+    merging: &Path,
+    dir: &Path,
+    chain: &DiskChain,
+    window: FoldWindow,
+    to: &Path,
+) -> Result<Fold> {
+    stage_fold(merging, dir, chain, window)?.place(to)
+}
+
+/// A fold written in `merging/`, read-only, not yet named.
+struct StagedFold {
+    path: PathBuf,
+    fold: Fold,
+}
+
+impl StagedFold {
+    /// Renames the fold to `to`; a failure removes it.
+    fn place(self, to: &Path) -> Result<Fold> {
+        if let Err(error) = rename(&self.path, to) {
+            let _ = remove_name(&self.path);
+            return Err(error);
+        }
+        Ok(self.fold)
+    }
+}
+
+/// Writes the fold of `window` of `chain` (walked in `dir`) in `merging`, sealed and read-only.
+fn stage_fold(
+    merging: &Path,
+    dir: &Path,
+    chain: &DiskChain,
+    window: FoldWindow,
+) -> Result<StagedFold> {
     let folded = chain
         .sealed()
         .get(window.newest..=window.oldest)
@@ -187,7 +233,6 @@ pub fn fold_window(
             .ino();
         // A fold is a sealed delta: read-only, as every sealed writer is.
         make_read_only(&staged)?;
-        rename(&staged, &dir.join(&newest.name))?;
         Ok((inode, copied_blocks))
     });
     let (inode, copied_blocks) = match result {
@@ -197,17 +242,57 @@ pub fn fold_window(
             return Err(error);
         }
     };
-    for delta in &folded[1..] {
-        remove_name(&dir.join(&delta.name))?;
-    }
-    Ok(Fold {
-        name: newest.name.clone(),
-        folded: folded.iter().map(|d| d.name.clone()).collect(),
-        position: window.newest,
-        level,
-        inode,
-        copied_blocks,
+    Ok(StagedFold {
+        path: staged,
+        fold: Fold {
+            name: newest.name.clone(),
+            folded: folded.iter().map(|d| d.name.clone()).collect(),
+            position: window.newest,
+            level,
+            inode,
+            copied_blocks,
+        },
     })
+}
+
+/// Puts a fold kept apart at `kept` in `dir` in place of the deltas it folds, newest first from
+/// `head`: the fold is renamed onto `head`, then the other folded names and the indexes they
+/// leave stale go. A kept fold that is not a fold of the chain `head` heads (its parent is no
+/// delta below `head`, or no base of it) is removed. Answers whether a fold was placed.
+///
+/// A crash between the rename and the removals leaves names no chain walks; every sealed delta
+/// is unchanged, so the fold stays valid while its file is kept.
+pub fn place_kept_fold(dir: &Path, head: &str, kept: &Path) -> Result<bool> {
+    if std::fs::symlink_metadata(kept).is_err() {
+        return Ok(false);
+    }
+    let chain = DiskChain::from_head(dir, head)?;
+    let fold = crate::chain::header_of(kept)?;
+    let mut folded = Vec::new();
+    let mut found = false;
+    for delta in chain.sealed() {
+        if delta.name == fold.parent_name {
+            found = true;
+            break;
+        }
+        folded.push(delta.name.clone());
+    }
+    let reaches_base = !found
+        && chain
+            .sealed()
+            .last()
+            .is_some_and(|oldest| oldest.header.parent_name == fold.parent_name);
+    if folded.len() < 2 || !(found || reaches_base) || fold.size != chain.size() {
+        remove_name(kept)?;
+        return Ok(false);
+    }
+    rename(kept, &dir.join(head))?;
+    for name in &folded[1..] {
+        remove_name(&dir.join(name))?;
+        remove_name(&dir.join(crate::names::index_name(name)))?;
+    }
+    remove_name(&dir.join(crate::names::index_name(head)))?;
+    Ok(true)
 }
 
 /// Writes the fold of `sources` (newest first) at `path`: each map page after the runs it covers

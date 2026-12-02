@@ -63,15 +63,12 @@ pub fn internal_router() -> Router<State> {
         .route("/internal/v1/warm-stock:create", post(warm_create))
         .route("/internal/v1/warm-stock:list", post(warm_list))
         .route("/internal/v1/warm-stock:kill", post(warm_kill))
-        .route("/internal/v1/migrations", post(migration_not_offered))
+        .route("/internal/v1/migrations", post(start_migration))
         .route(
             "/internal/v1/migrations/{segment}",
-            get(migration_not_offered).post(migration_not_offered),
+            get(get_migration).post(migration_verb),
         )
-        .route(
-            "/internal/v1/sandboxes/{segment}",
-            post(migration_not_offered),
-        )
+        .route("/internal/v1/sandboxes/{segment}", post(recover))
         .route("/internal/v1/evacuations", post(start_evacuation))
         .route(
             "/internal/v1/evacuations/{segment}",
@@ -258,17 +255,9 @@ async fn archive_handoff(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) 
         async {
             let node = s.auth.node(&headers)?;
             let request: internal::HandoffCommitRequest = decode_internal("handoff commit", &body)?;
-            let wrapped = internal::StoreHandoffCommit {
-                caller: caller_of(&s, &node)?,
-                request,
-            };
-            relay::<internal::ArchiveCommitAnswer>(
-                &s,
-                Method::POST,
-                "/internal/v1/archives/handoffs",
-                Some(encode("handoff commit", &wrapped)?),
-            )
-            .await
+            let caller = caller_of(&s, &node)?;
+            let answer = s.service.handoff_commit(caller, request).await?;
+            Answer::ok(&answer)
         }
         .await,
     )
@@ -312,6 +301,37 @@ async fn archive_fail(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> 
                 .operation(request.operation_id)
                 .await?
                 .ok_or_else(|| ApiError::refused(PublicCode::NotFound, "no such operation"))?;
+            if view.kind == internal::OperationKind::Migrate
+                && view.sandbox_id.as_deref() == Some(request.sandbox_id.as_str())
+                && view.tenant_id == sandbox.tenant().as_str()
+            {
+                let reason = match request.failure {
+                    internal::ArchiveFailure::Expired => internal::MigrationReason::StopTimeout,
+                    internal::ArchiveFailure::PublicationFailed => {
+                        internal::MigrationReason::SourceFailed
+                    }
+                    internal::ArchiveFailure::NotConverging => {
+                        internal::MigrationReason::NotConverging
+                    }
+                    internal::ArchiveFailure::Resumed => internal::MigrationReason::Aborted,
+                    internal::ArchiveFailure::TargetFailed => {
+                        internal::MigrationReason::TargetFailed
+                    }
+                };
+                match s
+                    .service
+                    .fail_migration(
+                        agentrun_identity::OperationId::from_uuid(request.operation_id),
+                        reason,
+                        request.outcome,
+                        &request.message,
+                    )
+                    .await
+                {
+                    // A migration whose handoff committed is the store's to settle.
+                    Ok(_) | Err(_) => return Ok(Answer::no_content()),
+                }
+            }
             if view.kind != internal::OperationKind::Pause
                 || view.sandbox_id.as_deref() != Some(request.sandbox_id.as_str())
                 || view.tenant_id != sandbox.tenant().as_str()
@@ -670,11 +690,86 @@ async fn warm_kill(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Res
     )
 }
 
-async fn migration_not_offered(Axum(s): Axum<State>, headers: HeaderMap) -> Response {
-    internal_respond((|| {
-        s.auth.role(&headers, &[Role::Migrator])?;
-        Err(not_offered("migration"))
-    })())
+async fn start_migration(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+    internal_respond(
+        async {
+            s.auth.role(&headers, &[Role::Migrator])?;
+            let request: internal::MigrationRequest = decode_internal("migration", &body)?;
+            let key = headers
+                .get(crate::answer::IDEMPOTENCY_KEY)
+                .and_then(|value| value.to_str().ok())
+                .filter(|key| !key.is_empty() && key.len() <= 256)
+                .ok_or_else(|| {
+                    ApiError::refused(
+                        PublicCode::InvalidRequest,
+                        "a migration names its idempotency key",
+                    )
+                })?
+                .to_owned();
+            let sandbox = SandboxId::parse(&request.sandbox_id)
+                .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
+            let caller = warm_tenant(&s, sandbox.tenant().as_str())?;
+            let view = s.service.start_migration(caller, &request, &key).await?;
+            Answer::json(StatusCode::ACCEPTED, &view)
+        }
+        .await,
+    )
+}
+
+fn migration_id(text: &str) -> Result<agentrun_identity::Uuid> {
+    agentrun_identity::Uuid::parse(text)
+        .map_err(|_| ApiError::refused(PublicCode::NotFound, "no such migration"))
+}
+
+async fn get_migration(
+    Axum(s): Axum<State>,
+    headers: HeaderMap,
+    Path(segment): Path<String>,
+) -> Response {
+    internal_respond(
+        async {
+            s.auth.role(&headers, &[Role::Migrator, Role::Operator])?;
+            let view = s.service.migration(migration_id(&segment)?).await?;
+            Answer::ok(&view)
+        }
+        .await,
+    )
+}
+
+async fn migration_verb(
+    Axum(s): Axum<State>,
+    headers: HeaderMap,
+    Path(segment): Path<String>,
+) -> Response {
+    internal_respond(
+        async {
+            s.auth.role(&headers, &[Role::Migrator, Role::Operator])?;
+            let view = match split_verb(&segment) {
+                Some((id, "abort")) => s.service.abort_migration(migration_id(id)?).await?,
+                Some((id, "advance")) => s.service.advance_migration(migration_id(id)?).await?,
+                _ => return Err(ApiError::refused(PublicCode::NotFound, "no such route")),
+            };
+            Answer::ok(&view)
+        }
+        .await,
+    )
+}
+
+async fn recover(Axum(s): Axum<State>, headers: HeaderMap, Path(segment): Path<String>) -> Response {
+    internal_respond(
+        async {
+            s.auth.role(&headers, &[Role::Migrator])?;
+            let Some((id, "recover")) = split_verb(&segment) else {
+                return Err(ApiError::refused(PublicCode::NotFound, "no such route"));
+            };
+            let sandbox = SandboxId::parse(id)
+                .map_err(|_| ApiError::refused(PublicCode::NotFound, "no such sandbox"))?;
+            let caller = warm_tenant(&s, sandbox.tenant().as_str())?;
+            s.service.recover(&caller, sandbox).await?;
+            Ok(Answer::no_content())
+        }
+        .await,
+    )
 }
 
 async fn start_evacuation(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
@@ -684,6 +779,9 @@ async fn start_evacuation(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes)
             let request: internal::EvacuationRequest = decode_internal("evacuation", &body)?;
             let node = NodeId::parse(&request.node_id)
                 .map_err(|e| ApiError::refused(PublicCode::InvalidRequest, e.to_string()))?;
+            if s.service.migration_settings().is_none() {
+                return Err(not_offered("an evacuation (the cell states no migration settings)"));
+            }
             let entry =
                 s.nodes.view().get(&node).cloned().ok_or_else(|| {
                     ApiError::refused(PublicCode::NotFound, "no such admitted node")

@@ -50,6 +50,12 @@ pub struct LinuxGuest {
     pub metadata: Arc<Metadata>,
     /// The clock `uptime_us` falls back to off Linux.
     pub started: Instant,
+    /// The sandbox environment the agent holds.
+    pub environment: Mutex<crate::application::Environment>,
+    /// Where the environment is published.
+    pub environment_file: std::path::PathBuf,
+    /// The template's application.
+    pub application: Arc<crate::application::Application<crate::application::LinuxAppHost>>,
 }
 
 impl std::fmt::Debug for LinuxGuest {
@@ -211,6 +217,52 @@ impl GuestPlatform for LinuxGuest {
             }
             AgentRequest::GetMetrics => {
                 Ok(AgentResponse::Metrics(collect(self.uptime_us(), &self.oom)))
+            }
+            AgentRequest::SetEnvironment(request) => {
+                let held = self.environment.lock().clone();
+                match held.apply(&request) {
+                    Ok(next) => {
+                        // The file is published before the map is acknowledged.
+                        match crate::env_file::publish(&self.environment_file, &next.file()) {
+                            Ok(()) => {
+                                let snapshot = next.snapshot();
+                                *self.environment.lock() = next;
+                                Ok(AgentResponse::EnvironmentSet(snapshot))
+                            }
+                            Err(error) => Err(agentrun_agent_core::internal(format!(
+                                "cannot publish the environment: {error}"
+                            ))),
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            AgentRequest::GetApplication => {
+                let environment = self.environment.lock().clone();
+                Ok(AgentResponse::Application(
+                    self.application.status(&environment),
+                ))
+            }
+            AgentRequest::StartApplication(request) => {
+                let application = Arc::clone(&self.application);
+                let environment = self.environment.lock().clone();
+                return Box::pin(async move {
+                    application
+                        .start(request, &environment)
+                        .await
+                        .map(AgentResponse::Application)
+                });
+            }
+            AgentRequest::RestartApplication(request) => {
+                let application = Arc::clone(&self.application);
+                let environment = self.environment.lock().clone();
+                let key = operation.idempotency_key.to_string();
+                return Box::pin(async move {
+                    application
+                        .restart(&key, &request, &environment)
+                        .await
+                        .map(AgentResponse::Application)
+                });
             }
             AgentRequest::ServeMetadata(request) => {
                 let metadata = Arc::clone(&self.metadata);

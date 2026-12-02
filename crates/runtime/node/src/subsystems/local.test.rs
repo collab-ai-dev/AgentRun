@@ -621,3 +621,189 @@ fn a_layered_guest_paused_and_restored_past_the_depth_limit_keeps_a_chain_it_can
         );
     }
 }
+
+/// A layered guest's first memory writer over a base of holes of `pages` pages, in the chain
+/// directory of the run `spec` names; answers the base.
+fn layered_guest(fixture: &Fixture, spec: &VmSpec, pages: u64) -> PathBuf {
+    let vm = root_writer(spec).parent().unwrap().to_path_buf();
+    let base = fixture.dir.path().join("memory-base.img");
+    fs::File::create(&base)
+        .unwrap()
+        .set_len(pages * 4096)
+        .unwrap();
+    std::os::unix::fs::symlink(&base, vm.join(super::MEMORY_BASE)).unwrap();
+    agentrun_chains::Writer::create(
+        &vm,
+        super::MEMORY_WRITER,
+        agentrun_cow::delta::ParentKind::RawFile,
+        super::MEMORY_BASE,
+        pages * 4096,
+        agentrun_chains::WriterOptions {
+            payload_cache: agentrun_cow::delta::PayloadCache::PageCache,
+            allocate_ahead: 0,
+            ..agentrun_chains::WriterOptions::default()
+        },
+    )
+    .unwrap();
+    base
+}
+
+/// Seals the layered capture `name` of the run `spec` names; answers the hold and its head.
+fn seal_layered(fixture: &Fixture, spec: &VmSpec, name: &str) -> (Hold, String, Capture) {
+    let mut capture = fixture.capture(name, spec, CaptureForm::Ends);
+    capture.memory = MemoryForm::Layered;
+    let held: HeldChains =
+        serde_json::from_value(fixture.assembly.seal(sandbox(), &capture).unwrap().unwrap())
+            .unwrap();
+    let head = held.memory.unwrap();
+    let hold = Hold::open(fixture.assembly.delta_root(), name).unwrap();
+    (hold, head, capture)
+}
+
+fn read_memory(hold: &Hold, head: &str, base: &std::path::Path, pages: u64) -> Vec<u8> {
+    let chain = hold.chain(head).unwrap();
+    let reader = agentrun_chains::ChainReader::open(&chain, base).unwrap();
+    let mut memory = vec![0u8; (pages * 4096) as usize];
+    reader.read(0, &mut memory).unwrap();
+    memory
+}
+
+fn run_table(hold: &Hold, head: &str) -> agentrun_cow::RunTable {
+    agentrun_cow::RunTable::decode(&fs::read(hold.dir().join(format!("{head}.runs"))).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn a_restore_of_fold_at_layers_folds_them_while_the_guest_runs_and_the_next_capture_holds_the_fold()
+{
+    const PAGES: u64 = 64;
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let mut spec = fixture.boot(sandbox, 1);
+    let base = layered_guest(&fixture, &spec, PAGES);
+    let mut expected = vec![0u8; (PAGES * 4096) as usize];
+    let mut generation = 1;
+    let mut last = None;
+    for cycle in 0..=super::FOLD_AT as u64 {
+        let vm = root_writer(&spec).parent().unwrap().to_path_buf();
+        // Pages far apart, so the join merges none of them.
+        let page = cycle * 7 % PAGES;
+        write_memory_page(&vm.join(super::MEMORY_WRITER), page, cycle as u8 + 1);
+        expected[(page * 4096) as usize..((page + 1) * 4096) as usize].fill(cycle as u8 + 1);
+        let name = format!("fa-{cycle}");
+        let (hold, head, capture) = seal_layered(&fixture, &spec, &name);
+        let layers = hold.chain(&head).unwrap().sealed().len();
+        if cycle < super::FOLD_AT as u64 {
+            assert_eq!(layers, cycle as usize + 1, "cycle {cycle}");
+        } else {
+            // The capture after a restore of FOLD_AT layers holds the fold in their place.
+            assert_eq!(layers, 2, "cycle {cycle}");
+        }
+        assert_eq!(
+            read_memory(&hold, &head, &base, PAGES),
+            expected,
+            "cycle {cycle}"
+        );
+        assert_eq!(run_table(&hold, &head).layers as usize, layers);
+        fixture
+            .assembly
+            .unwind(sandbox, ExecutionGeneration(generation))
+            .unwrap();
+        generation += 1;
+        let saved = VmDescription::new(spec.clone()).unwrap();
+        spec = fixture
+            .assembly
+            .lay_out_restore(
+                sandbox,
+                ExecutionGeneration(generation),
+                &capture.dir,
+                &saved,
+            )
+            .unwrap()
+            .spec;
+        fixture.assembly.settle_memory_folds();
+        let vm = root_writer(&spec).parent().unwrap().to_path_buf();
+        let kept = vm.join(agentrun_chains::names::memory_fold_name(&head));
+        // A fold runs only after a restore of FOLD_AT layers or more; it changes no name the
+        // VMM was lent.
+        assert_eq!(
+            fs::symlink_metadata(&kept).is_ok(),
+            layers >= super::FOLD_AT,
+            "cycle {cycle}"
+        );
+        if layers >= super::FOLD_AT {
+            for sealed in hold.chain(&head).unwrap().sealed() {
+                assert!(vm.join(&sealed.name).exists(), "{}", sealed.name);
+            }
+        }
+        last = Some((hold, head));
+    }
+    // The held chains of earlier checkpoints are untouched by the fold.
+    let (hold, head) = last.unwrap();
+    assert_eq!(read_memory(&hold, &head, &base, PAGES), expected);
+    assert_eq!(
+        Hold::open(fixture.assembly.delta_root(), "fa-7")
+            .unwrap()
+            .chain(&super::memory_head("fa-7"))
+            .unwrap()
+            .sealed()
+            .len(),
+        super::FOLD_AT
+    );
+}
+
+#[test]
+fn a_seal_joins_the_writers_pages_over_a_cheap_gap_into_one_run() {
+    const PAGES: u64 = 64;
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let base = layered_guest(&fixture, &spec, PAGES);
+    let vm = root_writer(&spec).parent().unwrap().to_path_buf();
+    // Pages 10 and 13: two pages of holes apart. Page 40: far.
+    let mut expected = vec![0u8; (PAGES * 4096) as usize];
+    for (page, byte) in [(10u64, 1u8), (13, 2), (40, 3)] {
+        write_memory_page(&vm.join(super::MEMORY_WRITER), page, byte);
+        expected[(page * 4096) as usize..((page + 1) * 4096) as usize].fill(byte);
+    }
+    let (hold, head, _) = seal_layered(&fixture, &spec, "join");
+    let table = run_table(&hold, &head);
+    let runs: Vec<(u64, u64)> = table
+        .runs
+        .iter()
+        .map(|run| (run.first / 4096, run.length / 4096))
+        .collect();
+    assert_eq!(runs, vec![(10, 4), (40, 1)]);
+    assert_eq!(read_memory(&hold, &head, &base, PAGES), expected);
+}
+
+#[test]
+fn a_seal_that_died_after_its_plan_was_written_plans_and_seals_the_same_again() {
+    const PAGES: u64 = 64;
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let base = layered_guest(&fixture, &spec, PAGES);
+    let vm = root_writer(&spec).parent().unwrap().to_path_buf();
+    let writer = vm.join(super::MEMORY_WRITER);
+    let mut expected = vec![0u8; (PAGES * 4096) as usize];
+    for (page, byte) in [(10u64, 1u8), (13, 2), (40, 3)] {
+        write_memory_page(&writer, page, byte);
+        expected[(page * 4096) as usize..((page + 1) * 4096) as usize].fill(byte);
+    }
+    // The plan written, then the process died before the seal; then the seal again.
+    let data = fixture.assembly.memory_base_data(&vm, &writer).unwrap();
+    fixture
+        .assembly
+        .plan_memory(&vm, &writer, &data, super::runs::JOIN_PAGES)
+        .unwrap();
+    assert!(!is_sealed(&writer).unwrap());
+    let (hold, head, _) = seal_layered(&fixture, &spec, "replan");
+    let runs: Vec<(u64, u64)> = run_table(&hold, &head)
+        .runs
+        .iter()
+        .map(|run| (run.first / 4096, run.length / 4096))
+        .collect();
+    assert_eq!(runs, vec![(10, 4), (40, 1)]);
+    assert_eq!(read_memory(&hold, &head, &base, PAGES), expected);
+}

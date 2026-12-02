@@ -23,9 +23,12 @@ use agentrun_error::BoxError;
 use agentrun_identity::{ArchiveAttemptId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::policies::{self, PolicyCatalog};
-use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt, ArchiveAuthority};
+use agentrun_node::subsystems::{
+    ArchiveAnswer, ArchiveAttempt, ArchiveAuthority, ReplicaAnswer, ReplicaRound,
+};
 use agentrun_node_api::cell::{
-    NodeAddresses, abandon_answer, archive_abandon, archive_fail, commit_answer,
+    NodeAddresses, abandon_answer, archive_abandon, archive_fail, commit_answer, handoff_fail,
+    replica_answer,
 };
 use agentrun_node_api::{NodeApi, NodeApiSettings, PeerKey, TemplateHoldings};
 use agentrun_node_config::{GuestProfile, NodeConfiguration, Origin, Transport as Listened};
@@ -340,6 +343,71 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
         )?;
         self.names.forget(attempt);
         Ok(abandon_answer(&answer))
+    }
+
+    fn handoff(&self, attempt: &ArchiveAttempt) -> std::result::Result<ArchiveAnswer, BoxError> {
+        let api = self
+            .api
+            .get()
+            .ok_or_else(|| unanswered("the node's interfaces are not built yet"))?;
+        let id = self.names.name(attempt)?;
+        let request = api.handoff_commit(attempt, id).map_err(BoxError::new)?;
+        let answer: internal::ArchiveCommitAnswer =
+            self.call("/internal/v1/archives:handoff", &request)?;
+        // A refusal of a handoff is the target's refusal to hold: the node settles it by an
+        // abandon under the same attempt.
+        let decided = commit_answer(&answer).unwrap_or(ArchiveAnswer::Refused);
+        if !matches!(decided, ArchiveAnswer::Expired | ArchiveAnswer::Refused) {
+            self.names.forget(attempt);
+        }
+        Ok(decided)
+    }
+
+    fn fail_handoff(
+        &self,
+        attempt: &ArchiveAttempt,
+        failure: agentrun_node::HandoffFailure,
+    ) -> std::result::Result<(), BoxError> {
+        let Some(request) = handoff_fail(attempt, failure) else {
+            return Ok(());
+        };
+        let (status, bytes) = self
+            .runtime
+            .block_on(self.client.post("/internal/v1/archives:fail", &request))?;
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(unanswered(format!(
+                "archives:fail answered {status}: {}",
+                String::from_utf8_lossy(&bytes)
+            )))
+        }
+    }
+
+    fn replica_commit(&self, round: &ReplicaRound) -> std::result::Result<ReplicaAnswer, BoxError> {
+        let api = self
+            .api
+            .get()
+            .ok_or_else(|| unanswered("the node's interfaces are not built yet"))?;
+        let request = api.replica_commit(round).map_err(BoxError::new)?;
+        let answer: internal::ReplicaCommitAnswer =
+            self.call("/internal/v1/replicas:commit", &request)?;
+        Ok(replica_answer(&answer))
+    }
+
+    fn replica_release(
+        &self,
+        sandbox: agentrun_identity::SandboxId,
+        tenancy: u64,
+    ) -> std::result::Result<bool, BoxError> {
+        let answer: internal::ReplicaReleaseAnswer = self.call(
+            "/internal/v1/replicas:release",
+            &internal::ReplicaReleaseRequest {
+                sandbox_id: sandbox.to_string(),
+                tenancy: tenancy.to_string(),
+            },
+        )?;
+        Ok(answer.outcome == internal::ReplicaReleaseOutcome::Released)
     }
 
     fn fail(&self, attempt: &ArchiveAttempt, reason: &str) -> std::result::Result<(), BoxError> {

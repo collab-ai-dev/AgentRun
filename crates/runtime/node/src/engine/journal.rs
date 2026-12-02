@@ -38,6 +38,28 @@ pub enum ArchiveOwner {
     Operation,
     /// The node's own archive after the tenant's delay: a failure arms a fresh attempt.
     Node,
+    /// A handoff: the commit archives the checkpoint and assigns the plan's target in one
+    /// transaction; a failure rolls the sandbox back on this node and tells the migration.
+    Handoff,
+}
+
+/// A handoff a pause carries: the plan the migration fixed, carried unchanged into the commit,
+/// and what the node reads of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffRecord {
+    /// The plan, as the cell sent it.
+    pub plan: serde_json::Value,
+    /// The migration it serves.
+    pub migration: agentrun_identity::Uuid,
+    /// A running handoff: the VM is held paused at the stop until the commit is decided.
+    pub running: bool,
+    /// How long after the stop the commit may still be sent, in seconds.
+    pub stop_timeout_secs: u64,
+    /// When the VMM paused (a running handoff) or the handoff started (a paused one), Unix
+    /// milliseconds on this node's clock; 0 before.
+    #[serde(default)]
+    pub stopped_at_ms: i64,
 }
 
 /// The archive a pause owes.
@@ -134,6 +156,9 @@ pub enum OperationRequest {
         /// The archive the pause owes, where it owes one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         archive: Option<ArchivePlan>,
+        /// The handoff the pause serves, where it serves one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handoff: Option<Box<HandoffRecord>>,
     },
     /// A local resume.
     Resume {

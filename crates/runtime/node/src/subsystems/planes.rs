@@ -327,6 +327,9 @@ pub struct ArchiveAttempt {
     pub copies: Vec<agentrun_publication::SentCopy>,
     /// The manifest's digest.
     pub manifest_digest: Option<agentrun_identity::ContentDigest>,
+    /// The handoff the archive commits, where it commits one: its commit is
+    /// `archives:handoff`.
+    pub handoff: Option<crate::engine::HandoffRecord>,
 }
 
 /// A decoded answer of the control store to an archive's commit or abandon.
@@ -342,6 +345,47 @@ pub enum ArchiveAnswer {
     Abandoned,
     /// The attempt passed its `commit_not_after`: settled through an abandon.
     Expired,
+    /// A handoff's commit the cell refused before asking the store (the target refused to
+    /// hold the closure): settled through an abandon, since an earlier copy of the commit may
+    /// have applied.
+    Refused,
+}
+
+/// A replica round's commit, as the owner node sends it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicaRound {
+    /// The protected sandbox.
+    pub sandbox: SandboxId,
+    /// The run's tenancy.
+    pub tenancy: u64,
+    /// The round.
+    pub round: u64,
+    /// The round's checkpoint (the recovery checkpoint of the round's operation).
+    pub artifact: ArtifactId,
+    /// The round's operation.
+    pub operation: OperationId,
+    /// The publication's root.
+    pub location: Option<String>,
+    /// The copies the root binds.
+    pub copies: Vec<agentrun_publication::SentCopy>,
+    /// The manifest's digest.
+    pub manifest_digest: Option<agentrun_identity::ContentDigest>,
+}
+
+/// A decoded answer to a replica commit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReplicaAnswer {
+    /// The anchor holds the round's replica.
+    Committed,
+    /// An earlier round than the anchor holds: the round is dropped.
+    Stale,
+    /// A resume of the sandbox is pending: the round is dropped and the next is tried.
+    Pending,
+    /// The anchor moved on (another owner or tenancy, an archive): the rounds of this tenancy
+    /// stop.
+    Superseded,
+    /// The sandbox is deleted: the rounds stop.
+    Deleted,
 }
 
 /// The node-to-cell calls of an archive. A transport error is never an answer: the node sends
@@ -355,6 +399,32 @@ pub trait ArchiveAuthority: Send + Sync {
     fn abandon(&self, attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError>;
     /// `archives:fail`, best effort: tells the archive's operation why it ended.
     fn fail(&self, attempt: &ArchiveAttempt, reason: &str) -> Result<(), BoxError>;
+    /// `archives:handoff`: the commit of a handoff's attempt.
+    fn handoff(&self, attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError> {
+        let _ = attempt;
+        Err(no_archives())
+    }
+    /// `archives:fail` of a handoff, best effort: tells the migration why the sandbox did not
+    /// move and where it is.
+    fn fail_handoff(
+        &self,
+        attempt: &ArchiveAttempt,
+        failure: crate::entry::HandoffFailure,
+    ) -> Result<(), BoxError> {
+        let _ = (attempt, failure);
+        Ok(())
+    }
+    /// `replicas:commit`: the round's replica on the anchor.
+    fn replica_commit(&self, round: &ReplicaRound) -> Result<ReplicaAnswer, BoxError> {
+        let _ = round;
+        Err(no_archives())
+    }
+    /// `replicas:release`: the owner ended the run on its own; answers whether the anchor let
+    /// the replica go (`false`: superseded).
+    fn replica_release(&self, sandbox: SandboxId, tenancy: u64) -> Result<bool, BoxError> {
+        let _ = (sandbox, tenancy);
+        Err(no_archives())
+    }
 }
 
 /// A node with no control store to archive to: a standalone node.

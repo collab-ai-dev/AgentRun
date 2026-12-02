@@ -37,28 +37,30 @@ mod restore;
 mod settings;
 pub mod subsystems;
 
+pub use agentrun_node_store::{DiagnosticsRange, StoredSample, StoredSentry};
 pub use background::{Background, CHORE_THREADS, MEMORY_SAMPLE_PERIOD, parse_meminfo};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use engine::{
     Access, AdmissionFence, AttemptGuard, AttemptJoin, Attempts, CHECKPOINT_KIND, CheckpointRecord,
     DrainProgress, Engine, EngineBook, EngineParts, Entered, ErrorRecord, Exit, FenceReason,
-    GateState, Intent, Lane, LaneError, LaneKind, Lanes, NodeIdentity, OWNER_KEY_FILE,
-    OperationRequest, OwnPauseRetry, Phase, ProbeState, RecoveryGate, RestorePlace, RootfsSection,
-    SNAPSHOT_KIND, SandboxGuard, SandboxLocks, StartGuard, StockClaim, StockCount, StockView,
-    TimingSection, UnrecordedKill, UnrecordedKills, WarmStock, load_or_create_owner_key,
+    GateState, HandoffRecord, Intent, Lane, LaneError, LaneKind, Lanes, NodeIdentity,
+    OWNER_KEY_FILE, OperationRequest, OwnPauseRetry, Phase, ProbeState, RecoveryGate, RestorePlace,
+    RootfsSection, SNAPSHOT_KIND, SandboxGuard, SandboxLocks, StartGuard, StockClaim, StockCount,
+    StockView, TimingSection, UnrecordedKill, UnrecordedKills, WarmStock, load_or_create_owner_key,
     random_bytes,
 };
 pub use entry::{
     ARTIFACT_PLACEHOLDER, ArchiveOwner, ArchivePlan, ArchiveReport, ArchiveStage, ArchivedLease,
     CancelOutcome, CarriedFile, Command, CondemnationMode, CreateOutcome, CreateRequest,
-    FenceOutcome, ForkOutcome, ForkRequest, GuestKit, HeldCondemnation, JobPhase, KillOutcome,
-    LifecyclePolicy, Mutation, NetworkBinding, PatchRequest, PauseRequest, ProbeReport,
-    PublicationKind, PublicationOrder, PublicationStatus, RegisterOutcome, RemoteCheckpoint,
-    RemoteDisk, ResizeOutcome, ResizeRequest, RestoreStatus, RollbackRequest, SandboxView,
-    SnapshotOutcome, SnapshotRequest, StartOptions, StartSource, StockBuild, SweepReport,
-    TakeRequest, TemplateDisk, TemplateIdentity, TemplatePull, TemplateRegistration,
-    WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport, WarmProfile, accepts,
-    check_template_name, configured_registrations,
+    DiagnosticsAsk, DrainReport, FenceOutcome, ForkOutcome, ForkRequest, GuestKit, HandoffFailure,
+    HandoffOutcome, HeldCondemnation, JobPhase, KillOutcome, LifecyclePolicy, Mutation,
+    NetworkBinding, PatchRequest, PauseRequest, ProbeReport, PublicationKind, PublicationOrder,
+    PublicationStatus, RegisterOutcome, RemoteCheckpoint, RemoteDisk, ReplicaReport, ReplicaStage,
+    ResizeOutcome, ResizeRequest, RestoreStatus, RollbackRequest, SandboxView, SnapshotOutcome,
+    SnapshotRequest, StartOptions, StartSource, StockBuild, SweepReport, TakeRequest, TemplateDisk,
+    TemplateIdentity, TemplatePull, TemplateRegistration, WarmBuildRequest, WarmFailure,
+    WarmKillOutcome, WarmProbeReport, WarmProfile, accepts, check_template_name,
+    configured_registrations,
 };
 pub use entry::{
     ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, ConfiguredDrive,
@@ -75,7 +77,7 @@ pub use placement::{
     TicketRequest,
 };
 pub use recovery::{InventoryReport, SettleReport};
-pub use settings::{EngineSettings, LaneBounds};
+pub use settings::{DiagnosticsSettings, EngineSettings, LaneBounds};
 
 #[cfg(test)]
 #[path = "testing.test.rs"]

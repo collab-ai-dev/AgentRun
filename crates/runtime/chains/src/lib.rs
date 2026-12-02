@@ -35,11 +35,11 @@ pub mod root;
 pub mod writer;
 
 pub use capture::{Capture, Rebase, capture_paused, capture_running, ensure_parent_index};
-pub use chain::{ChainReader, DiskChain, SealedDelta, WriterEntry};
+pub use chain::{ChainReader, DiskChain, SealedDelta, WriterEntry, data_blocks};
 pub use copy::{LinkOutcome, link_or_copy};
 pub use cut::{BaseSource, Cut, CutRecovery, Drive, DriveUpdater, PendingCut};
 pub use error::{ChainError, Result};
-pub use fold::{FOLD_FANIN, Fold, FoldPolicy, FoldWindow};
+pub use fold::{FOLD_FANIN, Fold, FoldPolicy, FoldWindow, fold_apart, place_kept_fold};
 pub use hold::{HOLD_MOST, Hold, Pin, lay_out};
 pub use index::Owners;
 pub use metrics::{ChainMetrics, METRICS};

@@ -93,7 +93,9 @@ impl<D: Driver + 'static> Engine<D> {
             .min(core.settings.max_create_budget)
             .min(left);
         options.archived = Some(lease);
-        match remote {
+        let activation_pause = options.activation_pause;
+        let sandbox = request.sandbox_id;
+        let created = match remote {
             Some((remote, disks)) if !self.holds_checkpoint(&artifact_id) => {
                 if remote.artifact_id != artifact_id {
                     return Err(EngineError::invalid(
@@ -106,7 +108,36 @@ impl<D: Driver + 'static> Engine<D> {
                 created
             }
             _ => self.create_with(&request, None, None, &options),
+        }?;
+        if !activation_pause || created.sandbox.state() != NodeState::Running {
+            return Ok(created);
         }
+        // A paused handoff's target: the run is paused again at once on its own checkpoint,
+        // its archive delay armed; the sandbox stays paused.
+        let operation = agentrun_identity::OperationId::new_create();
+        let mutation = crate::entry::Mutation {
+            operation_id: operation,
+            digest: agentrun_identity::SemanticDigest::of_bytes(operation.to_string().as_bytes()),
+            run: None,
+        };
+        let plan = core
+            .row_any(&sandbox)?
+            .and_then(|entry| crate::entry::archive::row_plan(core, &entry));
+        let paused = self.pause_archived(
+            sandbox,
+            crate::entry::PauseRequest {
+                mutation,
+                filesystem_only: false,
+                drop_page_cache: false,
+                hook_timeout_ms: None,
+                archived: false,
+            },
+            plan,
+        )?;
+        Ok(CreateOutcome {
+            sandbox: paused,
+            ..created
+        })
     }
 
     /// Fences the archived restores of `sandbox` at `tenancy` or below: answers `restored` where
@@ -152,7 +183,8 @@ impl<D: Driver + 'static> Engine<D> {
             return Ok(RestoreStatus::Unknown);
         }
         Ok(match row.state {
-            NodeState::Running => RestoreStatus::Running,
+            // A paused handoff's target keeps the restored run paused.
+            NodeState::Running | NodeState::Paused | NodeState::Archiving => RestoreStatus::Running,
             NodeState::Restoring => RestoreStatus::Restoring,
             NodeState::Ended | NodeState::Quarantined => RestoreStatus::Failed,
             _ => RestoreStatus::Unknown,

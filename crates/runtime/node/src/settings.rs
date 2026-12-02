@@ -158,6 +158,41 @@ pub struct EngineSettings {
     /// The artifact root (`artifact_storage.root`): toolkit images live under it; none keeps
     /// them under the data directory.
     pub artifact_root: Option<PathBuf>,
+    /// The diagnostics store and its drain.
+    pub diagnostics: DiagnosticsSettings,
+    /// How a publication stores a memory image's generation.
+    pub memory_object_compression: agentrun_publication::Compression,
+}
+
+/// The diagnostics store and its drain: what the store keeps, how often the guests that asked
+/// are drained, by how many threads, and the recording a create that names none of its own runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiagnosticsSettings {
+    /// What the store keeps.
+    pub limits: agentrun_node_store::DiagnosticsLimits,
+    /// How often each guest that asked is drained.
+    pub drain_period: Duration,
+    /// The threads that drain.
+    pub drain_threads: usize,
+    /// The guest's sampling period, in seconds.
+    pub period_secs: u32,
+    /// The processes each list of a sample names.
+    pub top_n: u32,
+    /// The guest's watermark, in percent.
+    pub watermark_percent: u32,
+}
+
+impl Default for DiagnosticsSettings {
+    fn default() -> Self {
+        DiagnosticsSettings {
+            limits: agentrun_node_store::DiagnosticsLimits::default(),
+            drain_period: Duration::from_secs(30),
+            drain_threads: 4,
+            period_secs: 5,
+            top_n: 10,
+            watermark_percent: 75,
+        }
+    }
 }
 
 impl EngineSettings {
@@ -229,6 +264,8 @@ impl EngineSettings {
             fork_max: 16,
             guest: None,
             artifact_root: None,
+            diagnostics: DiagnosticsSettings::default(),
+            memory_object_compression: agentrun_publication::Compression::MEMORY_DEFAULT,
         }
     }
 
@@ -285,6 +322,33 @@ impl EngineSettings {
         settings.publication_jobs = count(control.publication.concurrent_jobs);
         settings.publication_retry_after =
             Duration::from_secs(control.publication.retry_after_secs.max(1));
+        settings.memory_object_compression = match control.snapshot.memory_object_compression {
+            agentrun_node_config::Compression::Lz4 => agentrun_publication::Compression::Lz4,
+            agentrun_node_config::Compression::Zstd(level) => {
+                agentrun_publication::Compression::Zstd(level)
+            }
+            agentrun_node_config::Compression::None => agentrun_publication::Compression::None,
+        };
+        let diagnostics = control.diagnostics;
+        let reserve_cap = match capacity.disk.node_reserve_mib {
+            0 => u64::MAX,
+            reserve => reserve / 4,
+        };
+        let small = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
+        settings.diagnostics = DiagnosticsSettings {
+            limits: agentrun_node_store::DiagnosticsLimits {
+                keep_samples: small(diagnostics.keep_samples).max(1),
+                keep_events: small(diagnostics.keep_events).max(1),
+                keep_sentries: 64,
+                retention: Duration::from_secs(diagnostics.retention_hours.saturating_mul(3_600)),
+                max_bytes: diagnostics.max_mib.min(reserve_cap).saturating_mul(1 << 20),
+            },
+            drain_period: Duration::from_secs(diagnostics.drain_period_secs.max(1)),
+            drain_threads: usize::try_from(diagnostics.drain_threads.max(1)).unwrap_or(1),
+            period_secs: small(diagnostics.period_secs).max(1),
+            top_n: small(diagnostics.top_n).max(1),
+            watermark_percent: small(diagnostics.watermark_percent).min(100),
+        };
         settings.host_memory = HostMemorySettings {
             min_available_mib: capacity.memory.min_available_mib.max(1),
             start_reserve_mib: capacity.memory.start_reserve_mib.max(1),

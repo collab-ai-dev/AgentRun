@@ -63,6 +63,7 @@ fn every_request_kind_round_trips_through_its_section() {
             directory: "/d".into(),
             generation: 3,
             archive: None,
+            handoff: None,
         },
         OperationRequest::Resume {
             artifact_id: artifact,

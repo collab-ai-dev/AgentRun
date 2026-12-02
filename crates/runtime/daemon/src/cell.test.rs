@@ -26,6 +26,7 @@ fn attempt() -> ArchiveAttempt {
         location: None,
         copies: Vec::new(),
         manifest_digest: None,
+        handoff: None,
     }
 }
 

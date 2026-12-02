@@ -375,3 +375,50 @@ fn an_order_as_it_lies_settles_no_plan_and_runs_in_the_background() {
         agentrun_publication::StepClass::Background
     );
 }
+
+/// The memory plan an encode step names, wherever the step's JSON holds it.
+fn memory_plan(value: &serde_json::Value) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get("memory")
+            .filter(|plan| !plan.is_null())
+            .cloned()
+            .or_else(|| map.values().find_map(memory_plan)),
+        serde_json::Value::Array(items) => items.iter().find_map(memory_plan),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_checkpoint_holding_its_memory_whole_is_encoded_as_a_seed_under_the_node_s_compression() {
+    let node = FakeNode::with(crate::subsystems::TemplateHooks::default(), |settings| {
+        settings.memory_object_compression = agentrun_publication::Compression::Zstd(3);
+    });
+    node.host.inject(crate::testing::FakeFault::WholeMemory);
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let plan = steps.iter().find_map(memory_plan).expect("a memory plan");
+    let image = &plan["encode"]["image"];
+    assert_eq!(plan["encode"]["file"], crate::testing::MEMORY_FILE);
+    assert_eq!(image["page_size"], 4096);
+    assert!(image["compression"].to_string().contains('3'), "{plan}");
+}
+
+#[test]
+fn a_checkpoint_the_backend_says_nothing_of_keeps_its_memory_a_blob() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    assert!(!steps.is_empty());
+    assert!(steps.iter().all(|step| memory_plan(step).is_none()));
+}

@@ -45,8 +45,8 @@ pub use fence::{AdmissionFence, DrainProgress, FenceReason};
 pub use guards::{RestoreGates, RestorePlace, StartGuard};
 pub use identity::{NodeIdentity, OWNER_KEY_FILE, load_or_create_owner_key, random_bytes};
 pub use journal::{
-    ArchiveOwner, ArchivePlan, CHECKPOINT_KIND, CheckpointRecord, ErrorRecord, OperationRequest,
-    RootfsSection, SNAPSHOT_KIND, TimingSection,
+    ArchiveOwner, ArchivePlan, CHECKPOINT_KIND, CheckpointRecord, ErrorRecord, HandoffRecord,
+    OperationRequest, RootfsSection, SNAPSHOT_KIND, TimingSection,
 };
 pub use lanes::{Lane, LaneError, LaneKind, Lanes};
 pub use live::{Launch, Live, LiveVm};
@@ -235,6 +235,11 @@ pub(crate) struct Core<D: Driver> {
     pub(crate) jobs: crate::entry::publish::JobTurns,
     pub(crate) pulls: crate::entry::pull::Pulls,
     pub(crate) marks: crate::entry::admit::Marks,
+    /// The diagnostics store and the offers its writer confirmed; none where it did not open.
+    pub(crate) diagnostics: crate::entry::diagnostics::Recorder,
+    /// The VMs held paused at a running handoff's stop, the room held for inbound moves, and
+    /// the replica rounds.
+    pub(crate) mobility: crate::entry::handoff::Mobility<D::Vm>,
 }
 
 /// The control process's engine. Cloning it shares it.
@@ -374,6 +379,8 @@ impl<D: Driver + 'static> Engine<D> {
                 settings.native_marks.0,
                 settings.native_marks.1,
             )?,
+            mobility: crate::entry::handoff::Mobility::default(),
+            diagnostics: crate::entry::diagnostics::Recorder::open(&settings),
             settings,
             store,
             driver,

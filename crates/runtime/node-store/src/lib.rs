@@ -32,6 +32,7 @@ mod cache;
 mod checkpoint;
 mod config;
 mod degraded;
+mod diagnostics;
 mod error;
 #[cfg(test)]
 mod examples;
@@ -62,6 +63,11 @@ pub use config::{
     DEFAULT_NODE_READERS, DEFAULT_TERMINAL_RETENTION, StoreConfig, StoreIdentity,
 };
 pub use degraded::DegradedReason;
+pub use diagnostics::{
+    DIAGNOSTICS_FILE, DIAGNOSTICS_LAYOUT, DIAGNOSTICS_QUEUE, DiagnosticsBatch, DiagnosticsLimits,
+    DiagnosticsRange, DiagnosticsStore, MAX_DIAGNOSTICS_BODY, MAX_READ_BYTES, RETENTION_PERIOD,
+    SampleRecord, SentryRecord, StoredSample, StoredSentry,
+};
 pub use error::{Result, StoreError};
 pub use history::HistoryReport;
 pub use layout::{Incarnation, NODE_LAYOUT, SHARD_LAYOUT};

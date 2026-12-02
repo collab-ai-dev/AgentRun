@@ -257,6 +257,37 @@ impl RemoteChannel {
         }
     }
 
+    /// Stores the file at `path` (`size` bytes whose SHA-256 is `digest`, `sha256:<hex>`) in
+    /// the durable origin under `key`, within `bound`; answers the bytes sent.
+    pub fn store_file(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        digest: &str,
+        bound: Duration,
+    ) -> Result<u64, EngineError> {
+        use std::os::unix::ffi::OsStrExt as _;
+        match self.exchange(
+            "a store",
+            wire::request::Request::Store(wire::Store {
+                objects: vec![wire::StoreObject {
+                    key: key.to_owned(),
+                    source: Some(wire::store_object::Source::File(wire::StoreFile {
+                        path: path.as_os_str().as_bytes().to_vec(),
+                        size,
+                        digest: digest.to_owned(),
+                    })),
+                }],
+            }),
+            ANSWER_BOUND,
+            bound,
+        )? {
+            wire::answer::Answer::Stored(stored) => Ok(stored.sent_bytes),
+            other => Err(refused("a store", format!("answered {other:?}"), false)),
+        }
+    }
+
     /// Fetches and validates the publication root `root` (a durable location or a root copy's
     /// key) that must bind `artifact` and its manifest `manifest`, read for `tenant`, before
     /// `deadline_unix_ms`; answers the stored root's bytes.

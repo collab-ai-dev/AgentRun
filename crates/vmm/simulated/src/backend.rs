@@ -578,6 +578,10 @@ impl Driver for SimBackend {
         }
     }
 
+    fn vm_description(&self, vm: &SimVm) -> Option<VmDescription> {
+        Some(vm.process.description())
+    }
+
     fn vm_usage(&self, vm: &SimVm) -> Option<VmUsage> {
         (!vm.process.exited()).then(|| VmUsage {
             cpu_usec: 0,
@@ -862,6 +866,17 @@ impl Driver for SimBackend {
                 Ok(())
             });
         self.outcome("resume_held", op, Some(vm.backend_id), result)
+    }
+
+    fn end_keeping_disks(
+        &self,
+        op: OperationId,
+        vm: SimVm,
+    ) -> std::result::Result<Ended, HandleBack<SimVm>> {
+        // The simulated VMM holds no file of its disks: the node's chain directory keeps them.
+        self.host
+            .reach("end_keeping_disks", Edge::Entry, Some(vm.backend_id));
+        self.kill(op, vm)
     }
 
     fn checkpoint_manifest_file(&self) -> Option<&'static str> {
