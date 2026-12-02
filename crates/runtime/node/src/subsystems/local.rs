@@ -701,6 +701,35 @@ impl LocalAssembly {
         Ok(record)
     }
 
+    /// The base a run's drive `index` stands on for a checkpoint's image `image`: the store's
+    /// file the image is a link of (matched by device and inode among the regular files at the
+    /// top of the tools and decoded stores), which every VMM may read; else the image hard-linked
+    /// once into the run's chain directory.
+    fn base_of(&self, vm: &VmDir, image: &Path, index: u32) -> Result<PathBuf, BoxError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::metadata(image).map_err(io_error("read a checkpoint's image", image))?;
+        for store in ["tools", "decoded"] {
+            let Ok(entries) = fs::read_dir(self.data.path().join(store)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                if entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                if let Ok(found) = fs::symlink_metadata(&path)
+                    && found.is_file()
+                    && (found.dev(), found.ino()) == (meta.dev(), meta.ino())
+                {
+                    return Ok(path);
+                }
+            }
+        }
+        let linked = vm.file(&format!("drive-{index}.image"));
+        link_file(image, &linked)?;
+        Ok(linked)
+    }
+
     /// The base of holes of `size` bytes, made once in the data directory's `decoded/`.
     fn holes(&self, size: u64) -> Result<PathBuf, BoxError> {
         let dir = self.data.path().join("decoded");
@@ -906,7 +935,7 @@ impl LocalAssembly {
                     location: snafu::location!(),
                 }));
             }
-            let base = checkpoint.join(image_name(slot.index));
+            let base = self.base_of(vm, &checkpoint.join(image_name(slot.index)), slot.index)?;
             let drive = drive_of(vm, slot.index);
             let writer = lay_out(
                 hold,

@@ -979,6 +979,17 @@ pub struct Script {
     pub freezes: Vec<(SandboxId, bool)>,
     /// Guests whose agent freezes no filesystem.
     pub no_freeze: Vec<SandboxId>,
+    /// Every placeholder a guest placed: the sandbox and its path.
+    pub placeholders: Vec<(SandboxId, String)>,
+    /// Every toolkit mount a guest mounted: the sandbox, the server, the port and the mount.
+    pub toolkits: Vec<(
+        SandboxId,
+        std::net::IpAddr,
+        u16,
+        agentrun_guest_wire::operations::ToolkitGuestMount,
+    )>,
+    /// Every export a guest looked up: the sandbox, its export path and the name.
+    pub exported: Vec<(SandboxId, String, String)>,
 }
 
 /// A fake guest's diagnostic sample of sequence `seq`, taken by the timer.
@@ -1140,6 +1151,55 @@ impl GuestAgent for FakeGuest {
         for mount in mounts {
             script.mounted.push((target.sandbox_id, mount.gateway_port));
         }
+        Ok(())
+    }
+
+    fn place_placeholders(
+        &self,
+        target: &GuestTarget,
+        paths: &[String],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        let mut script = self.script.lock();
+        for path in paths {
+            script.placeholders.push((target.sandbox_id, path.clone()));
+        }
+        Ok(())
+    }
+
+    fn mount_toolkits(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        mounts: &[agentrun_guest_wire::operations::ToolkitGuestMount],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        let Some(gateway) = target.gateway else {
+            return Err(GuestError::Unanswered {
+                reason: "no gateway".to_owned(),
+            });
+        };
+        let mut script = self.script.lock();
+        for mount in mounts {
+            script
+                .toolkits
+                .push((target.sandbox_id, gateway, port, mount.clone()));
+        }
+        Ok(())
+    }
+
+    fn mount_export(
+        &self,
+        target: &GuestTarget,
+        _port: u16,
+        path: &str,
+        name: &str,
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        self.script
+            .lock()
+            .exported
+            .push((target.sandbox_id, path.to_owned(), name.to_owned()));
         Ok(())
     }
 
@@ -1465,6 +1525,9 @@ impl GuestAgent for FakeGuest {
     }
 }
 
+/// One export table addition: the admission's epoch and mark, and the entries.
+pub type ExportsAdded = ((u64, u32), Vec<crate::subsystems::ExportTableEntry>);
+
 /// The fake native network: what it was told to admit and retire, and what it serves now.
 #[derive(Debug, Default)]
 pub struct FakeNetwork {
@@ -1490,6 +1553,10 @@ pub struct FakeNetwork {
     pub evidence: Mutex<BTreeMap<SandboxId, crate::subsystems::PolicyEvidence>>,
     /// The marks the kernel's gates hold open, by epoch and mark.
     pub gates: Mutex<std::collections::BTreeSet<(u64, u32)>>,
+    /// Every export table addition: the admission's epoch and mark and the entries.
+    pub exports_added: Mutex<Vec<ExportsAdded>>,
+    /// Whether an export table addition is refused.
+    pub refuse_exports: std::sync::atomic::AtomicBool,
 }
 
 impl FakeNetwork {
@@ -1505,6 +1572,32 @@ impl FakeNetwork {
 }
 
 impl crate::subsystems::NetworkPlane for FakeNetwork {
+    fn gateway(&self) -> Option<std::net::IpAddr> {
+        Some(std::net::IpAddr::from([169, 254, 0, 1]))
+    }
+
+    fn add_exports(
+        &self,
+        admission: &crate::subsystems::EgressAdmission,
+        entries: &[crate::subsystems::ExportTableEntry],
+        _deadline: Instant,
+    ) -> Result<(), String> {
+        if self.refuse_exports.load(Ordering::SeqCst) {
+            return Err("the worker refused the entries".to_owned());
+        }
+        if !self
+            .open
+            .lock()
+            .contains_key(&(admission.epoch, admission.mark))
+        {
+            return Err("the admission is not served".to_owned());
+        }
+        self.exports_added
+            .lock()
+            .push(((admission.epoch, admission.mark), entries.to_vec()));
+        Ok(())
+    }
+
     fn hand_over(&self, sandbox: SandboxId) -> Result<(), BoxError> {
         self.held.lock().remove(&sandbox);
         Ok(())

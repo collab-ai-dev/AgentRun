@@ -11,10 +11,12 @@
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
 use agentrun_node_channel::net::v1 as wire;
 
 use crate::admission::AdmissionKey;
+use crate::erofs::{Erofs, FileBytes, ImageBytes};
 
 /// The length of every handle.
 pub const HANDLE_BYTES: usize = 29;
@@ -205,13 +207,34 @@ impl ExportEntry {
     }
 }
 
+/// The bytes an image is read from: its file, or memory in a test.
+pub type Bytes = Box<dyn ImageBytes>;
+
+impl ImageBytes for Bytes {
+    fn len(&self) -> u64 {
+        self.as_ref().len()
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.as_ref().read_exact_at(offset, buf)
+    }
+}
+
 /// An image the export server reads, by digest.
 #[derive(Debug)]
 pub struct ExportImage {
     /// Its length.
     pub length: u64,
-    /// The image, open for reading.
-    pub file: Option<OwnedFd>,
+    /// The image opened, or why it could not be: an entry naming it answers I/O errors.
+    pub reader: Result<Arc<Erofs<Bytes>>, String>,
+}
+
+impl std::fmt::Debug for dyn ImageBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageBytes")
+            .field("len", &self.len())
+            .finish()
+    }
 }
 
 /// The images and every admission's export table.
@@ -219,25 +242,81 @@ pub struct ExportImage {
 pub struct ExportTables {
     images: HashMap<[u8; 32], ExportImage>,
     tables: HashMap<AdmissionKey, Vec<ExportEntry>>,
+    /// The key a live update re-keyed each table from, to the key it serves under now.
+    aliases: HashMap<AdmissionKey, AdmissionKey>,
 }
 
 impl ExportTables {
-    /// Keeps an image the control process handed over.
+    /// Keeps an image the control process handed over: its descriptor, read-only, of the
+    /// length the message states. An image held already keeps the reader it has.
     pub fn add_image(&mut self, image: &wire::ExportImage, file: Option<OwnedFd>) {
-        if let Ok(digest) = <[u8; 32]>::try_from(image.digest.as_slice()) {
-            self.images.insert(
-                digest,
-                ExportImage {
-                    length: image.length,
-                    file,
-                },
-            );
+        let Ok(digest) = <[u8; 32]>::try_from(image.digest.as_slice()) else {
+            tracing::warn!("an export image's digest is not 32 bytes");
+            return;
+        };
+        if self
+            .images
+            .get(&digest)
+            .is_some_and(|held| held.reader.is_ok())
+        {
+            return;
         }
+        let reader = match file {
+            None => Err("the image came without its descriptor".to_owned()),
+            Some(file) => FileBytes::new(file, image.length)
+                .and_then(|bytes| Erofs::open(Box::new(bytes) as Bytes))
+                .map(Arc::new)
+                .map_err(|error| error.to_string()),
+        };
+        if let Err(reason) = &reader {
+            tracing::warn!(digest = %hex::encode(digest), %reason, "an export image cannot be read");
+        }
+        self.images.insert(
+            digest,
+            ExportImage {
+                length: image.length,
+                reader,
+            },
+        );
+    }
+
+    /// Keeps an image read from `bytes`.
+    pub fn add_image_bytes(&mut self, digest: [u8; 32], bytes: Bytes) {
+        let length = bytes.len();
+        let reader = Erofs::open(bytes)
+            .map(Arc::new)
+            .map_err(|error| error.to_string());
+        self.images.insert(digest, ExportImage { length, reader });
     }
 
     /// The image of `digest`.
     pub fn image(&self, digest: &[u8; 32]) -> Option<&ExportImage> {
         self.images.get(digest)
+    }
+
+    /// The key `key`'s table serves under: itself, or the replacement a live update re-keyed
+    /// it to.
+    fn current<'k>(&'k self, key: &'k AdmissionKey) -> &'k AdmissionKey {
+        self.aliases.get(key).unwrap_or(key)
+    }
+
+    /// Moves `previous`'s table to `next`, a live update's replacement; `previous` names it
+    /// still, so a connection opened before the update keeps its table.
+    pub fn rekey(&mut self, previous: &AdmissionKey, next: &AdmissionKey) {
+        let previous = self.current(previous).clone();
+        if previous == *next {
+            return;
+        }
+        if let Some(table) = self.tables.remove(&previous) {
+            self.tables.insert(next.clone(), table);
+        }
+        for target in self.aliases.values_mut() {
+            if *target == previous {
+                *target = next.clone();
+            }
+        }
+        self.aliases.remove(next);
+        self.aliases.insert(previous, next.clone());
     }
 
     /// Replaces an admission's table: every image it names held, indexes distinct, names
@@ -247,6 +326,7 @@ impl ExportTables {
         key: &AdmissionKey,
         entries: &[wire::ExportEntry],
     ) -> Result<(), String> {
+        let key = &self.current(key).clone();
         let entries = entries
             .iter()
             .map(ExportEntry::of)
@@ -262,6 +342,7 @@ impl ExportTables {
         key: &AdmissionKey,
         entries: &[wire::ExportEntry],
     ) -> Result<(), String> {
+        let key = &self.current(key).clone();
         let added = entries
             .iter()
             .map(ExportEntry::of)
@@ -298,14 +379,33 @@ impl ExportTables {
         Ok(())
     }
 
-    /// Forgets an admission's table.
+    /// Forgets an admission's table, and every image no table names any more.
     pub fn remove_table(&mut self, key: &AdmissionKey) {
-        self.tables.remove(key);
+        let key = self.current(key).clone();
+        self.aliases
+            .retain(|alias, target| *alias != key && *target != key);
+        if self.tables.remove(&key).is_none() {
+            return;
+        }
+        let named: std::collections::HashSet<[u8; 32]> = self
+            .tables
+            .values()
+            .flatten()
+            .map(|entry| entry.digest)
+            .collect();
+        self.images.retain(|digest, _| named.contains(digest));
+    }
+
+    /// The images held.
+    pub fn images(&self) -> usize {
+        self.images.len()
     }
 
     /// An admission's table.
     pub fn table(&self, key: &AdmissionKey) -> &[ExportEntry] {
-        self.tables.get(key).map_or(&[], Vec::as_slice)
+        self.tables
+            .get(self.current(key))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The entry a file handle names, or `None` for a stale handle: its index missing or its

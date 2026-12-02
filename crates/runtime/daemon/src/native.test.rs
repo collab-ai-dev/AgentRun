@@ -140,6 +140,7 @@ fn admission(mark: u32, generation: u64) -> EgressAdmission {
         admission: 1,
         policy_digest: DIGEST.to_owned(),
         forwards: Vec::new(),
+        exports: None,
     }
 }
 

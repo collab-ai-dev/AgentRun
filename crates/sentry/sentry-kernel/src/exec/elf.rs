@@ -283,7 +283,8 @@ pub fn load(
     let (mut code, mut data) = ((u64::MAX, 0u64), (u64::MAX, 0u64));
     // 3.
     for p in &loads {
-        if p.filesz > p.memsz || p.vaddr % PAGE != p.offset % PAGE {
+        // An anonymous-only segment maps nothing of the file: its offset may be anything.
+        if p.filesz > p.memsz || (p.filesz > 0 && p.vaddr % PAGE != p.offset % PAGE) {
             return Err(Errno::EINVAL);
         }
         let addr = p.vaddr.checked_add(bias).ok_or(Errno::EINVAL)?;

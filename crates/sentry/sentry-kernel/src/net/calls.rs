@@ -819,6 +819,15 @@ fn off_table(s: &Socket, level: i32) -> Errno {
     }
 }
 
+/// [`off_table`] for `getsockopt`: an IPv4 socket hands a level of no protocol of its own to the
+/// IP layer, whose read refuses it with `EOPNOTSUPP` (its write with `ENOPROTOOPT`).
+fn off_table_read(s: &Socket, level: i32) -> Errno {
+    if s.kind.family != AF_INET6 && s.kind.is_ip() && !level_applies(s, level) {
+        return Errno::EOPNOTSUPP;
+    }
+    off_table(s, level)
+}
+
 /// Whether a level is the socket's own (an option of another protocol's level answers as off
 /// the table).
 fn level_applies(s: &Socket, level: i32) -> bool {
@@ -1064,7 +1073,7 @@ pub fn getsockopt(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
     // 4. Off the table.
     let Some(size) = options::size_of(level, name).filter(|_| level_applies(&s, level)) else {
-        return Err(off_table(&s, level));
+        return Err(off_table_read(&s, level));
     };
     // 5. The guest, with a buffer of min(size, length).
     let mut buf = vec![0u8; size.min(len)];
@@ -2236,7 +2245,8 @@ fn recvmsg_at(
         return Err(e);
     }
     let (control, cflags, installed) = inc.control(ctx, room, flags & MSG_CMSG_CLOEXEC != 0);
-    let msg_flags = inc.flags | cflags;
+    // The guest echoes the `MSG_CMSG_CLOEXEC` the sentry always asks; the tenant sees its own.
+    let msg_flags = (inc.flags & !MSG_CMSG_CLOEXEC) | cflags | (flags & MSG_CMSG_CLOEXEC);
     let name_ptr = u64_at(&h, 0);
     let namelen = i32::from_le_bytes([h[8], h[9], h[10], h[11]]).max(0) as usize;
     if name_ptr != 0 {

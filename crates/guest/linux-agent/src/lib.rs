@@ -25,6 +25,7 @@ pub mod reaper;
 pub mod seed;
 pub mod spawn;
 pub mod start;
+pub mod storage;
 pub mod tenant;
 pub mod users;
 pub mod vsock;

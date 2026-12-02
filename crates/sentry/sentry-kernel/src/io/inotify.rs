@@ -90,18 +90,73 @@ fn sys_inotify_add_watch(ctx: &mut ThreadContext) -> SysResult<u64> {
     let table = crate::fs::fd::table(ctx);
     let entry = table.remove(n);
     let target = entry.as_ref().and_then(|e| e.file.raw());
-    let answer = match target {
-        Some(t) => ctx.kernel.host().inotify_add_watch(ifd, t, mask),
-        None => Err(Errno::ENOENT),
+    let answer = match (target, entry.as_ref()) {
+        // The view resolved the target, links followed or not: the guest's watch names the
+        // descriptor's own object and follows its link to it alone.
+        (Some(t), _) => ctx
+            .kernel
+            .host()
+            .inotify_add_watch(ifd, t, mask & !IN_DONT_FOLLOW),
+        (None, Some(e)) => watch_mirror(ctx, ifd, &e.file, mask),
+        (None, None) => Err(Errno::ENOENT),
     };
     drop(entry);
     answer.map(|wd| wd as u64)
+}
+
+/// A watch of a `/proc` or `/sys` node: its mirror is made and watched. A directory's mirror holds
+/// a mirror file of each entry but links; any other sentry node answers `ENOENT`.
+fn watch_mirror(
+    ctx: &mut ThreadContext,
+    ifd: i32,
+    file: &crate::fs::OpenFile,
+    mask: u32,
+) -> SysResult<i32> {
+    let path = file.path.clone().ok_or(Errno::ENOENT)?;
+    if !super::mirror::mirrors_tree(&path) {
+        return Err(Errno::ENOENT);
+    }
+    let entries = match file.kind {
+        FileKind::PseudoDir => {
+            let listed = match super::file::sentry_of(file) {
+                Some(o) => o.list(ctx).unwrap_or(Ok(Vec::new()))?,
+                None => Vec::new(),
+            };
+            Some(
+                listed
+                    .into_iter()
+                    .filter(|(_, kind)| *kind != crate::pseudo::trees::DT_LNK)
+                    .map(|(name, _)| name)
+                    .collect::<Vec<_>>(),
+            )
+        }
+        FileKind::Pseudo => None,
+        _ => return Err(Errno::ENOENT),
+    };
+    let host = std::sync::Arc::clone(ctx.kernel.host());
+    // The records of watches the guest ended since go first, with the mirrors nothing sees.
+    if ctx.kernel.io.mirrors.any()
+        && let Some(live) = host.inotify_watches(ifd)
+    {
+        for gone in ctx.kernel.io.mirrors.drop_ended(ifd, &live) {
+            host.mirror_remove(&gone);
+        }
+    }
+    let node = HostFd::new(host.mirror_make(&path, entries.as_deref())?, host);
+    let wd = ctx.kernel.host().inotify_add_watch(ifd, node.raw(), mask)?;
+    ctx.kernel.io.mirrors.add(ifd, wd, &path);
+    Ok(wd)
 }
 
 fn sys_inotify_rm_watch(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (fd, wd) = (ctx.arg_i32(0), ctx.arg_i32(1));
     let ifd = instance(ctx, fd)?;
     ctx.kernel.host().inotify_rm_watch(ifd, wd)?;
+    if ctx.kernel.io.mirrors.any()
+        && let Some(path) = ctx.kernel.io.mirrors.remove(ifd, wd)
+    {
+        ctx.kernel.host().mirror_remove(&path);
+    }
     Ok(0)
 }
 

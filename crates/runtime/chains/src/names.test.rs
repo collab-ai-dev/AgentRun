@@ -42,3 +42,17 @@ fn only_plain_names_are_taken() {
         assert!(check_name(bad).is_err(), "{bad:?}");
     }
 }
+
+#[test]
+fn a_capture_s_hold_is_its_checkpoint_directory_s_name_staged_or_not() {
+    assert_eq!(
+        hold_of_checkpoint(std::path::Path::new("/d/snapshots/fc-1-ab")).as_deref(),
+        Some("fc-1-ab")
+    );
+    assert_eq!(
+        hold_of_checkpoint(std::path::Path::new("/d/snapshots/.fc-1-ab.tmp")).as_deref(),
+        Some("fc-1-ab")
+    );
+    assert_eq!(hold_of_checkpoint(std::path::Path::new("/")), None);
+    assert_eq!(staging_name("fc-1-ab"), ".fc-1-ab.tmp");
+}

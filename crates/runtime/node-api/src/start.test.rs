@@ -144,7 +144,6 @@ fn what_the_engine_does_not_run_is_unsupported_and_a_bad_field_invalid() {
     };
     unsupported(|w| w["network"]["required_capabilities"] = json!(["dns"]));
     unsupported(|w| w["rootfs"] = json!(["served"]));
-    unsupported(|w| w["start"]["export_path"] = json!("/out"));
     let invalid = |edit: fn(&mut Value)| {
         let error =
             workload_create(&workload(edit), Some(&resources()), attempt(), MAX).unwrap_err();
@@ -467,4 +466,25 @@ fn a_replica_period_protects_the_run() {
     let unprotected =
         workload_start(&workload(|_| {}), Some(&resources()), attempt(), MAX, false).unwrap();
     assert_eq!(unprotected.options.replica_period_secs, None);
+}
+
+#[test]
+fn toolkit_mounts_and_an_export_path_go_to_the_engine() {
+    let edited = workload(|w| {
+        w["start"]["export_path"] = json!("/out");
+        w["start"]["toolkit_mounts"] = json!([{
+            "toolkit": "art1-t0a1b2c3-0123456789abcdef0123456789abcdef",
+            "digest": format!("sha256:{}", "a".repeat(64)),
+            "size_bytes": 4096,
+            "path": "/opt/tools",
+            "mode": "rw",
+            "index": 0,
+        }]);
+    });
+    let start = workload_start(&edited, Some(&resources()), attempt(), MAX, true).unwrap();
+    let toolkits = &start.options.toolkits;
+    assert_eq!(toolkits.export_path.as_deref(), Some("/out"));
+    assert_eq!(toolkits.mounts.len(), 1);
+    assert_eq!(toolkits.mounts[0].mode, agentrun_node::ToolkitMode::Rw);
+    assert_eq!(toolkits.mounts[0].path, "/opt/tools");
 }

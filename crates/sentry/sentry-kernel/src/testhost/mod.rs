@@ -566,11 +566,18 @@ pub struct TestSpace {
     published: Mutex<HashMap<u64, Answer>>,
     answers_turn: AtomicBool,
     call_done: Mutex<Option<SysResult<u64>>>,
+    /// Whether the space carries calls; off by default.
+    pub carries: AtomicBool,
+    /// The calls armed: number, arguments, pass, least.
+    pub armed: Mutex<Vec<ArmedCall>>,
     on_kick: Mutex<Option<KickHook>>,
     pub enters: AtomicUsize,
     pub kicked: AtomicUsize,
     pub mm: mm::SpaceMmScript,
 }
+
+/// A call a test space armed: number, arguments, pass, least.
+pub type ArmedCall = (u32, [u64; 6], u32, u64);
 
 impl TestSpace {
     pub fn new() -> TestSpace {
@@ -584,6 +591,8 @@ impl TestSpace {
             published: Mutex::new(HashMap::new()),
             answers_turn: AtomicBool::new(true),
             call_done: Mutex::new(None),
+            carries: AtomicBool::new(false),
+            armed: Mutex::new(Vec::new()),
             on_kick: Mutex::new(None),
             enters: AtomicUsize::new(0),
             kicked: AtomicUsize::new(0),
@@ -609,6 +618,11 @@ impl TestSpace {
     /// A read or write that touches `addr` faults.
     pub fn fault_at(&self, addr: u64) {
         *locked(&self.fault_at) = Some(addr);
+    }
+
+    /// No byte faults any more.
+    pub fn clear_fault(&self) {
+        *locked(&self.fault_at) = None;
     }
 
     /// Whether the space turns answers (else `answers` answers false, "nothing to turn yet").
@@ -695,6 +709,14 @@ impl SpaceCore for TestSpace {
 
     fn call_done(&self) -> Option<SysResult<u64>> {
         locked(&self.call_done).take()
+    }
+
+    fn arm_call(&self, nr: u32, args: [u64; 6], pass: u32, least: u64) -> bool {
+        if !self.carries.load(Ordering::SeqCst) {
+            return false;
+        }
+        locked(&self.armed).push((nr, args, pass, least));
+        true
     }
 
     fn drop_copied(&self) {

@@ -96,7 +96,7 @@ impl ControlVerbs {
             )
             .route(
                 "/internal/v1/sandboxes/{target}/exports",
-                get(exports_read::<D>).post(export),
+                get(exports_read::<D>).post(export::<D>),
             )
             .route(
                 "/internal/v1/sandboxes/{target}/usage",
@@ -1285,14 +1285,9 @@ async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
         || request.diagnostics.is_some()
         || request.memory_guard.is_some()
         || request.replica_period_secs.is_some()
-        || request
-            .toolkit_mounts
-            .as_ref()
-            .is_some_and(|t| !t.is_empty())
-        || request.export_path.is_some()
     {
         return Err(NodeApiError::unsupported(
-            "a source policy, diagnostics, a memory guard, replicas, a toolkit or an export on a take",
+            "a source policy, diagnostics, a memory guard or replicas on a take",
         ));
     }
     let tenant = TenantId::parse(&request.tenant_id).context(IdentitySnafu { what: "tenant" })?;
@@ -1330,6 +1325,10 @@ async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
             .unwrap_or_default()
             .into_iter()
             .collect(),
+        toolkits: crate::start::toolkit_start(
+            request.toolkit_mounts.as_ref(),
+            request.export_path.as_ref(),
+        ),
         ..StartOptions::default()
     };
     let owner = shared.owner.clone();
@@ -2196,8 +2195,36 @@ async fn network_policy_update<D: Driver + 'static>(
     answer(result.await, OperationKind::Other)
 }
 
-async fn export(body: Bytes) -> Response {
-    unsupported::<internal::NodeExportRequest>(&body, "an export")
+/// The budget of an export call's image fetch.
+const EXPORT_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn export<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    Path(target): Path<String>,
+    body: Bytes,
+) -> Response {
+    let result = async {
+        let sandbox = sandbox_id(&target)?;
+        let request: internal::NodeExportRequest = decode(&body)?;
+        check_tenant(&sandbox, &request.tenant_id)?;
+        let tenant = agentrun_identity::TenantId::parse(&request.tenant_id)
+            .map_err(|error| NodeApiError::invalid(error.to_string()))?;
+        let asked = agentrun_node::ExportRequest {
+            tenant,
+            toolkit: request.toolkit,
+            name: request.name,
+            digest: request.digest,
+            size_bytes: request.size_bytes,
+            budget: EXPORT_BUDGET,
+        };
+        let view = shared
+            .run(LaneKind::Mutations, move |engine| {
+                Ok(engine.export(sandbox, asked)?)
+            })
+            .await?;
+        Ok(json(StatusCode::OK, &crate::reads::exports_status(&view)))
+    };
+    answer(result.await, OperationKind::Other)
 }
 
 async fn sentry_dumps<D: Driver + 'static>(

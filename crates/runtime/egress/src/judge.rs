@@ -333,6 +333,25 @@ impl Judge {
         )
     }
 
+    /// Whether an established flow, proven by its destination and the name it verified (where
+    /// it verified one), still passes: what a live update rechecks of each surviving connection,
+    /// with no lookup again.
+    pub fn established(
+        &self,
+        transport: FlowTransport,
+        destination: IpAddr,
+        name: Option<&DomainName>,
+    ) -> Result<(), Denial> {
+        self.address(destination)?;
+        let destination = canonical_address(destination);
+        let flow = Flow::new(transport, destination);
+        let flow = match name {
+            Some(name) => flow.with_verified_name(name),
+            None => flow,
+        };
+        verdict(self.policy.composition.judge_flow(&flow))
+    }
+
     /// A DNS query: the name passes every layer.
     pub fn dns_query(&self, query: &Query) -> Result<DomainName, DnsRefusal> {
         let name = DomainName::parse(&query.question.name).map_err(|_| DnsRefusal::Name)?;

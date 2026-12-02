@@ -288,6 +288,11 @@ fn an_eventfd_moves_its_count_through_the_sentry() {
     assert_eq!(call(&mut ctx, nr::READ, &[fd, BUF, 8]), Err(Errno::EAGAIN));
     poke(&ctx, BUF, &5u64.to_ne_bytes());
     assert_eq!(call(&mut ctx, nr::WRITE, &[fd, BUF, 8]), Ok(8));
+    // A write of more than its 8-byte count is refused.
+    assert_eq!(
+        call(&mut ctx, nr::WRITE, &[fd, BUF, 16]),
+        Err(Errno::EINVAL)
+    );
     assert_eq!(call(&mut ctx, nr::READ, &[fd, BUF, 8]), Ok(8));
     assert_eq!(peek(&ctx, BUF, 8), 5u64.to_ne_bytes());
     // A semaphore takes one at a time.
@@ -364,4 +369,27 @@ fn the_io_counts_of_a_served_call() {
     crate::serve::serve(&mut ctx, u64::from(nr::READ));
     assert_eq!(ctx.regs.rax, Errno::EAGAIN.to_rax());
     assert_eq!(ctx.thread.io_counts.read(), [2, 7, 1, 7]);
+}
+
+#[test]
+fn a_readv_of_more_ranges_than_one_request_takes_reads_them_all() {
+    let (_world, mut ctx) = crate::testhost::io::io_world();
+    let (r, w) = crate::testhost::io::make_pipe(&mut ctx, 0);
+    let data = [7u8; 284];
+    crate::testhost::io::poke(&ctx, 0x40_0000, &data);
+    assert_eq!(
+        crate::testhost::io::call(&mut ctx, crate::sys::nr::WRITE, &[w as u64, 0x40_0000, 284]),
+        Ok(284)
+    );
+    // 284 ranges of one byte each.
+    let mut iov = Vec::new();
+    for i in 0..284u64 {
+        iov.extend_from_slice(&(0x50_0000 + 2 * i).to_le_bytes());
+        iov.extend_from_slice(&1u64.to_le_bytes());
+    }
+    crate::testhost::io::poke(&ctx, 0x60_0000, &iov);
+    assert_eq!(
+        crate::testhost::io::call(&mut ctx, crate::sys::nr::READV, &[r as u64, 0x60_0000, 284]),
+        Ok(284)
+    );
 }

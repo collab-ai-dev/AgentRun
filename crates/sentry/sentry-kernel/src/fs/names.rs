@@ -409,11 +409,16 @@ fn rename(
 /// (`EEXIST` with no-replace); a missing new name `ENOENT`, an existing one `EEXIST` with
 /// no-replace.
 fn rename_in_tree(ctx: &mut ThreadContext, op: &Parent, np: &Parent, flags: u32) -> SysResult<u64> {
-    if op.target.tree() != Some(Tree::Proc) {
+    if op.target.mount.read_only() {
         return Err(Errno::EROFS);
     }
     let view = fs_state(ctx).view.clone();
     let ot = op.name_target(&view)?;
+    let same = op.target.tree() == np.target.tree()
+        && np.name_target(&view).is_ok_and(|nt| nt.path == ot.path);
+    if op.target.tree() != Some(Tree::Proc) && !same {
+        return Err(Errno::EROFS);
+    }
     path::lstat_target(ctx, &ot)?;
     let nt = np.name_target(&view)?;
     let exists = path::lstat_target(ctx, &nt).is_ok();
@@ -491,7 +496,7 @@ fn link(
         Source::Fd(f)
     } else {
         let follow = flags & AT_SYMLINK_FOLLOW != 0;
-        resolve(ctx, od, &old_path, follow, |ctx, t| {
+        let resolved = resolve(ctx, od, &old_path, follow, |ctx, t| {
             let s = path::stat_target(ctx, t, follow)?;
             if t.tree().is_some() {
                 return Ok(None);
@@ -501,8 +506,19 @@ fn link(
             }
             let (fd, _) = path::open_target(ctx, t, O_PATH | O_NOFOLLOW, 0)?;
             Ok(Some(Source::Path(t.mount.id, fd)))
-        })?
-        .ok_or(Errno::EXDEV)?
+        })?;
+        match resolved {
+            Some(s) => s,
+            // A tree source: a new name in `/proc` answers its own lookup first.
+            None => {
+                let new_path = path::read_nonempty(ctx, new)?;
+                let np = parent(ctx, nd, &new_path)?;
+                if np.target.tree() == Some(Tree::Proc) {
+                    return Err(tree_answer(ctx, &np, Errno::EXDEV));
+                }
+                return Err(Errno::EXDEV);
+            }
+        }
     };
     let new_path = path::read_nonempty(ctx, new)?;
     let np = parent(ctx, nd, &new_path)?;

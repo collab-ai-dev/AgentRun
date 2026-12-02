@@ -328,6 +328,21 @@ impl NativeSettings {
     }
 }
 
+impl NativeSettings {
+    /// The admission marks `marks` names, as `(prefix, mask)`: the smallest aligned block of
+    /// marks that holds `first-last`, with the admission bit (`0x80000000`) set in both; none where
+    /// the node file names no range.
+    pub fn mark_range(&self) -> Option<(u32, u32)> {
+        const ADMISSION_BIT: u32 = 0x8000_0000;
+        let (first, last) = self.marks.as_deref()?.split_once('-')?;
+        let (first, last) = (parse_mark(first)?, parse_mark(last)?);
+        let differ = (first ^ last) & !ADMISSION_BIT;
+        let free_bits = (u32::BITS - differ.leading_zeros()).max(1);
+        let block = u32::MAX.checked_shl(free_bits).unwrap_or(0);
+        Some((ADMISSION_BIT | (first & block), ADMISSION_BIT | block))
+    }
+}
+
 fn parse_mark(text: &str) -> Option<u32> {
     let text = text.trim();
     match text.strip_prefix("0x") {

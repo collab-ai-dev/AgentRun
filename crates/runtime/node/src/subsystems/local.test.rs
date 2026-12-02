@@ -211,6 +211,14 @@ fn a_pause_seals_into_a_hold_and_a_restore_lays_a_new_writer_over_it() {
     let chain = DiskChain::from_writer(&run, &writer_name(drive)).unwrap();
     assert_eq!(chain.sealed().len(), 1);
     assert_eq!(chain.sealed()[0].name, head);
+    // The base is the store's file the checkpoint links, which every VMM may read; never a
+    // path into the checkpoint, which no VMM reaches.
+    let base = std::fs::read_link(run.join(agentrun_chains::names::base_name(drive))).unwrap();
+    assert!(
+        base.starts_with(fixture.dir.path().join("data").join("decoded")),
+        "the base is {}",
+        base.display()
+    );
     assert_eq!(laid.memory.image, capture.dir.join("memory.img"));
     assert!(
         fixture
@@ -837,4 +845,55 @@ fn a_bases_data_is_sought_once_and_again_for_another_base() {
     fs::rename(&copy, &base).unwrap();
     fixture.assembly.memory_base_data(&vm, &writer).unwrap();
     assert_eq!(sought(), 2, "another base is sought");
+}
+
+#[test]
+fn a_snapshot_crashed_at_its_driver_return_is_settled_without_sealing_the_running_writer() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use agentrun_node_store::NodeState;
+
+    use crate::kp::{Crash, Point, hook};
+
+    let mut node = crate::testing::FakeNode::local();
+    let id = crate::testing::sandbox();
+    node.engine().create(node.boot_request(id)).unwrap();
+    hook::arm(|point, _| point == Point::Named("S2"));
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        node.engine().snapshot(
+            id,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+    }));
+    hook::disarm();
+    assert!(
+        outcome
+            .expect_err("the snapshot crashes at S2")
+            .downcast_ref::<Crash>()
+            .is_some()
+    );
+    node.restart();
+    let read = node.engine().get(id).unwrap();
+    assert_eq!(read.state(), NodeState::Running);
+    // The guest runs on a writer: recovery sealed none under it.
+    let generation = read.generation().0;
+    let run = node
+        .local
+        .as_ref()
+        .unwrap()
+        .run_dir(id, ExecutionGeneration(generation));
+    let writers: Vec<_> = fs::read_dir(&run)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("drive-") && name.ends_with(".cow"))
+        .collect();
+    let newest = writers.iter().max_by_key(|name| name.len()).unwrap();
+    assert!(
+        !is_sealed(&run.join(newest)).unwrap(),
+        "the running writer {newest} was sealed: {writers:?}"
+    );
 }

@@ -205,6 +205,7 @@ fn the_supervisor_retains_the_executable_and_starts_its_groups_as_transient_unit
     let dir = tempfile::tempdir().unwrap();
     let mut configuration = configuration();
     configuration.node.system_dir = dir.path().join("system");
+    configuration.node.run_dir = dir.path().join("run");
     configuration.network.native.workers.spare_groups = 2;
     let deny = dir.path().join("deny.txt");
     std::fs::write(&deny, b"10.0.0.0/8\n").unwrap();
@@ -236,6 +237,11 @@ fn the_supervisor_retains_the_executable_and_starts_its_groups_as_transient_unit
                 .ends_with(format!("versions/{}/settings.json", version.version))
         );
         assert!(unit.executable.exists() && unit.settings.exists());
+        // The unit's writable directory exists before the service manager sets it up.
+        use std::os::unix::fs::PermissionsExt;
+        let worker_dir = std::fs::metadata(&unit.worker_dir).unwrap();
+        assert!(worker_dir.is_dir());
+        assert_eq!(worker_dir.permissions().mode() & 0o777, 0o700);
     }
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&started[0].executable)

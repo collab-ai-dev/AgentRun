@@ -72,3 +72,63 @@ pub(crate) fn https_with_ech() -> Vec<u8> {
     data.extend_from_slice(&[0, 5, 0, 2, 0xaa, 0xbb]);
     data
 }
+
+/// One entry of a toolkit source: a path, its kind, its mode and its data (a link's target).
+pub(crate) type SourceEntry<'a> = (&'a str, tar::EntryType, u32, &'a [u8]);
+
+/// A toolkit image built as a node builds one, from a tar source of `entries`, owned by
+/// 1000:1000: its bytes.
+pub(crate) fn toolkit_image(entries: &[SourceEntry<'_>]) -> Vec<u8> {
+    use agentrun_image_builder::{ToolkitBounds, ToolkitImage, ToolkitOwner};
+
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, kind, mode, data) in entries {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(*kind);
+        header.set_mode(*mode);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(1_700_000_000);
+        if matches!(kind, tar::EntryType::Symlink | tar::EntryType::Link) {
+            header.set_size(0);
+            builder
+                .append_link(&mut header, path, std::str::from_utf8(data).unwrap())
+                .unwrap();
+        } else {
+            header.set_size(data.len() as u64);
+            builder.append_data(&mut header, path, *data).unwrap();
+        }
+    }
+    let source = builder.into_inner().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let out = work.path().join("image.erofs");
+    let build = ToolkitImage {
+        operation: [7; 16],
+        owner: ToolkitOwner {
+            uid: 1000,
+            gid: 1000,
+        },
+        bounds: ToolkitBounds::default(),
+    };
+    build.build(&mut &source[..], work.path(), &out).unwrap();
+    std::fs::read(&out).unwrap()
+}
+
+/// The source of the toolkit the export tests serve: a tree with a directory of many files, a
+/// file larger than a block, a link and a private file.
+pub(crate) fn sample_toolkit() -> Vec<u8> {
+    use tar::EntryType::{Directory, Regular, Symlink};
+    let big: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+    let names: Vec<String> = (0..400).map(|i| format!("many/file-{i:04}")).collect();
+    let mut entries: Vec<SourceEntry<'_>> = vec![
+        ("bin", Directory, 0o755, b""),
+        ("bin/tool", Regular, 0o755, b"#!/bin/sh\necho tool\n"),
+        ("data/big.bin", Regular, 0o644, &big),
+        ("data/private", Regular, 0o600, b"secret"),
+        ("lib/tool", Symlink, 0o777, b"../bin/tool"),
+    ];
+    for name in &names {
+        entries.push((name, Regular, 0o644, b"x"));
+    }
+    toolkit_image(&entries)
+}

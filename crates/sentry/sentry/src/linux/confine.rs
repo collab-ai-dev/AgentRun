@@ -524,10 +524,20 @@ pub fn landlock(file_rules: bool, rules: &[Rule]) -> Result<(), Error> {
 /// Opens a path of the confined root `O_PATH | O_NOFOLLOW` for a rule, kept for the sentry's
 /// life (a Landlock rule holds an inode). `ENOENT` gets no rule.
 pub fn rule_fd(path: &[u8]) -> Result<Option<(i32, bool)>, Error> {
+    rule_fd_with(path, libc::O_NOFOLLOW)
+}
+
+/// [`rule_fd`] of a link's target: `/proc/self` names the sentry's own process directory, and a
+/// rule of directory rights on the link itself is refused (`EINVAL`).
+pub fn rule_fd_followed(path: &[u8]) -> Result<Option<(i32, bool)>, Error> {
+    rule_fd_with(path, 0)
+}
+
+fn rule_fd_with(path: &[u8], nofollow: i32) -> Result<Option<(i32, bool)>, Error> {
     match sys::openat2(
         -100,
         path,
-        (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
+        (libc::O_PATH | nofollow | libc::O_CLOEXEC) as u64,
         0,
         0,
     ) {

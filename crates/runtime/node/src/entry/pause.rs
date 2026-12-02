@@ -94,7 +94,7 @@ pub(crate) fn staging_of(directory: &std::path::Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    directory.with_file_name(format!(".{name}.tmp"))
+    directory.with_file_name(agentrun_chains::names::staging_name(&name))
 }
 
 impl<D: Driver + 'static> Engine<D> {

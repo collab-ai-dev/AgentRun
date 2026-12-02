@@ -286,7 +286,8 @@ pub fn status(
             String::from_utf8_lossy(s.comm()).into_owned(),
             s.pgid,
             s.sid,
-            s.threads.len(),
+            // A zombie's leader still counts.
+            s.threads.len().max(usize::from(s.zombie.is_some())),
         )
     };
     let creds = match &thread {
@@ -305,7 +306,7 @@ pub fn status(
     let _ = writeln!(o, "Tgid:\t{}", local(ctx, p.id()));
     let _ = writeln!(o, "Ngid:\t0");
     let _ = writeln!(o, "Pid:\t{}", local(ctx, tid));
-    let _ = writeln!(o, "PPid:\t{}", local(ctx, p.parent_id()));
+    let _ = writeln!(o, "PPid:\t{}", parent_of(ctx, p));
     let _ = writeln!(o, "TracerPid:\t0");
     // The IDs as the reader's user namespace reads them.
     let (u, g) = (
@@ -361,8 +362,9 @@ pub fn status(
     let _ = writeln!(o, "SigPnd:\t{pending:016x}");
     let _ = writeln!(o, "ShdPnd:\t{:016x}", p.signals.pending.set());
     let _ = writeln!(o, "SigBlk:\t{blocked:016x}");
-    let _ = writeln!(o, "SigIgn:\t{:016x}", 0);
-    let _ = writeln!(o, "SigCgt:\t{:016x}", 0);
+    let (ignored, caught) = handled_signals(p);
+    let _ = writeln!(o, "SigIgn:\t{ignored:016x}");
+    let _ = writeln!(o, "SigCgt:\t{caught:016x}");
     let c = creds.caps;
     let _ = writeln!(o, "CapInh:\t{:016x}", c.inheritable);
     let _ = writeln!(o, "CapPrm:\t{:016x}", c.permitted);
@@ -434,6 +436,27 @@ fn limit_text(v: u64) -> String {
     }
 }
 
+/// The parent's ID as the reader sees it, as `getppid` answers: 0 for the sentry's process 1,
+/// which no process shows.
+fn parent_of(ctx: &ThreadContext, p: &Process) -> i32 {
+    let parent = p.parent_id();
+    if parent <= 1 { 0 } else { local(ctx, parent) }
+}
+
+/// The signals a process ignores (`SIG_IGN`) and catches (a handler), as `status` shows them.
+fn handled_signals(p: &Process) -> (u64, u64) {
+    use crate::signals::{SIG_DFL, SIG_IGN, action_of};
+    let (mut ignored, mut caught) = (0u64, 0u64);
+    for signo in 1..=64u32 {
+        match action_of(p, signo).handler {
+            SIG_DFL => {}
+            SIG_IGN => ignored |= 1 << (signo - 1),
+            _ => caught |= 1 << (signo - 1),
+        }
+    }
+    (ignored, caught)
+}
+
 /// `stat`: the kernel's 52 fields.
 pub fn stat(ctx: &ThreadContext, p: &Arc<Process>, t: Option<&Arc<Thread>>) -> SysResult<Vec<u8>> {
     let thread = t.cloned().or_else(|| first_thread(p));
@@ -480,7 +503,7 @@ pub fn stat(ctx: &ThreadContext, p: &Arc<Process>, t: Option<&Arc<Thread>>) -> S
     f.push(local(ctx, tid).to_string());
     f.push(format!("({comm})"));
     f.push(state.to_string());
-    f.push(local(ctx, p.parent_id()).to_string());
+    f.push(parent_of(ctx, p).to_string());
     f.push(local(ctx, pgid).to_string());
     f.push(local(ctx, sid).to_string());
     f.push(tty_nr.to_string());
@@ -586,6 +609,12 @@ pub fn table_of(p: &Process) -> Option<Arc<crate::fs::FdTable>> {
 /// The target `fd/N` shows.
 pub fn fd_link(ctx: &ThreadContext, file: &OpenFile, fd: i32) -> Vec<u8> {
     use crate::fs::FileKind;
+    // A file of a tree shows its path in the tree.
+    if matches!(file.kind, FileKind::Pseudo | FileKind::PseudoDir)
+        && let Some(p) = &file.path
+    {
+        return p.to_vec();
+    }
     if let Some(o) = sentry_of(file) {
         return o.link(fd);
     }
@@ -604,6 +633,24 @@ pub fn fd_link(ctx: &ThreadContext, file: &OpenFile, fd: i32) -> Vec<u8> {
         FileKind::TimerFd => b"anon_inode:[timerfd]".to_vec(),
         FileKind::Inotify => b"anon_inode:inotify".to_vec(),
         FileKind::FsContext => b"anon_inode:[fscontext]".to_vec(),
+        // A memfd's name is the guest's: `/memfd:<name> (deleted)`.
+        FileKind::MemFd => file
+            .raw()
+            .and_then(|r| {
+                let mut buf = [0u8; 512];
+                let link = format!("/proc/self/fd/{r}");
+                crate::fs::HostFs::readlink_at(
+                    &**ctx.kernel.host(),
+                    -100,
+                    link.as_bytes(),
+                    0,
+                    &mut buf,
+                )
+                .ok()
+                .map(|n| buf[..n].to_vec())
+            })
+            .filter(|t| t.starts_with(b"/memfd:"))
+            .unwrap_or_else(|| b"/memfd: (deleted)".to_vec()),
         _ => match &file.path {
             Some(p) => p.to_vec(),
             None => format!("anon_inode:[{fd}]").into_bytes(),
@@ -746,7 +793,14 @@ fn maps(p: &Process) -> Vec<u8> {
                 };
                 (f.dev, f.ino, Some(name))
             }
-            Backing::Shared { object } => (0, *object, Some("/dev/zero (deleted)".to_owned())),
+            Backing::Shared { object } => (
+                0,
+                *object,
+                Some(match &x.name {
+                    Some(n) => format!("[anon_shmem:{}]", String::from_utf8_lossy(n)),
+                    None => "/dev/zero (deleted)".to_owned(),
+                }),
+            ),
             Backing::Named(n) => (0, 0, Some(String::from_utf8_lossy(n.name()).into_owned())),
             Backing::Anon => (
                 0,
@@ -761,8 +815,9 @@ fn maps(p: &Process) -> Vec<u8> {
             _ => 0,
         };
         let (major, minor) = major_minor(dev);
+        // The head ends in a space; a name starts at column 73.
         let line = format!(
-            "{:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {}",
+            "{:08x}-{:08x} {}{}{}{} {:08x} {:02x}:{:02x} {} ",
             x.start,
             x.end,
             if x.prot & 1 != 0 { 'r' } else { '-' },
@@ -776,13 +831,102 @@ fn maps(p: &Process) -> Vec<u8> {
         );
         o.push_str(&line);
         if let Some(n) = name {
-            for _ in line.len()..72 {
+            for _ in line.len()..73 {
                 o.push(' ');
             }
-            o.push(' ');
             o.push_str(&n);
         }
         o.push('\n');
+    }
+    o.into_bytes()
+}
+
+/// `smaps` and `smaps_rollup`: each mapping's `maps` line and its counts, every mapped page
+/// counted resident and private (the switcher answers counts of a whole space only), anonymous
+/// for a private mapping of no file; `VmFlags` from the mapping's rights and marks. The rollup
+/// sums the counts under one line that spans the mappings.
+fn smaps(p: &Process, rollup: bool) -> Vec<u8> {
+    if ended(p) {
+        return Vec::new();
+    }
+    let lines = String::from_utf8(maps(p)).unwrap_or_default();
+    let map = p.mm.map.get();
+    let m = map.lock();
+    let mut o = String::new();
+    let field = |o: &mut String, name: &str, kb: u64| {
+        let _ = writeln!(o, "{:<16}{kb:>8} kB", format!("{name}:"));
+    };
+    let counts = |o: &mut String, size: u64, anon: u64, locked: u64| {
+        field(o, "Rss", size);
+        field(o, "Pss", size);
+        field(o, "Pss_Dirty", size);
+        field(o, "Shared_Clean", 0);
+        field(o, "Shared_Dirty", 0);
+        field(o, "Private_Clean", 0);
+        field(o, "Private_Dirty", size);
+        field(o, "Referenced", size);
+        field(o, "Anonymous", anon);
+        field(o, "KSM", 0);
+        field(o, "LazyFree", 0);
+        field(o, "AnonHugePages", 0);
+        field(o, "ShmemPmdMapped", 0);
+        field(o, "FilePmdMapped", 0);
+        field(o, "Shared_Hugetlb", 0);
+        field(o, "Private_Hugetlb", 0);
+        field(o, "Swap", 0);
+        field(o, "SwapPss", 0);
+        field(o, "Locked", locked);
+    };
+    let (mut first, mut last, mut total, mut anon_total, mut locked_total) = (None, 0, 0, 0, 0);
+    for (x, line) in m.iter().zip(lines.lines()) {
+        let size = (x.end - x.start) / 1024;
+        let anon = if !x.shared && matches!(x.backing, Backing::Anon) {
+            size
+        } else {
+            0
+        };
+        let locked = if x.locked { size } else { 0 };
+        first.get_or_insert(x.start);
+        last = x.end;
+        total += size;
+        anon_total += anon;
+        locked_total += locked;
+        if rollup {
+            continue;
+        }
+        let _ = writeln!(o, "{line}");
+        field(&mut o, "Size", size);
+        field(&mut o, "KernelPageSize", 4);
+        field(&mut o, "MMUPageSize", 4);
+        counts(&mut o, size, anon, locked);
+        let _ = writeln!(o, "THPeligible:    0");
+        let mut flags = String::new();
+        for (on, name) in [
+            (x.prot & 1 != 0, "rd"),
+            (x.prot & 2 != 0, "wr"),
+            (x.prot & 4 != 0, "ex"),
+            (x.shared && x.may_write, "sh"),
+            (true, "mr"),
+            (x.may_write, "mw"),
+            (x.may_exec, "me"),
+            (x.shared, "ms"),
+            (x.is_stack(), "gd"),
+            (x.locked, "lo"),
+            (x.dont_fork, "dc"),
+            (!x.shared && x.prot & 2 != 0, "ac"),
+            (x.dont_dump, "dd"),
+        ] {
+            if on {
+                flags.push_str(name);
+                flags.push(' ');
+            }
+        }
+        let _ = writeln!(o, "VmFlags: {flags}");
+    }
+    if rollup && let Some(start) = first {
+        let head = format!("{start:08x}-{last:08x} ---p 00000000 00:00 0 ");
+        let _ = writeln!(o, "{head:<73}[rollup]");
+        counts(&mut o, total, anon_total, locked_total);
     }
     o.into_bytes()
 }
@@ -833,6 +977,7 @@ fn mounts(ctx: &ThreadContext, p: &Process, t: Option<&Arc<Thread>>, info: bool)
     let state = thread.fs.context.get().state();
     let reader_root = ctx.thread.fs.context.get().state().root.clone();
     let host = ctx.kernel.host();
+    let in_cgroup = host.guest_sys(crate::io::SysTree::Cgroup, b"").is_ok();
     let mut o = String::new();
     for m in state.view.attached() {
         let point = match &reader_root {
@@ -854,8 +999,12 @@ fn mounts(ctx: &ThreadContext, p: &Process, t: Option<&Arc<Thread>>, info: bool)
             String::from_utf8_lossy(&m.src).into_owned()
         };
         let options = mount_options(m.flags);
+        let cgroup = cgroup_point(&m, &point).filter(|_| in_cgroup);
         if !info {
             let _ = writeln!(o, "{src} {point} {fs_type} {options} 0 0");
+            if let Some(at) = &cgroup {
+                let _ = writeln!(o, "cgroup2 {at} cgroup2 {} 0 0", with_noexec(&options));
+            }
             continue;
         }
         let (dev, root) = match &m.source {
@@ -890,8 +1039,52 @@ fn mounts(ctx: &ThreadContext, p: &Process, t: Option<&Arc<Thread>>, info: bool)
             "{} {} {dev} {root} {point} {options}{optional} - {fs_type} {src} {sup}",
             m.id, parent
         );
+        if let Some(at) = &cgroup {
+            let opts = with_noexec(&options);
+            let sup = if opts.starts_with("ro") { "ro" } else { "rw" };
+            let _ = writeln!(
+                o,
+                "{} {} 0:{} / {at} {opts} - cgroup2 cgroup2 {sup}",
+                m.id + 1,
+                m.id,
+                0xFFF02
+            );
+        }
     }
     o.into_bytes()
+}
+
+/// Where the guest's cgroup2 line of a `sysfs` mount goes: a tree mount of `/sys` with no source
+/// (the first view's, or a bind or copy of it) whose root in sysfs is `/` or `/fs`, at its point
+/// plus `/fs/cgroup` or `/cgroup`.
+fn cgroup_point(m: &crate::fs::view::Mount, point: &str) -> Option<String> {
+    use crate::fs::trees::Tree;
+    use crate::fs::view::Source;
+    if !m.src.is_empty() {
+        return None;
+    }
+    let Source::Tree {
+        tree: Tree::Sys,
+        inner,
+    } = &m.source
+    else {
+        return None;
+    };
+    let below = match &**inner {
+        b"/" | b"" => "/fs/cgroup",
+        b"/fs" => "/cgroup",
+        _ => return None,
+    };
+    Some(format!("{}{below}", point.trim_end_matches('/')))
+}
+
+/// Mount options with `noexec` where they lack it.
+fn with_noexec(options: &str) -> String {
+    if options.split(',').any(|o| o == "noexec") {
+        options.to_owned()
+    } else {
+        format!("{options},noexec")
+    }
 }
 
 /// `fdinfo/N`.
@@ -965,7 +1158,10 @@ pub fn small(
             drop(s);
             mounts(ctx, p, t, name == "mountinfo")
         }
-        "smaps" | "smaps_rollup" => Vec::new(),
+        "smaps" | "smaps_rollup" => {
+            drop(s);
+            smaps(p, name == "smaps_rollup")
+        }
         _ => return Err(Errno::ENOENT),
     })
 }

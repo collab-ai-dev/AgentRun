@@ -40,7 +40,8 @@ fn proc_self_names_the_reader() {
     assert_eq!(field(&status, "Name"), "true");
     assert_eq!(field(&status, "Pid"), pid.to_string());
     assert_eq!(field(&status, "Tgid"), pid.to_string());
-    assert_eq!(field(&status, "PPid"), "1");
+    // The sentry's process 1 shows as no parent, as `getppid` answers.
+    assert_eq!(field(&status, "PPid"), "0");
     assert_eq!(field(&status, "Uid"), "0\t0\t0\t0");
     assert_eq!(field(&status, "Threads"), "1");
     assert_eq!(field(&status, "FDSize"), "64");
@@ -70,7 +71,7 @@ fn proc_self_stat_has_the_kernels_52_fields() {
     let f: Vec<&str> = rest.split_whitespace().collect();
     assert_eq!(f.len() + 2, 52);
     assert_eq!(f[0], "R");
-    assert_eq!(f[1], "1", "ppid");
+    assert_eq!(f[1], "0", "ppid");
     // exit_signal is field 38; rsslim field 25.
     assert_eq!(f[38 - 3], "17");
     assert_eq!(f[25 - 3], u64::MAX.to_string());
@@ -381,10 +382,20 @@ fn maps_cmdline_environ_and_the_vm_lines_come_from_the_address_map() {
     poke(&ctx, 0x30_0000, b"sh\0-c\0x\0A=1\0");
     let maps = cat(&mut ctx, Tree::Proc, b"/self/maps");
     let lines: Vec<&str> = maps.lines().collect();
-    assert_eq!(lines[0], "00100000-00103000 rw-p 00000000 00:00 0");
+    assert_eq!(lines[0], "00100000-00103000 rw-p 00000000 00:00 0 ");
     assert!(lines[1].starts_with("00200000-00201000 rw-p 00000000 00:00 0 "));
     assert!(lines[1].ends_with(" [heap]"));
     assert_eq!(lines[1].find("[heap]"), Some(73));
+    // smaps: each line of maps, then its counts and flags.
+    let smaps = cat(&mut ctx, Tree::Proc, b"/self/smaps");
+    let s: Vec<&str> = smaps.lines().collect();
+    assert_eq!(s[0], lines[0]);
+    assert_eq!(s[1], "Size:                 12 kB");
+    assert!(s.contains(&"Anonymous:            12 kB"));
+    assert!(s.contains(&"VmFlags: rd wr mr mw me ac "));
+    let rollup = cat(&mut ctx, Tree::Proc, b"/self/smaps_rollup");
+    assert!(rollup.lines().next().unwrap().ends_with("[rollup]"));
+    assert!(rollup.contains("Rss:                  16 kB"));
     let fd = open_tree(&mut ctx, Tree::Proc, b"/self/cmdline", O_RDONLY).unwrap();
     let n = call(&mut ctx, nr::READ, &[fd as u64, BUF, 100]).unwrap();
     assert_eq!(peek(&ctx, BUF, n as usize), b"sh\0-c\0x\0");
@@ -645,4 +656,45 @@ fn sys_shows_the_guests_cpus_and_the_sentrys_cgroup() {
     assert_eq!(cat(&mut ctx, Tree::Sys, b"/fs/cgroup/memory.max"), "max\n");
     assert!(resolve(&ctx, Tree::Sys, b"/fs/cgroup/child").is_err());
     assert!(resolve(&ctx, Tree::Sys, b"/fs/cgroup/memory.min").is_err());
+}
+
+#[test]
+fn mountinfo_follows_the_first_sysfs_with_the_guests_cgroup2_line() {
+    let c = crate::testhost::fs::Caller::with_binds(|fs, dev| {
+        let root = fs.mount(dev, b"", false, false);
+        fs.bind(b"/", root, 0);
+    });
+    let mut ctx = c.ctx;
+    let info = cat(&mut ctx, Tree::Proc, b"/self/mountinfo");
+    let lines: Vec<&str> = info.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains(" - sysfs "))
+        .unwrap_or_else(|| panic!("no sysfs line in {info}"));
+    let sys_id: u64 = lines[at].split(' ').next().unwrap().parse().unwrap();
+    let cg = lines[at + 1];
+    assert!(
+        cg.starts_with(&format!(
+            "{} {sys_id} 0:1048322 / /sys/fs/cgroup ",
+            sys_id + 1
+        )),
+        "{cg}"
+    );
+    assert!(cg.ends_with(" - cgroup2 cgroup2 rw"), "{cg}");
+    assert!(cg.contains("noexec"), "{cg}");
+    let mounts = cat(&mut ctx, Tree::Proc, b"/self/mounts");
+    assert!(
+        mounts.contains("\ncgroup2 /sys/fs/cgroup cgroup2 "),
+        "{mounts}"
+    );
+}
+
+#[test]
+fn names_below_thread_self_and_task_of_a_thread_resolve() {
+    let (_world, mut ctx) = io_world();
+    let status = cat(&mut ctx, Tree::Proc, b"/thread-self/status");
+    assert_eq!(field(&status, "Pid"), ctx.thread.id().to_string());
+    // `+1` and `01` name no descriptor.
+    assert!(resolve(&ctx, Tree::Proc, b"/self/fd/+1").is_err());
+    assert!(resolve(&ctx, Tree::Proc, b"/self/fd/01").is_err());
 }

@@ -274,6 +274,8 @@ pub struct ErrorRecord {
 impl ErrorRecord {
     /// The record of an engine error.
     pub fn of(error: &EngineError) -> Self {
+        // The record keeps the outermost message; the log keeps the whole chain.
+        tracing::warn!(error = ?error, "an operation ends with a failure");
         let code = match error.status_code() {
             agentrun_error::StatusCode::Internal(code) => code.as_str().to_owned(),
             agentrun_error::StatusCode::Public(answer) => answer.code.as_str().to_owned(),

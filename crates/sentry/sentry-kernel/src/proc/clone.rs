@@ -460,6 +460,9 @@ fn make_task(
         fs: fs_part,
     });
     ns::give_thread(&kernel, &ctx.thread, &thread, made);
+    // The space is the child's from its making, so a reader of its memory (`process_vm_readv`,
+    // `/proc/<pid>/mem`) finds it before the child first runs.
+    drop(thread.set_space(Some(Arc::clone(&space))));
     if thread_clone {
         // A new thread of the same process shares the caller's credential ID.
         thread.creds.adopt_id(&ctx.thread.creds);

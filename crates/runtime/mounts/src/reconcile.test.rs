@@ -246,8 +246,16 @@ fn a_teardown_a_crash_left_is_finished() {
         .attachment(&sandbox(), &name("tmp"))
         .unwrap()
         .unwrap();
-    let delta = row.files[0].clone();
-    assert!(delta.as_path().exists());
+    // A per-sandbox file the row lists (a Firecracker drive names the shared base, so this one
+    // stands for what an earlier teardown left), deleted by the finished teardown.
+    let delta = crate::test_support::host(fixture.dir.path().join("left.delta").to_str().unwrap());
+    std::fs::write(delta.as_path(), b"").unwrap();
+    let mut row = row;
+    row.files.push(delta.clone());
+    fixture
+        .ledger
+        .swap_attachment(AttachmentPhase::Armed, &row)
+        .unwrap();
     fixture
         .ledger
         .swap_attachment(

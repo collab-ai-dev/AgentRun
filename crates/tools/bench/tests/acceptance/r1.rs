@@ -200,6 +200,12 @@ pub fn catalog() -> Vec<Scenario> {
             "the pass condition is a count of 2 vCPU / 4 GiB guests on the release's host class within its start bound: a timing and density figure of real KVM guests",
         ),
         Scenario::run(
+            "r1.measure.timings",
+            "R1",
+            "Rough timings of a boot, an exec, a pause, a resume, a snapshot and a fork of 4, printed",
+            measure_timings,
+        ),
+        Scenario::run(
             "r1.burst.simulated-50",
             "R1",
             "50 creates at once: each usable, its own guest, none left after the deletes",
@@ -275,6 +281,10 @@ fn lifecycle_files() -> Outcome {
     let client = node.client()?;
     node.block_on(async {
         let id = id_of(&create_running(&client).await?)?;
+        if crate::real::is_real() {
+            // The test root has no home directory of its user.
+            exec(&client, &id, &["/bin/mkdir", "-p", "/home/user"]).await?;
+        }
         let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
         round_trip(&client, &id, "/home/user/data.bin", &bytes).await?;
         let agent = client.agent(&id).await.ctx("connect")?;
@@ -1248,4 +1258,68 @@ pub fn contract_public_routes() -> Outcome {
         );
         Ok(())
     })
+}
+
+/// Times each step five times and prints the median and the range: rough figures of this host
+/// (on a nested host, not production ones).
+fn measure_timings() -> Outcome {
+    let node = node()?;
+    let client = node.client()?;
+    let mut rows: Vec<(&str, Vec<f64>)> = Vec::new();
+    let mut add = |what: &'static str, took: Duration| {
+        match rows.iter_mut().find(|(name, _)| *name == what) {
+            Some((_, all)) => all.push(took.as_secs_f64() * 1000.0),
+            None => rows.push((what, vec![took.as_secs_f64() * 1000.0])),
+        }
+    };
+    node.block_on(async {
+        // Each guest is captured once: a later capture of a guest needs memory layers.
+        for _ in 0..5 {
+            let at = std::time::Instant::now();
+            let id = id_of(&create_running(&client).await?)?;
+            add("create by boot (running)", at.elapsed());
+            let at = std::time::Instant::now();
+            exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
+            add("exec /bin/sh -c true", at.elapsed());
+            let at = std::time::Instant::now();
+            snapshot(&client, &id).await?;
+            add("snapshot", at.elapsed());
+            client.delete_sandbox(&id).await.ctx("kill")?;
+            let id = id_of(&create_running(&client).await?)?;
+            let at = std::time::Instant::now();
+            pause(&client, &id, json!({})).await?;
+            add("pause (memory)", at.elapsed());
+            let at = std::time::Instant::now();
+            client
+                .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
+                .await
+                .ctx("resume")?;
+            add("resume (local restore)", at.elapsed());
+            let at = std::time::Instant::now();
+            exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
+            add("first exec after resume", at.elapsed());
+            client.delete_sandbox(&id).await.ctx("kill")?;
+        }
+        let id = id_of(&create_running(&client).await?)?;
+        let at = std::time::Instant::now();
+        client
+            .fork_sandbox(&id, &model::<ForkRequest>(json!({"count": 4}))?)
+            .await
+            .ctx("fork of 4")?;
+        add("fork of 4 (all running)", at.elapsed());
+        Ok::<_, String>(())
+    })?;
+    let mut text = format!("timings over the {:?} backend, ms (median [min-max]):", crate::real::backend());
+    for (what, mut all) in rows {
+        all.sort_by(f64::total_cmp);
+        text.push_str(&format!(
+            "\n  {what}: {:.0} [{:.0}-{:.0}] n={}",
+            all[all.len() / 2],
+            all[0],
+            all[all.len() - 1],
+            all.len()
+        ));
+    }
+    println!("{text}");
+    Ok(())
 }

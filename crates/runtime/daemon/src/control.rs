@@ -972,6 +972,8 @@ impl<B: Backend> ControlProcess<B> {
             })
             .transpose()?;
         if let Some(native) = &native {
+            // The export images the egress workers serve are the engine's held toolkit images.
+            native.feeds().serve_images_from(settings.toolkits_dir());
             store.observe(Arc::clone(native) as Arc<dyn RowObserver>);
             native.start()?;
         }

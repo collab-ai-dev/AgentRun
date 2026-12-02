@@ -56,6 +56,8 @@ pub struct LinuxGuest {
     pub environment_file: std::path::PathBuf,
     /// The template's application.
     pub application: Arc<crate::application::Application<crate::application::LinuxAppHost>>,
+    /// The storage mounts the node asked for.
+    pub storage: crate::storage::Storage,
 }
 
 impl std::fmt::Debug for LinuxGuest {
@@ -264,17 +266,6 @@ impl GuestPlatform for LinuxGuest {
                         .map(AgentResponse::Application)
                 });
             }
-            AgentRequest::PlaceNfsPlaceholders(request) => {
-                std::fs::read_to_string("/proc/self/mountinfo")
-                    .map_err(|error| {
-                        agentrun_agent_core::internal(format!("cannot read the mounts: {error}"))
-                    })
-                    .and_then(|mountinfo| {
-                        crate::placeholders::place_placeholders(&request, &mountinfo)
-                            .map_err(agentrun_agent_core::invalid)
-                    })
-                    .map(AgentResponse::NfsPlaceholdersPlaced)
-            }
             AgentRequest::ServeMetadata(request) => {
                 let metadata = Arc::clone(&self.metadata);
                 return Box::pin(async move { metadata.serve(request.document).await });
@@ -295,6 +286,41 @@ impl GuestPlatform for LinuxGuest {
                 .quiesce()
                 .map(AgentResponse::GuestQuiesced),
             AgentRequest::ThawGuest(_) => self.seed.freezer.thaw().map(AgentResponse::GuestThawed),
+            AgentRequest::PlaceNfsPlaceholders(request) => {
+                std::fs::read_to_string("/proc/self/mountinfo")
+                    .map_err(|error| {
+                        agentrun_agent_core::internal(format!("cannot read the mounts: {error}"))
+                    })
+                    .and_then(|mountinfo| {
+                        crate::placeholders::place_placeholders(&request, &mountinfo)
+                            .map_err(agentrun_agent_core::invalid)
+                    })
+                    .map(AgentResponse::NfsPlaceholdersPlaced)
+            }
+            AgentRequest::MountNfs(request) => self
+                .storage
+                .mount_nfs(&crate::storage::KernelMounts, &request)
+                .map(AgentResponse::NfsMounted),
+            AgentRequest::UnmountNfs(request) => self
+                .storage
+                .unmount_nfs(&crate::storage::KernelMounts, &request)
+                .map(AgentResponse::NfsUnmounted),
+            AgentRequest::MountToolkits(request) => self
+                .storage
+                .mount_toolkits(&crate::storage::KernelMounts, &request)
+                .map(AgentResponse::ToolkitsMounted),
+            AgentRequest::MountExport(request) => self
+                .storage
+                .mount_export(&crate::storage::KernelMounts, &request)
+                .map(AgentResponse::ExportMounted),
+            AgentRequest::MountBlock(request) => self
+                .storage
+                .mount_block(&crate::storage::KernelMounts, &request)
+                .map(AgentResponse::BlockMounted),
+            AgentRequest::UnmountBlock(request) => self
+                .storage
+                .unmount_block(&crate::storage::KernelMounts, &request)
+                .map(AgentResponse::BlockUnmounted),
             request => Err(agentrun_agent_core::unsupported(format!(
                 "this guest does not run `{}` yet",
                 request.operation()

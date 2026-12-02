@@ -50,12 +50,12 @@ fn the_default_termios() {
     let t = Termios::default();
     assert_eq!(
         (t.iflag, t.oflag, t.cflag, t.lflag, t.line),
-        (0x100, 0x5, 0x4bf, 0x823b, 0)
+        (0x500, 0x5, 0xbf, 0x8a3b, 0)
     );
     assert_eq!(
         t.cc[..17],
         [
-            3, 0x1c, 0x7f, 0x15, 4, 0, 1, 0, 0, 0, 0x1a, 0, 0, 0, 0x17, 0x16, 0
+            3, 0x1c, 0x7f, 0x15, 4, 0, 1, 0, 0x11, 0x13, 0x1a, 0, 0x12, 0x0f, 0x17, 0x16, 0
         ]
     );
     assert_eq!(t.to_bytes(false).len(), 36);

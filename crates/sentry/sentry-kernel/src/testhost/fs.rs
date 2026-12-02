@@ -1808,6 +1808,16 @@ impl Caller {
         }
     }
 
+    /// The byte at `addr` of the caller's space faults from now on.
+    pub fn space_fault_at(&self, addr: u64) {
+        self.space.fault_at(addr);
+    }
+
+    /// No byte of the caller's space faults.
+    pub fn space_fault_clear(&self) {
+        self.space.clear_fault();
+    }
+
     /// The test host.
     pub fn host(&self) -> &TestHost {
         &self.world.host

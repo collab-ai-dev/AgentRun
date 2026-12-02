@@ -612,6 +612,7 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
         generation,
         backend_id: live.backend_id,
         vsock: RunDir::new(&core.settings.system_dir, live.backend_id).vsock_socket(),
+        gateway: core.network.gateway(),
     };
     let cancel = CancelFlag::new();
     if let Err(error) = core.guest.wait_ready(&target, None, boot.deadline, &cancel) {

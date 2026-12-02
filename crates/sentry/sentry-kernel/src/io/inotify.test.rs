@@ -57,3 +57,42 @@ fn an_instance_and_its_checks() {
         Err(Errno::EBADF)
     );
 }
+
+#[test]
+fn a_proc_node_is_watched_through_its_mirror() {
+    use crate::testhost::io::MirrorLog;
+    let mut c = crate::testhost::fs::Caller::with_binds(|fs, dev| {
+        let root = fs.mount(dev, b"", false, false);
+        fs.bind(b"/", root, 0);
+    });
+    let ifd = c.call(nr::INOTIFY_INIT1, &[0]).unwrap();
+    let path = c.str(b"/proc/self/status");
+    let wd = c.call(nr::INOTIFY_ADD_WATCH, &[ifd, path, 0x2]).unwrap();
+    assert!(c.ctx.kernel.io.mirrors.any());
+    // `self` is named by the caller's ID.
+    let status = format!("/proc/{}/status", c.ctx.process.id()).into_bytes();
+    let log = c.host().io.mirrors.lock().unwrap().clone();
+    assert_eq!(log, [MirrorLog::Made(status.clone(), None)]);
+    // An open of the node opens its mirror beside it.
+    let f = c.open(b"/proc/self/status", 0, 0).unwrap();
+    let log = c.host().io.mirrors.lock().unwrap().clone();
+    assert_eq!(log[1], MirrorLog::Opened(status.clone(), 0));
+    let _ = f;
+    // A directory's mirror holds its entries.
+    let dir = c.str(b"/proc/sys/fs");
+    c.call(nr::INOTIFY_ADD_WATCH, &[ifd, dir, 0x2]).unwrap();
+    let log = c.host().io.mirrors.lock().unwrap().clone();
+    assert!(
+        matches!(&log[2], MirrorLog::Made(p, Some(e)) if p == b"/proc/sys/fs" && !e.is_empty())
+    );
+    // The last watch of a mirror removes it.
+    assert_eq!(c.call(nr::INOTIFY_RM_WATCH, &[ifd, wd]), Ok(0));
+    let log = c.host().io.mirrors.lock().unwrap().clone();
+    assert_eq!(log[3], MirrorLog::Removed(status));
+    // `/dev` nodes have none.
+    let null = c.str(b"/dev/null");
+    assert_eq!(
+        c.call(nr::INOTIFY_ADD_WATCH, &[ifd, null, 0x2]),
+        Err(Errno::ENOENT)
+    );
+}

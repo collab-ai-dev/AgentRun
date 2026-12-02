@@ -21,7 +21,9 @@
 //!   encode-overlay` writes it;
 //! - `AGENTRUN_ACCEPTANCE_BOOT_ARGS`: the base command line, where the backend's default does not
 //!   fit the host;
-//! - `AGENTRUN_ACCEPTANCE_DIR`: where node directories are made (default `/var/tmp`: a disk);
+//! - `AGENTRUN_ACCEPTANCE_DIR`: where node directories are made (default
+//!   `/var/lib/agentrun-acceptance`: a disk, outside the temporary directories a unit makes
+//!   private);
 //! - `AGENTRUN_ACCEPTANCE_LOGS`: where each process's log is kept (default `<dir>/acceptance-logs`);
 //! - `AGENTRUN_ACCEPTANCE_DAEMON_LOG`: the processes' log filter (default `info`);
 //! - `AGENTRUN_ACCEPTANCE_POOL`: the VMM process pool's depth (default 0: every VMM hosts a VM);
@@ -155,8 +157,10 @@ fn read_kit() -> Result<Kit, String> {
             agentrund.display()
         ));
     }
+    // Not under /tmp or /var/tmp: an egress worker's unit has private temporary directories.
     let dir = std::env::var_os("AGENTRUN_ACCEPTANCE_DIR")
-        .map_or_else(|| PathBuf::from("/var/tmp"), PathBuf::from);
+        .map_or_else(|| PathBuf::from("/var/lib/agentrun-acceptance"), PathBuf::from);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let logs = std::env::var_os("AGENTRUN_ACCEPTANCE_LOGS")
         .map_or_else(|| dir.join("acceptance-logs"), PathBuf::from);
     std::fs::create_dir_all(&logs).map_err(|e| format!("{}: {e}", logs.display()))?;
@@ -189,11 +193,15 @@ pub fn kit() -> Result<&'static Kit, String> {
 }
 
 /// The node file's sections a real backend adds: the backend, its binary, kernel and tools drive,
-/// small stocks, native networking (each node of the run its own transit pool and mark range),
+/// small stocks, native networking (each node its own transit pool and mark range, by its name),
 /// and the template every scenario boots.
-pub fn node_file_sections(template: &str, root: &Path) -> Result<String, String> {
-    static NODES: AtomicU32 = AtomicU32::new(0);
-    let index = NODES.fetch_add(1, Ordering::SeqCst) % 200;
+pub fn node_file_sections(template: &str, root: &Path, node: &str) -> Result<String, String> {
+    // A node's mark range and transit pool follow its name: a host keeps a node's mark claim
+    // across its restarts, so another node must never be given the same range.
+    let index = node
+        .bytes()
+        .fold(0u32, |hash, byte| hash.wrapping_mul(31).wrapping_add(u32::from(byte)))
+        % 200;
     let kit = kit()?;
     let backend = backend();
     let section = match backend {
@@ -261,7 +269,7 @@ remote_rootfs = {{ manifest_path = "{manifest}" }}
         kernel = kit.kernel.display(),
         mem = kit.mem_mib,
         manifest = kit.root_manifest.display(),
-        net_uid = net_uid()?,
+        net_uid = net_uid(node)?,
         octet = 40 + index,
         first = 0x10000 + index * 0x1000,
         last = 0x10fff + index * 0x1000,
@@ -274,20 +282,22 @@ remote_rootfs = {{ manifest_path = "{manifest}" }}
     ))
 }
 
-/// The network process's account, as the host's setup made it (`agentrun-net`).
-fn net_uid() -> Result<u32, String> {
+/// The network process's account of node `node`: `agentrun-net-<node>` where the host has one
+/// (each node of a host claims an account of its own), else `agentrun-net` as the host's setup
+/// made it.
+pub fn net_uid(node: &str) -> Result<u32, String> {
     let passwd = std::fs::read_to_string("/etc/passwd").map_err(|e| e.to_string())?;
-    passwd
-        .lines()
-        .find_map(|line| {
+    let uid_of = |name: &str| {
+        passwd.lines().find_map(|line| {
             let mut fields = line.split(':');
-            (fields.next() == Some("agentrun-net"))
+            (fields.next() == Some(name))
                 .then(|| fields.nth(1).and_then(|uid| uid.parse().ok()))
                 .flatten()
         })
-        .ok_or_else(|| {
-            "the host has no account agentrun-net: run agentrund --setup-host".to_owned()
-        })
+    };
+    uid_of(&format!("agentrun-net-{node}"))
+        .or_else(|| uid_of("agentrun-net"))
+        .ok_or_else(|| "the host has no account agentrun-net: run agentrund --setup-host".to_owned())
 }
 
 /// One process of a node: the daemon's binary in one of its modes, its output in a log of its
@@ -303,6 +313,21 @@ impl Proc {
     /// Starts `agentrund` with `args`, its log appended to `log`, the service manager's socket at
     /// `notify` where one is given.
     pub fn spawn(args: &[&str], log: &Path, notify: Option<&Path>) -> Result<Proc, String> {
+        Proc::spawn_as(args, log, notify, None)
+    }
+
+    /// The network process, run as its unit runs it: the network account, with
+    /// `CAP_NET_BIND_SERVICE` and `CAP_DAC_OVERRIDE` its only capabilities.
+    pub fn spawn_net(args: &[&str], log: &Path, uid: u32) -> Result<Proc, String> {
+        Proc::spawn_as(args, log, None, Some(uid))
+    }
+
+    fn spawn_as(
+        args: &[&str],
+        log: &Path,
+        notify: Option<&Path>,
+        net_account: Option<u32>,
+    ) -> Result<Proc, String> {
         let kit = kit()?;
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -310,7 +335,23 @@ impl Proc {
             .open(log)
             .map_err(|e| format!("{}: {e}", log.display()))?;
         let err = file.try_clone().map_err(|e| e.to_string())?;
-        let mut command = Command::new(&kit.agentrund);
+        let mut command = if let Some(uid) = net_account {
+            let uid = uid.to_string();
+            let mut command = Command::new("setpriv");
+            command.args([
+                &format!("--reuid={uid}"),
+                &format!("--regid={uid}"),
+                "--clear-groups",
+                "--inh-caps=-all,+net_bind_service,+dac_override",
+                "--ambient-caps=-all,+net_bind_service,+dac_override",
+                "--bounding-set=-all,+net_bind_service,+dac_override",
+                "--",
+            ]);
+            command.arg(&kit.agentrund);
+            command
+        } else {
+            Command::new(&kit.agentrund)
+        };
         command
             .args(args)
             .env("RUST_LOG", &kit.daemon_log)
@@ -518,10 +559,12 @@ impl KillPoint {
                     }
                     let (held, changed) = &*state;
                     let mut held = held.lock();
-                    if line.starts_with("Continuing.") {
+                    // gdb prints the breakpoint's address once it is set, then continues the
+                    // process (a batch run does not say `Continuing.`).
+                    if line.starts_with("Breakpoint 1 at") || line.starts_with("Continuing.") {
                         held.armed = true;
                     }
-                    if line.contains("Breakpoint 1,") {
+                    if line.contains("Breakpoint 1,") || line.contains("hit Breakpoint 1") {
                         held.held = true;
                     }
                     changed.notify_all();
@@ -548,6 +591,8 @@ impl KillPoint {
             guard.armed
         };
         if armed {
+            // The `continue` follows the set at once.
+            std::thread::sleep(Duration::from_millis(300));
             Ok(point)
         } else {
             Err(format!(
@@ -717,5 +762,30 @@ fn remove_tree(dir: &Path) {
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Stops the egress worker units of the node whose directory is `root`: transient units that
+/// outlive the node's processes, as on a host, and that nothing else stops once the node is gone.
+pub fn stop_worker_units(root: &Path) {
+    let Ok(listed) = Command::new("systemctl")
+        .args(["list-units", "agentrun-egress-*", "--all", "--plain", "--no-legend"])
+        .output()
+    else {
+        return;
+    };
+    let root = root.display().to_string();
+    for unit in String::from_utf8_lossy(&listed.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+    {
+        let shown = Command::new("systemctl")
+            .args(["show", "--property=ExecStart", unit])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default();
+        if shown.contains(&root) {
+            let _ = Command::new("systemctl").args(["stop", unit]).status();
+        }
     }
 }

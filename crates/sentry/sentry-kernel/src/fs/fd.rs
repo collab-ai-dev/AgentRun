@@ -887,10 +887,12 @@ pub fn table_ended(kernel: &Kernel, owner: u64) {
     kernel.io.locks.release_owner(&**kernel.host(), owner);
 }
 
-/// Releases the table's POSIX locks on a file whose number went, where the record-lock code
-/// marked it.
+/// Releases the table's POSIX locks on a file whose number went: a file the record-lock code
+/// marked, or any regular file, since a close of any descriptor of a file drops the locks the
+/// process holds on it (the table answers at once where the owner holds none).
 pub fn release_locks(kernel: &Kernel, owner: u64, file: &OpenFile) {
-    if file.posix_locked.load(Ordering::Acquire)
+    let regular = file.real.is_some() && matches!(file.kind, FileKind::Regular | FileKind::MemFd);
+    if (regular || file.posix_locked.load(Ordering::Acquire))
         && let Some(release) = kernel.fs.lock_release.get()
     {
         release(kernel, owner, file);

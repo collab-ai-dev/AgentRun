@@ -112,7 +112,18 @@ pub enum Object {
 
 /// The I/O subsystem's scripts: its objects live in the registry.
 #[derive(Debug, Default)]
-pub struct IoScript {}
+pub struct IoScript {
+    /// The mirrors made, opened and removed, by path.
+    pub mirrors: Mutex<Vec<MirrorLog>>,
+}
+
+/// What a test host did with a mirror.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MirrorLog {
+    Made(Vec<u8>, Option<Vec<Vec<u8>>>),
+    Opened(Vec<u8>, u32),
+    Removed(Vec<u8>),
+}
 
 static NEXT: AtomicI32 = AtomicI32::new(FIRST_OBJECT);
 static OBJECTS: LazyLock<Mutex<HashMap<i32, Object>>> =
@@ -779,6 +790,20 @@ impl HostIo for TestHost {
         Ok(wd)
     }
 
+    fn mirror_make(&self, path: &[u8], entries: Option<&[Vec<u8>]>) -> SysResult<i32> {
+        locked(&self.io.mirrors).push(MirrorLog::Made(path.to_vec(), entries.map(<[_]>::to_vec)));
+        self.io_eventfd(0, false)
+    }
+
+    fn mirror_open(&self, path: &[u8], flags: u32) -> SysResult<i32> {
+        locked(&self.io.mirrors).push(MirrorLog::Opened(path.to_vec(), flags));
+        self.io_eventfd(0, false)
+    }
+
+    fn mirror_remove(&self, path: &[u8]) {
+        locked(&self.io.mirrors).push(MirrorLog::Removed(path.to_vec()));
+    }
+
     fn inotify_rm_watch(&self, ifd: i32, wd: i32) -> SysResult<()> {
         let Some(Object::Inotify(i)) = object(ifd) else {
             return Err(Errno::EINVAL);
@@ -968,6 +993,10 @@ impl SpaceIo for TestSpace {
         let object = object(fd).ok_or(Errno::EBADF)?;
         let total: u64 = ranges.iter().map(|r| r.1).sum();
         let positioned = matches!(op, IO_PREAD | IO_PWRITE);
+        // The switcher refuses an offset on a request that is not positioned.
+        if !positioned && offset != 0 {
+            return Err(Errno::EINVAL);
+        }
         let at = positioned.then_some(offset);
         match op {
             IO_READ | IO_PREAD => {

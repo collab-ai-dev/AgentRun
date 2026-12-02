@@ -503,3 +503,19 @@ fn directory_reads() {
     assert_eq!(b[reclen - 1], 4);
     let _ = S_IFLNK;
 }
+
+#[test]
+fn a_directory_read_into_a_partly_writable_buffer_gives_the_records_that_fit() {
+    let mut c = world();
+    let d = c.open(b"/proc", O_RDONLY | O_DIRECTORY, 0).unwrap();
+    let buf = c.alloc(4096);
+    // Bytes from 40 on fault: only the first record, `.`, fits.
+    c.space_fault_at(buf + 40);
+    let n = c.call(nr::GETDENTS64, &[d as u64, buf, 4096]).unwrap();
+    assert_eq!(n, 24);
+    // The next read starts at the record that did not fit.
+    c.space_fault_clear();
+    let n = c.call(nr::GETDENTS64, &[d as u64, buf, 4096]).unwrap() as usize;
+    let b = c.read(buf, n);
+    assert_eq!(&b[19..21], b"..");
+}

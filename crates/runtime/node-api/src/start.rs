@@ -3,9 +3,9 @@
 //!
 //! A start binds its live mounts and, on a node with native networking, its network beside the
 //! create; a registered template or a published snapshot is resolved into what the engine
-//! fetches first. A boot that names warm stock is a build of stock under its key. A toolkit, an
-//! export, a start environment or protection is refused as unsupported here, before anything is
-//! admitted.
+//! fetches first. A boot that names warm stock is a build of stock under its key. A start's
+//! toolkit mounts and export path go to the engine, which checks them again and holds each image
+//! before the admission.
 //!
 //! A standalone public create binds its live mounts, its network (on a node with native
 //! networking; a standalone node holds no network policy, so a selection names an inline document
@@ -131,6 +131,35 @@ fn refuse_items<T>(value: &Option<Vec<T>>, what: &str) -> Result<()> {
             "{what} is not offered by this node"
         ))),
         _ => Ok(()),
+    }
+}
+
+/// The toolkit mounts and export path a start names, as the engine takes them; the node checks
+/// them again before anything is admitted.
+pub(crate) fn toolkit_start(
+    mounts: Option<&Vec<internal::NodeToolkitMount>>,
+    export_path: Option<&String>,
+) -> agentrun_node::ToolkitStart {
+    agentrun_node::ToolkitStart {
+        mounts: mounts
+            .map(|mounts| {
+                mounts
+                    .iter()
+                    .map(|mount| agentrun_node::ToolkitMount {
+                        toolkit: mount.toolkit.clone(),
+                        digest: mount.digest.clone(),
+                        size_bytes: mount.size_bytes,
+                        path: mount.path.clone(),
+                        mode: match mount.mode {
+                            internal::NodeToolkitMountMode::Rw => agentrun_node::ToolkitMode::Rw,
+                            internal::NodeToolkitMountMode::Ro => agentrun_node::ToolkitMode::Ro,
+                        },
+                        index: mount.index,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        export_path: export_path.cloned(),
     }
 }
 
@@ -556,10 +585,10 @@ pub(crate) fn workload_start(
             "the workload's tenant is not the sandbox's",
         ));
     }
+    let mut toolkits = agentrun_node::ToolkitStart::default();
     let (source, vcpus_max, resize, mounts, registered, warm) = match &workload.start {
         internal::NodeStart::NodeBootConfigured(boot) => {
-            refuse_items(&boot.toolkit_mounts, "a toolkit mount")?;
-            refuse_some(&boot.export_path, "an export")?;
+            toolkits = toolkit_start(boot.toolkit_mounts.as_ref(), boot.export_path.as_ref());
             let mounts = live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?;
             let resizable = boot.vcpus_max.is_some() || boot.mem_resize.is_some();
             let warm = stock_build(boot.warm.as_ref(), &mounts, resizable)?;
@@ -587,8 +616,7 @@ pub(crate) fn workload_start(
             None,
         ),
         internal::NodeStart::NodeBootRegistered(boot) => {
-            refuse_items(&boot.toolkit_mounts, "a toolkit mount")?;
-            refuse_some(&boot.export_path, "an export")?;
+            toolkits = toolkit_start(boot.toolkit_mounts.as_ref(), boot.export_path.as_ref());
             refuse_some(&boot.application, "an application of a registered template")?;
             let mounts = live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?;
             let resizable = boot.vcpus_max.is_some() || boot.mem_resize.is_some();
@@ -621,8 +649,10 @@ pub(crate) fn workload_start(
             )
         }
         internal::NodeStart::NodeRestoreStartupLocal(restore) => {
-            refuse_items(&restore.toolkit_mounts, "a toolkit mount")?;
-            refuse_some(&restore.export_path, "an export")?;
+            toolkits = toolkit_start(
+                restore.toolkit_mounts.as_ref(),
+                restore.export_path.as_ref(),
+            );
             refuse_some(&restore.warm, "warm stock of a startup checkpoint")?;
             (
                 StartSource::Startup {
@@ -708,6 +738,7 @@ pub(crate) fn workload_start(
             restart_application: workload.restart_application == Some(true),
             diagnostics,
             replica_period_secs: workload.replica_period_secs,
+            toolkits,
             ..StartOptions::default()
         },
         registered,

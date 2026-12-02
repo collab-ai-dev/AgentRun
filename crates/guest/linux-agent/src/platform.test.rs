@@ -60,6 +60,7 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         environment: Mutex::new(crate::application::Environment::new(EPOCH.to_owned())),
         environment_file: dir.join("environment.env"),
         application,
+        storage: crate::storage::Storage::new(),
     }
 }
 

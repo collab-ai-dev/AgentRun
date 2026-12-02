@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::*;
 
 fn ext(first: u32, lower: u32, count: u32) -> Extent {
@@ -173,4 +175,37 @@ fn a_child_needs_a_mapped_owner_and_room() {
         UserNs::child(&ns, 0, 0, 0xF300_0000).map(|_| ()),
         Err(Errno::ENOSPC)
     );
+}
+
+#[test]
+fn each_namespace_limits_its_descendants() {
+    let mapped = |ns: &Arc<UserNs>| {
+        ns.set_map(true, IdMap::parse(b"0 0 1").unwrap()).unwrap();
+        ns.set_map(false, IdMap::parse(b"0 0 1").unwrap()).unwrap();
+    };
+    let a = Some(UserNs::child(&None, 0, 0, 0xF400_0001).unwrap());
+    mapped(a.as_ref().unwrap());
+    assert_eq!(a.as_ref().unwrap().max(), i32::MAX as u64);
+    a.as_ref().unwrap().set_max(1);
+    let b = Some(UserNs::child(&a, 0, 0, 0xF400_0002).unwrap());
+    mapped(b.as_ref().unwrap());
+    // B has room of its own, but A has none left: the refusal takes back B's charge.
+    b.as_ref().unwrap().set_max(2);
+    assert_eq!(
+        UserNs::child(&b, 0, 0, 0xF400_0003).map(|_| ()),
+        Err(Errno::ENOSPC)
+    );
+    assert_eq!(
+        UserNs::child(&a, 0, 0, 0xF400_0004).map(|_| ()),
+        Err(Errno::ENOSPC)
+    );
+    // B's end gives A its room back.
+    drop(b);
+    let again = UserNs::child(&a, 0, 0, 0xF400_0005).unwrap();
+    // A first namespace that allows none refuses every child.
+    assert_eq!(
+        UserNs::child_within(&None, 0, 0, 0xF400_0006, 0).map(|_| ()),
+        Err(Errno::ENOSPC)
+    );
+    drop(again);
 }

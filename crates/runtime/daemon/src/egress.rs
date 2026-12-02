@@ -321,6 +321,24 @@ impl WorkerUnit {
         }
     }
 
+    /// Makes the worker directory the unit writes (`ReadWritePaths`), which must exist before
+    /// the service manager sets the unit's namespace up: mode 0700, the network account's
+    /// (`net_uid`) where the process may give it.
+    pub fn prepare(&self, net_uid: Option<u32>) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = &self.worker_dir;
+        std::fs::create_dir_all(dir).map_err(|error| DaemonError::io("create", dir, error))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| DaemonError::io("restrict", dir, error))?;
+        if let Some(uid) = net_uid
+            && rustix::process::geteuid().is_root()
+        {
+            std::os::unix::fs::chown(dir, Some(uid), None)
+                .map_err(|error| DaemonError::io("give", dir, error))?;
+        }
+        Ok(())
+    }
+
     /// The unit's properties, as `systemd-run --property` takes them.
     pub fn properties(&self) -> Vec<String> {
         let paths = |paths: &[PathBuf], suffix: &str, prefix: &str| -> String {
@@ -472,6 +490,8 @@ impl<L: WorkerLauncher> agentrun_node::egress::WorkerLauncher for UnitLauncher<L
         group: &agentrun_node::egress::WorkerGroup,
     ) -> std::result::Result<(), agentrun_error::BoxError> {
         let unit = WorkerUnit::of(&self.configuration, group.id, &group.binary, &group.version);
+        unit.prepare(self.configuration.network.native.net_uid)
+            .map_err(agentrun_error::BoxError::new)?;
         self.launcher
             .start(&unit)
             .map_err(agentrun_error::BoxError::new)

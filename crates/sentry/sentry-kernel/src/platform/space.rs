@@ -33,6 +33,14 @@ pub trait SpaceCore: Send + Sync + fmt::Debug {
     /// Takes back a call no enter ran.
     fn cancel_call(&self) {}
 
+    /// Arms call `nr` with `args` for the next enter: the switcher runs it with the sentry's
+    /// descriptors, the application taking its result when it passes (an errno equal to `pass`,
+    /// every errno for `u32::MAX`, a count of at least `least`). False: the space carries no call,
+    /// and the handler serves it.
+    fn arm_call(&self, _nr: u32, _args: [u64; 6], _pass: u32, _least: u64) -> bool {
+        false
+    }
+
     /// Writes now what waited for the enter.
     fn flush_writes(&self) -> SysResult<()> {
         Ok(())

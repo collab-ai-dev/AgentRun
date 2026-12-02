@@ -845,3 +845,18 @@ fn strace_s_program() {
     assert_eq!(f.run(&bpf::data(0x4000_0001, 0, &[0; 6])), RET_TRACE);
     assert_eq!(f.allows(), (true, true, true));
 }
+
+#[test]
+fn a_call_the_filter_decides_is_counted() {
+    use crate::account::SWITCH_CALLS;
+    let world = World::new();
+    let mut ctx = world.context();
+    world.kernel.stats.calls.set_switches(SWITCH_CALLS);
+    ctx.switches = world.kernel.stats.calls.switches();
+    assert_eq!(sys(&mut ctx, [0, 0, 0, 0, 0, 0]), Ok(0));
+    // Strict mode ends the process at `getpid`, before any dispatch; the call still counts.
+    serve(&mut ctx, u64::from(nr::GETPID));
+    assert!(ctx.result.ends);
+    let counted = ctx.metrics.as_ref().map(|m| m.slot(nr::GETPID as usize));
+    assert_eq!(counted, Some(1));
+}

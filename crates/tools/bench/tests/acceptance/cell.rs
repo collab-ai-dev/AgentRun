@@ -445,12 +445,18 @@ impl Cell {
             cell.add_node(at, setup.links)?;
         }
         for node in &cell.nodes {
+            let what = format!("{} registers with the cell", node.setup.name);
+            if crate::real::is_real() {
+                // The daemon says so in its log.
+                until(&what, Duration::from_secs(60), || {
+                    node.control_log_holds("the cell accepted the node's registration")
+                })?;
+                continue;
+            }
             let engine = node.control()?.engine().clone();
-            until(
-                &format!("{} registers with the cell", node.setup.name),
-                Duration::from_secs(30),
-                || engine.identity().tag_accepted(),
-            )?;
+            until(&what, Duration::from_secs(30), || {
+                engine.identity().tag_accepted()
+            })?;
         }
         if setup.admin {
             cell.start_admin(&setup.admin_flags)?;

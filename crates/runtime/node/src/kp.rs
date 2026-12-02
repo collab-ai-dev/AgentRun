@@ -113,6 +113,8 @@ kill_points! {
     kp_np2 => "NP2";
     /// Network policy update, the worker published, before the outcome is recorded.
     kp_np3 => "NP3";
+    /// Export, the row's commit made, before the worker's table and the guest.
+    kp_x1 => "X1";
     /// Memory encode, its objects written, before the select transaction.
     kp_e1 => "E1";
     /// Memory encode, after the select committed, before the artifact install.

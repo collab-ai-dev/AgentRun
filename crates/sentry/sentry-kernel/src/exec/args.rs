@@ -157,9 +157,12 @@ pub fn shebang(head: &[u8]) -> SysResult<Option<Shebang>> {
     let name_end = line
         .iter()
         .position(|&b| space_or_tab(b) || (!ended && b == 0));
+    // A file shorter than the kernel's 256-byte buffer reads as padded with NULs, which end a
+    // name the file itself does not end.
+    let short = head.len() < 256;
     let (name, after) = match name_end {
         Some(n) => (&line[..n], &line[n..]),
-        None if ended => (line, &line[line.len()..]),
+        None if ended || short => (line, &line[line.len()..]),
         None => return Err(Errno::ENOEXEC),
     };
     let name = match name.iter().position(|&b| b == 0) {

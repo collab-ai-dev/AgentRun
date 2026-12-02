@@ -295,6 +295,9 @@ impl EngineSettings {
         if control.network.native.enabled {
             settings.max_network_slots = control.admission.max_network_slots;
         }
+        if let Some(marks) = control.network.native.mark_range() {
+            settings.native_marks = marks;
+        }
         settings.lanes = LaneBounds {
             reads: count(node.lanes.reads),
             mutations: count(node.lanes.mutations),

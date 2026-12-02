@@ -24,6 +24,37 @@ pub struct EgressAdmission {
     pub policy_digest: String,
     /// The live mounts' forwards: the gateway port the guest dials, the server's loopback port.
     pub forwards: Vec<(u16, u16)>,
+    /// The export table the network process serves on the export port of the guest's gateway:
+    /// the run's toolkit mounts and exports. None where the run has neither a toolkit mount nor
+    /// an export path.
+    pub exports: Option<Vec<ExportTableEntry>>,
+}
+
+/// The tree of the export server an entry is listed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportTree {
+    /// The toolkit mounts, named by their indexes.
+    Mounts,
+    /// The exports, named as the export calls named them.
+    Exports,
+}
+
+/// One entry of an admission's export table.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct ExportTableEntry {
+    /// The entry's index: mount `i` takes `i`, an export the count of entries before it.
+    pub index: u32,
+    /// Its tree.
+    pub tree: ExportTree,
+    /// Its name in the tree.
+    pub name: String,
+    /// The image's digest, `sha256:<hex>`.
+    pub digest: String,
+    /// The image's size in bytes.
+    pub size_bytes: u64,
+    /// The toolkit's artifact ID.
+    pub toolkit: String,
 }
 
 /// A live policy update of one run as the network plane carries it out: the admission that
@@ -143,6 +174,24 @@ pub trait NetworkPlane: Send + Sync {
         Ok(None)
     }
 
+    /// The address a guest reaches the node's servers at (live mounts, the export server): its
+    /// gateway. None on a node with no native network.
+    fn gateway(&self) -> Option<std::net::IpAddr> {
+        None
+    }
+
+    /// Adds `entries` to the export table of the served admission `admission`, its images
+    /// handed to the network process first, and waits for the network process to answer until
+    /// `deadline`; the refusal says why they were not added.
+    fn add_exports(
+        &self,
+        _admission: &EgressAdmission,
+        _entries: &[ExportTableEntry],
+        _deadline: std::time::Instant,
+    ) -> Result<(), String> {
+        Err("no egress worker serves an export table on this node".to_owned())
+    }
+
     /// Lends a VM about to start for run `generation` of `sandbox` the network its NIC takes:
     /// the slot's TAP queue (a copy for each of its `queues`) and the hub. None on a node
     /// with no native network.
@@ -234,6 +283,14 @@ pub struct MountedLive {
     pub forwards: Vec<(u16, u16)>,
     /// What the guest mounts.
     pub guest: Vec<GuestLiveMount>,
+    /// The scratch disks' drives, in name order, after the template's data disks: each names
+    /// its shape's shared base, over which the start's assembly lays the sandbox's delta.
+    pub data_disks: Vec<agentrun_vmm_ir::DataDisk>,
+    /// The scratch disks as the guest mounts them, each at its drive's position among
+    /// `data_disks`.
+    pub scratch: Vec<agentrun_mounts::GuestScratch>,
+    /// The guest's mount of each scratch disk, once the VM's drives are laid out.
+    pub blocks: Vec<agentrun_guest_wire::operations::MountBlockRequest>,
 }
 
 /// Why a start's or a take's live mounts were refused.

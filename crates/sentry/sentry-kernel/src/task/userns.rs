@@ -6,7 +6,7 @@
 //! a thread there skips every translation after one load.
 
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::lock::Lock;
@@ -151,6 +151,10 @@ pub struct UserNs {
     gid_map: OnceLock<IdMap>,
     /// `setgroups` was denied: inherited by children.
     setgroups_denied: AtomicBool,
+    /// Its own limit of descendant user namespaces (`max_user_namespaces` in it).
+    max: AtomicU64,
+    /// The live descendants charged to it.
+    charged: AtomicU64,
     /// Serializes the writes of the maps and of `setgroups`.
     pub writes: Lock<()>,
 }
@@ -175,7 +179,41 @@ impl Eq for UserNs {}
 
 impl Drop for UserNs {
     fn drop(&mut self) {
+        // Its charge on each ancestor goes with it.
+        let mut cur = self.parent.as_ref();
+        while let Some(a) = cur {
+            a.charged.fetch_sub(1, Ordering::AcqRel);
+            cur = a.parent.as_ref();
+        }
         LIVE.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Charges one new namespace to each made ancestor from `parent` up, within each one's own limit;
+/// the first refusal takes back the charges it took and answers `ENOSPC`.
+fn charge(parent: &NsRef) -> SysResult<()> {
+    let mut taken: Vec<&Arc<UserNs>> = Vec::new();
+    let mut cur = parent.as_ref();
+    while let Some(a) = cur {
+        if a.charged.fetch_add(1, Ordering::AcqRel) >= a.max.load(Ordering::Acquire) {
+            a.charged.fetch_sub(1, Ordering::AcqRel);
+            for t in taken {
+                t.charged.fetch_sub(1, Ordering::AcqRel);
+            }
+            return Err(Errno::ENOSPC);
+        }
+        taken.push(a);
+        cur = a.parent.as_ref();
+    }
+    Ok(())
+}
+
+/// Takes back one charge from each made ancestor from `parent` up.
+fn uncharge(parent: &NsRef) {
+    let mut cur = parent.as_ref();
+    while let Some(a) = cur {
+        a.charged.fetch_sub(1, Ordering::AcqRel);
+        cur = a.parent.as_ref();
     }
 }
 
@@ -205,6 +243,19 @@ impl UserNs {
     /// A child of `parent`, owned by the sentry IDs `owner` and `group`, which the parent must map
     /// (`EPERM`); past the deepest level or the live bound `ENOSPC`.
     pub fn child(parent: &NsRef, owner: u32, group: u32, id: u64) -> SysResult<Arc<UserNs>> {
+        UserNs::child_within(parent, owner, group, id, MAX_LIVE as u64)
+    }
+
+    /// [`UserNs::child`] where the first namespace allows `first_max` descendants: each made
+    /// ancestor is charged within its own limit, and the first within the smaller of its limit
+    /// and the live bound.
+    pub fn child_within(
+        parent: &NsRef,
+        owner: u32,
+        group: u32,
+        id: u64,
+        first_max: u64,
+    ) -> SysResult<Arc<UserNs>> {
         let parent_level = level(parent);
         if parent_level >= MAX_LEVEL {
             return Err(Errno::ENOSPC);
@@ -212,8 +263,10 @@ impl UserNs {
         if from_kernel_uid(parent, owner).is_none() || from_kernel_gid(parent, group).is_none() {
             return Err(Errno::EPERM);
         }
-        if LIVE.fetch_add(1, Ordering::AcqRel) >= MAX_LIVE {
+        charge(parent)?;
+        if LIVE.fetch_add(1, Ordering::AcqRel) as u64 >= first_max.min(MAX_LIVE as u64) {
             LIVE.fetch_sub(1, Ordering::AcqRel);
+            uncharge(parent);
             return Err(Errno::ENOSPC);
         }
         let denied = parent
@@ -228,12 +281,24 @@ impl UserNs {
             uid_map: OnceLock::new(),
             gid_map: OnceLock::new(),
             setgroups_denied: AtomicBool::new(denied),
+            max: AtomicU64::new(i32::MAX as u64),
+            charged: AtomicU64::new(0),
             writes: Lock::with_class((), "user namespace writes"),
         }))
     }
 
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Its own limit of descendant user namespaces.
+    pub fn max(&self) -> u64 {
+        self.max.load(Ordering::Acquire)
+    }
+
+    /// Sets its own limit of descendant user namespaces.
+    pub fn set_max(&self, max: u64) {
+        self.max.store(max, Ordering::Release);
     }
 
     pub fn level(&self) -> u32 {

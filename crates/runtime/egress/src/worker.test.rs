@@ -386,5 +386,118 @@ fn export_entries_need_a_served_admission_and_a_held_image() {
     assert!(
         matches!(&added[..], [wire::from_net::Message::ExportAdded(added)] if added.refused.is_none())
     );
-    assert_eq!(worker.exports.table(&AdmissionKey::of(&key(1))).len(), 1);
+    assert_eq!(
+        worker
+            .exports
+            .read()
+            .table(&AdmissionKey::of(&key(1)))
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn a_prepare_retags_live_flows_a_close_gives_them_back_and_a_publish_keeps_the_exports() {
+    let tagged = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let recorder = Arc::clone(&tagged);
+    let mut worker = worker(50).with_tagger(move |_socket, mark| {
+        recorder.lock().push(mark);
+        Ok(())
+    });
+    let mut exported = admit(5);
+    exported.exports = Some(wire::Exports {
+        guests: vec![crate::admission::tests::listener([169, 254, 0, 21], 2_048)],
+        entries: vec![],
+    });
+    assert!(admitted(&worker.apply(
+        wire::to_net::Message::Admit(exported),
+        None,
+        0
+    )));
+    let admission = Arc::clone(worker.admission(&AdmissionKey::of(&key(5))).unwrap());
+    assert!(admission.exports.is_some());
+    // A forward's flow and an unproven one.
+    let socket = || OwnedFd::from(tempfile::tempfile().unwrap());
+    let forward = admission
+        .sockets
+        .register(Some(socket()), admission.cut.child_token());
+    forward.prove(crate::live::Proof::Node, Some(socket()));
+    let unproven = admission
+        .sockets
+        .register(Some(socket()), admission.cut.child_token());
+
+    let identity = |mark: u32| wire::AdmissionIdentity {
+        network_epoch: "e1".into(),
+        sandbox_id: "sbx".into(),
+        generation: 3,
+        admission: 4,
+        mark,
+        policy_digest: String::new(),
+    };
+    let transfer = |worker: &mut Worker<FakeBinder>, phase: wire::PolicyTransferPhase| {
+        let answers = worker.apply(
+            wire::to_net::Message::PolicyTransfer(wire::PolicyTransfer {
+                operation: vec![2],
+                previous: Some(identity(5)),
+                next: Some(identity(6)),
+                phase: phase as i32,
+                budget_ms: 100,
+            }),
+            None,
+            0,
+        );
+        assert!(
+            matches!(&answers[..], [wire::from_net::Message::PolicyTransferAck(ack)] if ack.error.is_none()),
+            "{answers:?}"
+        );
+    };
+    transfer(&mut worker, wire::PolicyTransferPhase::Prepare);
+    assert_eq!(*tagged.lock(), vec![6, 6], "both of the forward's sockets");
+    assert!(unproven.cut().is_cancelled());
+    assert!(!forward.cut().is_cancelled());
+
+    // Abandoned before its publication: the marks go back.
+    transfer(&mut worker, wire::PolicyTransferPhase::Close);
+    assert_eq!(*tagged.lock(), vec![6, 6, 5, 5]);
+
+    // Prepared and published: the replacement serves the export table under its key, and the
+    // previous key names it still.
+    worker
+        .exports
+        .write()
+        .add_image_bytes([3; 32], Box::new(crate::support::sample_toolkit()));
+    worker
+        .exports
+        .write()
+        .add_entries(
+            &AdmissionKey::of(&key(5)),
+            &[wire::ExportEntry {
+                index: 0,
+                tree: wire::ExportTree::Exports as i32,
+                name: "tools".into(),
+                digest: vec![3; 32],
+                toolkit: "tk".into(),
+            }],
+        )
+        .unwrap();
+    transfer(&mut worker, wire::PolicyTransferPhase::Prepare);
+    transfer(&mut worker, wire::PolicyTransferPhase::Publish);
+    let exports = worker.exports.read();
+    assert_eq!(exports.table(&AdmissionKey::of(&key(6))).len(), 1);
+    assert_eq!(exports.table(&AdmissionKey::of(&key(5))).len(), 1);
+    drop(exports);
+    let replaced = worker.admission(&AdmissionKey::of(&key(6))).unwrap();
+    assert!(replaced.exports.is_some());
+    assert_eq!(
+        replaced.sockets.len(),
+        2,
+        "the replacement keeps the live flows"
+    );
+    // A close after the publication leaves the replacement's marks alone.
+    let before = tagged.lock().len();
+    transfer(&mut worker, wire::PolicyTransferPhase::Close);
+    assert_eq!(tagged.lock().len(), before);
+    // Its retirement forgets the table and the image no table names.
+    worker.retire(&AdmissionKey::of(&key(6)));
+    assert_eq!(worker.exports.read().images(), 0);
 }

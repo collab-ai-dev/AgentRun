@@ -154,15 +154,17 @@ impl PlaneMounts {
         set.live().cloned().collect()
     }
 
-    /// The mounts the engine cannot hand a VM of this backend yet: the drives of scratch disks
-    /// and the devices of live filesystems join no VM specification, and no guest mounts them.
-    /// A backend whose guests mount none (the simulated one) takes them.
-    fn unjoined<'a>(&self, mounts: &'a LiveMounts) -> Option<&'a Declaration> {
+    /// The mounts the engine cannot hand a VM of this backend yet: the devices of live
+    /// filesystems join no VM specification, and a scratch disk joins a boot's alone (a restore
+    /// keeps its checkpoint's drives). A backend whose guests mount none (the simulated one)
+    /// takes them.
+    fn unjoined<'a>(&self, mounts: &'a LiveMounts, start: StartKind) -> Option<&'a Declaration> {
         if self.plane.matrix().backend == Backend::Simulated {
             return None;
         }
         mounts.mounts.iter().find(|declaration| {
-            declaration.kind() == SourceKind::Ephemeral || declaration.is_filesystem()
+            declaration.is_filesystem()
+                || (declaration.kind() == SourceKind::Ephemeral && start != StartKind::Boot)
         })
     }
 }
@@ -224,10 +226,10 @@ impl MountPlane for PlaneMounts {
         if mounts.is_empty() {
             return Ok(());
         }
-        if let Some(declaration) = self.unjoined(mounts) {
+        if let Some(declaration) = self.unjoined(mounts, start) {
             return Err(MountRefusal::Infeasible {
                 reason: format!(
-                    "{} mount `{}`: this node hands its VMs no scratch disk or live filesystem yet",
+                    "{} mount `{}`: this node hands this start no live filesystem, and a scratch disk to a boot alone",
                     declaration.kind(),
                     declaration.name()
                 ),
@@ -285,6 +287,9 @@ impl MountPlane for PlaneMounts {
                     .map(|forward| (forward.gateway_port, forward.server_port))
                     .collect(),
                 guest: armed.guest.live,
+                data_disks: armed.data_disks,
+                scratch: armed.guest.scratch,
+                blocks: Vec::new(),
             })
             .map_err(BoxError::new)
     }

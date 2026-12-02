@@ -25,7 +25,7 @@ const RESERVED: [&str; 5] = [
 
 /// The path `path` names, without a trailing slash; refused unless absolute and plain (no empty,
 /// `.` or `..` component) and outside the reserved trees.
-fn checked(path: &str) -> Result<String, String> {
+pub(crate) fn checked(path: &str) -> Result<String, String> {
     let trimmed = path.strip_suffix('/').unwrap_or(path);
     let Some(rest) = trimmed.strip_prefix('/') else {
         return Err(format!("{path:?} is not absolute"));

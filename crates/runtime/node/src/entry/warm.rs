@@ -343,6 +343,13 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(EngineError::invalid("a take's budget is above 0"));
         }
         let deadline = Instant::now() + request.budget;
+        // A take's toolkit mounts are checked and their images held before any stock moves.
+        self.admit_toolkits(
+            &options,
+            false,
+            &agentrun_domain::MountSlots::default(),
+            request.budget,
+        )?;
         // An application restart takes a place of the restore gate, past which it is refused
         // as capacity.
         let _restart_place = if request.restart_application {
@@ -501,6 +508,7 @@ impl<D: Driver + 'static> Engine<D> {
             })
             .map(|(_, _, digest, _)| digest);
         let keep = mounted.forwards.is_empty()
+            && options.toolkits.is_empty()
             && kept.is_some()
             && kept.as_deref()
                 == options
@@ -517,6 +525,7 @@ impl<D: Driver + 'static> Engine<D> {
                     generation.0,
                     binding,
                     &mounted.forwards,
+                    options.toolkits.table().as_deref(),
                 )
                 .map_err(destroy)?;
             }
@@ -549,6 +558,23 @@ impl<D: Driver + 'static> Engine<D> {
                     error,
                 ))
             })?;
+        }
+        // The toolkit mounts after the live mounts, then the export path's placeholder.
+        let toolkit_mounts = options.toolkits.guest_mounts();
+        if !toolkit_mounts.is_empty() {
+            core.guest
+                .mount_toolkits(
+                    &target,
+                    crate::entry::toolkits::EXPORT_PORT,
+                    &toolkit_mounts,
+                    deadline,
+                )
+                .map_err(|error| destroy(guest_failure(sandbox, error)))?;
+        }
+        if let Some(path) = &options.toolkits.export_path {
+            core.guest
+                .place_placeholders(&target, std::slice::from_ref(path), deadline)
+                .map_err(|error| destroy(guest_failure(sandbox, error)))?;
         }
         // Step 6: the owed `after_restore` hook.
         if entry.record.after_restore_owed {
@@ -657,6 +683,10 @@ impl<D: Driver + 'static> Engine<D> {
             network_section(options.network.as_ref()).map_err(TakeFailure::Destroy)?;
         draft.record.mounts =
             super::slots::mounts_section(&options.mounts).map_err(TakeFailure::Destroy)?;
+        let (toolkits, exports) =
+            super::toolkits::sections_of(&options.toolkits).map_err(TakeFailure::Destroy)?;
+        draft.record.toolkits = toolkits;
+        draft.record.exports = exports;
         let mut records = Vec::new();
         if let Some((journal, execution, backend)) = restored {
             draft.record.execution_id = Some(execution);

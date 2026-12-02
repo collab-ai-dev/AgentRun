@@ -152,17 +152,54 @@ fn a_device_mount_waits_for_the_ledger_s_reconciliation() {
 }
 
 #[test]
-fn a_backend_whose_vms_take_no_scratch_drive_yet_refuses_a_scratch_disk_before_any_room() {
+fn a_firecracker_boot_takes_a_scratch_disk_whose_drive_names_the_shared_base() {
     let dir = tempfile::tempdir().unwrap();
     let mounts = plane_over(
         dir.path(),
         Arc::new(MemoryLedger::new()),
         Backend::Firecracker,
     );
+    mounts.plane().reconcile(&|_| false).unwrap();
+    let sandbox = crate::testing::sandbox();
+    mounts
+        .admit_live(sandbox, StartKind::Boot, &requested(vec![scratch("cache")]))
+        .unwrap();
+    let mounted = mounts
+        .set_up_live(
+            sandbox,
+            OperationId::new_create(),
+            Tenancy(0),
+            ExecutionGeneration(1),
+        )
+        .unwrap();
+    assert_eq!(mounted.data_disks.len(), 1);
+    let disk = &mounted.data_disks[0];
+    assert!(disk.scratch && !disk.read_only);
+    assert!(
+        disk.path
+            .as_path()
+            .starts_with(dir.path().join("scratch-bases")),
+        "the drive names the shared base: {}",
+        disk.path
+    );
+    // The plane made no delta of its own: the start's assembly lays the sandbox's.
+    assert!(
+        !dir.path()
+            .join("scratch-deltas")
+            .join(sandbox.to_string())
+            .exists()
+    );
+    assert_eq!(mounted.scratch.len(), 1);
+    assert_eq!(mounted.scratch[0].data_disk, 0);
+    // A teardown removes nothing of the base.
+    mounts.release(sandbox).unwrap();
+    assert!(disk.path.as_path().exists());
+
+    // A restore keeps its checkpoint's drives: a scratch disk is refused before any room.
     let refused = mounts
         .admit_live(
             crate::testing::sandbox(),
-            StartKind::Boot,
+            StartKind::Restore,
             &requested(vec![scratch("cache")]),
         )
         .unwrap_err();

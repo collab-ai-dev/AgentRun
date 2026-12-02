@@ -495,7 +495,7 @@ impl<D: Driver + 'static> Engine<D> {
                         }
                         exiting = Some(backend);
                     }
-                    let captured = captured_on_disk(core, &run.directory)?;
+                    let captured = captured_on_disk(core, &run.directory, CaptureForm::Ends)?;
                     seal_pause(&self.core, entry, &run, &captured, exiting)?;
                     report.sealed += 1;
                     return Ok(());
@@ -526,7 +526,8 @@ impl<D: Driver + 'static> Engine<D> {
                 self.hold(sandbox, live, report);
                 core.gate.gate(sandbox, GateState::Unsettled);
                 if sealed_on_disk(core, &run.directory, &run.staging) {
-                    let captured = captured_on_disk(core, &run.directory)?;
+                    // A snapshot's guest runs on: its disks were cut, not sealed in place.
+                    let captured = captured_on_disk(core, &run.directory, CaptureForm::Resumes)?;
                     seal_snapshot(&self.core, entry, &run, &captured)?;
                     report.sealed += 1;
                     return Ok(());
@@ -1102,8 +1103,13 @@ impl<D: Driver + 'static> Engine<D> {
     }
 }
 
-/// The capture a crash left sealed on disk, as its backend describes it.
-fn captured_on_disk<D: Driver + 'static>(core: &Core<D>, directory: &Path) -> Result<Captured> {
+/// The capture a crash left sealed on disk, as its backend describes it: `form` says whether its
+/// guest ended (disks sealed in place) or ran on (disks cut).
+fn captured_on_disk<D: Driver + 'static>(
+    core: &Core<D>,
+    directory: &Path,
+    form: CaptureForm,
+) -> Result<Captured> {
     let description =
         describe(core, directory).ok_or_else(|| EngineError::ArtifactUnavailable {
             what: format!("the checkpoint in {}", directory.display()),
@@ -1111,7 +1117,7 @@ fn captured_on_disk<D: Driver + 'static>(core: &Core<D>, directory: &Path) -> Re
         })?;
     Ok(Captured {
         capture: Capture {
-            form: CaptureForm::Ends,
+            form,
             dir: directory.to_path_buf(),
             files: Vec::new(),
             memory: MemoryForm::Image,

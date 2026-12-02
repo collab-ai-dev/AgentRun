@@ -81,7 +81,12 @@ pub enum Node {
     /// A magic link to an object no path opens (a pipe, a socket, an anonymous file, a memfd, a
     /// regular file, which opens again through its descriptor): its link text and the object's
     /// stat, which a followed stat answers. A walk ends at it, and its open is the tree's.
-    Object { text: Vec<u8>, stat: Stat },
+    /// `in_tree`: the object is a file of the same tree, so reaching it crosses no mount.
+    Object {
+        text: Vec<u8>,
+        stat: Stat,
+        in_tree: bool,
+    },
 }
 
 /// The pseudo files' part of the view: the nodes of each tree. `inner` is the path inside the

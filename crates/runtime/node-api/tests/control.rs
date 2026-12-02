@@ -1442,3 +1442,44 @@ async fn a_live_policy_update_on_a_node_with_no_native_network_is_refused_before
     .await;
     assert_eq!(read.body["recorded_revision"], 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_export_call_reaches_the_engine_which_refuses_a_sandbox_with_no_export_path() {
+    let node = TestNode::new();
+    let router = node.router();
+    let sandbox = node.create();
+    let id = sandbox.to_string();
+    let path = format!("/internal/v1/sandboxes/{id}/exports");
+    let bad = call(
+        &router,
+        "POST",
+        &path,
+        Some(CONTROL),
+        &[],
+        Some(json!({"not": "a body"})),
+    )
+    .await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
+    let request = json!({
+        "tenant_id": tenant().as_str(),
+        "toolkit": "art1-t0a1b2c3-0123456789abcdef0123456789abcdef",
+        "name": "tools",
+        "digest": format!("sha256:{}", "a".repeat(64)),
+        "size_bytes": 4096,
+    });
+    let refused = call(
+        &router,
+        "POST",
+        &path,
+        Some(CONTROL),
+        &[],
+        Some(request.clone()),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:#}", refused.body);
+    // Another tenant's sandbox is not found.
+    let mut other = request;
+    other["tenant_id"] = json!("zzzzzzzz");
+    let hidden = call(&router, "POST", &path, Some(CONTROL), &[], Some(other)).await;
+    assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{:#}", hidden.body);
+}

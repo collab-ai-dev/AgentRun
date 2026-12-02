@@ -22,11 +22,37 @@ pub fn serve(ctx: &mut ThreadContext, nr: u64) {
     ctx.carry.serve_yourself = false;
     ctx.carry.standing_error = None;
     ctx.carry.standing_count = None;
-    // 2. The identity.
+    // 2. The metrics, while a call metric is on: the number counted before the trace and the
+    //    filter, so a call either decides is counted too, and the rest of the steps timed.
+    if ctx.switches == 0 {
+        serve_steps(ctx);
+        return;
+    }
+    let switches = ctx.switches;
+    let metrics = ctx.metrics.get_or_insert_with(Box::default);
+    if switches & SWITCH_CALLS != 0 {
+        metrics.count(nr);
+    }
+    if switches & SWITCH_LATENCY == 0 {
+        serve_steps(ctx);
+        return;
+    }
+    let start = ctx.kernel.host().cycles();
+    serve_steps(ctx);
+    let cycles = ctx.kernel.host().cycles().wrapping_sub(start);
+    if let Some(m) = ctx.metrics.as_mut() {
+        m.time(cycles);
+    }
+}
+
+/// The steps of a call after its metrics: the identity, the trace and the filter, the dispatch,
+/// then the finish.
+fn serve_steps(ctx: &mut ThreadContext) {
+    // The identity.
     if !settle_identity(ctx) {
         return;
     }
-    // 3. The trace and the filter, each of which may finish the call.
+    // The trace and the filter, each of which may finish the call.
     let work = ctx.thread.work();
     if work != 0 {
         if work & WORK_TRACE_MASK != 0 {
@@ -40,14 +66,14 @@ pub fn serve(ctx: &mut ThreadContext, nr: u64) {
         }
     }
     let nr = ctx.call.nr;
-    // 4. Dispatch.
+    // The dispatch.
     ctx.file_kinds = io::file_kinds(ctx, nr);
-    let result = timed_dispatch(ctx, nr);
-    // 5. A carried call: the next enter runs it.
+    let result = dispatch(ctx, nr);
+    // A carried call: the next enter runs it.
     if ctx.carry.armed {
         return;
     }
-    // 6. Finish.
+    // The finish.
     finish(ctx, nr, result, work & WORK_TRACED != 0);
 }
 
@@ -65,29 +91,6 @@ pub fn redo(ctx: &mut ThreadContext) {
     }
     let traced = ctx.thread.work() & WORK_TRACED != 0;
     finish(ctx, nr, result, traced);
-}
-
-/// The dispatch, counted and timed while a call metric is on. While both switches are off a call
-/// tests one byte of its own context and nothing else.
-fn timed_dispatch(ctx: &mut ThreadContext, nr: u64) -> SysResult<u64> {
-    if ctx.switches == 0 {
-        return dispatch(ctx, nr);
-    }
-    let switches = ctx.switches;
-    let metrics = ctx.metrics.get_or_insert_with(Box::default);
-    if switches & SWITCH_CALLS != 0 {
-        metrics.count(nr);
-    }
-    if switches & SWITCH_LATENCY == 0 {
-        return dispatch(ctx, nr);
-    }
-    let start = ctx.kernel.host().cycles();
-    let result = dispatch(ctx, nr);
-    let cycles = ctx.kernel.host().cycles().wrapping_sub(start);
-    if let Some(m) = ctx.metrics.as_mut() {
-        m.time(cycles);
-    }
-    result
 }
 
 /// Wears the thread's file identity when its credentials changed since the last wear: one compare

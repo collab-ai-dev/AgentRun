@@ -387,7 +387,10 @@ impl FirecrackerDriver {
             }
         }
         // Each writable drive's file (a delta writer) is the VMM account's: the VMM opens it to
-        // read and write, and the node, as root, still reaches it.
+        // read and write, and the node, as root, still reaches it. The other files of its chain
+        // directory (the sealed deltas under the writers) are shared with every VMM's group, to
+        // read.
+        let mut writers = Vec::new();
         for slot in description
             .layout()
             .drives()
@@ -402,6 +405,22 @@ impl FirecrackerDriver {
                     parts,
                     FirecrackerError::host(format!("give {}", file.display()), error),
                 )));
+            }
+            writers.push(file);
+        }
+        if let Some(dir) = chain_dir(&description)
+            && let Ok(entries) = fs::read_dir(&dir)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let sealed = entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && !writers.iter().any(|writer| *writer == path);
+                if sealed && let Err(error) = self.host.share(&path) {
+                    return Err(Box::new((
+                        parts,
+                        FirecrackerError::host(format!("share {}", path.display()), error),
+                    )));
+                }
             }
         }
         let manifest = OwnerManifest {

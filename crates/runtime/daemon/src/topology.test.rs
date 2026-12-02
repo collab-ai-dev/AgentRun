@@ -56,6 +56,7 @@ fn a_bound_slot_completes_the_admit_with_its_hub_tap_listeners_and_gateway() {
         admission: 1,
         policy_digest: "sha256:00".into(),
         forwards: vec![(2049, 40_001)],
+        exports: None,
     };
     net.admit(&admission).unwrap();
     let topology = SlotTopology::new(

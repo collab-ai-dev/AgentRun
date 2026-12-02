@@ -89,6 +89,26 @@ pub fn bind_in_hub(
     ))
 }
 
+/// Gives a live socket `mark` (`SO_MARK`): what a live update's retag does.
+#[cfg(target_os = "linux")]
+pub fn set_mark(socket: &OwnedFd, mark: u32) -> io::Result<()> {
+    socket2::SockRef::from(socket).set_mark(mark)
+}
+
+/// Gives a socket a mark: only Linux marks sockets.
+#[cfg(not(target_os = "linux"))]
+pub fn set_mark(_socket: &OwnedFd, _mark: u32) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a socket mark needs Linux",
+    ))
+}
+
+/// A descriptor of a connected socket, which a live update retags.
+pub fn descriptor_of(stream: &TcpStream) -> Option<OwnedFd> {
+    std::os::fd::AsFd::as_fd(stream).try_clone_to_owned().ok()
+}
+
 /// The pre-NAT destination of an accepted flow (`SO_ORIGINAL_DST`).
 #[cfg(target_os = "linux")]
 pub fn original_destination(stream: &TcpStream) -> io::Result<SocketAddr> {
@@ -119,6 +139,10 @@ pub struct MarkedUpstream;
 
 impl Upstream for MarkedUpstream {
     type Stream = TcpStream;
+
+    fn descriptor(stream: &TcpStream) -> Option<OwnedFd> {
+        descriptor_of(stream)
+    }
 
     async fn connect(&self, destination: SocketAddr, mark: u32) -> io::Result<TcpStream> {
         let socket = marked_socket(destination, mark)?;

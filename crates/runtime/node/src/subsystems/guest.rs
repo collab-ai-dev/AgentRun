@@ -61,6 +61,9 @@ pub struct GuestTarget {
     pub backend_id: BackendId,
     /// The VMM's hybrid vsock socket.
     pub vsock: PathBuf,
+    /// The address the guest reaches the node's servers at: its gateway, on a node with a
+    /// native network.
+    pub gateway: Option<std::net::IpAddr>,
 }
 
 /// Where a hook runs.
@@ -283,6 +286,59 @@ pub trait GuestAgent: Send + Sync {
         _deadline: Instant,
     ) -> Result<(), GuestError> {
         Ok(())
+    }
+
+    /// Has the guest place a read-only placeholder at each of `paths` where nothing is mounted,
+    /// before `deadline`. A link that speaks no mount answers as having placed nothing.
+    fn place_placeholders(
+        &self,
+        _target: &GuestTarget,
+        _paths: &[String],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Ok(())
+    }
+
+    /// Has the guest mount its toolkit mounts from the export server on `port` of its gateway,
+    /// before `deadline`.
+    fn mount_toolkits(
+        &self,
+        _target: &GuestTarget,
+        _port: u16,
+        _mounts: &[agentrun_guest_wire::operations::ToolkitGuestMount],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link mounts no toolkit".to_owned(),
+        })
+    }
+
+    /// Has the guest mount the tree of exports at `path` where it is not mounted, from the
+    /// export server on `port` of its gateway, and look the export `name` up through it, before
+    /// `deadline`.
+    fn mount_export(
+        &self,
+        _target: &GuestTarget,
+        _port: u16,
+        _path: &str,
+        _name: &str,
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link mounts no export".to_owned(),
+        })
+    }
+
+    /// Has the guest mount a scratch disk from its device, before `deadline`.
+    fn mount_block(
+        &self,
+        _target: &GuestTarget,
+        _request: &agentrun_guest_wire::operations::MountBlockRequest,
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link mounts no scratch disk".to_owned(),
+        })
     }
 
     /// Restarts the template's application under `key` with the caller's `environment`, and

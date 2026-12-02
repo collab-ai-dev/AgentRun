@@ -11,8 +11,9 @@
 //! - The audit ([`AuditLog`], [`AuditRecord`]) and the denial log's bound ([`DenialLog`]).
 //! - Admissions, their forwards, flow budgets and usage ([`Admission`]); the worker's side of
 //!   the network channel ([`Worker`], [`channel`]).
-//! - The export server's names and tables ([`export`]), ONC RPC ([`rpc`]) and its programs
-//!   ([`nfs`]).
+//! - The export server's names and tables ([`export`]), ONC RPC ([`rpc`]), its programs
+//!   ([`nfs`]), the user-space EROFS reader of its images ([`erofs`]) and the reads inside them
+//!   ([`images`]).
 //! - The kernel side ([`sys`]): Linux only, a typed refusal elsewhere.
 
 #![forbid(unsafe_code)]
@@ -22,11 +23,15 @@ mod audit;
 mod cache;
 pub mod channel;
 pub mod dns;
+pub mod erofs;
 mod error;
 pub mod export;
+pub mod exports;
 pub mod flow;
 pub mod http1;
+pub mod images;
 mod judge;
+pub mod live;
 mod metrics;
 pub mod nfs;
 mod recognize;

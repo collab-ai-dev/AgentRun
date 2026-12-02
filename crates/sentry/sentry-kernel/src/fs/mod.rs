@@ -25,6 +25,7 @@ pub mod acl;
 pub mod cwd;
 pub mod fd;
 mod fdcalls;
+pub mod fifo;
 pub mod fsapi;
 pub mod handle;
 pub mod holders;
@@ -449,6 +450,8 @@ pub struct KernelPart {
     /// Held across a remount's change of the guest mount and of the view, so two remounts at once
     /// leave the two alike; no hot path takes it.
     pub remount_lock: Lock<()>,
+    /// The write opens of FIFOs, which a blocking read-only open waits for.
+    pub fifos: fifo::Fifos,
 }
 
 impl fmt::Debug for KernelPart {
@@ -470,6 +473,7 @@ impl KernelPart {
             trees: OnceLock::new(),
             views_live: Arc::default(),
             remount_lock: Lock::with_class((), "remount"),
+            fifos: fifo::Fifos::default(),
         })
     }
 

@@ -90,6 +90,11 @@ impl SlotTopology {
         self
     }
 
+    /// The guest's gateway: where it reaches the node's servers.
+    pub fn gateway(&self) -> IpAddr {
+        self.gateway
+    }
+
     /// The hub's path.
     pub fn hub_path(&self) -> &Path {
         &self.hub_path

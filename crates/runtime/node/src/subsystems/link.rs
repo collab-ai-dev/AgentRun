@@ -163,7 +163,150 @@ fn millis_u32(bound: Duration) -> u32 {
     u32::try_from(bound.as_millis()).unwrap_or(u32::MAX)
 }
 
+/// The gateway a target's guest reaches the node's servers at.
+fn gateway_of(target: &GuestTarget) -> Result<std::net::IpAddr, GuestError> {
+    target.gateway.ok_or_else(|| GuestError::Unanswered {
+        reason: "the guest has no gateway: the node runs no native network".to_owned(),
+    })
+}
+
+/// A key of a mount request: the run and what it mounts.
+fn mount_key(target: &GuestTarget, what: &str) -> String {
+    let mut key = format!("{}:{}:{what}", target.sandbox_id, target.generation.0);
+    // A key is bounded: a long one is its digest.
+    if key.len() > 128 {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(key.as_bytes());
+        key = digest.iter().fold(String::from("mount:"), |mut out, byte| {
+            out.push_str(&format!("{byte:02x}"));
+            out
+        });
+    }
+    key
+}
+
 impl GuestAgent for LinkedGuest {
+    fn mount_live(
+        &self,
+        target: &GuestTarget,
+        mounts: &[agentrun_mounts::live::GuestLiveMount],
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        use agentrun_guest_wire::operations::{MountNfsRequest, NfsMount};
+        let Some(first) = mounts.first() else {
+            return Ok(());
+        };
+        let server = gateway_of(target)?.to_string();
+        let generation = first.generation.wire();
+        let request = MountNfsRequest {
+            generation,
+            mounts: mounts
+                .iter()
+                .map(|mount| NfsMount {
+                    name: mount.name.to_string(),
+                    guest_path: mount.guest_path.as_str().to_owned(),
+                    server: server.clone(),
+                    port: u32::from(mount.gateway_port),
+                    read_only: mount.read_only,
+                    cache: mount.cached,
+                })
+                .collect(),
+        };
+        let key = mount_key(target, &format!("mount-nfs:{generation}"));
+        let bound = deadline.saturating_duration_since(Instant::now());
+        match self.ask(target, &key, AgentRequest::MountNfs(request), bound)? {
+            AgentResponse::NfsMounted(_) => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn place_placeholders(
+        &self,
+        target: &GuestTarget,
+        paths: &[String],
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        use agentrun_guest_wire::operations::PlaceNfsPlaceholdersRequest;
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let key = mount_key(target, &format!("placeholders:{}", paths.join(",")));
+        let bound = deadline.saturating_duration_since(Instant::now());
+        let request = AgentRequest::PlaceNfsPlaceholders(PlaceNfsPlaceholdersRequest {
+            guest_paths: paths.to_vec(),
+        });
+        match self.ask(target, &key, request, bound)? {
+            AgentResponse::NfsPlaceholdersPlaced(_) => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn mount_toolkits(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        mounts: &[agentrun_guest_wire::operations::ToolkitGuestMount],
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        use agentrun_guest_wire::operations::MountToolkitsRequest;
+        let request = MountToolkitsRequest {
+            server: gateway_of(target)?.to_string(),
+            port: u32::from(port),
+            mounts: mounts.to_vec(),
+        };
+        let key = mount_key(target, "mount-toolkits");
+        let bound = deadline.saturating_duration_since(Instant::now());
+        match self.ask(target, &key, AgentRequest::MountToolkits(request), bound)? {
+            AgentResponse::ToolkitsMounted(_) => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn mount_export(
+        &self,
+        target: &GuestTarget,
+        port: u16,
+        path: &str,
+        name: &str,
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        use agentrun_guest_wire::operations::MountExportRequest;
+        let request = MountExportRequest {
+            server: gateway_of(target)?.to_string(),
+            port: u32::from(port),
+            path: path.to_owned(),
+            name: name.to_owned(),
+        };
+        let key = mount_key(target, &format!("mount-export:{name}"));
+        let bound = deadline.saturating_duration_since(Instant::now());
+        match self.ask(target, &key, AgentRequest::MountExport(request), bound)? {
+            AgentResponse::ExportMounted(_) => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn mount_block(
+        &self,
+        target: &GuestTarget,
+        request: &agentrun_guest_wire::operations::MountBlockRequest,
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        let key = mount_key(
+            target,
+            &format!("mount-block:{}:{}", request.name, request.generation),
+        );
+        let bound = deadline.saturating_duration_since(Instant::now());
+        match self.ask(
+            target,
+            &key,
+            AgentRequest::MountBlock(request.clone()),
+            bound,
+        )? {
+            AgentResponse::BlockMounted(_) => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     fn wait_ready(
         &self,
         target: &GuestTarget,

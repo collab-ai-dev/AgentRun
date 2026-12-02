@@ -414,7 +414,7 @@ fn node_file(
         String::new()
     };
     let vmm = if crate::real::is_real() {
-        crate::real::node_file_sections(TEMPLATE, root_path)?
+        crate::real::node_file_sections(TEMPLATE, root_path, &setup.name)?
     } else {
         "[vmm]\nbackend = \"simulated\"\n".to_owned()
     };
@@ -647,10 +647,10 @@ impl Node {
     pub fn start_net(&mut self) -> Outcome {
         if crate::real::is_real() {
             let data = self.data;
-            let mut process = Proc::spawn(
+            let mut process = Proc::spawn_net(
                 &["net", "--config", &self.node_file()],
                 &log_path(&self.root, "net"),
-                None,
+                crate::real::net_uid(&self.setup.name)?,
             )?;
             let waited = until(
                 "the network process listens",
@@ -728,6 +728,12 @@ impl Node {
         Ok(())
     }
 
+    /// Whether a real node's control process logged `what`.
+    pub fn control_log_holds(&self, what: &str) -> bool {
+        std::fs::read_to_string(log_path(&self.root, "control"))
+            .is_ok_and(|text| text.contains(what))
+    }
+
     /// The node file's path.
     fn node_file(&self) -> String {
         self.root.join("node.toml").display().to_string()
@@ -794,7 +800,8 @@ impl Node {
     pub fn client_with(&self, token: &str) -> Result<agentrun_sdk::Client, String> {
         agentrun_sdk::Client::builder(format!("http://{}", self.api))
             .token(token)
-            .request_timeout(Duration::from_secs(30))
+            // A nested host's guests start slower: a burst waits longer there.
+            .request_timeout(Duration::from_secs(if crate::real::is_real() { 180 } else { 30 }))
             .build()
             .map_err(|e| e.to_string())
     }
@@ -819,7 +826,10 @@ impl Drop for Node {
                     host.crash(backend);
                 }
             }
-            Host::Real(host) => host.remove(),
+            Host::Real(host) => {
+                host.remove();
+                crate::real::stop_worker_units(&self.root);
+            }
         }
     }
 }

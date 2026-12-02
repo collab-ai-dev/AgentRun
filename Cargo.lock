@@ -676,6 +676,7 @@ version = "0.1.0"
 dependencies = [
  "agentrun-error",
  "agentrun-identity",
+ "agentrun-image-builder",
  "agentrun-metrics",
  "agentrun-network-policy",
  "agentrun-node-channel",
@@ -694,6 +695,7 @@ dependencies = [
  "sha2 0.10.9",
  "snafu",
  "socket2",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-util",

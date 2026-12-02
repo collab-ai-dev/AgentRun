@@ -287,6 +287,16 @@ fn open_target(
     follow: bool,
 ) -> SysResult<Opened> {
     if let Some(tree) = t.tree() {
+        // A create: an existing node with `O_EXCL` answers `EEXIST`; a missing one in `/proc`
+        // the lookup's error, in another tree `EROFS`.
+        if flags & O_CREAT != 0 {
+            match super::trees::lookup(ctx, tree, &path::tree_path(&t.rel)) {
+                Ok(_) if flags & O_EXCL != 0 => return Err(Errno::EEXIST),
+                Ok(_) => {}
+                Err(e) if tree == super::trees::Tree::Proc => return Err(e),
+                Err(_) => return Err(Errno::EROFS),
+            }
+        }
         // A followed link, or a magic link to an object a path opens, goes to the walk.
         if follow {
             match super::trees::lookup(ctx, tree, &path::tree_path(&t.rel)) {
@@ -305,7 +315,28 @@ fn open_target(
     } else {
         gflags
     };
-    let (fd, id) = path::open_target(ctx, t, gflags, mode)?;
+    let blocking = flags & O_NONBLOCK == 0;
+    let (fd, id) = match path::open_target(ctx, t, gflags, mode) {
+        // No reader yet: a blocking write-only open of a FIFO waits for one.
+        Err(e)
+            if e == Errno::ENXIO
+                && blocking
+                && flags & O_ACCMODE == O_WRONLY
+                && path::stat_target(ctx, t, follow).is_ok_and(|s| s.kind() == S_IFIFO) =>
+        {
+            super::fifo::wait_for_reader(ctx, || path::open_target(ctx, t, gflags, mode))?
+        }
+        answer => answer?,
+    };
+    if id.kind == S_IFIFO {
+        match flags & O_ACCMODE {
+            O_WRONLY | super::types::O_RDWR => ctx.kernel.fs.fifos.opened_for_write(&id),
+            _ if blocking && flags & O_PATH == 0 => {
+                super::fifo::wait_for_writer(ctx, fd.raw(), &id)?;
+            }
+            _ => {}
+        }
+    }
     Ok(Opened::Real(t.clone(), fd, id))
 }
 

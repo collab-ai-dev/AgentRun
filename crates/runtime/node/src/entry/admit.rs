@@ -21,7 +21,7 @@ use snafu::ResultExt;
 use crate::engine::Core;
 use crate::error::{EngineError, Result, StoreSnafu};
 use crate::kp;
-use crate::subsystems::EgressAdmission;
+use crate::subsystems::{EgressAdmission, ExportTableEntry};
 
 /// The shard table an admission's record is encoded for.
 const TABLE: &str = "native_admissions";
@@ -91,6 +91,10 @@ pub(crate) struct AdmissionRecord {
     pub(crate) policy_digest: String,
     #[serde(default)]
     pub(crate) forwards: Vec<(u16, u16)>,
+    /// The export table the admission serves; none where the run has neither a toolkit mount
+    /// nor an export path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) exports: Option<Vec<ExportTableEntry>>,
 }
 
 /// The mark ledger, resumed from the store at its first use.
@@ -224,6 +228,7 @@ pub(crate) fn grant(
         admission: record.admission,
         policy_digest: record.policy_digest.clone(),
         forwards: record.forwards.clone(),
+        exports: record.exports.clone(),
     }
 }
 
@@ -288,13 +293,15 @@ pub(crate) fn record_admission<D: Driver + 'static>(
             admission: admission.admission,
             policy_digest: admission.policy_digest.clone(),
             forwards: admission.forwards.clone(),
+            exports: admission.exports.clone(),
         },
     )
 }
 
 /// Opens an admission of the run of `sandbox` at `generation` under `binding`, with the live
-/// mounts' `forwards`: a new mark, recorded `open`, then told to the network plane. An admission
-/// that may still be open is closed first. Answers the mark.
+/// mounts' `forwards` and the run's export table, `exports`: a new mark, recorded `open`, then
+/// told to the network plane. An admission that may still be open is closed first. Answers the
+/// mark.
 pub(crate) fn open_admission<D: Driver + 'static>(
     core: &Core<D>,
     operation: &OperationId,
@@ -302,6 +309,7 @@ pub(crate) fn open_admission<D: Driver + 'static>(
     generation: u64,
     binding: &NetworkBinding,
     forwards: &[(u16, u16)],
+    exports: Option<&[ExportTableEntry]>,
 ) -> Result<u32> {
     let previous = core
         .store
@@ -325,6 +333,7 @@ pub(crate) fn open_admission<D: Driver + 'static>(
         admission: count,
         policy_digest: binding.policy_digest.clone(),
         forwards: forwards.to_vec(),
+        exports: exports.map(<[ExportTableEntry]>::to_vec),
     };
     // A place in an egress worker group before anything records the admission open: with
     // none prepared the start is refused, retryably, and the mark taken is never used.
@@ -419,18 +428,32 @@ pub(crate) fn reopen_admission_with<D: Driver + 'static>(
         return Ok(None);
     };
     let sandbox = entry.sandbox_id;
+    let last = core
+        .store
+        .shard_for(&sandbox)
+        .read(|view| view.admission(&sandbox))
+        .context(StoreSnafu)?
+        .and_then(|row| record_of(&row));
     let forwards = match forwards {
         Some(forwards) => forwards.to_vec(),
-        None => core
-            .store
-            .shard_for(&sandbox)
-            .read(|view| view.admission(&sandbox))
-            .context(StoreSnafu)?
-            .and_then(|row| record_of(&row))
-            .map(|record| record.forwards)
+        None => last
+            .as_ref()
+            .map(|record| record.forwards.clone())
             .unwrap_or_default(),
     };
-    open_admission(core, operation, sandbox, generation, &binding, &forwards).map(Some)
+    // The run serves the same export table, its indexes kept: the guest's handles name them.
+    let exports = crate::entry::toolkits::export_table_of(entry)
+        .or_else(|| last.and_then(|record| record.exports));
+    open_admission(
+        core,
+        operation,
+        sandbox,
+        generation,
+        &binding,
+        &forwards,
+        exports.as_deref(),
+    )
+    .map(Some)
 }
 
 /// Closes the sandbox's admission where one may be open: recorded `closing`, retired by the
@@ -505,10 +528,16 @@ pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize
             }) && core.live.filed(&sandbox).is_some();
             match (phase, runs, record_of(&row), u32::try_from(row.mark)) {
                 (AdmissionPhase::Open, true, Some(record), Ok(mark)) => {
-                    if let Err(error) =
-                        core.network
-                            .admit(&grant(sandbox, row.generation, mark, &record))
+                    let mut admission = grant(sandbox, row.generation, mark, &record);
+                    // The row's exports are the table's: an export recorded there after the
+                    // admission opened is served too.
+                    if let Some(table) = core
+                        .row(&sandbox)
+                        .and_then(|entry| crate::entry::toolkits::export_table_of(&entry))
                     {
+                        admission.exports = Some(table);
+                    }
+                    if let Err(error) = core.network.admit(&admission) {
                         tracing::warn!(%sandbox, %error, "an admission was not restated");
                     }
                     told += 1;

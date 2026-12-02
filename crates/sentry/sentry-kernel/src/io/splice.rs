@@ -734,6 +734,15 @@ fn sys_copy_file_range(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (Some(i), Some(o)) = (input.raw(), output.raw()) else {
         return Err(Errno::EINVAL);
     };
+    // A range past the largest offset, from either side, answers `EOVERFLOW` before the length
+    // is cut, as the guest kernel counts it.
+    let past = |at: Option<u64>| {
+        let count = len as i64;
+        count < 0 || (at.unwrap_or(0) as i64).checked_add(count).is_none()
+    };
+    if past(oin) || past(oout) {
+        return Err(Errno::EOVERFLOW);
+    }
     let mut len = len.min(MAX_RW_COUNT) as usize;
     let limit = ctx.process.fsize_limit();
     if limit != RLIM_INFINITY {

@@ -226,6 +226,7 @@ fn admission(
         admission: 1,
         policy_digest: "sha256:aa".to_owned(),
         forwards: vec![(2_049, 20_001)],
+        exports: None,
     }
 }
 

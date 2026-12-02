@@ -104,15 +104,8 @@ impl Sched {
     /// The I/O priority `ioprio_get` reads: the stored one, or for class none the class and
     /// level the nice and the policy give.
     pub fn io_priority(&self) -> u32 {
-        if self.ioprio >> IOPRIO_CLASS_SHIFT & 7 != IOPRIO_CLASS_NONE {
-            return self.ioprio;
-        }
-        let class = match self.policy {
-            SCHED_IDLE => IOPRIO_CLASS_IDLE,
-            SCHED_FIFO | SCHED_RR => IOPRIO_CLASS_RT,
-            _ => IOPRIO_CLASS_BE,
-        };
-        (class << IOPRIO_CLASS_SHIFT) | ((self.nice + 20) / 5) as u32
+        // The guest kernel answers the value set, `IOPRIO_CLASS_NONE` and level 0 until one is.
+        self.ioprio
     }
 
     /// The `priority` field of `/proc/<pid>/stat`: `20 + nice`, or `-1 - priority` for a

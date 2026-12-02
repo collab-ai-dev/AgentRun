@@ -562,6 +562,8 @@ pub struct FakeHost {
     pub given: Mutex<Vec<PathBuf>>,
     /// The chain directory each launch asked its VMM to reach.
     pub chain_dirs: Mutex<Vec<Option<PathBuf>>>,
+    /// The files the driver shared with every VMM's group.
+    pub shared: Mutex<Vec<PathBuf>>,
     view: FakeView,
 }
 
@@ -608,6 +610,7 @@ impl FakeHost {
             armed: Mutex::new(Vec::new()),
             given: Mutex::new(Vec::new()),
             chain_dirs: Mutex::new(Vec::new()),
+            shared: Mutex::new(Vec::new()),
             view,
         })
     }
@@ -646,6 +649,7 @@ impl FakeHost {
             armed: Mutex::new(Vec::new()),
             given: Mutex::new(Vec::new()),
             chain_dirs: Mutex::new(Vec::new()),
+            shared: Mutex::new(Vec::new()),
             view: FakeView::default(),
         });
         *host.view.live.lock() = other.view.live.lock().clone();
@@ -762,7 +766,8 @@ impl VmmHost for FakeHost {
         Ok(())
     }
 
-    fn share(&self, _path: &Path) -> std::io::Result<()> {
+    fn share(&self, path: &Path) -> std::io::Result<()> {
+        self.shared.lock().push(path.to_path_buf());
         Ok(())
     }
 

@@ -1146,6 +1146,31 @@ impl NetworkPlane for NativeNetwork {
         true
     }
 
+    fn gateway(&self) -> Option<std::net::IpAddr> {
+        Some(self.topology.gateway())
+    }
+
+    fn add_exports(
+        &self,
+        admission: &EgressAdmission,
+        entries: &[agentrun_node::subsystems::ExportTableEntry],
+        deadline: Instant,
+    ) -> std::result::Result<(), String> {
+        let wired = entries
+            .iter()
+            .map(|entry| {
+                agentrun_node::subsystems::export_entry(entry)
+                    .ok_or_else(|| format!("an export entry's digest `{}`", entry.digest))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let key = (admission.epoch, admission.mark);
+        self.feeds.add_exports(key, wired, deadline)?;
+        // Restated with them from now on.
+        self.net
+            .add_exports(admission.epoch, admission.mark, entries);
+        Ok(())
+    }
+
     fn policy_step(
         &self,
         sandbox: SandboxId,

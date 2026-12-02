@@ -78,6 +78,8 @@ pub struct LinuxHost {
     pub maker: Maker,
     /// The names the view's requests made in the scratch tmpfs, and the trash.
     scratch: Scratch,
+    /// The guest's sysfs trees the sentry's `/sys` shows.
+    pub sys_trees: super::sysfs::SysTrees,
 }
 
 impl std::fmt::Debug for LinuxHost {
@@ -170,6 +172,8 @@ pub struct HostParts {
     pub maker: Option<OwnedFd>,
     /// The sentry's mount namespace, for the maker's tmpfs and mount requests.
     pub mount_ns: Option<OwnedFd>,
+    /// The guest's sysfs trees the sentry's `/sys` shows.
+    pub sys_trees: super::sysfs::SysTrees,
 }
 
 impl LinuxHost {
@@ -214,6 +218,7 @@ impl LinuxHost {
             magics: RwLock::new(HashMap::new()),
             reuse: AtomicBool::new(true),
             maker: Maker::new(parts.maker, parts.mount_ns),
+            sys_trees: parts.sys_trees,
             scratch: Scratch::default(),
         }))
     }
@@ -306,21 +311,15 @@ pub fn exec_file(fd: i32, execute: bool, read: bool) -> SysResult<ExecFile> {
 
 /// Opens the object of `fd` again through the sentry's own `/proc/self/fd/<fd>`, read-only and
 /// non-blocking, in the identity the thread wears; no right is checked past the guest's own open.
-#[allow(unsafe_code)]
 pub fn exec_reopen(fd: i32) -> SysResult<ExecFile> {
-    let path = cpath(format!("/proc/self/fd/{fd}").as_bytes())?;
-    // SAFETY: the path is a NUL-terminated string borrowed for the call.
-    let new = unsafe {
-        call(
-            libc::SYS_openat,
-            args(&[
-                libc::AT_FDCWD as i64 as u64,
-                path.as_ptr() as u64,
-                (libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64,
-                0,
-            ]),
-        )
-    }? as i32;
+    // `openat2`, the one open the sentry's own filter allows.
+    let new = sys::openat2(
+        libc::AT_FDCWD,
+        format!("/proc/self/fd/{fd}").as_bytes(),
+        (libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) as u64,
+        0,
+        0,
+    )?;
     let file = exec_file(new, false, false);
     if file.is_err() {
         let _ = sys::close(new);

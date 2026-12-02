@@ -410,10 +410,12 @@ impl MountPlane {
                     .map_or(crate::declaration::CachePreset::SharedConservative, |p| {
                         p.cache()
                     });
+                // One daemon per frontend: the exporter names its sandbox.
                 let exporter = SessionIdentity::Exporter {
                     inner: inner.id(),
                     access: directory.access,
                     cache,
+                    holder: sandbox,
                 };
                 (exporter, Some(inner))
             }
@@ -585,6 +587,20 @@ impl MountPlane {
                 let Endpoint::ScratchBase { path: base, .. } = &endpoint else {
                     return conflict(declaration.name().to_string(), "not a scratch base");
                 };
+                if self.matrix.backend != Backend::Simulated {
+                    // The drive names the shared base: the VM's local assembly lays the
+                    // sandbox's copy-on-write delta over it, so the plane makes none.
+                    let binding = Binding::ScratchDisk {
+                        delta: base.clone(),
+                        size_bytes: shape.size_bytes(),
+                    };
+                    let recorded = AttachmentRecord {
+                        endpoint: Some(endpoint.clone()),
+                        binding: Some(binding),
+                        ..row
+                    };
+                    return self.swap_attachment(AttachmentPhase::Prepared, &recorded);
+                }
                 let delta = self.delta_path(&row.sandbox, declaration.name())?;
                 if !row.files.contains(&delta) {
                     // The row names the file before it is made.

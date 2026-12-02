@@ -13,6 +13,9 @@
 //!   gone, and ends the plane's retirement. A `Retire` for an admission no group holds is
 //!   retired at once.
 //!
+//! - An `Admit` that carries an export table is preceded by an `ExportImage` for each image it
+//!   names, the image's file attached read-only; an export call's `ExportAdd` likewise, and it
+//!   waits for the worker's `ExportAdded` of its ask, until its deadline.
 //! - A live policy update's `PolicyTransfer` is the one message that waits: [`EgressFeeds::transfer`]
 //!   queues it on the feed of the group that serves the admission (its replacement placed in
 //!   the same group) and waits for the worker's `PolicyTransferAck` of that operation, admission
@@ -154,6 +157,8 @@ struct FeedState {
     retiring: AHashMap<Key, Placed>,
     feeds: AHashMap<Uuid, Feed>,
     waiters: AHashMap<TransferKey, Waiter>,
+    /// Export additions waiting for their answer, by ask.
+    export_waiters: AHashMap<u64, Waiter>,
 }
 
 /// Where a worker's confirmation of a retirement goes besides the plane and the supervisor.
@@ -172,6 +177,9 @@ pub struct EgressFeeds {
     on_retired: OnRetired,
     state: Mutex<FeedState>,
     connections: std::sync::atomic::AtomicU64,
+    /// The directory of the toolkit images an export table names.
+    images: OnceLock<PathBuf>,
+    asks: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for EgressFeeds {
@@ -203,7 +211,120 @@ impl EgressFeeds {
             on_retired,
             state: Mutex::new(FeedState::default()),
             connections: std::sync::atomic::AtomicU64::new(1),
+            images: OnceLock::new(),
+            asks: std::sync::atomic::AtomicU64::new(1),
         })
+    }
+
+    /// Hands export images from `dir` (one file per digest, named by its hex); set once.
+    pub fn serve_images_from(&self, dir: PathBuf) {
+        let _ = self.images.set(dir);
+    }
+
+    /// The frames that hand the worker each image `entries` name: its digest and length, its
+    /// file attached read-only. An image the node does not hold is logged and left out: the
+    /// worker then refuses the table that names it.
+    fn image_frames(&self, entries: &[wire::ExportEntry]) -> Vec<Outgoing> {
+        let mut out = Vec::new();
+        let mut seen: Vec<&[u8]> = Vec::new();
+        for entry in entries {
+            if seen.contains(&entry.digest.as_slice()) {
+                continue;
+            }
+            seen.push(&entry.digest);
+            let Some(dir) = self.images.get() else {
+                tracing::warn!("no toolkit image directory: an export image is not handed over");
+                continue;
+            };
+            let name: String = entry
+                .digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let path = dir.join(name);
+            let opened = std::fs::File::open(&path).and_then(|file| {
+                let length = file.metadata()?.len();
+                Ok((OwnedFd::from(file), length))
+            });
+            let (file, length) = match opened {
+                Ok(opened) => opened,
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "an export image is not held");
+                    continue;
+                }
+            };
+            let message = wire::to_net::Message::ExportImage(wire::ExportImage {
+                digest: entry.digest.clone(),
+                length,
+            });
+            match encode_frame(&envelope(message)) {
+                Ok(frame) => out.push(Outgoing {
+                    frame,
+                    descriptor: Some(file),
+                }),
+                Err(error) => tracing::error!(%error, "an export image does not encode"),
+            }
+        }
+        out
+    }
+
+    /// Adds `entries` to the export table of the served admission `key` and waits for the
+    /// worker's answer until `deadline`: each image handed over first.
+    pub fn add_exports(
+        &self,
+        key: Key,
+        entries: Vec<wire::ExportEntry>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let ask = self.asks.fetch_add(1, Ordering::AcqRel);
+        let (answer, answered) = mpsc::sync_channel(1);
+        {
+            let mut state = self.state.lock();
+            let placed = state
+                .placed
+                .get(&key)
+                .copied()
+                .ok_or_else(|| "no egress worker group serves the admission".to_owned())?;
+            let mut frames = self.image_frames(&entries);
+            let feed = self.feed(&mut state, placed.group);
+            let Some(connection) = feed.live().map(|connection| connection.id) else {
+                return Err("the egress worker's feed is not connected".to_owned());
+            };
+            let message = wire::to_net::Message::ExportAdd(wire::ExportAdd {
+                ask,
+                key: Some(wire_key(key)),
+                entries,
+            });
+            let frame = encode_frame(&envelope(message)).map_err(|error| error.to_string())?;
+            frames.push(Outgoing {
+                frame,
+                descriptor: None,
+            });
+            Self::queue(feed, frames);
+            state
+                .export_waiters
+                .insert(ask, Waiter { connection, answer });
+        }
+        let outcome = answered
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| Err("the egress worker did not answer in time".to_owned()));
+        self.state.lock().export_waiters.remove(&ask);
+        outcome
+    }
+
+    /// A worker answered an export addition on connection `connection`.
+    fn export_answered(&self, connection: u64, added: &wire::ExportAdded) {
+        let state = self.state.lock();
+        if let Some(waiter) = state
+            .export_waiters
+            .get(&added.ask)
+            .filter(|waiter| waiter.connection == connection)
+        {
+            let _ = waiter.answer.try_send(match &added.refused {
+                None => Ok(()),
+                Some(reason) => Err(reason.clone()),
+            });
+        }
     }
 
     /// The supervisor that places executions in groups; set once.
@@ -283,6 +404,10 @@ impl EgressFeeds {
                 return out;
             }
         };
+        // Each image the admission's table names reaches the worker before the table.
+        if let Some(exports) = &admit.exports {
+            out.extend(self.image_frames(&exports.entries));
+        }
         match encode_frame(&envelope(wire::to_net::Message::Admit(admit))) {
             Ok(frame) => out.push(Outgoing {
                 frame,
@@ -499,10 +624,10 @@ impl EgressFeeds {
         }
     }
 
-    /// Connection `connection` ended: every transfer waiting on it fails.
+    /// Connection `connection` ended: every transfer and export addition waiting on it fails.
     fn ended(&self, connection: u64) {
         let state = self.state.lock();
-        for waiter in state.waiters.values() {
+        for waiter in state.waiters.values().chain(state.export_waiters.values()) {
             if waiter.connection == connection {
                 let _ = waiter
                     .answer
@@ -661,6 +786,9 @@ fn read_answers(mut reader: UnixStream, feeds: &std::sync::Weak<EgressFeeds>, co
             }
             Some(wire::from_net::Message::PolicyTransferAck(ack)) => {
                 feeds.acknowledged(connection, &ack);
+            }
+            Some(wire::from_net::Message::ExportAdded(added)) => {
+                feeds.export_answered(connection, &added);
             }
             Some(wire::from_net::Message::Refused(refused)) => {
                 tracing::warn!(reason = %refused.reason, "an egress worker refused its feed");

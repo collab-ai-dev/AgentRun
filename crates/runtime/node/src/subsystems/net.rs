@@ -100,9 +100,42 @@ fn admit_message(admission: &EgressAdmission, slot: Option<&SlotFacts>) -> wire:
                 }),
             })
             .collect(),
-        exports: None,
+        exports: admission.exports.as_ref().map(|entries| wire::Exports {
+            guests: vec![wire::Listener {
+                address: address(gateway),
+                port: u32::from(crate::entry::toolkits::EXPORT_PORT),
+            }],
+            entries: entries.iter().filter_map(export_entry).collect(),
+        }),
         counters: None,
     }
+}
+
+/// The SHA-256 bytes of a `sha256:<hex>` digest.
+pub fn digest_bytes(digest: &str) -> Option<[u8; 32]> {
+    let hex = digest.strip_prefix("sha256:")?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (at, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(at * 2..at * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// One entry of an export table as the network channel carries it.
+pub fn export_entry(entry: &crate::subsystems::ExportTableEntry) -> Option<wire::ExportEntry> {
+    Some(wire::ExportEntry {
+        index: entry.index,
+        tree: match entry.tree {
+            crate::subsystems::ExportTree::Mounts => wire::ExportTree::Mounts as i32,
+            crate::subsystems::ExportTree::Exports => wire::ExportTree::Exports as i32,
+        },
+        name: entry.name.clone(),
+        digest: digest_bytes(&entry.digest)?.to_vec(),
+        toolkit: entry.toolkit.clone(),
+    })
 }
 
 /// The desktop devices' names in a VMM's run directory.
@@ -313,6 +346,26 @@ impl NetPlane {
             link.send(admit);
         }
         *self.admissions_to.lock() = Some(link);
+    }
+
+    /// Adds `entries` to the export table of the admission keyed `(epoch, mark)`, as the plane
+    /// restates it from now on; an entry it holds already is kept once. Sends nothing: the
+    /// caller added them to the serving worker's table itself.
+    pub fn add_exports(
+        &self,
+        epoch: u64,
+        mark: u32,
+        entries: &[crate::subsystems::ExportTableEntry],
+    ) {
+        let mut state = self.state.lock();
+        if let Some(admission) = state.admissions.get_mut(&(epoch, mark)) {
+            let table = admission.exports.get_or_insert_with(Vec::new);
+            for entry in entries {
+                if !table.contains(entry) {
+                    table.push(entry.clone());
+                }
+            }
+        }
     }
 
     /// The `Admit` of the admission keyed `(epoch, mark)` as the plane would send it now, with

@@ -76,6 +76,15 @@ impl RemountGeneration {
     pub const fn execution(&self) -> ExecutionGeneration {
         self.execution
     }
+
+    /// The generation as the guest wire carries it: the tenancy in the high 32 bits, the
+    /// execution generation in the low, each held to its half, so a later generation is a
+    /// larger number.
+    pub fn wire(&self) -> u64 {
+        let tenancy = self.tenancy.0.min(u64::from(u32::MAX));
+        let execution = self.execution.0.min(u64::from(u32::MAX));
+        (tenancy << 32) | execution
+    }
 }
 
 /// A live mount as the agent mounts it, after readiness and the scratch disks: an empty

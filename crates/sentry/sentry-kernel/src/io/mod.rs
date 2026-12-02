@@ -25,6 +25,7 @@
 
 pub mod aio;
 pub mod asyncio;
+pub mod carry;
 pub mod epoll;
 pub mod fcntl;
 pub mod file;
@@ -33,6 +34,7 @@ pub mod inotify;
 pub mod ioctl;
 pub mod locks;
 pub mod make;
+pub mod mirror;
 pub mod poll;
 pub mod rw;
 pub mod sig;
@@ -72,6 +74,8 @@ pub struct KernelPart {
     pub locks: Arc<locks::LockTable>,
     /// The sum of the AIO contexts' capacities.
     pub aio: aio::AioTotal,
+    /// The inotify watches of `/proc` and `/sys` nodes, through their mirrors.
+    pub mirrors: mirror::Mirrors,
 }
 
 impl KernelPart {
@@ -190,6 +194,29 @@ pub trait HostIo {
     fn inotify_add_watch(&self, ifd: i32, target: i32, mask: u32) -> SysResult<i32>;
 
     fn inotify_rm_watch(&self, ifd: i32, wd: i32) -> SysResult<()>;
+
+    /// Makes, as the sentry, the mirror of the sentry tree node at `path` (absolute, plain names)
+    /// in the scratch tmpfs: the directories along its path, and the node, a file of one newline
+    /// byte of mode 0666, or with `entries` a directory holding such a file for each. Answers an
+    /// `O_PATH` descriptor of the node. `ENOENT` where the sentry has no scratch tmpfs.
+    fn mirror_make(&self, _path: &[u8], _entries: Option<&[Vec<u8>]>) -> SysResult<i32> {
+        Err(crate::platform::Errno::ENOENT)
+    }
+
+    /// Opens the mirror of `path` with `flags`, in the worn identity.
+    fn mirror_open(&self, _path: &[u8], _flags: u32) -> SysResult<i32> {
+        Err(crate::platform::Errno::ENOENT)
+    }
+
+    /// Removes the mirror of `path` with its tree, then each directory above it that holds
+    /// nothing else.
+    fn mirror_remove(&self, _path: &[u8]) {}
+
+    /// The watch descriptors the guest's inotify instance `ifd` holds now; none where they cannot
+    /// be read.
+    fn inotify_watches(&self, _ifd: i32) -> Option<Vec<i32>> {
+        None
+    }
 
     /// The guest's `getrandom`, at most 1 MiB.
     fn io_random(&self, buf: &mut [u8]) -> SysResult<usize>;

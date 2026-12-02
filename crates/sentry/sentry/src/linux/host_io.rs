@@ -308,11 +308,47 @@ impl HostIo for LinuxHost {
         sys::read_file(-100, &path, 1 << 20)
     }
 
+    fn mirror_make(&self, path: &[u8], entries: Option<&[Vec<u8>]>) -> SysResult<i32> {
+        if !self.maker.confined() {
+            return Err(Errno::ENOENT);
+        }
+        super::mirror::make(self, path, entries)
+    }
+
+    fn mirror_open(&self, path: &[u8], flags: u32) -> SysResult<i32> {
+        if !self.maker.confined() {
+            return Err(Errno::ENOENT);
+        }
+        super::mirror::open_mirror(path, flags)
+    }
+
+    /// From the instance's `fdinfo`: one `inotify wd:<n> ...` line a watch.
+    fn inotify_watches(&self, ifd: i32) -> Option<Vec<i32>> {
+        let text =
+            sys::read_file(-100, format!("/proc/self/fdinfo/{ifd}").as_bytes(), 1 << 16).ok()?;
+        Some(super::mirror::watch_descriptors(&text))
+    }
+
+    fn mirror_remove(&self, path: &[u8]) {
+        if self.maker.confined() {
+            super::mirror::remove(self, path);
+        }
+    }
+
+    fn guest_sys(
+        &self,
+        tree: agentrun_sentry_kernel::io::SysTree,
+        path: &[u8],
+    ) -> SysResult<agentrun_sentry_kernel::io::GuestSys> {
+        self.sys_trees.node(tree, path)
+    }
+
     fn sentry_thread_status(&self, host_tid: i32) -> Option<(Vec<u8>, Option<[u64; 2]>)> {
-        let own = format!("/proc/{}/status", self.pid());
+        // Through `/proc/self`, the one process directory a confined sentry's rules name.
+        let own = "/proc/self/status".to_owned();
         let read = |path: String| sys::read_file(-100, path.as_bytes(), 1 << 16).ok();
         let (text, base) = match (host_tid > 0)
-            .then(|| read(format!("/proc/{}/task/{host_tid}/status", self.pid())))
+            .then(|| read(format!("/proc/self/task/{host_tid}/status")))
             .flatten()
         {
             Some(t) => (t, Some(super::host::switch_base(host_tid))),

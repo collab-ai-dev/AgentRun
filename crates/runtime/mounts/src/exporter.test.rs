@@ -36,6 +36,7 @@ fn session(shared: &Path, access: MountAccess, cache: CachePreset) -> SessionRec
             inner: inner.id(),
             access,
             cache,
+            holder: crate::test_support::sandbox(),
         },
         OperationId::new_create(),
         1,

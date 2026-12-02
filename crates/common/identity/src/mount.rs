@@ -119,10 +119,16 @@ impl MountSessionId {
     }
 
     /// The exporter's session over the directory session `inner`, with the mount's access and
-    /// cache preset.
-    pub fn exporter(inner: &MountSessionId, access: &str, cache: &str) -> Self {
+    /// cache preset, for the one sandbox `holder` whose VM is its daemon's frontend: a daemon
+    /// serves one vhost-user frontend, so two sandboxes share the directory session but never an
+    /// exporter.
+    pub fn exporter(inner: &MountSessionId, access: &str, cache: &str, holder: SandboxId) -> Self {
+        let holder = holder.to_string();
         MountSessionId::derive(MountSessionKind::Exporter, |h| {
-            h.text(inner.as_str()).text(access).text(cache)
+            h.text(inner.as_str())
+                .text(access)
+                .text(cache)
+                .text(&holder)
         })
     }
 

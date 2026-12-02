@@ -40,6 +40,8 @@ pub enum SessionIdentity {
         inner: MountSessionId,
         access: MountAccess,
         cache: CachePreset,
+        /// The sandbox whose VM is the daemon's one vhost-user frontend.
+        holder: SandboxId,
     },
     /// A live mount provider's NFS server. An `exclusive` mount names its holder, so two
     /// sandboxes never share its server; a `read_only` or `shared_write` volume is served once
@@ -116,7 +118,8 @@ impl SessionIdentity {
                 inner,
                 access,
                 cache,
-            } => MountSessionId::exporter(inner, access.as_str(), cache.as_str()),
+                holder,
+            } => MountSessionId::exporter(inner, access.as_str(), cache.as_str(), *holder),
             SessionIdentity::Provider {
                 provider,
                 driver,

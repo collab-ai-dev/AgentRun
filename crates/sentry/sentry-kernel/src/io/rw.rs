@@ -113,6 +113,9 @@ fn sys_read(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (fd, buf, count) = (ctx.arg_i32(0), ctx.arg(1), ctx.arg(2));
     let file = checks(ctx, fd, Dir::Read, false)?;
     check_range(buf, count)?;
+    if super::carry::read(ctx, &file, buf, count, None) {
+        return Ok(0);
+    }
     let count = count.min(MAX_RW_COUNT);
     read_file(ctx, &file, &Vectors::one(buf, count), None)
 }
@@ -121,6 +124,9 @@ fn sys_write(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (fd, buf, count) = (ctx.arg_i32(0), ctx.arg(1), ctx.arg(2));
     let file = checks(ctx, fd, Dir::Write, false)?;
     check_range(buf, count)?;
+    if super::carry::write(ctx, &file, buf, count, None) {
+        return Ok(0);
+    }
     let count = count.min(MAX_RW_COUNT);
     write_file(ctx, &file, &Vectors::one(buf, count), None)
 }
@@ -133,6 +139,9 @@ fn sys_pread64(ctx: &mut ThreadContext) -> SysResult<u64> {
     let file = checks(ctx, fd, Dir::Read, true)?;
     check_range(buf, count)?;
     check_end(&file, offset, count)?;
+    if super::carry::read(ctx, &file, buf, count, Some(offset)) {
+        return Ok(0);
+    }
     let count = count.min(MAX_RW_COUNT);
     read_file(ctx, &file, &Vectors::one(buf, count), Some(offset))
 }
@@ -145,6 +154,9 @@ fn sys_pwrite64(ctx: &mut ThreadContext) -> SysResult<u64> {
     let file = checks(ctx, fd, Dir::Write, true)?;
     check_range(buf, count)?;
     check_end(&file, offset, count)?;
+    if super::carry::write(ctx, &file, buf, count, Some(offset)) {
+        return Ok(0);
+    }
     let count = count.min(MAX_RW_COUNT);
     write_file(ctx, &file, &Vectors::one(buf, count), Some(offset))
 }
@@ -303,6 +315,7 @@ pub fn read_file(
 ) -> SysResult<u64> {
     match file.kind {
         FileKind::Directory => Err(Errno::EISDIR),
+        FileKind::MessageQueue => crate::ipc::mq::read_status(ctx, file, vectors),
         // A message that one request of the guest would cut.
         FileKind::Socket
             if crate::net::calls::write_is_one_message(
@@ -417,7 +430,10 @@ fn direct(
         let want: u64 = window.iter().map(|r| r.1).sum();
         let answer = match first.take() {
             Some(a) => a,
-            None => ctx.space.io(op, fd, &window, base + done),
+            // A positioned request names its offset; any other names 0.
+            None => ctx
+                .space
+                .io(op, fd, &window, offset.map_or(0, |_| base + done)),
         };
         match answer {
             Ok(0) if want > 0 && dir == Dir::Read => break,
@@ -503,7 +519,8 @@ fn counter_write(ctx: &mut ThreadContext, f: &OpenFile, vectors: &Vectors) -> Sy
     let Some(fd) = f.raw() else {
         return Err(Errno::EBADF);
     };
-    if vectors.total < 8 {
+    // A write of an eventfd is its 8-byte count alone, as the guest kernel takes it.
+    if vectors.total != 8 {
         return Err(Errno::EINVAL);
     }
     let mut buf = Vec::with_capacity(8);
@@ -692,6 +709,9 @@ fn sys_lseek(ctx: &mut ThreadContext) -> SysResult<u64> {
     }
     if whence > SEEK_HOLE {
         return Err(Errno::EINVAL);
+    }
+    if super::carry::lseek(ctx, &file, offset as u64, whence) {
+        return Ok(0);
     }
     seek(ctx, &file, offset, whence)
 }

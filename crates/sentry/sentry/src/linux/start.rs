@@ -195,19 +195,26 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
     }
     // 8. The cgroup and the sysfs trees, while the guest's root is reachable.
     let cgroup = super::platform::open_cgroup();
-    let sysfs: Vec<i32> = [&b"/sys/devices/system/cpu"[..], b"/sys/devices/system/node"]
-        .iter()
-        .filter_map(|p| {
-            sys::openat2(
-                -100,
-                p,
-                (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
-                0,
-                0,
-            )
-            .ok()
-        })
-        .collect();
+    let sysfs_named: Vec<(bool, i32)> = [
+        (true, &b"/sys/devices/system/cpu"[..]),
+        (false, b"/sys/devices/system/node"),
+    ]
+    .iter()
+    .filter_map(|&(cpu, p)| {
+        sys::openat2(
+            -100,
+            p,
+            (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+            0,
+            0,
+        )
+        .ok()
+        .map(|fd| (cpu, fd))
+    })
+    .collect();
+    let sysfs: Vec<i32> = sysfs_named.iter().map(|&(_, fd)| fd).collect();
+    // The descriptors the host keeps of the trees: the originals, or their confined copies.
+    let mut kept_sysfs: Vec<(bool, i32)> = sysfs_named.clone();
     // 9. The launcher's limits, then the sentry's own raised.
     let rlimits = launcher_rlimits();
     raise_limits();
@@ -314,6 +321,11 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
                     let fd = reopen(&place, false)?;
                     if i == n && cgroup.is_some() {
                         cgroup = Some(fd);
+                    } else if let Some(k) = i
+                        .checked_sub(n + usize::from(cgroup.is_some()))
+                        .and_then(|at| kept_sysfs.get_mut(at))
+                    {
+                        k.1 = fd;
                     }
                     reads.push(fd);
                 }
@@ -347,8 +359,10 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
         }
         launcher_uid = plain(libc::SYS_getuid, [0; 6]).map_or(0, |u| u as u32);
     }
-    // 14. The host, which reads the identity the thread holds now and the process ID.
+    // 14. The host, which reads the identity the thread holds now and the process ID: a confined
+    // sentry runs as the child of its own PID namespace, so the ID is read again here.
     let identity = own_identity(&who)?;
+    let pid = plain(libc::SYS_getpid, [0; 6]).map_err(fail("getpid"))? as i32;
     let host = LinuxHost::new(HostParts {
         device,
         spare,
@@ -366,6 +380,7 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
             }
         }),
         mount_ns,
+        sys_trees: sys_trees(&kept_sysfs, cgroup),
     })
     .map_err(fail("PLACEHOLDER"))?;
     // 15. The probe of a throwaway space.
@@ -607,7 +622,12 @@ fn landlock_rules(writable: &[i32], reads: &[i32], files: &[i32]) -> Result<Vec<
         })
         .collect();
     let mut add = |path: Vec<u8>, beneath: Beneath| -> Result<(), Error> {
-        if let Some((fd, dir)) = confine::rule_fd(&path)? {
+        let found = if beneath == Beneath::ProcSelf {
+            confine::rule_fd_followed(&path)?
+        } else {
+            confine::rule_fd(&path)?
+        };
+        if let Some((fd, dir)) = found {
             let beneath = match beneath {
                 Beneath::ProcEntry { .. } => Beneath::ProcEntry { dir },
                 b => b,
@@ -843,4 +863,26 @@ fn start_watchdog(
                 }
             }
         });
+}
+
+/// The host's own descriptors of the sysfs trees and the cgroup: copies, so the start's own
+/// descriptors keep their other users.
+fn sys_trees(sysfs: &[(bool, i32)], cgroup: Option<i32>) -> super::sysfs::SysTrees {
+    let dup = |fd: i32| -> Option<OwnedFd> {
+        let new = sys::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0).ok()? as i32;
+        #[allow(unsafe_code)]
+        // SAFETY: the new descriptor is the host's alone.
+        Some(unsafe { OwnedFd::from_raw_fd(new) })
+    };
+    let pick = |cpu: bool| {
+        sysfs
+            .iter()
+            .find(|&&(c, _)| c == cpu)
+            .and_then(|&(_, fd)| dup(fd))
+    };
+    super::sysfs::SysTrees {
+        cpu: pick(true),
+        node: pick(false),
+        cgroup: cgroup.and_then(dup),
+    }
 }

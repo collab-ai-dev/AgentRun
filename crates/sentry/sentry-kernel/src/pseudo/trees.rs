@@ -185,6 +185,20 @@ pub enum Node {
     },
 }
 
+/// A path a link of `/proc` shows, as a reader with a root of its own sees it: below that root, from
+/// it; a path outside it as it is.
+fn below_reader_root(ctx: &ThreadContext, text: Vec<u8>) -> Vec<u8> {
+    let root = ctx.thread.fs.context.get().state().root.clone();
+    let Some(root) = root.filter(|r| **r != *b"/") else {
+        return text;
+    };
+    match text.strip_prefix(&*root) {
+        Some(rest) if rest.is_empty() => b"/".to_vec(),
+        Some(rest) if rest.starts_with(b"/") => rest.to_vec(),
+        _ => text,
+    }
+}
+
 /// The tree's anonymous device.
 fn tree_dev(tree: Tree) -> u64 {
     make_dev(
@@ -207,7 +221,10 @@ fn names(inner: &[u8]) -> Vec<&[u8]> {
 
 /// A decimal name with no leading zero.
 fn number(name: &[u8]) -> Option<i32> {
-    if name.is_empty() || (name.len() > 1 && name[0] == b'0') {
+    if name.is_empty()
+        || (name.len() > 1 && name[0] == b'0')
+        || !name.iter().all(u8::is_ascii_digit)
+    {
         return None;
     }
     std::str::from_utf8(name).ok()?.parse().ok()
@@ -254,6 +271,17 @@ fn resolve_proc(ctx: &ThreadContext, path: &[&[u8]]) -> SysResult<Node> {
                 )
                 .into_bytes(),
             ));
+        }
+        // A name below `thread-self`: the calling thread's directory under its process's `task`.
+        b"thread-self" => {
+            let mut p = vec![
+                ctx.process.id().to_string().into_bytes(),
+                b"task".to_vec(),
+                proc::local(ctx, ctx.thread.id()).to_string().into_bytes(),
+            ];
+            p.extend(rest.iter().map(|n| n.to_vec()));
+            let refs: Vec<&[u8]> = p.iter().map(Vec::as_slice).collect();
+            return resolve_pid_global(ctx, &refs);
         }
         b"mounts" if rest.is_empty() => return Ok(Node::Link(b"self/mounts".to_vec())),
         b"net" if rest.is_empty() => return Ok(Node::Link(b"self/net".to_vec())),
@@ -305,6 +333,10 @@ fn task_of(ctx: &ThreadContext, global: i32) -> Option<(Arc<Process>, Option<Arc
 fn resolve_pid_global(ctx: &ThreadContext, path: &[&[u8]]) -> SysResult<Node> {
     let global = number(path[0]).ok_or(Errno::ENOENT)?;
     let (p, t) = task_of(ctx, global).ok_or(Errno::ENOENT)?;
+    // `/proc/<tid>` of a thread that leads no process holds its process's `task` too.
+    if t.is_some() && path.get(1) == Some(&&b"task"[..]) {
+        return resolve_task(ctx, p, None, &path[1..]);
+    }
     resolve_task(ctx, p, t, &path[1..])
 }
 
@@ -341,7 +373,7 @@ fn resolve_task(
                 let fd = number(n).ok_or(Errno::ENOENT)?;
                 let table = proc::table_of(&p).ok_or(Errno::ENOENT)?;
                 let file = table.get(fd).ok_or(Errno::ENOENT)?;
-                let text = proc::fd_link(ctx, &file, fd);
+                let text = below_reader_root(ctx, proc::fd_link(ctx, &file, fd));
                 let by_path = file.real.is_some()
                     && matches!(file.kind, FileKind::Directory | FileKind::Fifo)
                     && file.view_path().is_some_and(|p| *p == *text);
@@ -391,7 +423,14 @@ fn resolve_task(
         }
         b"root" if rest.is_empty() => Ok(Node::Link(b"/".to_vec())),
         b"exe" if rest.is_empty() => {
-            let exe = p.state.lock().exec.exe.clone();
+            let s = p.state.lock();
+            // A zombie has no image any more.
+            let exe = if s.zombie.is_some() {
+                Vec::new()
+            } else {
+                s.exec.exe.clone()
+            };
+            drop(s);
             if exe.is_empty() {
                 Err(Errno::ENOENT)
             } else {
@@ -524,6 +563,31 @@ fn devpts_instance_of(tree: Tree, inner: &[u8]) -> Option<u32> {
         Tree::Dev if names(inner).first() == Some(&&b"pts"[..]) => Some(0),
         _ => None,
     }
+}
+
+/// The path an open of a node records: its canonical path, with `self` and `thread-self` of
+/// `/proc` named by the opener's IDs.
+fn opened_path(ctx: &ThreadContext, tree: Tree, inner: &[u8]) -> Vec<u8> {
+    let path = canonical(tree, inner);
+    if tree != Tree::Proc {
+        return path;
+    }
+    let pid = proc::local(ctx, ctx.process.id());
+    let own = |p: &[u8], with: String| -> Option<Vec<u8>> {
+        let rest = path.strip_prefix(p)?;
+        if !(rest.is_empty() || rest.starts_with(b"/")) {
+            return None;
+        }
+        let mut out = format!("/proc/{with}").into_bytes();
+        out.extend_from_slice(rest);
+        Some(out)
+    };
+    own(b"/proc/self", pid.to_string())
+        .or_else(|| {
+            let tid = proc::local(ctx, ctx.thread.id());
+            own(b"/proc/thread-self", format!("{pid}/task/{tid}"))
+        })
+        .unwrap_or(path)
 }
 
 /// The canonical path of a node in its tree, for its inode.
@@ -662,6 +726,12 @@ pub fn stat_of(ctx: &ThreadContext, tree: Tree, inner: &[u8], node: &Node) -> Sy
 
 /// The entries of a directory, `.` and `..` not counted: name and type.
 pub fn list(ctx: &ThreadContext, dir: &Dir) -> SysResult<Vec<(Vec<u8>, u8)>> {
+    // A directory of a process that has been reaped lists nothing: `ENOENT`.
+    if let Dir::Pid(p, _) | Dir::Task(p) | Dir::Fd(p) | Dir::Fdinfo(p) | Dir::Net(p, _) = dir
+        && p.state.lock().reaped
+    {
+        return Err(Errno::ENOENT);
+    }
     let mut out: Vec<(Vec<u8>, u8)> = Vec::new();
     let mut add = |n: &str, t: u8| out.push((n.as_bytes().to_vec(), t));
     match dir {
@@ -751,7 +821,10 @@ pub fn list(ctx: &ThreadContext, dir: &Dir) -> SysResult<Vec<(Vec<u8>, u8)>> {
                 DT_REG
             };
             if let Some(table) = proc::table_of(p) {
-                for n in table.numbers() {
+                // In number order, so a listing in several reads meets each number once.
+                let mut numbers: Vec<i32> = table.numbers().into_iter().collect();
+                numbers.sort_unstable();
+                for n in numbers {
                     add(&n.to_string(), kind);
                 }
             }
@@ -845,7 +918,8 @@ pub fn render(ctx: &ThreadContext, node: &FileNode) -> SysResult<Vec<u8>> {
         FileNode::Own(n) => proc::root_file(ctx, n),
         FileNode::Guest(n) => ctx.kernel.host().guest_proc(n.as_bytes()),
         FileNode::Pid(p, t, n) => {
-            if reaped(p) {
+            // The ID maps and `setgroups` read on after the process is gone.
+            if reaped(p) && !matches!(*n, "uid_map" | "gid_map" | "setgroups") {
                 return Err(Errno::ESRCH);
             }
             match *n {
@@ -926,6 +1000,31 @@ pub struct PseudoFile {
     opener: Option<Arc<crate::task::Credentials>>,
     /// The node's stat at the open, which `fstat` answers.
     stat: Option<Stat>,
+    /// The node's mirror, opened beside it while a mirror watch sees the node.
+    mirror: Option<crate::platform::HostFd>,
+}
+
+/// Repeats a read (`IN_ACCESS`) or a write (`IN_MODIFY`) of a mirrored node on its mirror.
+fn touch_mirror(ctx: &ThreadContext, mirror: Option<&crate::platform::HostFd>, write: bool) {
+    let Some(m) = mirror else {
+        return;
+    };
+    let host = ctx.kernel.host();
+    if write {
+        let _ = host.io_write(m.raw(), b"\n", Some(0));
+    } else {
+        let _ = host.io_read(m.raw(), &mut [0u8; 1], Some(0));
+    }
+}
+
+/// The mirror of the node at `path`, opened with the node while a mirror watch sees it.
+fn open_mirror(ctx: &ThreadContext, path: &[u8], flags: u32) -> Option<crate::platform::HostFd> {
+    if !ctx.kernel.io.mirrors.mirrored(path) {
+        return None;
+    }
+    let host = Arc::clone(ctx.kernel.host());
+    let fd = host.mirror_open(path, flags).ok()?;
+    Some(crate::platform::HostFd::new(fd, host))
 }
 
 impl PseudoFile {
@@ -960,6 +1059,7 @@ impl PseudoFile {
             splice,
             opener: None,
             stat: None,
+            mirror: None,
         }
     }
 
@@ -974,6 +1074,43 @@ impl PseudoFile {
             Err(e) if e == Errno::EACCES => Ok(()),
             Err(e) if e == Errno::ENOENT => Err(Errno::ESRCH),
             Err(e) => Err(e),
+        }
+    }
+}
+
+impl PseudoFile {
+    /// A write of the node itself.
+    fn write_node(
+        &self,
+        ctx: &mut ThreadContext,
+        _file: &OpenFile,
+        data: &[u8],
+        offset: Option<u64>,
+    ) -> SysResult<usize> {
+        match &self.node {
+            FileNode::Pid(p, t, n) if matches!(*n, "uid_map" | "gid_map" | "setgroups") => {
+                if p.state.lock().reaped {
+                    return Err(Errno::ESRCH);
+                }
+                let opener = self
+                    .opener
+                    .clone()
+                    .unwrap_or_else(|| ctx.thread.creds.get());
+                let at = offset.unwrap_or_else(|| *self.pos.lock());
+                let n = crate::proc::userns::write_file(ctx, &opener, p, t.as_ref(), n, data, at)?;
+                if offset.is_none() {
+                    *self.pos.lock() = at + n as u64;
+                }
+                Ok(n)
+            }
+            FileNode::Pid(p, _, n) => {
+                if p.state.lock().reaped {
+                    return Err(Errno::ESRCH);
+                }
+                proc::write_pid_file(ctx, p, n, data)
+            }
+            FileNode::Sysctl(path) => ctx.kernel.pseudo.write_sysctl(ctx, path, data),
+            _ => Err(Errno::EIO),
         }
     }
 }
@@ -1015,48 +1152,27 @@ impl SentryFile for PseudoFile {
         if offset.is_none() {
             *pos = at + n as u64;
         }
+        drop(content);
+        touch_mirror(ctx, self.mirror.as_ref(), false);
         Ok(n)
     }
 
     fn write(
         &self,
         ctx: &mut ThreadContext,
-        _file: &OpenFile,
+        file: &OpenFile,
         data: &[u8],
         offset: Option<u64>,
     ) -> SysResult<usize> {
-        match &self.node {
-            FileNode::Pid(p, t, n) if matches!(*n, "uid_map" | "gid_map" | "setgroups") => {
-                if p.state.lock().reaped {
-                    return Err(Errno::ESRCH);
-                }
-                let opener = self
-                    .opener
-                    .clone()
-                    .unwrap_or_else(|| ctx.thread.creds.get());
-                let at = offset.unwrap_or_else(|| *self.pos.lock());
-                let n = crate::proc::userns::write_file(ctx, &opener, p, t.as_ref(), n, data, at)?;
-                if offset.is_none() {
-                    *self.pos.lock() = at + n as u64;
-                }
-                Ok(n)
-            }
-            FileNode::Pid(p, _, n) => {
-                if p.state.lock().reaped {
-                    return Err(Errno::ESRCH);
-                }
-                proc::write_pid_file(ctx, p, n, data)
-            }
-            FileNode::Sysctl(path) => ctx.kernel.pseudo.write_sysctl(ctx, path, data),
-            _ => Err(Errno::EIO),
-        }
+        let n = self.write_node(ctx, file, data, offset)?;
+        touch_mirror(ctx, self.mirror.as_ref(), true);
+        Ok(n)
     }
 
     fn unread(&self, n: u64) {
         let mut pos = self.pos.lock();
         *pos = pos.saturating_sub(n);
     }
-
     fn ioctl(
         &self,
         ctx: &mut ThreadContext,
@@ -1120,11 +1236,18 @@ pub struct PseudoDir {
     pos: Lock<u64>,
     /// The directory's stat at the open, which `fstat` answers.
     stat: Stat,
+    /// The directory's mirror, opened beside it while a mirror watch sees it.
+    mirror: Option<crate::platform::HostFd>,
 }
 
 impl PseudoDir {
-    /// The entries, `.` and `..` not counted.
+    /// The entries, `.` and `..` not counted; a listing repeats on the mirror.
     pub fn entries(&self, ctx: &ThreadContext) -> SysResult<Vec<(Vec<u8>, u8)>> {
+        if let Some(m) = &self.mirror {
+            let host = ctx.kernel.host();
+            let _ = host.io_lseek(m.raw(), 0, SEEK_SET);
+            let _ = host.getdents64(m.raw(), &mut [0u8; 512]);
+        }
         list(ctx, &self.dir)
     }
 }
@@ -1183,7 +1306,7 @@ impl SentryFile for PseudoDir {
 pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> SysResult<FileRef> {
     let node = resolve(ctx, tree, inner)?;
     let status = crate::fs::fd::open_status(flags);
-    let path: Arc<[u8]> = Arc::from(canonical(tree, inner).as_slice());
+    let path: Arc<[u8]> = Arc::from(opened_path(ctx, tree, inner).as_slice());
     match node {
         Node::Link(_) | Node::Magic(_) | Node::Fd { by_path: true, .. } => Err(Errno::ELOOP),
         // An object no path opens: a regular file or a memfd opens again through its descriptor;
@@ -1215,6 +1338,7 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
                 tree,
                 pos: Lock::with_class(0, "pseudo::trees position"),
                 stat,
+                mirror: open_mirror(ctx, &path, O_DIRECTORY),
             });
             Ok(sentry_file(FileKind::PseudoDir, status, d, Some(path)))
         }
@@ -1263,6 +1387,7 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
             let mut file = PseudoFile::new(f, content);
             file.opener = Some(ctx.thread.creds.get());
             file.stat = stat;
+            file.mirror = open_mirror(ctx, &path, flags & O_ACCMODE);
             let file = Arc::new(file);
             Ok(sentry_file(FileKind::Pseudo, status, file, Some(path)))
         }
@@ -1343,7 +1468,12 @@ impl Trees for PseudoTrees {
                         blksize: 4096,
                         ..Stat::default()
                     });
-                Ok(ViewNode::Object { text, stat })
+                let in_tree = matches!(file.kind, FileKind::Pseudo | FileKind::PseudoDir);
+                Ok(ViewNode::Object {
+                    text,
+                    stat,
+                    in_tree,
+                })
             }
             other => Ok(ViewNode::Plain(stat_of(ctx, tree, inner, &other)?)),
         }

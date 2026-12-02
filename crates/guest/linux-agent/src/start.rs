@@ -158,6 +158,7 @@ mod linux {
             births,
             launcher,
             environment: parking_lot::Mutex::new(crate::application::Environment::new(epoch)),
+            storage: crate::storage::Storage::new(),
             environment_file: crate::env_file::ENVIRONMENT_FILE.into(),
             application,
             seed: SeedTaker {

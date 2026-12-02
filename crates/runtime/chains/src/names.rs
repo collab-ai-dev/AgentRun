@@ -51,6 +51,22 @@ pub fn image_name(drive: u32) -> String {
     format!("drive-{drive}.img")
 }
 
+/// The name a checkpoint directory is staged under until its capture commits.
+pub fn staging_name(checkpoint: &str) -> String {
+    format!(".{checkpoint}.tmp")
+}
+
+/// The hold a capture into the checkpoint directory `dir` seals into: the directory's name, or
+/// the final name of a staging directory ([`staging_name`]).
+pub fn hold_of_checkpoint(dir: &std::path::Path) -> Option<String> {
+    let name = dir.file_name()?.to_string_lossy().into_owned();
+    Some(
+        name.strip_prefix('.')
+            .and_then(|staged| staged.strip_suffix(".tmp"))
+            .map_or_else(|| name.clone(), str::to_owned),
+    )
+}
+
 /// The sealed delta of drive `drive` a capture into hold `hold` makes; a second sealing
 /// attempt of one capture names its attempt.
 pub fn sealed_name(hold: &str, drive: u32, attempt: Option<u32>) -> String {

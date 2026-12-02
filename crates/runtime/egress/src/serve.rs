@@ -198,6 +198,11 @@ async fn accept_loop(listener: tokio::net::TcpListener, shared: Shared) {
         let Ok(original) = sys::original_destination(&stream) else {
             continue;
         };
+        // The flow's guest-side socket joins the admission's live sockets, cut with it or
+        // alone by a live update.
+        let live = admission
+            .sockets
+            .register(sys::descriptor_of(&stream), admission.cut.child_token());
         let context = FlowContext {
             admission: Arc::clone(&admission),
             original,
@@ -208,6 +213,7 @@ async fn accept_loop(listener: tokio::net::TcpListener, shared: Shared) {
             audit: shared.audit.clone(),
             flow: shared.flows.fetch_add(1, Ordering::Relaxed),
             recognized_tls: AtomicBool::new(false),
+            live: Some(live),
         };
         tokio::spawn(async move {
             let _ = stream.set_nodelay(true);

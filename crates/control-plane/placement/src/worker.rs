@@ -394,7 +394,7 @@ async fn supervise_once<D: NodeDialer>(shared: &Arc<Shared<D>>) {
         tokio::spawn(async move {
             let key = target.key.clone();
             if let Err(error) = connect(&shared, target).await {
-                tracing::warn!(node = %key, error = %error, "cannot open a placement channel");
+                tracing::warn!(node = %key, error = ?error, "cannot open a placement channel");
             }
             shared.dialing.lock().remove(&key);
         });

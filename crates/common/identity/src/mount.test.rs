@@ -35,8 +35,8 @@ fn each_kind_derives_its_golden_id() {
         "sock-631a4d8dbcaab10dbb815de42e2a48227e909ffcc632c97ad048e275606aabb5"
     );
     assert_eq!(
-        MountSessionId::exporter(&dir, "read_only", "shared_conservative").as_str(),
-        "exp-6424e5c8929a4817de6d18886cf8df0d3908d1883b9e5b7150321b1c3cae384a"
+        MountSessionId::exporter(&dir, "read_only", "shared_conservative", holder()).as_str(),
+        "exp-b9ce0568e7e1a23298a24e42827fea770c5b4a7a377ba50c3d01232adbd415ed"
     );
     assert_eq!(
         MountSessionId::provider(&provider_session()).as_str(),
@@ -57,6 +57,7 @@ fn every_kind_has_its_prefix() {
             &MountSessionId::directory("/srv/data", "read_only", tenant()),
             "read_only",
             "shared_conservative",
+            holder(),
         ),
         MountSessionId::provider(&provider_session()),
         MountSessionId::scratch_base("ext4", 1 << 30),

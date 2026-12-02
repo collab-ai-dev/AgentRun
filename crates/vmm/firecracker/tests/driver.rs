@@ -604,6 +604,31 @@ fn a_snapshot_pauses_writes_a_diff_cuts_each_disk_and_resumes() {
         fs::read_link(vm.run_dir().join("d1")).unwrap(),
         PathBuf::from(child)
     );
+    // The sealed delta is named for its hold, the checkpoint directory's name.
+    let chain_dir = fs::canonicalize(&node.writer)
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    assert!(
+        chain_dir.join("snap1.d1.cow").exists(),
+        "no snap1.d1.cow in {:?}",
+        fs::read_dir(&chain_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect::<Vec<_>>()
+    );
+    // The new writer is the VMM account's before the VMM opens it.
+    assert!(
+        node.host
+            .given
+            .lock()
+            .iter()
+            .any(|path| path.ends_with("drive-1.1.cow")),
+        "the new writer was not given: {:?}",
+        node.host.given.lock()
+    );
     assert_eq!(vm.phase(), Phase::Running);
     assert_eq!(capture.disks.len(), 1);
     assert_eq!(capture.disks[0].fate, DiskFate::Cut);
@@ -816,6 +841,9 @@ fn checkpointed(node: &Node, name: &str) -> PathBuf {
 fn a_restore_links_its_files_loads_and_runs_after_reconnect() {
     let node = node();
     let dir = checkpointed(&node, "for-restore");
+    // A sealed delta the chain directory links under the writer.
+    let sealed = node.writer.parent().unwrap().join("for-restore.d1.cow");
+    fs::write(&sealed, b"sealed").unwrap();
     // The restored VM runs on a new writer over the sealed one.
     let description = node.description();
     let claim = node.claim();
@@ -837,6 +865,20 @@ fn a_restore_links_its_files_loads_and_runs_after_reconnect() {
         .unwrap();
     let vmm = node.vmm(&vm);
     assert_eq!(vmm.lines(), ["PUT /snapshot/load"]);
+    // The sealed deltas under the new writer are readable by the new VMM; the writer is its.
+    let shared = node.host.shared.lock().clone();
+    assert!(
+        shared
+            .iter()
+            .any(|path| fs::canonicalize(path).ok() == fs::canonicalize(&sealed).ok()),
+        "the sealed delta was not shared: {shared:?}"
+    );
+    assert!(
+        !shared
+            .iter()
+            .any(|path| fs::canonicalize(path).ok() == fs::canonicalize(&node.writer).ok()),
+        "the writer was shared: {shared:?}"
+    );
     let load = &vmm.requests()[0].body;
     assert_eq!(load["snapshot_path"], "restore.vmstate");
     assert_eq!(

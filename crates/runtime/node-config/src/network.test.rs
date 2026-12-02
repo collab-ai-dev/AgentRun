@@ -336,3 +336,26 @@ fn the_spare_groups_default_to_one_for_every_group_of_restores() {
     };
     assert_eq!(fixed.spares(1_024), 3);
 }
+
+#[test]
+fn a_mark_range_is_the_aligned_block_of_admission_marks_that_holds_it() {
+    let mut settings = native();
+    settings.marks = None;
+    assert_eq!(settings.mark_range(), None);
+    for (text, range) in [
+        ("0x10000-0x1ffff", (0x8001_0000, 0xffff_0000)),
+        ("0x6e000-0x6efff", (0x8006_e000, 0xffff_f000)),
+        // A range that is not a block takes the smallest block that holds it.
+        ("100-200", (0x8000_0000, 0xffff_ff00)),
+        ("7-7", (0x8000_0006, 0xffff_fffe)),
+    ] {
+        settings.marks = Some(text.to_owned());
+        assert_eq!(settings.mark_range(), Some(range), "{text}");
+    }
+    // Two nodes' disjoint ranges are disjoint blocks.
+    settings.marks = Some("0x10000-0x1ffff".to_owned());
+    let a = settings.mark_range().unwrap();
+    settings.marks = Some("0x20000-0x2ffff".to_owned());
+    let b = settings.mark_range().unwrap();
+    assert_ne!((a.0 ^ b.0) & (a.1 & b.1), 0);
+}

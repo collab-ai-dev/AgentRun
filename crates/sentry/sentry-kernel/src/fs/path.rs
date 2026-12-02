@@ -538,7 +538,7 @@ pub fn walk_scoped(
                     Errno::ELOOP
                 });
             }
-            if scope.scoped() {
+            if scope.scoped() || (r & RESOLVE_NO_XDEV != 0 && magic_crosses(ctx, view, &t, &cur)) {
                 return Err(Errno::EXDEV);
             }
             links += 1;
@@ -600,6 +600,24 @@ pub fn walk_scoped(
         path: cur,
         exists: true,
     })
+}
+
+/// Whether a magic link's object lies on another mount than the walk's place `cur`: a file of the
+/// same tree does not; an object with a path does where another mount holds the path; any
+/// other object does.
+fn magic_crosses(ctx: &ThreadContext, view: &View, t: &Target, cur: &[u8]) -> bool {
+    let Some(tree) = t.tree() else {
+        return true;
+    };
+    match trees::lookup(ctx, tree, &tree_path(&t.rel)) {
+        Ok(Node::Object { in_tree, .. }) => !in_tree,
+        Ok(Node::Magic(Some(p))) if p.starts_with(b"/") => {
+            let here = view.holder(cur).map(|h| h.mount.id);
+            let there = view.holder(&p).map(|h| h.mount.id);
+            here.is_err() || here != there
+        }
+        _ => true,
+    }
 }
 
 /// The view path of a magic link's object, `None` for an object with no path: a text that is no

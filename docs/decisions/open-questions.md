@@ -240,25 +240,30 @@ logged, not yet quarantined.
 ### Scratch disks and live filesystems the engine does not hand a VM
 
 [node/mounts.md](../node/mounts.md#the-create-flow) arms each scratch disk and virtio-fs device into the VM specification and
-has the guest mount each scratch disk after readiness; the engine's start joins neither to the specification, and the guest wire
-has no step that mounts a scratch disk. Two deltas also stand for one disk: the plane makes `<dir>/<sandbox>/<mount>.delta` over
-the shared base, and the local assembly lays a copy-on-write delta over any scratch data disk the specification names. The pages
-name no directory for the plane's deltas. **Meanwhile**: the deltas go to `scratch-deltas/` of the first data directory; a node
-whose backend would mount them refuses a start that declares a scratch disk or a live filesystem as infeasible, before any side
-effect, and the simulated backend takes them as its table says (accepted; no guest mounts them, and its bases are not formatted).
-The reading for the join: the drive names the shared base and the local assembly's delta is the sandbox's, so the plane makes no
-delta of its own on a real backend.
+has the guest mount each scratch disk after readiness. Two deltas also stand for one disk: the plane made
+`<dir>/<sandbox>/<mount>.delta` over the shared base, and the local assembly lays a copy-on-write delta over any scratch data disk the
+specification names. **Reading taken**: the drive names the shared base and the local assembly's delta is the sandbox's, so on a real
+backend the plane makes no delta of its own and its row lists no file (a teardown removes nothing of the base); the simulated backend,
+which has no local assembly, keeps the plane's delta under `scratch-deltas/` of the first data directory. A boot joins each scratch
+disk's drive to its specification after the template's data disks, in name order, and once the guest is ready asks `mount_block` of
+each, from the device the drive's position gives (`/dev/vd<x>` in the device layout), with the owner and mode of its fresh root, before
+the slots' placeholders and the live mounts. **Meanwhile**: a restore, a take and stock refuse a scratch disk as infeasible (a restore
+keeps its checkpoint's drives); no capture unmounts one yet (the strict unmount and its parked `tmpfs` are built in the agent,
+`unmount_block`, and no node path sends it); a live filesystem (virtio-fs) still joins no specification, so a node whose backend would
+mount one refuses it as infeasible before any side effect.
 
 ### One virtiofsd for a shared exporter session
 
 An exporter session is shared by every sandbox of the node that names the same directory session, access and cache
 ([node/mounts.md](../node/mounts.md#providers-and-sessions)); a virtiofsd serves one vhost-user frontend and ends when it leaves,
-and a probe that connects to its socket would take the frontend's place. The pages also prove a socket "owned by the node's uid;
-not group or world writable" and say nothing of how Cloud Hypervisor, running as the VMM account, connects to it (connecting needs
-write permission on the socket). **Meanwhile**: the exporter
-starts one virtiofsd for each session and never connects to probe it: it proves the daemon by its pid and start time in its owner
-manifest and the socket by its file. A second sandbox on a shared session waits for the design (a holder in the exporter's
-identity, as an `exclusive` live mount has), and no start reaches the exporter until the engine hands a VM its filesystems.
+and a probe that connects to its socket would take the frontend's place. **Reading taken**, for availability (one daemon's failure
+reaches one VM) and because a daemon cannot serve a second frontend: one virtiofsd per frontend. The exporter's identity names its
+holder, the sandbox whose VM is its frontend (`MountSessionId::exporter` hashes the holder's ID after the cache preset), as an
+`exclusive` live mount's does; sandboxes share the directory session (the proof of the host directory under its access and domain),
+which is released when its last exporter is. The exporter never connects to probe a daemon: it proves the daemon by its pid and start
+time in its owner manifest and the socket by its file. The density cost is one daemon (a few MiB) for each mount of each sandbox.
+**Meanwhile**: the pages prove a socket "owned by the node's uid; not group or world writable" and say nothing of how Cloud Hypervisor,
+running as the VMM account, connects to it, and no start reaches the exporter until the engine hands a VM its filesystems.
 
 ### The mount server's control protocol
 
@@ -612,24 +617,29 @@ detaching unmount), which says the same thing more exactly and asks the guest ke
 pseudo file) counts by its path, and a mapping by its path and the devices of the tree's real mounts. A mapping does not pin a
 detached place: it names no path a later lookup starts from, and the broker's lazy unmount keeps its file.
 
-### The sentry's devpts mounts share the first instance
+### The sentry's devpts instances
 
-A `devpts` mount or context makes "a new instance" with its options ([files-and-paths.md](../sentry/files-and-paths.md#mount)); the
-pseudo files serve one devpts instance. **Meanwhile**: each `devpts` mount checks its options and shows the first instance, so a
-`ptmx` opened through it allocates in the shared index space; a separate instance waits for the pseudo files to serve several.
+A `devpts` mount or context makes "a new instance" with its options ([files-and-paths.md](../sentry/files-and-paths.md#mount)).
+**Settled**: each `mount` of `devpts`, and each `fsconfig` create of a `devpts` context, makes an instance with its own numbering and
+options (`uid` and `gid` read in the caller's user namespace, the generic flags taken and dropped); its mounts and their binds and
+copies hold it, and it ends with the last of them. `/dev/ptmx` opens the instance mounted at the `pts` beside the last `/dev` tree
+mount of the caller's view, else the first; `pts/ptmx` opens its own instance. An open terminal holds no instance: once its instance
+ends, its master still works and an open of its slave by name answers `ENOENT`.
 
 ### The sentry's descriptor mount trees after their attach
 
-`move_mount` attaches the detached tree that an `fsmount` or `open_tree` file holds. **Meanwhile**: the file keeps naming the tree by its
-detached place, so after the attach a relative lookup through it resolves nothing (`ENOENT`) where Linux follows the attached mount;
-`fsmount`, `open_tree` and `move_mount` with an empty path, as libmount and `mount(8)` use them, are unaffected.
+`move_mount` attaches the detached tree that an `fsmount` or `open_tree` file holds. **Settled**: a detached place is named by its
+root's mount ID, so a path in a place whose root the view now holds attached (a relative lookup through the file or a working
+directory in it, an `fchdir` to it, a `move_mount` from it) follows the root to where it is mounted now, through later moves too; a
+file of a place whose root was attached and then unmounted resolves nothing. A `move_mount` from such a file moves the mount as an
+attached one.
 
 ### The mounts a descriptor meets
 
 [sentry/files-and-paths.md](../sentry/files-and-paths.md#lookups-in-a-view) gives a relative lookup whose directory's recorded mount
-no longer holds the directory's path (a later mount covers a place above it) the recorded mount's "seen set". **Meanwhile**: such a
-lookup resolves in the view by path, as it did before the sentry served mounts; it fails closed (the cover's files answer), so no
-lookup reaches a file a cover hides, and the seen set waits.
+no longer holds the directory's path (a later mount covers a place above it) the recorded mount's "seen set". **Settled**: the fast
+lookup of such a path (at or below the directory) resolves among the seen set, built as the page says; the walk (a path with `..`, a
+link on the way, a `chroot`) still resolves in the view, and fails closed there.
 
 ### The sentry's own identity when its re-wear fails
 
@@ -652,8 +662,9 @@ chain always allows and three "filter allows" flags for the calls the switcher a
 counts. **Meanwhile**: `LOG` counts as allowing, since the sentry's `LOG` only runs the call; a profile that logs keeps its cache
 and its published answers. A filter sees, and the cache keys, the low 32 bits of the number, as Linux reads it. Strict mode ends
 the process by `SIGKILL` and leaves `rdtsc` alone, where Linux ends only the thread and turns `rdtsc` off: a known difference to
-list on the page. The call metrics are counted at the dispatch, so a call a filter or a tracer decides is not counted, where the
-order of [sentry/system-calls.md](../sentry/system-calls.md#the-order-of-trace-filter-and-dispatch) counts before both.
+list on the page. The call metrics are counted (and timed) before the identity, the trace and the filter, as the order of
+[sentry/system-calls.md](../sentry/system-calls.md#the-order-of-trace-filter-and-dispatch) gives, so a call a filter or a tracer
+decides is counted too.
 
 ### The live bound of user namespaces and `max_user_namespaces`
 
@@ -661,8 +672,12 @@ The sentry bounds the user namespaces processes make (1,024 live, 32 levels) and
 with no value named. **Meanwhile**: the file shows the bound, 1,024, in the first user namespace (`INT_MAX` in a made one) until a
 write by global root sets another number, which it then shows; the write does not lower the bound. User namespace IDs come from
 the counter of the other made namespaces (from `0xF0000002`); a capability over a namespace that has ended is the first
-namespace's; a `uid_map` number past 2^32 answers `EINVAL` where Linux cuts it. The owners of PID, IPC and network namespaces are
-not kept (they count as the first namespace's); a mount namespace's owner is kept on its view.
+namespace's; a `uid_map` number past 2^32 answers `EINVAL` where Linux cuts it. Every namespace keeps
+its owner: the new user namespace of the same call, else the caller's; `CAP_IPC_OWNER` and an IPC change's `CAP_SYS_ADMIN` count over
+the IPC namespace's owner, and a peer's `SCM_CREDENTIALS` process ID over the PID namespace's. **Since**: each user namespace has its
+own limit of descendants (`INT_MAX` in a made one, the bound in the first), which a write by a holder of `CAP_SYS_RESOURCE` over it
+sets; a new namespace is charged to each made ancestor within its limit and to the first within the smaller of its limit and the live
+bound, and a refusal takes back the charges it took.
 
 ### An execute-only program and its user namespace
 
@@ -1465,9 +1480,9 @@ create of the template binds its provider mounts to them before anything is admi
 and an unbound required slot are `invalid_request`); warm stock binds none. The Linux agent answers `place_nfs_placeholders`: an empty
 read-only `tmpfs` (`size=4k`, `nodev,nosuid,noexec`, source `agentrun-placeholder`) at each path where nothing is mounted, its directory
 made first, a path already mounted left as it is; a path that is not absolute and plain, or is above or below `/dev`, `/proc`, `/sys` or
-the agent's `/run/agentrun*` trees, refuses the request. **Meanwhile**: no boot asks it yet (the node sends no placeholder at a boot of a
-template with slots), and a registration prepares no scratch base, since a template names no scratch disk shape:
-a base is built at the first start of its shape.
+the agent's `/run/agentrun*` trees, refuses the request. A boot of a template with slots asks
+`place_nfs_placeholders` of every slot's path once its guest is ready, before its live mounts. **Meanwhile**: a registration prepares no
+scratch base, since a template names no scratch disk shape: a base is built at the first start of its shape.
 
 ### A toolkit's zip source
 
@@ -1642,7 +1657,178 @@ operation name `sandboxes.network_policy.update`, which [contracts/identity.md](
 
 ### The sockets a transfer retags
 
-`PREPARE` "retags proven surviving sockets". **Meanwhile**: at `PUBLISH` the worker re-keys the served admission to the replacement
-(its identity, so a new upstream connection carries the replacement's mark, and its policy), the previous key naming it still; a socket
-connected before the update keeps the previous mark, which the commit removed from the `open` sets, so its flow stops passing. Retagging
-needs the worker to hold each live socket of an admission, which it does not yet.
+`PREPARE` "retags proven surviving sockets". **Reading taken**: every flow registers its guest-side socket at its accept, and its
+upstream socket once it connects, with what it proved: the node's own server (a live mount's forward, the export server), its
+destination, or its destination and the name a TLS hello verified. The worker holds a duplicate descriptor of each (two descriptors a
+proxied flow beside the six of its budget). At `PREPARE` each proven flow is judged again under the replacement's policy, the deny set
+first, with no lookup; one that passes has each socket given the replacement's mark (`SO_MARK`), so it passes the gates once the commit
+opens that mark; any other flow is cut, among them every flow still being recognized, every HTTP flow (judged request by request, its
+upstream reconnects under the replacement) and every DNS flow. A `CLOSE` of a transfer the worker never published gives each retagged
+socket its previous mark back; after a publication the replacement shares the registry and the export table follows its key (the
+previous key names both). Between `PREPARE` and the commit a retagged socket carries a mark not yet open, so its packets wait for TCP's
+retransmission.
+
+## Found while running the acceptance scenarios on real KVM
+
+### The KVM check on an arm64 host
+
+[vmm/host-qualification.md](../vmm/host-qualification.md) asks for exactly one KVM module kind: `kvm_intel`, `kvm_amd` or
+`kvm_pvm`. An arm64 host has no vendor module: the core `kvm` module (usually built in) serves `/dev/kvm`, so every arm64 host was
+refused. **Reading taken**: on an architecture without vendor modules (arm64) the core module counts as the one kind, named `kvm`; on
+x86_64 the rule stands.
+
+### Which account the VMM-account check judges
+
+The `vmm_accounts` check judges whether "a VMM account" can use the binary, the kernel, `/dev/kvm` and each node directory, but no page
+says which account a check made before any VMM exists stands for, and the probes were never given one (the check refused every host).
+**Reading taken**: the first account of the configured backend's range (`account_base`, which owns no file), a member of
+`account_group` and of `/dev/kvm`'s group as the host names them; a group the host lacks is left out.
+
+### What a VMM reads of the tools
+
+[vmm/jail.md](../vmm/jail.md#filesystem-ruleset) grants read of "the tools store" but a node-configured template boots the node
+file's `vmm.tools_drive`, which may lie anywhere, and Cloud Hypervisor's ruleset was given no read-only directory at all.
+**Reading taken**: both backends grant the kernel's directory, the directories of `vmm.tools_drive` and `vmm.tools_drive_envd`,
+and each data directory's `tools/`, `decoded/` and `materialized/` (the first one's `scratch-bases/` too).
+
+### The chain directory a VMM may write
+
+[node/disks/chains.md](../node/disks/chains.md) names a VM's chain directory `vms/<backend id>/` and
+[node/disks/roots.md](../node/disks/roots.md) gives a pooled VMM a `vms/<id>` in every root, which its ruleset grants. The node lays a
+start's writers out before any process is taken, in `vms/<sandbox>.g<generation>/`, so a VMM's ruleset granted a directory its VM's
+chain was never in. **Reading taken** (until a start takes its process before it lays out its disks): a VMM spawned for a start is
+granted the chain directory of the start's writable drives; a pooled process, made for no VM, serves only a start that has none. The
+driver gives each writer to the VMM's account at the claim and at every switch to a new writer, and shares the chain directory's
+other files (the sealed deltas) with `account_group` to read.
+
+### The base a restored drive stands on
+
+A restore laid each held chain over `<checkpoint>/drive-<i>.img`, a link the checkpoint keeps of the store's file, which no VMM may
+read. [node/disks/chains.md](../node/disks/chains.md) says a base that is a link of a store's file is found by (device, inode) among
+the store's top-level files and reached by a symlink to the store's file, any other raw base hard-linked into the run directory.
+**Reading taken**: as written, over the tools and decoded stores of the node's data directory; the scan is not cached.
+
+### The name of a sealed delta when the checkpoint is staged
+
+A capture writes into the staging directory `.<checkpoint>.tmp`; a sealed delta is `<hold>.d<i>.cow` with the hold named for the
+checkpoint directory. **Reading taken**: the hold of a staging directory is its final name; the Firecracker driver named the delta for
+the operation, which the node never found.
+
+## Found while running the sentry on the switcher
+
+### Opens of `/proc/<pid>/fd/N`
+
+[sentry/files-and-paths.md](../sentry/files-and-paths.md#opens) gives each kind of linked file its open. **Reading taken**: a
+directory or a FIFO of a stored view path opens by that path (a walk continues from it); a regular file or a memfd opens again
+through the sentry's own `/proc/self/fd/<real>` with the open's own flags, keeping the file's view mount (a write or truncate of a
+mount that is read-only now `EROFS`); a socket answers `ENXIO` unless `O_PATH`; every other object is the same open file. A followed
+`stat` of such a link answers its object's. A link of a tree file shows its path in the tree, `self` and `thread-self` named by the
+opener's IDs; a memfd's shows the guest's `/memfd:<name> (deleted)`.
+
+### A tenant's memory counts and the last lines of `status`
+
+**Reading taken**: `VmRSS`, `RssAnon`, `RssFile`, `RssShmem`, `VmSwap` and `VmPTE`, the resident field of `stat` and the two counts
+of `statm` come from one `STAT` of the address space at each read; the peaks rise to the highest a read saw. The six lines that end
+`status` are read from the guest's `/proc/self/task/<tid>/status` of the sentry thread (through `/proc/self`, which a confined
+sentry's rules name); the switches count past the base the sentry thread took with its tenant thread, kept beside its CPU clock
+base, so taking the base costs no read of its own.
+
+### `smaps`
+
+**Reading taken**: each mapping's `maps` line, then the kernel's fields with every mapped page counted resident, private and dirty
+(`Anonymous` for a private mapping of no file), `THPeligible` 0 and `VmFlags` from the mapping's rights and marks (`rd wr ex sh mr mw
+me ms gd lo dc ac dd`); `smaps_rollup` sums them under one line from the first mapping's start to the last one's end. A `maps` head
+ends in a space, and a name starts at column 73.
+
+### The guest's sysfs trees and the cgroup2 line
+
+**Reading taken**: `/sys/devices/system/cpu` and `node` and `/sys/fs/cgroup` read the guest through the descriptors the start opened
+before the confinement (their confined copies when confined); the host keeps its own copies of them. A mount "with no source" is a
+tree mount of the first view, which now records an empty source (`mounts` shows its type): binds and copies of it keep the empty
+source, and a `sysfs` a process mounts records its own. The cgroup2 line shows where the host reads the sentry's cgroup root.
+
+### inotify mirrors
+
+**Reading taken**: a mirror is named by the node's path with `self` and `thread-self` named by the caller's IDs, below
+`/scratch/i` of the confined sentry; an unconfined sentry answers `ENOENT`. The watch's `IN_DONT_FOLLOW` is the sentry's own lookup's:
+the guest's watch through `/proc/self/fd/<n>` follows that link to the descriptor's object alone, so a watch of a link watches the
+link. The instance's live watches are read from its `fdinfo` in the guest at its next mirror watch, and the records of the ones the
+guest ended (an `IN_ONESHOT` watch after its event) go then, with the mirrors no live watch sees.
+
+### The fast path the Linux platform serves
+
+**Reading taken**: the Linux space now serves results that land at the enter (four slots and 2,048 bytes of page 1, flushed before any
+other memory, I/O, fork or map request, a fault answering `EFAULT` once), the published answers of `getpid`, `gettid` and
+`sched_yield`, and carried calls: `read` and `pread64` of a regular file, memfd, pipe or FIFO; `write` and `pwrite64` of a regular file
+or memfd with no `RLIMIT_FSIZE`, or of a pipe or FIFO that is non-blocking or takes at most 4,096 bytes; `lseek` of a regular file,
+memfd or directory. Not yet: argument copies, the futex and file answers (the waiter table and the pages of numbers), the FPU part of
+a frame, the blocking socket write with its least count, and the other carried calls of the table.
+
+### A script with no newline
+
+**Reading taken**: a `#!` line of a file shorter than 256 bytes ends at the file's end, as the guest kernel's zero-padded buffer
+ends it; a longer file whose first 256 bytes end no name answers `ENOEXEC`.
+
+### The parent of a process of the sentry's process 1
+
+**Reading taken**: `status` and `stat` show the parent as `getppid` answers it: 0 for the sentry's process 1, which no process sees.
+
+### The blocking opens of a FIFO
+
+**Reading taken**: a blocking write-only open whose real open answers `ENXIO`, of a FIFO, tries again every 20 ms; a blocking
+read-only open waits for a write open of the same FIFO through the sentry since it began, or for input or a hang-up on its descriptor,
+polling every 20 ms. A writer that is already open when the reader begins, with nothing written, keeps the reader waiting until it
+writes or another writer opens: a known difference.
+
+### A new terminal's termios
+
+[sentry/io-and-pseudo-files.md](../sentry/io-and-pseudo-files.md#terminals) gives a new terminal the older gVisor defaults (`ICRNL`,
+`HUPCL`, no `ECHOKE`, no `VSTART`, `VSTOP`, `VREPRINT` or `VDISCARD`), and says they differ from a Linux pty slave's; gVisor's tests at
+the pin expect the Linux pty's, so the case passes natively and fails in the sentry. **Reading taken**: a new terminal has the Linux
+pty's termios: `c_iflag` `ICRNL | IXON` (0x500), `c_cflag` `B38400 | CS8 | CREAD` (0xbf), `c_lflag` with `ECHOKE` (0x8a3b), and the
+control characters `VSTART` ^Q, `VSTOP` ^S, `VREPRINT` ^R and `VDISCARD` ^O. Flow control, `VREPRINT` and `VDISCARD` stay unserved:
+the flags and characters are stored and the bytes are data.
+
+## Found while building exports, toolkit mounts and live mounts in a guest
+
+### The export server's reader of an image
+
+[architecture/crates.md](../architecture/crates.md#the-crate-table) names `ErofsImage` in `agentrun-layer-codec` and gives the egress
+worker layer-codec, while the reader lives in `agentrun-image-builder`, which a process crate does not link. **Reading taken**: the
+egress worker carries its own reader of the plain layout a toolkit image has (4,096-byte blocks, flat plain or flat inline data, no
+compression, chunks or devices), with positioned reads of the image's descriptor; a node ID is the inode number a handle carries. The
+worker keeps an image while a table names it, forgets it when no table does, and trusts the control process's check of its digest.
+
+### Listing positions and the parent of an image's root
+
+[node/toolkits-and-exports.md](../node/toolkits-and-exports.md#export-server) gives an image's entry "the cookie of the position, in the
+directory's data, of the entry after it". **Reading taken**: an entry's position is the byte offset of its 12-byte record in the
+directory's data (its block's start plus 12 for each record before it); the last entry's cookie is the directory's size, and a `.`
+the directory omits is listed at its size with the cookie size + 1. The `..` of an image's root is its tree's root (file ID 1). A
+`READ` lets the owner read whatever its mode, root read anything and execute what anyone may; `ACCESS` never grants a write.
+
+### What the node tells a guest of its servers
+
+The agent's NFS requests name the server's address, and no engine path knew the guest's gateway. **Reading taken**: the network plane
+answers the node's gateway (the second address of the guest subnet, one for every slot) and each guest target carries it. A live mount
+is the server's `/`; its remount generation crosses the wire as the tenancy in the high 32 bits over the execution generation, each held
+to its half. A writable toolkit mount's upper is under `/run/agentrun-storage/root/toolkit-uppers/<toolkit>` where the root's disk is
+mounted there, else under `/var/lib/agentrun/toolkit-uppers/<toolkit>` on the root itself (a whole disk).
+
+### An export call's commit and its retry
+
+**Reading taken**: an export holds its image first, then commits the row (kill point `X1` after it), then adds the entry to the
+worker's table (an `ExportAdd` that waits for its `ExportAdded`, each image handed over first), then has the guest mount the tree and
+look the name up. The call writes no journal: the same toolkit and name again answers the exports as they are after bringing the table
+and the guest to the row again, so a retry finishes a call a crash or a worker cut. A restart restates each open admission with its
+row's table, an export recorded after the admission opened included; a reconnect of a worker's feed restates the plane's, which the
+call extended. A take of warm stock holds the images before any stock moves, opens a fresh admission with the table (stock's own
+admission carries none) and has the guest mount the toolkits after its live mounts. **Meanwhile**: a restore on another node does not
+carry toolkit mounts or exports (its specification's are not admitted).
+
+### An overlay over an NFS lower on the test host
+
+The Ubuntu 7.0 kernel of the build VM refuses an overlay's copy-up from an NFS lower (`EOPNOTSUPP`), so on that host a write to a file
+of a writable toolkit mount fails while a new file succeeds. The pinned guest kernel copies up from the export server's tree: in a
+Firecracker guest a writable toolkit mount took a changed file and a new one, the tree's file unchanged. **Meanwhile**: a toolkit's
+upper on a host kernel is not a supported layout; nothing runs a toolkit mount outside a guest.

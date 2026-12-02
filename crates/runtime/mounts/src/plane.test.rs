@@ -183,16 +183,18 @@ fn a_create_runs_from_rows_to_active_and_tears_down() {
     assert_eq!(rows.len(), 4, "an in-band mount takes no row");
     assert!(rows.iter().all(|row| row.phase == AttachmentPhase::Armed));
 
-    // Drives after the root's, in name order.
+    // Drives after the root's, in name order, each naming its shape's shared base: the VM's
+    // assembly lays the sandbox's delta over it, so the plane makes none and lists no file.
     assert_eq!(armed.data_disks.len(), 2);
-    assert!(armed.data_disks[0].path.as_str().ends_with("/build.delta"));
+    assert!(armed.data_disks[0].path.as_str().ends_with("/ext4-2g.img"));
     assert_eq!(armed.data_disks[0].size_bytes, 2 * crate::scratch::GIB);
     assert!(armed.data_disks.iter().all(|d| d.scratch && !d.read_only));
     assert_eq!(armed.guest.scratch[1].name, name("tmp"));
     assert_eq!(armed.guest.scratch[1].data_disk, 1);
     for disk in &armed.data_disks {
-        assert!(disk.path.as_path().exists(), "each delta is made");
+        assert!(disk.path.as_path().exists(), "each base is built");
     }
+    assert!(rows.iter().all(|row| row.files.is_empty()));
 
     // Live mounts in name order at 2049 + i.
     let ports: Vec<u16> = armed.forwards.iter().map(|f| f.gateway_port).collect();
@@ -223,7 +225,7 @@ fn a_create_runs_from_rows_to_active_and_tears_down() {
     assert!(fixture.ledger.sessions().unwrap().is_empty());
     assert_eq!(fixture.live.running(), 0);
     for disk in &armed.data_disks {
-        assert!(!disk.path.as_path().exists(), "each delta is deleted");
+        assert!(disk.path.as_path().exists(), "no teardown deletes a base");
     }
     assert!(!fixture.plane.room().holds(&sandbox()));
     assert_eq!(fixture.metrics.sessions_in(SessionPhase::Ready), 0);
@@ -423,6 +425,51 @@ fn a_host_directory_goes_through_the_exporter() {
         agentrun_identity::MountSessionKind::Exporter
     );
     assert_eq!(fixture.exporter.releases.load(Ordering::SeqCst), 1);
+    assert!(fixture.ledger.sessions().unwrap().is_empty());
+}
+
+#[test]
+fn two_sandboxes_share_a_directory_session_and_each_has_its_own_exporter() {
+    let fixture = Fixture::new(CapabilityMatrix::cloud_hypervisor(), 4);
+    reconciled(&fixture);
+    let shared = tempfile::tempdir().unwrap();
+    let mounts = [host_directory(
+        "data",
+        "/data",
+        shared.path().to_str().unwrap(),
+        MountAccess::ReadOnly,
+    )];
+    for holder in [sandbox(), crate::test_support::sibling()] {
+        let admitted = fixture
+            .plane
+            .admit(&admission(holder, &[], &mounts))
+            .unwrap();
+        fixture.plane.prepare(holder, &admitted.set).unwrap();
+        fixture
+            .plane
+            .acquire(holder, OperationId::new_create())
+            .unwrap();
+    }
+    let sessions = fixture.ledger.sessions().unwrap();
+    let count = |kind| sessions.iter().filter(|s| s.id.kind() == kind).count();
+    assert_eq!(count(agentrun_identity::MountSessionKind::Directory), 1);
+    assert_eq!(
+        count(agentrun_identity::MountSessionKind::Exporter),
+        2,
+        "a daemon serves one frontend"
+    );
+    // The first sandbox's end releases its exporter alone; the directory stays for the second.
+    let teardown = fixture.plane.teardown(sandbox()).unwrap();
+    assert_eq!(teardown.released.len(), 1);
+    assert_eq!(
+        teardown.released[0].kind(),
+        agentrun_identity::MountSessionKind::Exporter
+    );
+    let left = fixture
+        .plane
+        .teardown(crate::test_support::sibling())
+        .unwrap();
+    assert_eq!(left.released.len(), 2, "its exporter, then the directory");
     assert!(fixture.ledger.sessions().unwrap().is_empty());
 }
 
@@ -661,7 +708,10 @@ fn many_mounts_are_acquired_at_once_within_the_workers() {
 fn the_described_vm_takes_the_scratch_drives_after_the_root() {
     let fixture = Fixture::new(firecracker(), 4);
     reconciled(&fixture);
-    let mounts = [scratch("b", "/b", 1), scratch("a", "/a", 1)];
+    let mounts = [
+        scratch("b", "/b", 2 * crate::scratch::GIB),
+        scratch("a", "/a", 1),
+    ];
     let armed = create(&fixture, sandbox(), &mounts).unwrap();
     let spec = agentrun_vmm_ir::test_support::linux_spec("/vm").unwrap();
     let description = armed.describe(spec).unwrap();
@@ -673,7 +723,9 @@ fn the_described_vm_takes_the_scratch_drives_after_the_root() {
         .map(|d| d.path.clone())
         .collect();
     assert_eq!(data.len(), 2);
-    assert!(data[0].as_str().ends_with("/a.delta"), "{data:?}");
+    // In name order: `a` (1 GiB) first, then `b`.
+    assert!(data[0].as_str().ends_with("/ext4-1g.img"), "{data:?}");
+    assert!(data[1].as_str().ends_with("/ext4-2g.img"), "{data:?}");
 }
 
 #[test]

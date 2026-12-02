@@ -49,6 +49,7 @@ pub const ECHONL: u32 = 0o100;
 pub const NOFLSH: u32 = 0o200;
 pub const TOSTOP: u32 = 0o400;
 pub const ECHOCTL: u32 = 0o1000;
+pub const ECHOKE: u32 = 0o4000;
 pub const IEXTEN: u32 = 0o100000;
 
 // Control characters.
@@ -105,11 +106,16 @@ impl Default for Termios {
         cc[VSUSP] = 0x1a;
         cc[VWERASE] = 0x17;
         cc[15] = 0x16;
+        // The Linux pty's own: `VSTART` ^Q, `VSTOP` ^S, `VREPRINT` ^R, `VDISCARD` ^O.
+        cc[8] = 0x11;
+        cc[9] = 0x13;
+        cc[12] = 0x12;
+        cc[13] = 0x0f;
         Termios {
-            iflag: ICRNL,
+            iflag: ICRNL | IXON,
             oflag: OPOST | ONLCR,
-            cflag: B38400 | CS8 | CREAD | HUPCL,
-            lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | IEXTEN,
+            cflag: B38400 | CS8 | CREAD,
+            lflag: ISIG | ICANON | ECHO | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN,
             line: 0,
             cc,
             ispeed: SPEED,

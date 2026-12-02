@@ -54,7 +54,10 @@ pub use error::{CredentialFault, MountError, Result, UNRECONCILED_RETRY_AFTER};
 pub use ledger::{LedgerResult, MemoryLedger, MountLedger};
 pub use live::{LiveRoom, RemountGeneration};
 pub use metrics::{METRICS, MountMetrics, ReconcileClass};
-pub use plane::{AdmissionRequest, Admitted, ArmedMounts, MountPlane, PlaneSettings, Teardown};
+pub use plane::{
+    AdmissionRequest, Admitted, ArmedMounts, GuestMountPlan, GuestScratch, MountPlane,
+    PlaneSettings, Teardown,
+};
 pub use provider::{LiveProviderSpec, Provider, Providers};
 pub use scratch::{ScratchBases, ScratchShape};
 pub use session::{Endpoint, SessionIdentity, SessionPhase, SessionRecord};

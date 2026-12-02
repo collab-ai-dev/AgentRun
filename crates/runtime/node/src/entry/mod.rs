@@ -13,6 +13,7 @@ pub(crate) mod diagnostics;
 pub(crate) mod disk_pause;
 pub(crate) mod encode;
 pub(crate) mod environment;
+mod exports;
 pub(crate) mod fork;
 pub(crate) mod handoff;
 mod kill;
@@ -61,6 +62,7 @@ pub use environment::{
     ApplicationRestartRequest, ApplicationView, EnvironmentChange, EnvironmentUpdate,
     EnvironmentView, check_entries as check_environment,
 };
+pub use exports::ExportRequest;
 pub use fork::{ForkOutcome, ForkRequest};
 pub use handoff::{HandoffFailure, HandoffOutcome};
 pub use kill::KillOutcome;
@@ -89,7 +91,7 @@ pub use replica::{ReplicaReport, ReplicaStage};
 pub use resume::{ResumeRequest, resume_size};
 pub use startup::{StartupCheckpoint, node_tenant};
 pub use sweep::SweepReport;
-pub use toolkits::ToolkitImageRef;
+pub use toolkits::{ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart};
 pub use unarchive::{DiscardOutcome, FenceOutcome, RestoreStatus};
 pub use warm::{
     StockBuild, TakeRequest, WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport,
@@ -299,6 +301,8 @@ pub struct StartOptions {
     pub activation_pause: bool,
     /// The recording of the guest's diagnostics the create asks for; none records nothing.
     pub diagnostics: Option<DiagnosticsAsk>,
+    /// The start's toolkit mounts and export path, served over the native network.
+    pub toolkits: toolkits::ToolkitStart,
 }
 
 /// The tenancy and the lease of an archived resume's restore on its target node.
@@ -324,6 +328,7 @@ impl StartOptions {
             && self.early_kill.is_none()
             && !self.restart_application
             && self.diagnostics.is_none()
+            && self.toolkits.is_empty()
     }
 }
 

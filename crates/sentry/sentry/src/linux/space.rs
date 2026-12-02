@@ -13,7 +13,7 @@ use agentrun_aspace_sys::abi::{
     Madvise, Map, Mremap, Prot, Unmap,
 };
 use agentrun_aspace_sys::device::{self, PageMapping, Via};
-use agentrun_aspace_sys::page::{CALL_NOT_RUN, offsets};
+use agentrun_aspace_sys::page::{CALL_DONE, CALL_NOT_RUN, offsets};
 use agentrun_aspace_sys::request::{ENTER_CALL, ENTER_FPU};
 use agentrun_aspace_sys::{ExitReason, FaultCode, RegisterFile};
 use agentrun_sentry_kernel::fs::SpaceFs;
@@ -55,10 +55,12 @@ pub struct LinuxSpace {
     shared: Arc<Shared>,
 }
 
-/// The calling thread's state: its page and the space it bound last.
+/// The calling thread's state: its page, the space it bound last, and its results that land at
+/// the next enter.
 struct ThreadPage {
     mapping: PageMapping,
     bound: u64,
+    results: super::results::Pending,
 }
 
 thread_local! {
@@ -86,7 +88,34 @@ impl LinuxSpace {
     fn via(&self) -> Via<'_> {
         Via::Ioctl(self.fd())
     }
+
+    /// Writes the calling thread's waiting results now, before another request: one load decides
+    /// the common case of none. A failed write answers `EFAULT`.
+    fn flush(&self) -> SysResult<()> {
+        PAGE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(page) = slot.as_mut() else {
+                return Ok(());
+            };
+            if page.results.count == 0 {
+                return Ok(());
+            }
+            let mine = page.results.serial == self.first.serial;
+            let waiting = super::results::waiting(&page.mapping, &page.results);
+            super::results::clear(&page.mapping, &mut page.results);
+            if !mine {
+                return Ok(());
+            }
+            for (addr, bytes) in waiting? {
+                device::write(self.via(), addr, &bytes).map_err(|_| Errno::EFAULT)?;
+            }
+            Ok(())
+        })
+    }
 }
+
+/// The word of `rax` in the register file.
+const RAX_WORD: usize = 10;
 
 /// The calling thread's page, made at its first enter: `ATTACH` with the sentry's text on the
 /// spare space (an `EBUSY` means the pages exist), then the 8 KiB mapping.
@@ -102,7 +131,11 @@ fn attach(shared: &Shared) -> SysResult<ThreadPage> {
         .pages
         .lock()
         .push((super::sys::gettid(), mapping.as_ptr().as_ptr() as usize));
-    Ok(ThreadPage { mapping, bound: 0 })
+    Ok(ThreadPage {
+        mapping,
+        bound: 0,
+        results: super::results::Pending::default(),
+    })
 }
 
 /// A thread whose tenant thread ended binds the spare space and records no bound space: the
@@ -110,6 +143,8 @@ fn attach(shared: &Shared) -> SysResult<ThreadPage> {
 pub fn release_thread(shared: &Shared) -> SysResult<()> {
     PAGE.with(|p| {
         if let Some(page) = p.borrow_mut().as_mut() {
+            super::results::clear(&page.mapping, &mut page.results);
+            super::answers::reset(&page.mapping);
             device::bind(shared.spare.as_fd())?;
             page.bound = shared.spare_serial;
         }
@@ -173,9 +208,23 @@ impl SpaceCore for LinuxSpace {
             if !canonical(regs.gsbase) {
                 return Err(Errno::EINVAL);
             }
+            // Results of another space never land here.
+            if page.results.count > 0 && page.results.serial != self.first.serial {
+                super::results::clear(&page.mapping, &mut page.results);
+            }
             store_regs(&page.mapping, regs)?;
             super::cpu::set_gs_base(regs.gsbase);
-            let answer = device::enter();
+            let mut answer = device::enter();
+            // A result that could not land: the call answers `EFAULT`, once.
+            if answer == Err(Errno::EFAULT) && page.results.count > 0 {
+                super::results::clear(&page.mapping, &mut page.results);
+                page.mapping
+                    .word64(offsets::REGS + 8 * RAX_WORD)
+                    .ok_or(Errno::EIO)?
+                    .store((-(Errno::EFAULT.0 as i64)) as u64, Ordering::Relaxed);
+                answer = device::enter();
+            }
+            page.results = super::results::Pending::default();
             let m = &page.mapping;
             match answer {
                 Ok(0) => {}
@@ -226,15 +275,98 @@ impl SpaceCore for LinuxSpace {
         })
     }
 
+    fn answers(&self, on: bool) -> bool {
+        PAGE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|page| super::answers::enable(&page.mapping, on))
+        })
+    }
+
+    fn publish(&self, nr: u64, answer: Option<agentrun_sentry_kernel::platform::Answer>) -> bool {
+        PAGE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .is_some_and(|page| super::answers::publish(&page.mapping, nr, answer))
+        })
+    }
+
+    fn arm_call(&self, nr: u32, args: [u64; 6], pass: u32, least: u64) -> bool {
+        PAGE.with(|cell| {
+            let slot = cell.borrow();
+            let Some(page) = slot.as_ref() else {
+                return false;
+            };
+            // No call joins results that wait for the same enter.
+            if page.results.count > 0 {
+                return false;
+            }
+            super::carried::arm(&page.mapping, nr, args, pass, least)
+        })
+    }
+
+    fn call_done(&self) -> Option<SysResult<u64>> {
+        PAGE.with(|cell| {
+            let slot = cell.borrow();
+            let page = slot.as_ref()?;
+            let state = page.mapping.word32(offsets::CALL_STATE)?;
+            if state.load(Ordering::Acquire) != CALL_DONE {
+                return None;
+            }
+            state.store(0, Ordering::Relaxed);
+            let result = page
+                .mapping
+                .word64(offsets::CALL_RESULT)?
+                .load(Ordering::Relaxed) as i64;
+            Some(if (-4095..0).contains(&result) {
+                Err(Errno(-result as i32))
+            } else {
+                Ok(result as u64)
+            })
+        })
+    }
+
+    fn cancel_call(&self) {
+        PAGE.with(|cell| {
+            if let Some(page) = cell.borrow().as_ref()
+                && let Some(state) = page.mapping.word32(offsets::CALL_STATE)
+            {
+                state.store(0, Ordering::Relaxed);
+            }
+        });
+    }
+
+    fn defer_write(&self, addr: u64, bytes: &[u8]) -> bool {
+        PAGE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(page) = slot.as_mut() else {
+                return false;
+            };
+            super::results::defer(
+                &page.mapping,
+                &mut page.results,
+                self.first.serial,
+                addr,
+                bytes,
+            )
+        })
+    }
+
+    fn flush_writes(&self) -> SysResult<()> {
+        self.flush()
+    }
+
     fn kick(&self, tid: i32) -> SysResult<()> {
         device::kick(self.fd(), tid)
     }
 
     fn read(&self, addr: u64, buf: &mut [u8]) -> SysResult<()> {
+        self.flush()?;
         device::read(self.via(), addr, buf)
     }
 
     fn write(&self, addr: u64, buf: &[u8]) -> SysResult<()> {
+        self.flush()?;
         device::write(self.via(), addr, buf)
     }
 
@@ -262,6 +394,7 @@ impl SpaceCore for LinuxSpace {
 
 impl SpaceMm for LinuxSpace {
     fn map(&self, req: &SpaceMap) -> SysResult<()> {
+        self.flush()?;
         let mut flags = MAP_FIXED;
         if req.fd.is_none() {
             flags |= MAP_ANONYMOUS;
@@ -288,10 +421,12 @@ impl SpaceMm for LinuxSpace {
     }
 
     fn unmap(&self, addr: u64, len: u64) -> SysResult<()> {
+        self.flush()?;
         device::unmap(self.via(), Unmap { addr, length: len })
     }
 
     fn protect(&self, addr: u64, len: u64, prot: u32) -> SysResult<()> {
+        self.flush()?;
         device::protect(
             self.via(),
             Prot {
@@ -304,6 +439,7 @@ impl SpaceMm for LinuxSpace {
     }
 
     fn advise(&self, addr: u64, len: u64, advice: i32) -> SysResult<()> {
+        self.flush()?;
         device::madvise(
             self.via(),
             Madvise {
@@ -316,6 +452,7 @@ impl SpaceMm for LinuxSpace {
     }
 
     fn remap(&self, old: u64, old_len: u64, new_addr: Option<u64>, new_len: u64) -> SysResult<()> {
+        self.flush()?;
         device::mremap(
             self.via(),
             Mremap {
@@ -338,6 +475,7 @@ impl SpaceMm for LinuxSpace {
     }
 
     fn fork(&self) -> SysResult<Arc<dyn Space>> {
+        self.flush()?;
         let fd = device::clone_space(self.fd())?;
         let copy = LinuxSpace::new(fd, self.first.vdso, Arc::clone(&self.shared));
         Ok(Arc::new(copy))
@@ -361,6 +499,7 @@ impl SpaceFs for LinuxSpace {}
 
 impl SpaceIo for LinuxSpace {
     fn io(&self, op: u32, fd: i32, ranges: &[(u64, u64)], offset: u64) -> SysResult<u64> {
+        self.flush()?;
         let offset = i64::try_from(offset).map_err(|_| Errno::EINVAL)?;
         let list: Vec<Iovec> = ranges
             .iter()
@@ -372,6 +511,7 @@ impl SpaceIo for LinuxSpace {
 
 impl SpaceFutex for LinuxSpace {
     fn futex_atomic(&self, addr: u64, op: AtomicOp) -> SysResult<u32> {
+        self.flush()?;
         let op = match op {
             AtomicOp::CompareExchange { expected, new } => {
                 device::AtomicOp::CompareExchange { expected, new }

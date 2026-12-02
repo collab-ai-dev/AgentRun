@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use agentrun_chains::names::{next_writer_name, sealed_name};
+use agentrun_chains::names::{hold_of_checkpoint, next_writer_name, sealed_name};
 use agentrun_chains::{Cut, Drive, DriveUpdater, VmDir, Writer, ensure_parent_index};
 use agentrun_cow::{DirtySet, DirtySlot, DriveUpdate};
 use agentrun_error::{BoxError, Disposition};
@@ -36,6 +36,8 @@ use crate::api::{ApiCall, ApiClient};
 use crate::config::CaptureWrites;
 use crate::driver::{FirecrackerDriver, backend, delete_checkpoint, host_error};
 use crate::error::FirecrackerError;
+use crate::process::VmmHost;
+use agentrun_vmm_driver::jail::account::VmmAccount;
 use crate::manifest::{
     BACKEND, CheckpointManifest, MEMORY_FILE, MemoryForm as ManifestForm, SCHEMA_VERSION,
     SNAPSHOT_FORMAT, SNAPSHOT_MODE, STATE_FILE, Scratch, ScratchFate, WritableDisk, WritableRootfs,
@@ -62,13 +64,27 @@ struct ApiDriveUpdater {
     drive_id: String,
     own_path: String,
     bound: Duration,
+    /// The host that gives a new writer to the VMM's account.
+    host: Arc<dyn VmmHost>,
+    account: Option<VmmAccount>,
 }
 
 impl DriveUpdater for ApiDriveUpdater {
     fn update(&mut self, update: &DriveUpdate) -> std::result::Result<(), BoxError> {
         let path = match update {
             DriveUpdate::Seal => self.own_path.clone(),
-            DriveUpdate::Switch { child } => child.to_string_lossy().into_owned(),
+            DriveUpdate::Switch { child } => {
+                // The VMM opens its new writer to read and write it.
+                self.host
+                    .give(child, self.account.as_ref())
+                    .map_err(|error| {
+                        BoxError::new(FirecrackerError::host(
+                            format!("give {}", child.display()),
+                            error,
+                        ))
+                    })?;
+                child.to_string_lossy().into_owned()
+            }
             DriveUpdate::Unseal => {
                 return Err(BoxError::new(FirecrackerError::refused(
                     "the VMM is never asked to unseal a writer",
@@ -94,12 +110,20 @@ struct DeltaDrive {
 }
 
 impl DeltaDrive {
-    fn updater(&self, api: ApiClient, bound: Duration) -> ApiDriveUpdater {
+    fn updater(
+        &self,
+        api: ApiClient,
+        bound: Duration,
+        host: &Arc<dyn VmmHost>,
+        account: Option<VmmAccount>,
+    ) -> ApiDriveUpdater {
         ApiDriveUpdater {
             api,
             drive_id: self.slot.drive_id(),
             own_path: plan::drive_link(self.slot.index),
             bound,
+            host: Arc::clone(host),
+            account,
         }
     }
 
@@ -466,10 +490,17 @@ impl FirecrackerDriver {
         let mut rootfs = None;
         let mut writable = Vec::new();
         for drive in &drives {
-            let mut updater = drive.updater(inner.api(), self.config.timeouts.control);
+            let mut updater = drive.updater(
+                inner.api(),
+                self.config.timeouts.control,
+                &self.host,
+                inner.account,
+            );
             let result = match form {
                 CaptureForm::Resumes => {
-                    let name = sealed_name(&name, drive.drive.index(), None);
+                    // A sealed delta is named for its hold: the checkpoint directory's name.
+                    let hold = hold_of_checkpoint(request.dir).unwrap_or_else(|| name.clone());
+                    let name = sealed_name(&hold, drive.drive.index(), None);
                     Cut::run(&drive.drive, &name, false, &mut updater).map(|cut| cut.sealed)
                 }
                 CaptureForm::Ends | CaptureForm::Held => drive.drive.seal_in_place(&mut updater),
@@ -972,9 +1003,20 @@ impl FirecrackerDriver {
                 index,
                 &inner.run_dir.path().join(plan::drive_link(drive.index)),
             );
+            let child_path = drive.chain_dir.join(&child);
+            self.host
+                .give(&child_path, inner.account.as_ref())
+                .map_err(|error| {
+                    host_error(
+                        operation,
+                        Disposition::NotApplied,
+                        "give a new writer to the VMM",
+                        error,
+                    )
+                })?;
             let call = ApiCall::PatchDrive(DrivePatch {
                 drive_id: format!("d{}", drive.index),
-                path_on_host: Some(drive.chain_dir.join(&child).to_string_lossy().into_owned()),
+                path_on_host: Some(child_path.to_string_lossy().into_owned()),
                 rate_limiter: None,
             });
             inner
@@ -1052,7 +1094,12 @@ impl FirecrackerDriver {
             ));
         };
         let name = sealed_name(&format!("cut-{op}"), root.drive.index(), None);
-        let mut updater = root.updater(inner.api(), self.config.timeouts.control);
+        let mut updater = root.updater(
+            inner.api(),
+            self.config.timeouts.control,
+            &self.host,
+            inner.account,
+        );
         let cut = Cut::run(&root.drive, &name, false, &mut updater).map_err(|error| {
             chain_error(operation, Disposition::Indeterminate, "cut the root", error)
         })?;

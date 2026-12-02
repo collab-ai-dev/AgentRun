@@ -271,6 +271,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             live.backend_id,
         )
         .vsock_socket(),
+        gateway: core.network.gateway(),
     };
     if let Err(error) = core
         .guest

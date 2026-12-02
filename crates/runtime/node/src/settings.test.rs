@@ -33,3 +33,13 @@ fn a_small_host_takes_the_starts_lane_floor() {
     let settings = EngineSettings::from_control(&configuration.control(), 4, Charge::ZERO).unwrap();
     assert_eq!(settings.lanes.starts, 32);
 }
+
+#[test]
+fn the_node_file_s_mark_range_is_the_node_s_admission_marks() {
+    let mut configuration = NodeConfiguration::default();
+    let settings = EngineSettings::from_control(&configuration.control(), 4, Charge::ZERO).unwrap();
+    assert_eq!(settings.native_marks, (0x8000_0000, 0x8000_0000));
+    configuration.network.native.marks = Some("0x10000-0x1ffff".to_owned());
+    let settings = EngineSettings::from_control(&configuration.control(), 4, Charge::ZERO).unwrap();
+    assert_eq!(settings.native_marks, (0x8001_0000, 0xffff_0000));
+}

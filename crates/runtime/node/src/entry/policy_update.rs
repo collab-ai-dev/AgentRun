@@ -155,6 +155,7 @@ fn transfer_of(
         admission: count,
         policy_digest: digest.to_owned(),
         forwards: standing.forwards.clone(),
+        exports: standing.exports.clone(),
     };
     Some(PolicyTransfer {
         operation: *operation.as_bytes(),
@@ -430,7 +431,16 @@ impl<D: Driver + 'static> Engine<D> {
             next_digest: binding.policy_digest.clone(),
         };
         let draft = begin(operation, sandbox, &request, Some(mutation.digest))?;
-        open_admission(core, &operation, sandbox, generation, binding, &forwards)?;
+        let exports = crate::entry::toolkits::export_table_of(entry);
+        open_admission(
+            core,
+            &operation,
+            sandbox,
+            generation,
+            binding,
+            &forwards,
+            exports.as_deref(),
+        )?;
         let network = settled(
             binding.policy_digest.clone(),
             desired,
@@ -481,6 +491,7 @@ impl<D: Driver + 'static> Engine<D> {
             admission: previous.admission.saturating_add(1),
             policy_digest: binding.policy_digest.clone(),
             forwards: previous.forwards.clone(),
+            exports: previous.exports.clone(),
         };
         let request = OperationRequest::NetworkPolicy {
             revision: desired,

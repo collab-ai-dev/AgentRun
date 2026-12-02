@@ -818,6 +818,7 @@ impl<D: Driver + 'static> Core<D> {
             generation,
             backend_id,
             vsock: RunDir::new(&self.settings.system_dir, backend_id).vsock_socket(),
+            gateway: self.network.gateway(),
         })
     }
 

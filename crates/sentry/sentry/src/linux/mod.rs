@@ -3,18 +3,23 @@
 //! channel, and the install of seccomp programs. Every module here makes calls of the guest
 //! kernel; each unsafe block carries its reason.
 
+pub mod answers;
 pub mod broker;
+pub mod carried;
 pub mod channel;
 pub mod confine;
 pub mod cpu;
 pub mod host;
 pub mod host_io;
+pub mod mirror;
 pub mod platform;
 pub mod pool;
+pub mod results;
 pub mod sched;
 pub mod scratch;
 pub mod seccomp;
 pub mod space;
 pub mod start;
 pub mod sys;
+pub mod sysfs;
 pub mod waiter;

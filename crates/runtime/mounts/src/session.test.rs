@@ -54,6 +54,7 @@ fn an_id_is_its_kinds_prefix_and_a_digest() {
         inner: id.clone(),
         access: MountAccess::ReadOnly,
         cache: CachePreset::SharedConservative,
+        holder: crate::test_support::sandbox(),
     };
     assert!(exporter.id().as_str().starts_with("exp-"));
     assert_eq!(exporter.inner(), Some(&id));

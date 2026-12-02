@@ -136,21 +136,23 @@ pub fn writable(path: &[u8]) -> bool {
 pub fn may_write(ctx: &ThreadContext, path: &[u8]) -> bool {
     let creds = ctx.thread.creds.get();
     if path == MAX_USER_NAMESPACES.as_bytes() {
-        return creds.has(CAP_SYS_RESOURCE);
+        return creds.has_own(CAP_SYS_RESOURCE);
     }
     writable(path) && creds.euid == 0
 }
 
-/// The user namespaces' limit: the sentry's bound of live namespaces until a write sets it, and
-/// none in a namespace a process made.
+/// The caller's user namespace's own limit of descendants: a made namespace's own (`INT_MAX`
+/// until a write in it), the first's the sentry's bound of live namespaces until a write sets it.
 fn max_user_namespaces(ctx: &ThreadContext) -> u64 {
-    // A namespace a process made sets no bound of its own; the first shows the bound of live user
-    // namespaces the sentry keeps, until a write sets another.
-    if ctx.thread.creds.get().userns.is_some() {
-        return i32::MAX as u64;
+    match &ctx.thread.creds.get().userns {
+        Some(ns) => ns.max(),
+        None => first_max_user_namespaces(&ctx.kernel),
     }
-    let now = ctx
-        .kernel
+}
+
+/// The first user namespace's limit of descendants.
+pub fn first_max_user_namespaces(kernel: &crate::kernel::Kernel) -> u64 {
+    let now = kernel
         .pseudo
         .values
         .max_user_namespaces
@@ -286,11 +288,16 @@ pub fn write(ctx: &ThreadContext, path: &[u8], data: &[u8]) -> Option<SysResult<
             if !(0..=i64::from(i32::MAX)).contains(&v) {
                 return Err(Errno::EINVAL);
             }
-            ctx.kernel
-                .pseudo
-                .values
-                .max_user_namespaces
-                .store(v as u64, Ordering::Release);
+            // The limit of the writer's own user namespace.
+            match &ctx.thread.creds.get().userns {
+                Some(ns) => ns.set_max(v as u64),
+                None => ctx
+                    .kernel
+                    .pseudo
+                    .values
+                    .max_user_namespaces
+                    .store(v as u64, Ordering::Release),
+            }
             Ok(data.len())
         })());
     }

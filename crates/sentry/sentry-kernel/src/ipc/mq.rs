@@ -589,6 +589,25 @@ impl FileObject for MqFile {
     }
 }
 
+/// A `read` of a queue's descriptor: its status line, as the kernel's file of the queue reads,
+/// cut to the buffer; the notifying process's ID as the reader sees it.
+pub fn read_status(
+    ctx: &ThreadContext,
+    file: &crate::fs::OpenFile,
+    vectors: &crate::io::user::Vectors,
+) -> SysResult<u64> {
+    let q = file
+        .object
+        .as_ref()
+        .and_then(|o| o.as_any().downcast_ref::<MqFile>())
+        .ok_or(Errno::EBADF)?;
+    let text = q.queue.status(|p| crate::proc::ids::local(ctx, p.id()));
+    let n = text
+        .len()
+        .min(usize::try_from(vectors.total).unwrap_or(usize::MAX));
+    vectors.scatter(ctx, 0, &text[..n]).map(|n| n as u64)
+}
+
 /// Reads a name of at most 4,096 bytes up to its NUL, never past a page it does not need.
 fn read_name(ctx: &ThreadContext, addr: u64) -> SysResult<Vec<u8>> {
     let mut out = Vec::new();

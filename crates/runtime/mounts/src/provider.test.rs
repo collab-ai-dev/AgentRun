@@ -138,6 +138,7 @@ fn the_registry_finds_each_sessions_provider() {
         inner: dir.id(),
         access: MountAccess::ReadOnly,
         cache: crate::declaration::CachePreset::SharedConservative,
+        holder: crate::test_support::sandbox(),
     };
     let live = SessionIdentity::Provider {
         provider: provider_name("s3"),

@@ -91,7 +91,14 @@ pub fn make(ctx: &ThreadContext) -> SysResult<Arc<UserNs>> {
         return Err(Errno::EPERM);
     }
     let c = ctx.thread.creds.get();
-    let ns = UserNs::child(&c.userns, c.euid, c.egid, crate::fs::view::new_view_id())?;
+    let first_max = crate::pseudo::sysctl::first_max_user_namespaces(&ctx.kernel);
+    let ns = UserNs::child_within(
+        &c.userns,
+        c.euid,
+        c.egid,
+        crate::fs::view::new_view_id(),
+        first_max,
+    )?;
     let mut by_id = BY_ID.lock();
     by_id.retain(|_, w| w.strong_count() > 0);
     by_id.insert(ns.id(), Arc::downgrade(&ns));

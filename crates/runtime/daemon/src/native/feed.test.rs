@@ -39,9 +39,13 @@ impl WorkerLauncher for Launched {
     }
 }
 
-/// Records each bind: whether a hub came with it and the admission's mark.
+/// Records each bind: whether a hub came with it and the admission's mark; and the worker's
+/// export server, once an admission with a table is bound.
 #[derive(Clone, Default)]
-struct Binds(Arc<Mutex<Vec<(bool, u32)>>>);
+struct Binds(
+    Arc<Mutex<Vec<(bool, u32)>>>,
+    Arc<Mutex<Option<Arc<agentrun_egress::exports::ExportService>>>>,
+);
 
 impl Binder for Binds {
     fn bind(
@@ -51,6 +55,9 @@ impl Binder for Binds {
         admission: &Arc<agentrun_egress::Admission>,
     ) -> Result<Bound, String> {
         self.0.lock().push((hub.is_some(), admission.identity.mark));
+        if let Some(service) = &admission.exports {
+            *self.1.lock() = Some(Arc::clone(service));
+        }
         Ok(Box::new(hub))
     }
 }
@@ -131,6 +138,7 @@ fn admission(mark: u32) -> EgressAdmission {
         admission: 1,
         policy_digest: DIGEST.to_owned(),
         forwards: Vec::new(),
+        exports: None,
     }
 }
 
@@ -405,4 +413,88 @@ fn a_transfer_waits_for_its_workers_acknowledgement_and_moves_the_execution_s_pl
         Instant::now() + Duration::from_millis(300),
     );
     assert!(ended.is_err());
+}
+
+#[test]
+fn an_export_table_reaches_the_worker_after_its_images_and_an_addition_waits_for_its_answer() {
+    use agentrun_node::subsystems::{ExportTableEntry, ExportTree};
+
+    let setup = setup();
+    let images = tempfile::tempdir().unwrap();
+    let digest = |byte: u8| format!("sha256:{}", format!("{byte:02x}").repeat(32));
+    for byte in [0x11u8, 0x22] {
+        std::fs::write(
+            images.path().join(format!("{byte:02x}").repeat(32)),
+            vec![byte; 4096],
+        )
+        .unwrap();
+    }
+    setup.feeds.serve_images_from(images.path().to_path_buf());
+    let binds = Binds::default();
+    let (stop, thread) = worker(
+        &management_socket(&setup.run_dir, &setup.group),
+        binds.clone(),
+    );
+    let execution = ExecutionKey {
+        epoch: 4,
+        sandbox: sandbox(),
+        generation: 2,
+    };
+    setup.feeds.assign((4, 0x8000_0001), execution).unwrap();
+    let entry = |index: u32, tree: ExportTree, name: &str, byte: u8| ExportTableEntry {
+        index,
+        tree,
+        name: name.to_owned(),
+        digest: digest(byte),
+        size_bytes: 4096,
+        toolkit: format!("tk-{name}"),
+    };
+    let mut admitted = admission(0x8000_0001);
+    admitted.exports = Some(vec![entry(0, ExportTree::Mounts, "0", 0x11)]);
+    setup.plane.admit(&admitted).unwrap();
+    assert_eq!(setup.feeds.maintain(), 1);
+    wait("the worker serves the table", || binds.1.lock().is_some());
+    let service = binds.1.lock().clone().unwrap();
+    let key = agentrun_egress::AdmissionKey {
+        epoch: "e4".to_owned(),
+        mark: 0x8000_0001,
+    };
+    wait("the table holds the mount", || {
+        service.read().table(&key).len() == 1
+    });
+    assert_eq!(
+        service.read().images(),
+        1,
+        "the image came before its table"
+    );
+
+    // An addition waits for the worker's answer, its image handed over first.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    setup.plane.add_exports(
+        4,
+        0x8000_0001,
+        &[entry(1, ExportTree::Exports, "data", 0x22)],
+    );
+    let wired =
+        agentrun_node::subsystems::export_entry(&entry(1, ExportTree::Exports, "data", 0x22))
+            .unwrap();
+    setup
+        .feeds
+        .add_exports((4, 0x8000_0001), vec![wired], deadline)
+        .unwrap();
+    assert_eq!(service.read().table(&key).len(), 2);
+    // An image the node does not hold: the worker refuses the entry, and the call says so.
+    let missing =
+        agentrun_node::subsystems::export_entry(&entry(2, ExportTree::Exports, "gone", 0x33))
+            .unwrap();
+    let refused = setup
+        .feeds
+        .add_exports((4, 0x8000_0001), vec![missing], deadline)
+        .unwrap_err();
+    assert!(refused.contains("not held"), "{refused}");
+    // A reconnect restates the table the plane holds: both entries.
+    let admit = setup.plane.admit_of(4, 0x8000_0001).unwrap();
+    assert_eq!(admit.exports.unwrap().entries.len(), 2);
+    stop.cancel();
+    thread.join().unwrap();
 }

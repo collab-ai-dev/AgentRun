@@ -886,8 +886,68 @@ fn sentry_dents64(ctx: &ThreadContext, file: &OpenFile, count: usize) -> SysResu
 pub fn sys_getdents64(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (fd, buf, count) = (ctx.arg_i32(0), ctx.arg(1), ctx.arg_u32(2));
     let out = dents64(ctx, fd, count)?;
-    ctx.space.write(buf, &out)?;
-    Ok(out.len() as u64)
+    let offs = record_offsets(&out);
+    deliver_dents(ctx, fd, buf, &out, &offs)
+}
+
+/// Each record's end in a `getdents64` buffer and its `d_off`, the position after it.
+fn record_offsets(buf: &[u8]) -> Vec<(usize, i64)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at + 19 <= buf.len() {
+        let reclen = usize::from(u16::from_ne_bytes([buf[at + 16], buf[at + 17]]));
+        if reclen == 0 || at + reclen > buf.len() {
+            break;
+        }
+        let mut off = [0u8; 8];
+        off.copy_from_slice(&buf[at + 8..at + 16]);
+        at += reclen;
+        out.push((at, i64::from_ne_bytes(off)));
+    }
+    out
+}
+
+/// Writes the records to the application: where only some fit the writable memory, the whole
+/// records that fit, the directory set back to the first record that did not (as the kernel
+/// stops at the record whose copy faults); none at all `EFAULT`.
+fn deliver_dents(
+    ctx: &mut ThreadContext,
+    fd: i32,
+    buf: u64,
+    out: &[u8],
+    offs: &[(usize, i64)],
+) -> SysResult<u64> {
+    let Err(e) = ctx.space.write(buf, out) else {
+        return Ok(out.len() as u64);
+    };
+    let mut written = 0usize;
+    let mut last = None;
+    for &(end, off) in offs {
+        if ctx
+            .space
+            .write(buf + written as u64, &out[written..end])
+            .is_err()
+        {
+            break;
+        }
+        written = end;
+        last = Some(off);
+    }
+    let Some(off) = last else {
+        return Err(e);
+    };
+    let file = fd::file(ctx, fd)?;
+    match (file.raw(), crate::io::file::sentry_of(&file)) {
+        (Some(real), _) => {
+            ctx.kernel.host().io_lseek(real, off, 0)?;
+        }
+        // A sentry directory's `d_off` is the index of the record after it, its position.
+        (None, Some(o)) => {
+            o.seek(off, 0)?;
+        }
+        (None, None) => {}
+    }
+    Ok(written as u64)
 }
 
 /// Converts `getdents64` records in place to the old form: the name one byte sooner, the type in
@@ -910,9 +970,9 @@ pub fn to_old_dirents(buf: &mut [u8]) {
 pub fn sys_getdents(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (fd, buf, count) = (ctx.arg_i32(0), ctx.arg(1), ctx.arg_u32(2));
     let mut out = dents64(ctx, fd, count)?;
+    let offs = record_offsets(&out);
     to_old_dirents(&mut out);
-    ctx.space.write(buf, &out)?;
-    Ok(out.len() as u64)
+    deliver_dents(ctx, fd, buf, &out, &offs)
 }
 
 #[cfg(test)]

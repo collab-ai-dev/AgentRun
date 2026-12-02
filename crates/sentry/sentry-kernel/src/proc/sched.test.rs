@@ -477,11 +477,8 @@ fn rr_interval_checks_only_the_target() {
 fn io_priorities_are_stored() {
     let world = World::new();
     let mut ctx = world.context();
-    // The default reads as best effort at the nice's level.
-    assert_eq!(
-        ok(sys(&mut ctx, ioprio_get, [1, 0, 0, 0, 0, 0])),
-        (2 << 13) | 4
-    );
+    // The default reads as the guest kernel's: class none, level 0.
+    assert_eq!(ok(sys(&mut ctx, ioprio_get, [1, 0, 0, 0, 0, 0])), 0);
     ok(sys(&mut ctx, ioprio_set, [1, 0, (3 << 13) as u64, 0, 0, 0]));
     assert_eq!(ok(sys(&mut ctx, ioprio_get, [1, 0, 0, 0, 0, 0])), 3 << 13);
     // Real time: root holds CAP_SYS_ADMIN.

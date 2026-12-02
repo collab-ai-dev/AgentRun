@@ -235,6 +235,49 @@ impl<D: Driver + 'static> Engine<D> {
             .map_err(|refusal| mount_refusal(&options.mounts, refusal))
     }
 
+    /// Step 6, for toolkits: the mounts checked again (no warm stock build names one, and the
+    /// guest needs an open native network), then each image held before the admission.
+    pub(crate) fn admit_toolkits(
+        &self,
+        options: &StartOptions,
+        stock: bool,
+        slots: &agentrun_domain::MountSlots,
+        budget: Duration,
+    ) -> Result<()> {
+        let toolkits = &options.toolkits;
+        if toolkits.is_empty() {
+            return Ok(());
+        }
+        if stock {
+            return Err(EngineError::invalid(
+                "warm stock is built with no toolkit mount and no export path",
+            ));
+        }
+        if options.network.is_none() || self.core.network.gateway().is_none() {
+            return Err(EngineError::Unsupported {
+                what:
+                    "a toolkit mount or an export path where the guest has no open native network"
+                        .to_owned(),
+                location: snafu::location!(),
+            });
+        }
+        let live: Vec<String> = options
+            .mounts
+            .mounts
+            .iter()
+            .map(|declaration| declaration.guest_path().as_str().to_owned())
+            .collect();
+        toolkits.check(
+            live.iter().map(String::as_str).chain(
+                slots
+                    .as_slice()
+                    .iter()
+                    .filter_map(|slot| slot.guest_path().map(|path| path.as_str())),
+            ),
+        )?;
+        self.hold_start_toolkits(toolkits, budget)
+    }
+
     /// Step 11, for live mounts: their rows, their servers, armed for the run.
     fn set_up_mounts(&self, admitted: &Admitted<'_>) -> Result<MountedLive> {
         if admitted.options.mounts.is_empty() {
@@ -266,6 +309,7 @@ impl<D: Driver + 'static> Engine<D> {
         let core = &self.core;
         let sandbox = admitted.entry.sandbox_id;
         let options = admitted.options;
+        let table = options.toolkits.table();
         if let Some(binding) = &options.network
             && warm.is_none_or(|warm| warm.network_open)
             && let Err(error) = open_admission(
@@ -275,9 +319,56 @@ impl<D: Driver + 'static> Engine<D> {
                 live.generation.0,
                 binding,
                 &mounted.forwards,
+                table.as_deref(),
             )
         {
             return Err(self.end_failed(admitted, live, error));
+        }
+        // After readiness, each scratch disk first, from the drive its boot attached.
+        if !mounted.blocks.is_empty() {
+            let Some(target) = target_of(core, &admitted.entry, &live) else {
+                return Err(self.end_failed(
+                    admitted,
+                    live,
+                    EngineError::invalid("a started row names no execution"),
+                ));
+            };
+            for block in &mounted.blocks {
+                if let Err(error) = core.guest.mount_block(&target, block, deadline) {
+                    let error = guest_failure(sandbox, error);
+                    return Err(self.end_failed(admitted, live, error));
+                }
+            }
+        }
+        // A boot of a template with mount slots places a placeholder at each slot's path,
+        // before the live mounts that bind some of them.
+        let placeholders: Vec<String> = (admitted.entry.record.start.kind
+            == agentrun_node_store::StartKind::Boot)
+            .then(|| admitted.entry.record.start.template_version.as_deref())
+            .flatten()
+            .map(|reference| {
+                self.template_slots(reference)
+                    .as_slice()
+                    .iter()
+                    .filter_map(|slot| slot.guest_path().map(|path| path.as_str().to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !placeholders.is_empty() {
+            let Some(target) = target_of(core, &admitted.entry, &live) else {
+                return Err(self.end_failed(
+                    admitted,
+                    live,
+                    EngineError::invalid("a started row names no execution"),
+                ));
+            };
+            if let Err(error) = core
+                .guest
+                .place_placeholders(&target, &placeholders, deadline)
+            {
+                let error = guest_failure(sandbox, error);
+                return Err(self.end_failed(admitted, live, error));
+            }
         }
         if !mounted.guest.is_empty() {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
@@ -293,6 +384,36 @@ impl<D: Driver + 'static> Engine<D> {
             }
             if let Err(error) = core.mounts.activate(sandbox) {
                 let error = Core::<D>::subsystem("mount plane", "activate live mounts", error);
+                return Err(self.end_failed(admitted, live, error));
+            }
+        }
+        // After the live mounts: the toolkit mounts, then the export path's placeholder.
+        if !options.toolkits.is_empty() {
+            let Some(target) = target_of(core, &admitted.entry, &live) else {
+                return Err(self.end_failed(
+                    admitted,
+                    live,
+                    EngineError::invalid("a started row names no execution"),
+                ));
+            };
+            let guest_mounts = options.toolkits.guest_mounts();
+            if !guest_mounts.is_empty()
+                && let Err(error) = core.guest.mount_toolkits(
+                    &target,
+                    crate::entry::toolkits::EXPORT_PORT,
+                    &guest_mounts,
+                    deadline,
+                )
+            {
+                let error = guest_failure(sandbox, error);
+                return Err(self.end_failed(admitted, live, error));
+            }
+            if let Some(path) = &options.toolkits.export_path
+                && let Err(error) =
+                    core.guest
+                        .place_placeholders(&target, std::slice::from_ref(path), deadline)
+            {
+                let error = guest_failure(sandbox, error);
                 return Err(self.end_failed(admitted, live, error));
             }
         }
@@ -507,10 +628,12 @@ impl<D: Driver + 'static> Engine<D> {
             None => agentrun_mounts::StartKind::Boot,
         };
         // A node-configured template's slots bind the create's live mounts; stock binds none.
+        let slots = self.template_slots(reference);
         if warm.is_none() {
-            super::slots::bind_slots(&self.template_slots(reference), &options.mounts.mounts)?;
+            super::slots::bind_slots(&slots, &options.mounts.mounts)?;
         }
         self.admit_mounts(sandbox, start, options)?;
+        self.admit_toolkits(options, warm.is_some(), &slots, request.budget)?;
 
         let now = core.now_ms();
         let mut record = new_record(
@@ -563,13 +686,16 @@ impl<D: Driver + 'static> Engine<D> {
         let admitted = self.admit(request, draft, operation, offer, options)?;
         kp::kp_cr2(&operation);
         let generation = admitted.entry.record.execution_generation;
-        let mounted = match self.set_up_mounts(&admitted) {
+        let mut mounted = match self.set_up_mounts(&admitted) {
             Ok(mounted) => mounted,
             Err(error) => {
                 self.unwind_unborn(&admitted)?;
                 return Err(error);
             }
         };
+        // The scratch disks' drives join the specification after the template's data disks.
+        let template_disks = spec.data_disks.len();
+        spec.data_disks.extend(mounted.data_disks.iter().cloned());
 
         let laid = match core
             .assembly
@@ -584,6 +710,7 @@ impl<D: Driver + 'static> Engine<D> {
                 return Err(error);
             }
         };
+        mounted.blocks = scratch_mounts(&laid, template_disks, &mounted.scratch, generation.0);
         let claim = match core
             .identity
             .sign_claim(sandbox, Some(sandbox.tenant()), generation.0)
@@ -727,6 +854,12 @@ impl<D: Driver + 'static> Engine<D> {
         let disk_mib = SandboxDemand::root_disk_mib(checkpoint.disk_mib, request.disk_mib)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
         self.admit_mounts(sandbox, agentrun_mounts::StartKind::Restore, options)?;
+        self.admit_toolkits(
+            options,
+            warm.is_some(),
+            &agentrun_domain::MountSlots::default(),
+            request.budget,
+        )?;
         let now = core.now_ms();
         let facts = TemplateFacts {
             identity: None,
@@ -967,6 +1100,9 @@ impl<D: Driver + 'static> Engine<D> {
     ) -> Result<Admitted<'a>> {
         draft.record.network = network_section(options.network.as_ref())?;
         draft.record.mounts = super::slots::mounts_section(&options.mounts)?;
+        let (toolkits, exports) = super::toolkits::sections_of(&options.toolkits)?;
+        draft.record.toolkits = toolkits;
+        draft.record.exports = exports;
         let core = &self.core;
         let sandbox = draft.sandbox_id;
         let charge: Charge =
@@ -1657,3 +1793,41 @@ pub(crate) fn start_application<D: Driver + 'static>(
 #[cfg(test)]
 #[path = "create.test.rs"]
 mod tests;
+
+/// The guest's mount of each scratch disk of a boot: the device of the drive its data disk took
+/// in `laid` (after the template's `template_disks`), its filesystem, and the owner and mode of
+/// its fresh root.
+pub(crate) fn scratch_mounts(
+    laid: &VmDescription,
+    template_disks: usize,
+    scratch: &[agentrun_mounts::GuestScratch],
+    generation: u64,
+) -> Vec<agentrun_guest_wire::operations::MountBlockRequest> {
+    use agentrun_guest_wire::operations::{BlockFilesystem, BlockRoot, MountBlockRequest};
+    let layout = laid.layout();
+    scratch
+        .iter()
+        .filter_map(|disk| {
+            let position = template_disks + disk.data_disk;
+            let drive = layout
+                .drives()
+                .iter()
+                .find(|slot| slot.role == agentrun_vmm_ir::DriveRole::DataDisk { position })?;
+            let root = (disk.owner.is_some() || disk.mode.is_some()).then(|| BlockRoot {
+                owner: disk.owner.as_ref().map(|owner| owner.as_str().to_owned()),
+                mode: disk.mode.map(|mode| u32::from(mode.bits())),
+            });
+            Some(MountBlockRequest {
+                generation,
+                name: disk.name.to_string(),
+                device: drive.guest_path(),
+                guest_path: disk.guest_path.as_str().to_owned(),
+                fs: match disk.fs {
+                    agentrun_mounts::declaration::ScratchFs::Ext4 => BlockFilesystem::Ext4,
+                    agentrun_mounts::declaration::ScratchFs::Xfs => BlockFilesystem::Xfs,
+                },
+                root,
+            })
+        })
+        .collect()
+}

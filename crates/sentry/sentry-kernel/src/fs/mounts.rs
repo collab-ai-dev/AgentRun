@@ -48,7 +48,8 @@ pub fn first_view(host: &Arc<dyn Host>) -> SysResult<View> {
             },
             locked: 0,
             fs_type: tree.fs_type().into(),
-            src: tree.fs_type().into(),
+            // A tree of the first view has no source: `mounts` shows its type.
+            src: b"".as_slice().into(),
             own: None,
             made: None,
             held: false,

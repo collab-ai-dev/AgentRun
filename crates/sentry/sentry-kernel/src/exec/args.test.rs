@@ -20,6 +20,8 @@ fn shebang_parsing() {
     // Only spaces: a bad line.
     assert_eq!(shebang(b"#!   \n").map(|_| ()), Err(Errno::ENOEXEC));
     assert_eq!(shebang(b"#!\n").map(|_| ()), Err(Errno::ENOEXEC));
+    // A short file with no newline: its end ends the name.
+    assert_eq!(line(b"#!/bin/true"), Some((b"/bin/true".to_vec(), None)));
 }
 
 #[test]

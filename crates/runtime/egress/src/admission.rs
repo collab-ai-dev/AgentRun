@@ -10,7 +10,9 @@ use agentrun_node_channel::net::v1 as wire;
 use tokio_util::sync::CancellationToken;
 
 use crate::audit::DenialLog;
+use crate::exports::{ExportService, READS_PER_EXECUTION};
 use crate::judge::{Judge, socket_of};
+use crate::live::LiveSockets;
 use crate::metrics::METRICS;
 
 /// Which admission: the epoch its mark was handed out in, and the mark.
@@ -177,6 +179,15 @@ pub struct Admission {
     pub judge: Judge,
     /// The bound of its denial log.
     pub denial_log: parking_lot::Mutex<DenialLog>,
+    /// Its live flows' sockets, which a live update retags.
+    pub sockets: Arc<LiveSockets>,
+    /// Where the guest reaches the export server: its gateway's export port, one of each
+    /// family; none where the admission serves no export table.
+    pub export_guests: Vec<SocketAddr>,
+    /// The worker's export server, where the admission has a table.
+    pub exports: Option<Arc<ExportService>>,
+    /// The bound of the execution's export reads.
+    pub export_reads: Arc<tokio::sync::Semaphore>,
 }
 
 /// Why an `Admit` is refused before anything is bound.
@@ -234,6 +245,13 @@ impl Admission {
             })
             .collect::<Option<Vec<_>>>()
             .ok_or(AdmitRefusal::Address)?;
+        let export_guests = admit
+            .exports
+            .iter()
+            .flat_map(|exports| exports.guests.iter())
+            .map(socket_of)
+            .collect::<Option<Vec<_>>>()
+            .ok_or(AdmitRefusal::Address)?;
         Ok(Admission {
             listeners,
             forwards,
@@ -246,7 +264,16 @@ impl Admission {
             judge,
             identity,
             denial_log: parking_lot::Mutex::new(DenialLog::new(tokio::time::Instant::now())),
+            sockets: LiveSockets::new(),
+            export_guests,
+            exports: None,
+            export_reads: Arc::new(tokio::sync::Semaphore::new(READS_PER_EXECUTION)),
         })
+    }
+
+    /// Whether `destination` is where the guest reaches the export server.
+    pub fn is_export_server(&self, destination: SocketAddr) -> bool {
+        self.exports.is_some() && self.export_guests.contains(&destination)
     }
 
     /// The key.

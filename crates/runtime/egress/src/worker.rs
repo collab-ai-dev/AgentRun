@@ -17,7 +17,7 @@ use agentrun_network_policy::CanonicalPolicy;
 use agentrun_node_channel::net::v1 as wire;
 
 use crate::admission::{Admission, AdmissionKey, Counters};
-use crate::export::ExportTables;
+use crate::exports::ExportService;
 use crate::judge::{Denials, Judge, Policy, content_of};
 use crate::metrics::METRICS;
 use crate::settings::WorkerSettings;
@@ -57,6 +57,9 @@ pub struct WorkerIdentity {
     pub started_at: i64,
 }
 
+/// Gives a live socket a mark.
+type SocketTagger = dyn Fn(&OwnedFd, u32) -> std::io::Result<()> + Send + Sync;
+
 /// The admissions a worker serves, and the policy content they are judged by.
 pub struct Worker<B> {
     settings: WorkerSettings,
@@ -67,8 +70,10 @@ pub struct Worker<B> {
     bindings: HashMap<String, Arc<Policy>>,
     served: HashMap<AdmissionKey, Served>,
     aliases: HashMap<AdmissionKey, AdmissionKey>,
-    /// The export server's tables and images.
-    pub exports: ExportTables,
+    /// Gives a live socket a mark: the kernel's, or a test's.
+    tagger: Box<SocketTagger>,
+    /// The export server: its tables and images.
+    pub exports: Arc<ExportService>,
 }
 
 impl<B> std::fmt::Debug for Worker<B> {
@@ -97,8 +102,18 @@ impl<B: Binder> Worker<B> {
             bindings: HashMap::new(),
             served: HashMap::new(),
             aliases: HashMap::new(),
-            exports: ExportTables::default(),
+            tagger: Box::new(crate::sys::set_mark),
+            exports: ExportService::new(),
         }
+    }
+
+    /// Gives live sockets their marks with `tagger` in place of the kernel.
+    pub fn with_tagger(
+        mut self,
+        tagger: impl Fn(&OwnedFd, u32) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.tagger = Box::new(tagger);
+        self
     }
 
     /// The admissions served.
@@ -157,7 +172,7 @@ impl<B: Binder> Worker<B> {
             In::Usage(ask) => vec![Out::Usage(self.usage(&ask))],
             In::Inspect(_) => vec![Out::Inventory(self.inventory())],
             In::ExportImage(image) => {
-                self.exports.add_image(&image, descriptor);
+                self.exports.write().add_image(&image, descriptor);
                 Vec::new()
             }
             In::ExportAdd(add) => {
@@ -166,7 +181,7 @@ impl<B: Binder> Worker<B> {
                     .as_ref()
                     .is_some_and(|key| self.admission(key).is_some());
                 let refused = if served {
-                    key.and_then(|key| self.exports.add_entries(&key, &add.entries).err())
+                    key.and_then(|key| self.exports.write().add_entries(&key, &add.entries).err())
                 } else {
                     Some("the admission is not served here".to_owned())
                 };
@@ -261,13 +276,19 @@ impl<B: Binder> Worker<B> {
         if self.served.contains_key(&admission_key) {
             self.retire(&admission_key);
         }
+        if admit.exports.is_some() {
+            admission.exports = Some(Arc::clone(&self.exports));
+        }
         let admission = Arc::new(admission);
         let bound = match self.binder.bind(hub, admit.jail.as_ref(), &admission) {
             Ok(bound) => bound,
             Err(reason) => return refused(reason),
         };
         if let Some(exports) = &admit.exports
-            && let Err(reason) = self.exports.set_table(&admission_key, &exports.entries)
+            && let Err(reason) = self
+                .exports
+                .write()
+                .set_table(&admission_key, &exports.entries)
         {
             return refused(reason);
         }
@@ -298,7 +319,7 @@ impl<B: Binder> Worker<B> {
         }
         self.aliases
             .retain(|alias, target| alias != key && target != key);
-        self.exports.remove_table(key);
+        self.exports.write().remove_table(key);
         METRICS.admissions.set(self.served.len() as i64);
     }
 
@@ -332,14 +353,8 @@ impl<B: Binder> Worker<B> {
             .unwrap_or_default();
         let error = match (phase, &previous, &next) {
             (_, None, _) | (_, _, None) => Some("the transfer names no admission".to_owned()),
-            (wire::PolicyTransferPhase::Prepare, Some(previous), Some(_)) => {
-                if self.admission(previous).is_none() {
-                    Some("the previous admission is not served here".into())
-                } else if !digest.is_empty() && !self.bindings.contains_key(&digest) {
-                    Some(format!("no prepared policy {digest}"))
-                } else {
-                    None
-                }
+            (wire::PolicyTransferPhase::Prepare, Some(previous), Some(next)) => {
+                self.prepare(previous, next, &digest)
             }
             (wire::PolicyTransferPhase::Publish, Some(previous), Some(next)) => {
                 match transfer.next.as_ref() {
@@ -347,7 +362,14 @@ impl<B: Binder> Worker<B> {
                     None => Some("the transfer names no admission".into()),
                 }
             }
-            (wire::PolicyTransferPhase::Close, Some(_), Some(next)) => {
+            (wire::PolicyTransferPhase::Close, Some(previous), Some(next)) => {
+                // A transfer abandoned before its publication gives the sockets it retagged
+                // their previous mark back; after one, both marks close and its flows with them.
+                if !self.aliases.contains_key(previous)
+                    && let Some(served) = self.served.get(previous)
+                {
+                    served.admission.sockets.restore(&self.tagger);
+                }
                 self.aliases.remove(next);
                 None
             }
@@ -359,6 +381,47 @@ impl<B: Binder> Worker<B> {
             phase: transfer.phase,
             error,
         })
+    }
+
+    /// Prepares a transfer: each proven flow of the served admission that passes the
+    /// replacement's policy has its sockets retagged with the replacement's mark; every other
+    /// flow is cut.
+    fn prepare(
+        &mut self,
+        previous: &AdmissionKey,
+        next: &AdmissionKey,
+        digest: &str,
+    ) -> Option<String> {
+        let Some(admission) = self.admission(previous).cloned() else {
+            return Some("the previous admission is not served here".into());
+        };
+        let policy = if digest.is_empty() {
+            Arc::new(Policy::allow_all())
+        } else {
+            match self.bindings.get(digest) {
+                Some(policy) => Arc::clone(policy),
+                None => return Some(format!("no prepared policy {digest}")),
+            }
+        };
+        if admission.key() == *next {
+            // Prepared again after its publication: the replacement serves already.
+            return None;
+        }
+        let judge = Judge {
+            denials: Arc::clone(&self.denials),
+            policy,
+        };
+        let retagged =
+            admission
+                .sockets
+                .prepare(admission.identity.mark, next.mark, &judge, &self.tagger);
+        tracing::info!(
+            sandbox = %admission.identity.sandbox_id,
+            kept = retagged.kept,
+            cut = retagged.cut,
+            "a live update retagged the admission's flows"
+        );
+        None
     }
 
     /// Publishes a transfer: the served admission is re-keyed to the next admission, takes its
@@ -409,7 +472,13 @@ impl<B: Binder> Worker<B> {
             denial_log: parking_lot::Mutex::new(crate::audit::DenialLog::new(
                 tokio::time::Instant::now(),
             )),
+            sockets: Arc::clone(&old.sockets),
+            export_guests: old.export_guests.clone(),
+            exports: old.exports.clone(),
+            export_reads: Arc::clone(&old.export_reads),
         };
+        old.sockets.settle();
+        self.exports.write().rekey(&target, next);
         self.served.insert(
             next.clone(),
             Served {

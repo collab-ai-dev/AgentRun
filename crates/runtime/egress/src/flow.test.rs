@@ -4,6 +4,8 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::io::{DuplexStream, duplex};
 
+use agentrun_node_channel::net::v1 as wire;
+
 use super::*;
 use crate::admission::tests::admit;
 use crate::dns::{build_query, parse_response, rcode, rtype};
@@ -139,6 +141,7 @@ fn flow_context(
         audit: None,
         flow: 1,
         recognized_tls: std::sync::atomic::AtomicBool::new(false),
+        live: None,
     }
 }
 
@@ -393,4 +396,61 @@ async fn an_audited_policy_records_decisions_and_ends_without_payloads() {
             .any(|r| r["decision"] == "deny" && r["reason"] == "unrecognized")
     );
     assert!(!text.contains("SSH-2.0"), "no record holds a payload");
+}
+
+#[tokio::test]
+async fn the_export_port_is_served_by_the_worker_past_every_policy() {
+    let mut context = flow_context(policy(POLICY), Behavior::Echo, "169.254.0.21:2048", 8);
+    let mut admit = admit(9);
+    admit.exports = Some(wire::Exports {
+        guests: vec![crate::admission::tests::listener([169, 254, 0, 21], 2_048)],
+        entries: Vec::new(),
+    });
+    let mut admission =
+        Admission::from_admit(&admit, context.admission.judge.clone(), 8, 0).unwrap();
+    admission.exports = Some(crate::exports::ExportService::new());
+    let admission = Arc::new(admission);
+    let live = admission
+        .sockets
+        .register(None, admission.cut.child_token());
+    context.admission = Arc::clone(&admission);
+    context.live = Some(live);
+    let upstream = Arc::clone(&context.upstream);
+    // An NFS NULL call, record-marked.
+    let record = crate::rpc::tests::call(77, 100_003, 3, 0, &[]);
+    let mut send = ((record.len() as u32) | 0x8000_0000).to_be_bytes().to_vec();
+    send.extend_from_slice(&record);
+    let (end, received) = run(context, &send).await;
+    assert_eq!(end, FlowEnd::Relayed { up: 0, down: 0 });
+    assert_eq!(&received[4..8], &77u32.to_be_bytes(), "the reply's xid");
+    assert!(upstream.connects.lock().is_empty(), "nothing went upstream");
+}
+
+#[tokio::test]
+async fn a_forward_proves_the_node_among_the_live_sockets() {
+    let mut context = flow_context(policy(POLICY), Behavior::Echo, "169.254.0.21:2049", 8);
+    let admission = Arc::clone(&context.admission);
+    context.live = Some(
+        admission
+            .sockets
+            .register(None, admission.cut.child_token()),
+    );
+    let (client, mut guest) = duplex(64 * 1024);
+    let flow = tokio::spawn(context.serve_tcp(client, None));
+    guest.write_all(b"ping").await.unwrap();
+    let mut echoed = [0u8; 4];
+    guest.read_exact(&mut echoed).await.unwrap();
+    // While it runs, a live update to a policy that allows nothing keeps it.
+    let nothing = crate::support::judge(
+        policy(
+            r#"{"allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": ["198.18.0.1/32"]}]}, "deny": []}"#,
+        ),
+        "",
+    );
+    let tag = |_: &std::os::fd::OwnedFd, _: u32| -> io::Result<()> { Ok(()) };
+    let outcome = admission.sockets.prepare(9, 10, &nothing, &tag);
+    assert_eq!(outcome.kept, 1);
+    guest.shutdown().await.unwrap();
+    assert!(matches!(flow.await.unwrap(), FlowEnd::Relayed { .. }));
+    assert!(admission.sockets.is_empty());
 }
