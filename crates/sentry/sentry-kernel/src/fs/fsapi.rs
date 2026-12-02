@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::fd::{self, FileKind, OpenFile, OpenFileInit};
 use super::mount::{
-    self, Place, admin_over, check_bound, copies_below, devpts_options, move_tree, option_id,
-    path_owner, read_string, time_mode, tree_mount, walk_at,
+    self, Place, admin_over, check_bound, copies_below, move_tree, option_id, path_owner,
+    read_string, time_mode, tree_mount, walk_at,
 };
 use super::path;
 use super::trees::Tree;
@@ -117,6 +117,8 @@ struct Made {
     fs: Option<Arc<MadeFs>>,
     /// The root of a `tmpfs`, or the directory of a `ramfs`.
     root: Option<HostFd>,
+    /// The new devpts instance of a `devpts` context, with its number.
+    devpts: Option<(u32, Arc<crate::pseudo::pty::Devpts>)>,
 }
 
 #[derive(Debug)]
@@ -356,19 +358,28 @@ fn create(ctx: &ThreadContext, c: &FsContextFile) -> SysResult<()> {
         .map(|m| Made {
             fs: m.made.clone(),
             root: m.root().cloned(),
+            devpts: None,
         }),
         FsType::Ramfs => make_ramfs(ctx, data.as_bytes()),
         FsType::Proc => mount::tree_options(data.as_bytes(), true).map(|()| Made {
             fs: None,
             root: None,
+            devpts: None,
         }),
-        FsType::Devpts => devpts_options(data.as_bytes()).map(|()| Made {
-            fs: None,
-            root: None,
-        }),
+        FsType::Devpts => {
+            crate::pseudo::devpts::new_mount(ctx, data.as_bytes()).map(|(tree, devpts)| Made {
+                fs: None,
+                root: None,
+                devpts: match tree {
+                    Tree::Devpts(n) => Some((n, devpts)),
+                    _ => None,
+                },
+            })
+        }
         FsType::Sysfs | FsType::Mqueue => Ok(Made {
             fs: None,
             root: None,
+            devpts: None,
         }),
     };
     match made {
@@ -403,6 +414,7 @@ fn make_ramfs(ctx: &ThreadContext, data: &[u8]) -> SysResult<Made> {
     Ok(Made {
         fs: Some(fs),
         root: Some(HostFd::new(dir.root, host)),
+        devpts: None,
     })
 }
 
@@ -592,7 +604,12 @@ pub fn sys_fsmount(ctx: &mut ThreadContext) -> SysResult<u64> {
         FsType::Proc => tree_mount(Tree::Proc, mnt_flags),
         FsType::Sysfs => tree_mount(Tree::Sys, mnt_flags),
         FsType::Mqueue => tree_mount(Tree::Mqueue, mnt_flags),
-        FsType::Devpts => tree_mount(Tree::Devpts, mnt_flags),
+        FsType::Devpts => {
+            let (n, devpts) = made.devpts.clone().ok_or(Errno::EINVAL)?;
+            let mut m = tree_mount(Tree::Devpts(n), mnt_flags);
+            m.devpts = Some(devpts);
+            m
+        }
     };
     if let Some(src) = &s.source {
         m.src = src.as_bytes().into();
@@ -631,6 +648,11 @@ fn place_at(
             .filter(|p| p.is_tree());
         let at = file.view_path().ok_or(Errno::EINVAL)?;
         drop(file);
+        // A tree attached since moves as the mount it is now.
+        let view = Arc::clone(&path::state(ctx).view);
+        let followed = path::followed(&view, Arc::clone(&at));
+        let pin = pin.filter(|_| Arc::ptr_eq(&followed, &at));
+        let at = followed;
         let place = walk_at(ctx, super::types::AT_FDCWD, &at, false, true)?;
         return Ok((place, pin));
     }

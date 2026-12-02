@@ -156,14 +156,25 @@ pub struct Base {
 /// The base of `dirfd`: the working directory for `AT_FDCWD`, else the directory a descriptor
 /// names (`EBADF` when free, `ENOTDIR` for a file that is no directory or has no path).
 pub fn base(ctx: &mut ThreadContext, state: &FsState, dirfd: i32) -> SysResult<Base> {
-    if dirfd == AT_FDCWD {
-        return Ok(Base {
+    let mut base = if dirfd == AT_FDCWD {
+        Base {
             path: Arc::clone(&state.cwd),
             anchor: state.cwd_fd.clone().map(|fd| (fd, state.cwd_mount)),
-        });
+        }
+    } else {
+        let file = fd::file(ctx, dirfd)?;
+        dir_base(&file)?
+    };
+    base.path = followed(&state.view, base.path);
+    Ok(base)
+}
+
+/// `path`, or where it lies now when it lies in a detached tree that `move_mount` attached since.
+pub fn followed(view: &View, path: Arc<[u8]>) -> Arc<[u8]> {
+    if !super::view::is_detached(&path) {
+        return path;
     }
-    let file = fd::file(ctx, dirfd)?;
-    dir_base(&file)
+    view.follow_attached(&path).map_or(path, Into::into)
 }
 
 /// The base of an open directory.

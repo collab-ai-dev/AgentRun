@@ -273,6 +273,35 @@ fn prepared_content_and_a_binding_judge_the_admission_and_a_transfer_replaces_it
             .by_address(FlowTransport::Tcp(443), "192.0.2.1".parse().unwrap())
             .is_ok()
     );
+    // The served admission is the replacement's: new connections carry its mark, and the
+    // previous key still names it.
+    assert_eq!(replaced.identity.mark, 6);
+    assert_eq!(worker.served(), 1);
+    assert_eq!(
+        worker.admission(&AdmissionKey::of(&key(5))).unwrap().identity.mark,
+        6
+    );
+    let cut = replaced.cut.clone();
+    // A State that permits the replacement keeps it.
+    worker.apply(
+        wire::to_net::Message::State(wire::State {
+            routes: vec![],
+            admissions: vec![key(6)],
+            retiring: vec![],
+        }),
+        None,
+        0,
+    );
+    assert_eq!(worker.served(), 1);
+    assert!(!cut.is_cancelled());
+    // Retiring the replacement's key ends what it serves.
+    worker.apply(
+        wire::to_net::Message::Retire(wire::Retire { key: Some(key(6)) }),
+        None,
+        0,
+    );
+    assert_eq!(worker.served(), 0);
+    assert!(cut.is_cancelled());
 }
 
 #[test]

@@ -670,7 +670,16 @@ fn trees_mount_with_their_options() {
         ),
         Ok(0)
     );
-    assert_eq!(holder(&c, b"/newroot").tree(), Some(Tree::Devpts));
+    // Each mount is a new instance, held by its mount.
+    let Some(Tree::Devpts(n)) = holder(&c, b"/newroot").tree() else {
+        panic!("not a devpts instance");
+    };
+    assert_ne!(n, 0);
+    let devpts = crate::pseudo::devpts::instance(&c.ctx, n).unwrap();
+    assert_eq!(devpts.options.ptmxmode, 0o666);
+    assert_eq!(devpts.options.mode, 0o600);
+    assert_eq!(mount(&mut c, b"d", b"/mnt/b", b"devpts", 0, b""), Ok(0));
+    assert_ne!(holder(&c, b"/mnt/b").tree(), Some(Tree::Devpts(n)));
 }
 
 #[test]

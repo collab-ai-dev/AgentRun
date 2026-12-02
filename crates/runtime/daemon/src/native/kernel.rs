@@ -10,7 +10,7 @@ use std::fmt::Debug;
 use std::os::fd::OwnedFd;
 
 use agentrun_error::BoxError;
-use agentrun_net::nft::model::Transaction;
+use agentrun_net::nft::model::{DumpedElement, TableRef, Transaction};
 use agentrun_net::{IfName, SweepPass};
 
 /// A slot's TAP queue: the descriptor that made the TAP, held for the slot's whole life.
@@ -40,6 +40,9 @@ pub trait HubKernel: Send + Sync + Debug {
     fn sweep(&self, pass: &SweepPass) -> Result<(), BoxError>;
     /// A copy of the hub's namespace descriptor.
     fn hub_namespace(&self) -> Result<OwnedFd, BoxError>;
+    /// The elements of `set` in the root namespace's `table`, with their comments: what a
+    /// live update's evidence is read back from.
+    fn root_elements(&self, table: &TableRef, set: &str) -> Result<Vec<DumpedElement>, BoxError>;
 }
 
 #[cfg(target_os = "linux")]
@@ -166,6 +169,14 @@ mod linux {
                 .map_err(boxed)?
                 .map_err(boxed)?;
             agentrun_net::sys::sweep_root(pass).map_err(boxed)
+        }
+
+        fn root_elements(
+            &self,
+            table: &agentrun_net::nft::model::TableRef,
+            set: &str,
+        ) -> Result<Vec<agentrun_net::nft::model::DumpedElement>, BoxError> {
+            agentrun_net::sys::set_elements(table, set).map_err(boxed)
         }
 
         fn hub_namespace(&self) -> Result<OwnedFd, BoxError> {

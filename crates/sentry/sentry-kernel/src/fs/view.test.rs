@@ -20,6 +20,7 @@ fn tree(id: u64, parent: u64, path: &[u8], tree: Tree) -> Mount {
         made: None,
         held: false,
         holds: None,
+        devpts: None,
     }
 }
 
@@ -40,6 +41,7 @@ fn real(id: u64, parent: u64, path: &[u8], host: &Arc<dyn Host>, fd: i32) -> Mou
         made: None,
         held: false,
         holds: None,
+        devpts: None,
     }
 }
 

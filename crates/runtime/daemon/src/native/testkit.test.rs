@@ -36,7 +36,70 @@ pub(crate) struct KernelState {
     pub fail_hub: Option<&'static str>,
     /// Fail sweeps.
     pub fail_sweep: bool,
+    /// Fail root transactions of this kind, applying nothing.
+    pub fail_root: Option<&'static str>,
+    /// Root transactions of this kind apply and answer a failure, their answer lost.
+    pub lose_root: Option<&'static str>,
+    /// The root's set elements, by table, set and key: their comment.
+    pub elements: std::collections::BTreeMap<(String, String, Vec<u8>), Option<String>>,
+    /// The hub's set elements, by set and key.
+    pub hub_elements: BTreeSet<(String, Vec<u8>)>,
     next_index: u32,
+}
+
+impl KernelState {
+    fn apply_root(&mut self, transaction: &Transaction) {
+        use agentrun_net::nft::model::{Command, Item};
+        for command in transaction.commands() {
+            match command {
+                Command::AddElements { table, set, items } => {
+                    for item in items {
+                        if let Item::Key { key, comment, .. } = item {
+                            self.elements.insert(
+                                (table.name.clone(), set.clone(), key.bytes.clone()),
+                                comment.clone(),
+                            );
+                        }
+                    }
+                }
+                Command::DestroyElements { table, set, items } => {
+                    for item in items {
+                        if let Item::Key { key, .. } = item {
+                            self.elements.remove(&(
+                                table.name.clone(),
+                                set.clone(),
+                                key.bytes.clone(),
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn apply_hub(&mut self, transaction: &Transaction) {
+        use agentrun_net::nft::model::{Command, Item};
+        for command in transaction.commands() {
+            match command {
+                Command::AddElements { set, items, .. } => {
+                    for item in items {
+                        if let Item::Key { key, .. } = item {
+                            self.hub_elements.insert((set.clone(), key.bytes.clone()));
+                        }
+                    }
+                }
+                Command::DestroyElements { set, items, .. } => {
+                    for item in items {
+                        if let Item::Key { key, .. } = item {
+                            self.hub_elements.remove(&(set.clone(), key.bytes.clone()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// A kernel that records.
@@ -114,18 +177,45 @@ impl HubKernel for FakeKernel {
         Ok(self.queue(name))
     }
 
-    fn hub(&self, _transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
+    fn hub(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
         let mut state = self.state.lock();
         if state.fail_hub == Some(what) {
             return Err(refused(what));
         }
         state.hub.push(what);
+        state.apply_hub(transaction);
         Ok(())
     }
 
-    fn root(&self, _transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
-        self.state.lock().root.push(what);
+    fn root(&self, transaction: &Transaction, what: &'static str) -> Result<(), BoxError> {
+        let mut state = self.state.lock();
+        if state.fail_root == Some(what) {
+            return Err(refused(what));
+        }
+        state.root.push(what);
+        state.apply_root(transaction);
+        if state.lose_root == Some(what) {
+            return Err(refused("the answer was lost"));
+        }
         Ok(())
+    }
+
+    fn root_elements(
+        &self,
+        table: &agentrun_net::nft::model::TableRef,
+        set: &str,
+    ) -> Result<Vec<agentrun_net::nft::model::DumpedElement>, BoxError> {
+        Ok(self
+            .state
+            .lock()
+            .elements
+            .iter()
+            .filter(|((name, of, _), _)| *name == table.name && of == set)
+            .map(|((_, _, key), comment)| agentrun_net::nft::model::DumpedElement {
+                key: key.clone(),
+                comment: comment.clone(),
+            })
+            .collect())
     }
 
     fn sweep(&self, pass: &SweepPass) -> Result<(), BoxError> {

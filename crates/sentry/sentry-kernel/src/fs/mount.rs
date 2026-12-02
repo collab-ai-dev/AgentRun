@@ -116,7 +116,7 @@ const RAMFS_IGNORED: [&str; 11] = [
 ];
 
 /// The generic options a filesystem's data may name, taken with no change.
-const GENERIC_TAKEN: [&str; 4] = ["rw", "async", "nolazytime", "nomand"];
+pub(crate) const GENERIC_TAKEN: [&str; 4] = ["rw", "async", "nolazytime", "nomand"];
 
 /// Whether the caller holds `CAP_SYS_ADMIN` over the user namespace `owner`.
 pub(super) fn admin_over(ctx: &ThreadContext, owner: u64) -> bool {
@@ -336,18 +336,6 @@ pub(super) fn tree_options(data: &[u8], proc: bool) -> SysResult<()> {
         match (key.as_str(), value.as_deref()) {
             (k, None) if GENERIC_TAKEN.contains(&k) => {}
             ("hidepid", Some(v)) if proc && hides_nothing(v) => {}
-            _ => return Err(Errno::EINVAL),
-        }
-    }
-    Ok(())
-}
-
-/// The options of `devpts`.
-pub(super) fn devpts_options(data: &[u8]) -> SysResult<()> {
-    for (key, value) in options(data)? {
-        match (key.as_str(), value.is_some()) {
-            ("newinstance", false) | ("uid" | "gid" | "mode" | "ptmxmode" | "max", true) => {}
-            (k, false) if GENERIC_TAKEN.contains(&k) => {}
             _ => return Err(Errno::EINVAL),
         }
     }
@@ -851,8 +839,10 @@ fn new_mount(
             tree_mount(Tree::Mqueue, kept)
         }
         "devpts" => {
-            devpts_options(&data)?;
-            tree_mount(Tree::Devpts, kept)
+            let (tree, devpts) = crate::pseudo::devpts::new_mount(ctx, &data)?;
+            let mut m = tree_mount(tree, kept);
+            m.devpts = Some(devpts);
+            m
         }
         t if KERNEL_TYPES.contains(&t) || t.starts_with("fuse.") => return Err(Errno::EPERM),
         _ => return Err(Errno::ENODEV),

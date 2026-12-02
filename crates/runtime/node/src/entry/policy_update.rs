@@ -192,7 +192,9 @@ pub(crate) fn view_of<D: Driver + 'static>(
         last_applied_revision: revision,
         recorded_revision: revision,
         phase: BindingPhase::Applied,
-        active_digest: section.as_ref().map(|section| section.policy_digest.clone()),
+        active_digest: section
+            .as_ref()
+            .map(|section| section.policy_digest.clone()),
         observed_at_ms: core.now_ms(),
         failure: None,
     };
@@ -352,7 +354,14 @@ impl<D: Driver + 'static> Engine<D> {
                     // The digest that stands: the revision moves alone.
                     return self.settle_without_transfer(&entry, mutation, desired, next_digest);
                 }
-                self.transfer(&entry, network, mutation, previous, update.binding, deadline)
+                self.transfer(
+                    &entry,
+                    network,
+                    mutation,
+                    previous,
+                    update.binding,
+                    deadline,
+                )
             }
             standing => self.repair(
                 &entry,
@@ -408,7 +417,10 @@ impl<D: Driver + 'static> Engine<D> {
         let generation = cut
             .as_ref()
             .map_or(entry.record.execution_generation.0, |cut| cut.generation);
-        let forwards = cut.as_ref().map(|cut| cut.forwards.clone()).unwrap_or_default();
+        let forwards = cut
+            .as_ref()
+            .map(|cut| cut.forwards.clone())
+            .unwrap_or_default();
         let request = OperationRequest::NetworkPolicy {
             revision: desired,
             previous_revision: desired - 1,
@@ -450,7 +462,7 @@ impl<D: Driver + 'static> Engine<D> {
         let Some(_preparation) = Preparation::take() else {
             return Err(EngineError::Recorded {
                 operation,
-                code: InternalCode::Unavailable,
+                code: InternalCode::CapacityUnavailable,
                 message: format!(
                     "{MAX_PREPARATIONS} network policy updates prepare on this node already"
                 ),
@@ -501,6 +513,7 @@ impl<D: Driver + 'static> Engine<D> {
         if let Err(error) = step(PolicyStep::Stage) {
             return Err(self.abandon(&entry, &draft, &transfer, format!("the stage: {error}")));
         }
+        crate::kp::kp_np1(&operation);
         if let Err(error) = step(PolicyStep::Prepare) {
             return Err(self.abandon(
                 &entry,
@@ -533,6 +546,7 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
         }
+        crate::kp::kp_np2(&operation);
         record_admission(core, &operation, &transfer.next, AdmissionPhase::Open)?;
         if let Some(update) = network.update.as_mut() {
             update.phase = BindingPhase::Transferring;
@@ -546,6 +560,7 @@ impl<D: Driver + 'static> Engine<D> {
                 format!("the worker's publication: {error}"),
             ));
         }
+        crate::kp::kp_np3(&operation);
         let view = self.applied(&entry, &draft, &transfer)?;
         if let Err(error) = step(PolicyStep::Settle) {
             // A start removes the holds a process left.
@@ -596,7 +611,9 @@ impl<D: Driver + 'static> Engine<D> {
             // The replacement's mark was never recorded open: recovery and the sweep cut it.
             tracing::warn!(%sandbox, %error, "an abandoned update's mark was not cut");
         }
-        let message = format!("the network policy update did not apply ({why}); the binding that stood stays");
+        let message = format!(
+            "the network policy update did not apply ({why}); the binding that stood stays"
+        );
         let network = settled(
             transfer.previous.policy_digest.clone(),
             transfer.previous_revision,
@@ -604,7 +621,14 @@ impl<D: Driver + 'static> Engine<D> {
             BindingPhase::Applied,
             Some(message.clone()),
         );
-        if let Err(error) = record_failed(core, entry, draft, &network, Disposition::NotApplied, &message) {
+        if let Err(error) = record_failed(
+            core,
+            entry,
+            draft,
+            &network,
+            Disposition::NotApplied,
+            &message,
+        ) {
             return error;
         }
         refused(operation, message)
@@ -623,16 +647,17 @@ impl<D: Driver + 'static> Engine<D> {
         let sandbox = entry.sandbox_id;
         let operation = draft.operation_id;
         let (phase, admission_phase) =
-            match core.network.policy_step(sandbox, transfer, PolicyStep::Close) {
+            match core
+                .network
+                .policy_step(sandbox, transfer, PolicyStep::Close)
+            {
                 Ok(()) => (BindingPhase::Closed, AdmissionPhase::Retired),
                 Err(error) => {
                     tracing::warn!(%sandbox, %error, "a failed transfer's close was refused");
                     (BindingPhase::Closing, AdmissionPhase::Closing)
                 }
             };
-        if let Err(error) =
-            record_admission(core, &operation, &transfer.next, admission_phase)
-        {
+        if let Err(error) = record_admission(core, &operation, &transfer.next, admission_phase) {
             return error;
         }
         let message = format!(
@@ -653,7 +678,9 @@ impl<D: Driver + 'static> Engine<D> {
             update.desired_revision = transfer.revision;
             update.digest = transfer.next.policy_digest.clone();
         }
-        if let Err(error) = record_failed(core, entry, draft, &network, Disposition::Applied, &message) {
+        if let Err(error) =
+            record_failed(core, entry, draft, &network, Disposition::Applied, &message)
+        {
             return error;
         }
         refused(operation, message)
@@ -717,16 +744,28 @@ impl<D: Driver + 'static> Engine<D> {
                 update: None,
             });
             let message = "a restart interrupted the update before its admission".to_owned();
-            return record_failed(core, entry, &draft, &network, Disposition::NotApplied, &message);
+            return record_failed(
+                core,
+                entry,
+                &draft,
+                &network,
+                Disposition::NotApplied,
+                &message,
+            );
         };
         let Some(transfer) = transfer_of(entry, operation, &request, &standing, Instant::now())
         else {
-            return Err(EngineError::invalid("an interrupted update names no transfer"));
+            return Err(EngineError::invalid(
+                "an interrupted update names no transfer",
+            ));
         };
-        let evidence = core.network.policy_evidence(sandbox).unwrap_or_else(|error| {
-            tracing::warn!(%sandbox, %error, "an interrupted update's evidence does not read");
-            None
-        });
+        let evidence = core
+            .network
+            .policy_evidence(sandbox)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%sandbox, %error, "an interrupted update's evidence does not read");
+                None
+            });
         if committed(evidence.as_ref(), &transfer) {
             record_admission(core, &operation, &transfer.next, AdmissionPhase::Open)?;
             self.applied(entry, &draft, &transfer)?;
@@ -747,7 +786,14 @@ impl<D: Driver + 'static> Engine<D> {
             if let Some(update) = network.update.as_mut() {
                 update.desired_revision = transfer.revision;
             }
-            return record_failed(core, entry, &draft, &network, Disposition::Applied, &message);
+            return record_failed(
+                core,
+                entry,
+                &draft,
+                &network,
+                Disposition::Applied,
+                &message,
+            );
         }
         if let Err(error) = core
             .network
@@ -766,12 +812,22 @@ impl<D: Driver + 'static> Engine<D> {
             BindingPhase::Applied,
             Some(message.clone()),
         );
-        record_failed(core, entry, &draft, &network, Disposition::NotApplied, &message)
+        record_failed(
+            core,
+            entry,
+            &draft,
+            &network,
+            Disposition::NotApplied,
+            &message,
+        )
     }
 }
 
 /// Whether `evidence` proves the commit of `transfer`.
-fn committed(evidence: Option<&crate::subsystems::PolicyEvidence>, transfer: &PolicyTransfer) -> bool {
+fn committed(
+    evidence: Option<&crate::subsystems::PolicyEvidence>,
+    transfer: &PolicyTransfer,
+) -> bool {
     evidence.is_some_and(|evidence| {
         evidence.operation == transfer.operation
             && evidence.phase == 'a'

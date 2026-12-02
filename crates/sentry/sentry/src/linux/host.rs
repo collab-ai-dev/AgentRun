@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use agentrun_aspace_sys::abi::ThreadState;
 use agentrun_aspace_sys::device::{self, Device, Via};
@@ -70,7 +70,8 @@ pub struct LinuxHost {
     fpu: OnceLock<usize>,
     xfeatures: u64,
     signalfd: AtomicI32,
-    magics: Mutex<HashMap<u64, i64>>,
+    /// Filesystem magics by device: read at most closes, written once a device.
+    magics: RwLock<HashMap<u64, i64>>,
     pool: Pool,
     reuse: AtomicBool,
     /// The maker: network namespaces and tenant tmpfs mounts.
@@ -159,6 +160,12 @@ pub struct HostParts {
 }
 
 impl LinuxHost {
+    /// Forgets every kept filesystem type: a mount that can bring a new superblock into a view
+    /// (a tenant `tmpfs`, an added bind) may reuse a freed device number.
+    pub fn forget_magics(&self) {
+        self.magics.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     /// The host: takes the placeholder from the device and keeps the spare space.
     pub fn new(parts: HostParts) -> SysResult<Arc<LinuxHost>> {
         let placeholder = parts.device.placeholder()?;
@@ -188,7 +195,7 @@ impl LinuxHost {
             fpu: OnceLock::new(),
             xfeatures: super::cpu::xcr0(),
             signalfd: AtomicI32::new(-1),
-            magics: Mutex::new(HashMap::new()),
+            magics: RwLock::new(HashMap::new()),
             reuse: AtomicBool::new(true),
             maker: Maker::new(parts.maker, parts.mount_ns),
             scratch: Scratch::default(),
@@ -1030,14 +1037,23 @@ impl HostFs for LinuxHost {
         let Ok(st) = sys::fstat(fd) else {
             return true;
         };
-        if let Some(&m) = self.magics.lock().get(&st.st_dev) {
+        let kept = self
+            .magics
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&st.st_dev)
+            .copied();
+        if let Some(m) = kept {
             return m == NFS_MAGIC || m == FUSE_MAGIC;
         }
         let Ok(fs) = sys::fstatfs(fd) else {
             return true;
         };
         let magic = fs.f_type;
-        self.magics.lock().insert(st.st_dev, magic);
+        self.magics
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(st.st_dev, magic);
         magic == NFS_MAGIC || magic == FUSE_MAGIC
     }
 
@@ -1078,8 +1094,7 @@ impl HostFs for LinuxHost {
 
     fn mount_tmpfs(&self, attrs: u32, options: &[u8]) -> SysResult<MadeMount> {
         let made = self.scratch.tmpfs(&self.maker, self, attrs, options)?;
-        // A new superblock: the kept filesystem types of devices go.
-        self.magics.lock().clear();
+        self.forget_magics();
         Ok(made)
     }
 

@@ -285,9 +285,11 @@ impl<B: Binder> Worker<B> {
         })
     }
 
-    /// Stops serving `key`: its flows end, its sockets close.
+    /// Stops serving `key` (or the admission a transfer re-keyed from it): its flows end, its
+    /// sockets close.
     pub fn retire(&mut self, key: &AdmissionKey) {
-        if let Some(served) = self.served.remove(key) {
+        let target = self.aliases.get(key).cloned().unwrap_or_else(|| key.clone());
+        if let Some(served) = self.served.remove(&target) {
             served.admission.cut.cancel();
         }
         self.aliases
@@ -336,7 +338,10 @@ impl<B: Binder> Worker<B> {
                 }
             }
             (wire::PolicyTransferPhase::Publish, Some(previous), Some(next)) => {
-                self.publish(previous, next, &digest)
+                match transfer.next.as_ref() {
+                    Some(identity) => self.publish(previous, next, identity, &digest),
+                    None => Some("the transfer names no admission".into()),
+                }
             }
             (wire::PolicyTransferPhase::Close, Some(_), Some(next)) => {
                 self.aliases.remove(next);
@@ -352,12 +357,14 @@ impl<B: Binder> Worker<B> {
         })
     }
 
-    /// Publishes a transfer: the served admission takes the next policy, and the next key
-    /// names it too. Its flows, baseline and sockets carry on.
+    /// Publishes a transfer: the served admission is re-keyed to the next admission, takes its
+    /// identity (new connections carry its mark) and its policy, and the previous key names it
+    /// still. Its flows, baseline and sockets carry on.
     fn publish(
         &mut self,
         previous: &AdmissionKey,
         next: &AdmissionKey,
+        identity: &wire::AdmissionIdentity,
         digest: &str,
     ) -> Option<String> {
         let target = self
@@ -368,12 +375,24 @@ impl<B: Binder> Worker<B> {
         let policy = if digest.is_empty() {
             Arc::new(Policy::allow_all())
         } else {
-            self.bindings.get(digest).cloned()?
+            match self.bindings.get(digest) {
+                Some(policy) => Arc::clone(policy),
+                None => return Some(format!("no prepared policy {digest}")),
+            }
         };
-        let served = self.served.get_mut(&target)?;
+        if target == *next {
+            // A publication sent again finds the replacement served already.
+            return self.served.contains_key(next).then_some(()).map_or_else(
+                || Some("the previous admission is not served here".into()),
+                |()| None,
+            );
+        }
+        let Some(served) = self.served.remove(&target) else {
+            return Some("the previous admission is not served here".into());
+        };
         let old = &served.admission;
         let replacement = Admission {
-            identity: old.identity.clone(),
+            identity: identity.clone(),
             listeners: old.listeners.clone(),
             forwards: old.forwards.clone(),
             baseline: old.baseline,
@@ -387,8 +406,20 @@ impl<B: Binder> Worker<B> {
                 tokio::time::Instant::now(),
             )),
         };
-        served.admission = Arc::new(replacement);
-        self.aliases.insert(next.clone(), target);
+        self.served.insert(
+            next.clone(),
+            Served {
+                admission: Arc::new(replacement),
+                _bound: served._bound,
+            },
+        );
+        for alias in self.aliases.values_mut() {
+            if *alias == target {
+                *alias = next.clone();
+            }
+        }
+        self.aliases.remove(next);
+        self.aliases.insert(target, next.clone());
         None
     }
 

@@ -16,11 +16,30 @@ use super::{NativeHost, NativeNetwork, NoPolicies, PolicySource, ResolvedPolicy,
 use crate::topology::SlotTopology;
 
 const DIGEST: &str = "sha256:bb";
+/// A second policy a live update moves to: the effective digest of its document.
+const NARROW: &str = r#"{"allow": {"mode": "rules", "rules": [{"transport": "tcp", "cidrs": ["198.51.100.0/24"], "ports": [{"first": 443, "last": 443}]}]}, "deny": []}"#;
+
+fn narrow_digest() -> String {
+    CanonicalPolicy::from_json(NARROW.as_bytes())
+        .unwrap()
+        .digest()
+        .to_string()
+}
 
 struct OnePolicy;
 
 impl PolicySource for OnePolicy {
     fn resolve(&self, digest: &str) -> Option<ResolvedPolicy> {
+        if digest == narrow_digest() {
+            let document = CanonicalPolicy::from_json(NARROW.as_bytes()).unwrap();
+            return Some(ResolvedPolicy {
+                effective: *document.digest(),
+                restrictions: vec![Arc::new(document)],
+                grants: None,
+                inspected: true,
+                dns: Vec::new(),
+            });
+        }
         (digest == DIGEST).then(|| {
             let document =
                 CanonicalPolicy::from_json(br#"{"allow": {"mode": "unrestricted"}, "deny": []}"#)
@@ -318,4 +337,153 @@ fn the_catalog_resolves_an_admission_s_digest_to_the_binding_its_start_kept() {
     assert_eq!(messages.len(), 2);
     // A digest no start bound leaves the slot denied.
     assert!(source.resolve(DIGEST).is_none());
+}
+
+fn transfer(previous: &EgressAdmission, revision: u64) -> agentrun_node::subsystems::PolicyTransfer {
+    let mut next = previous.clone();
+    next.mark = previous.mark + 1;
+    next.admission = previous.admission + 1;
+    next.policy_digest = narrow_digest();
+    agentrun_node::subsystems::PolicyTransfer {
+        operation: [7; 16],
+        fence: [9; 32],
+        revision,
+        previous_revision: revision - 1,
+        serial: revision,
+        previous: previous.clone(),
+        next,
+        deadline: std::time::Instant::now() + std::time::Duration::from_millis(200),
+    }
+}
+
+fn open_marks(node: &Node) -> Vec<u32> {
+    let state = node.kernel.state.lock();
+    state
+        .elements
+        .keys()
+        .filter(|(table, set, _)| table.starts_with("ar_marks_") && set == "open")
+        .map(|(_, _, key)| u32::from_ne_bytes(key[..4].try_into().unwrap()))
+        .collect()
+}
+
+fn hub_open(node: &Node) -> Vec<u32> {
+    node.kernel
+        .state
+        .lock()
+        .hub_elements
+        .iter()
+        .filter(|(set, _)| set == "open")
+        .map(|(_, key)| u32::from_ne_bytes(key[..4].try_into().unwrap()))
+        .collect()
+}
+
+/// A node with one run admitted under `DIGEST` at mark `0x8000_0001`.
+fn admitted() -> (Node, EgressAdmission) {
+    let node = node(Arc::new(OnePolicy), 0, true);
+    node.native.lend(sandbox(), 2, 1).unwrap();
+    let first = admission(0x8000_0001, 2);
+    node.native.assign(&first).unwrap();
+    node.native.admit(&first).unwrap();
+    assert_eq!(open_marks(&node), vec![0x8000_0001]);
+    assert_eq!(hub_open(&node), vec![0x8000_0001]);
+    (node, first)
+}
+
+#[test]
+fn a_live_update_stages_commits_and_reads_its_evidence_back() {
+    use agentrun_node::subsystems::PolicyStep;
+    let (node, first) = admitted();
+    assert!(node.native.transfers_policy());
+    let transfer = transfer(&first, 2);
+    node.native
+        .policy_step(sandbox(), &transfer, PolicyStep::Stage)
+        .unwrap();
+    let staged = node.native.policy_evidence(sandbox()).unwrap().unwrap();
+    assert_eq!((staged.phase, staged.revision, staged.mark), ('s', 2, 0x8000_0002));
+    // Nothing is permitted to the replacement yet.
+    assert_eq!(open_marks(&node), vec![0x8000_0001]);
+    // The commit's answer is lost: the evidence proves it, and the plane moves on.
+    node.kernel.state.lock().lose_root = Some("a live update's commit");
+    node.native
+        .policy_step(sandbox(), &transfer, PolicyStep::Commit)
+        .unwrap();
+    let committed = node.native.policy_evidence(sandbox()).unwrap().unwrap();
+    assert_eq!(committed.phase, 'a');
+    assert_eq!(committed.operation, [7; 16]);
+    assert_eq!(committed.digest, narrow_digest());
+    assert_eq!(open_marks(&node), vec![0x8000_0002]);
+    assert_eq!(hub_open(&node), vec![0x8000_0002]);
+    // The plane permits the replacement: a feed's restatement names it.
+    let permitted: Vec<u32> = node.net.admissions().iter().map(|a| a.mark).collect();
+    assert_eq!(permitted, vec![0x8000_0002]);
+    node.native
+        .policy_step(sandbox(), &transfer, PolicyStep::Settle)
+        .unwrap();
+    assert!(
+        node.kernel
+            .state
+            .lock()
+            .root
+            .contains(&"a live update's hold")
+    );
+}
+
+#[test]
+fn a_refused_commit_is_abandoned_and_the_gate_that_stood_stays() {
+    use agentrun_node::subsystems::PolicyStep;
+    let (node, first) = admitted();
+    let transfer = transfer(&first, 2);
+    node.native
+        .policy_step(sandbox(), &transfer, PolicyStep::Stage)
+        .unwrap();
+    node.kernel.state.lock().fail_root = Some("a live update's commit");
+    assert!(
+        node.native
+            .policy_step(sandbox(), &transfer, PolicyStep::Commit)
+            .is_err()
+    );
+    // The hub gate moved before the root refused: the abandon moves it back.
+    assert_eq!(hub_open(&node), vec![0x8000_0002]);
+    node.kernel.state.lock().fail_root = None;
+    // With no worker connected, the transfer's close is not acknowledged; the abandon goes on.
+    node.native
+        .policy_step(sandbox(), &transfer, PolicyStep::Abandon)
+        .unwrap();
+    assert_eq!(open_marks(&node), vec![0x8000_0001]);
+    assert_eq!(hub_open(&node), vec![0x8000_0001]);
+    let restored = node.native.policy_evidence(sandbox()).unwrap().unwrap();
+    assert_eq!((restored.phase, restored.revision, restored.mark), ('a', 1, 0x8000_0001));
+    assert_eq!(
+        restored.digest,
+        OnePolicy.resolve(DIGEST).unwrap().effective.to_string()
+    );
+}
+
+#[test]
+fn a_worker_step_with_no_connected_feed_fails_and_a_close_cuts_both_marks() {
+    use agentrun_node::subsystems::PolicyStep;
+    let (node, first) = admitted();
+    let transfer = transfer(&first, 2);
+    let error = node
+        .native
+        .policy_step(sandbox(), &transfer, PolicyStep::Prepare)
+        .unwrap_err();
+    assert!(error.to_string().contains("not connected"), "{error}");
+    node.native
+        .policy_step(sandbox(), &transfer, PolicyStep::Stage)
+        .unwrap();
+    node.native
+        .policy_step(sandbox(), &transfer, PolicyStep::Commit)
+        .unwrap();
+    node.native
+        .policy_step(sandbox(), &transfer, PolicyStep::Close)
+        .unwrap();
+    assert!(open_marks(&node).is_empty());
+    assert!(hub_open(&node).is_empty());
+    assert_eq!(
+        node.native.policy_evidence(sandbox()).unwrap().unwrap().phase,
+        'c'
+    );
+    // Both admissions are retiring until their worker confirms.
+    assert!(node.net.admissions().is_empty());
 }

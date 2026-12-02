@@ -222,10 +222,18 @@ pub fn sys_fchdir(ctx: &mut ThreadContext) -> SysResult<u64> {
         return Err(Errno::ENOTDIR);
     }
     let path = file.view_path().ok_or(Errno::ENOTDIR)?;
+    let view = Arc::clone(&ctx.thread.fs.context.get().state().view);
+    let followed = super::path::followed(&view, Arc::clone(&path));
     if let Some(real) = &file.real {
         ctx.kernel.host().access_at(real.raw(), b"", X_OK, 0)?;
     }
-    let pin = file.detached.get().map(|(_, pin)| Arc::clone(pin));
+    // A tree attached since is no detached place any more: nothing to pin.
+    let pin = file
+        .detached
+        .get()
+        .filter(|_| Arc::ptr_eq(&followed, &path))
+        .map(|(_, pin)| Arc::clone(pin));
+    let path = followed;
     set_cwd_pinned(
         ctx,
         OpenedDir {

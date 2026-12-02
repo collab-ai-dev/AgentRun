@@ -417,6 +417,7 @@ fn mounts_and_mountinfo_show_the_view() {
         made: None,
         held: false,
         holds: None,
+        devpts: None,
     });
     let mounts = cat(&mut ctx, Tree::Proc, b"/self/mounts");
     assert!(

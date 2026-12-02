@@ -53,6 +53,7 @@ pub fn first_view(host: &Arc<dyn Host>) -> SysResult<View> {
             made: None,
             held: false,
             holds: None,
+            devpts: None,
         });
     }
     for b in binds {
@@ -75,6 +76,7 @@ pub fn first_view(host: &Arc<dyn Host>) -> SysResult<View> {
             made: None,
             held: false,
             holds: None,
+            devpts: None,
         });
     }
     // Stable: trees came first, so they stay before real mounts of equal depth.
@@ -165,6 +167,7 @@ pub(super) fn bind_of(
         made: m.made.clone(),
         held: m.held,
         holds: m.holds.clone(),
+        devpts: m.devpts.clone(),
     })
 }
 
@@ -241,6 +244,7 @@ fn mask(ctx: &mut ThreadContext, view: &View, path: &[u8]) -> SysResult<()> {
         made: None,
         held: false,
         holds: None,
+        devpts: None,
     });
     ctx.kernel.fs.moved(ctx.thread.id());
     Ok(())

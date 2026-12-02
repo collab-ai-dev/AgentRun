@@ -734,7 +734,7 @@ fn tree_minor(tree: crate::fs::trees::Tree) -> u64 {
         Tree::Sys => 0xFFF01,
         Tree::Dev | Tree::Empty => 0xFFF03,
         Tree::Mqueue => 0xFFF04,
-        Tree::Devpts => 0xFFF10,
+        Tree::Devpts(n) => 0xFFF10 + u64::from(n % 0xE0),
         Tree::Namespace => 4,
     }
 }

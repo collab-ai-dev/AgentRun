@@ -18,7 +18,7 @@ use crate::io::rw::{SEEK_CUR, SEEK_END, SEEK_SET};
 use crate::lock::Lock;
 use crate::platform::{Errno, SysResult};
 use crate::pseudo::proc::{self, GUEST_FILES, NS_NAMES, OWN_FILES, PID_DIRS, PID_FILES};
-use crate::pseudo::{dev, inode, pty};
+use crate::pseudo::{dev, devpts, inode, pty};
 use crate::task::{Process, Thread};
 
 /// The anonymous devices of the trees.
@@ -60,7 +60,8 @@ pub enum Dir {
     /// A directory of fixed entries.
     Fixed(&'static [&'static str], &'static [u8]),
     DevRoot,
-    DevptsRoot,
+    /// The root of a devpts instance, by its number.
+    DevptsRoot(u32),
     /// `/proc/pressure`: the guest's files that it has.
     Pressure,
 }
@@ -106,7 +107,11 @@ pub enum DevNode {
     Plain(Device),
     Tty,
     Ptmx,
-    Pts(u32),
+    /// Terminal `index` of the devpts instance `instance`.
+    Pts {
+        instance: u32,
+        index: u32,
+    },
 }
 
 /// A node of a tree.
@@ -129,7 +134,7 @@ fn tree_dev(tree: Tree) -> u64 {
         match tree {
             Tree::Proc => PROC_MINOR,
             Tree::Sys => SYS_MINOR,
-            Tree::Devpts => DEVPTS_MINOR,
+            Tree::Devpts(n) => DEVPTS_MINOR + n % 0xE0,
             _ => DEV_MINOR,
         },
     )
@@ -161,7 +166,7 @@ pub fn resolve(ctx: &ThreadContext, tree: Tree, inner: &[u8]) -> SysResult<Node>
         Tree::Proc => resolve_proc(ctx, &path),
         Tree::Sys => resolve_sys(&path),
         Tree::Dev => resolve_dev(ctx, &path),
-        Tree::Devpts => resolve_devpts(ctx, &path),
+        Tree::Devpts(n) => resolve_devpts(ctx, n, &path),
         _ => Err(Errno::ENOENT),
     }
 }
@@ -405,7 +410,7 @@ pub const DEV_NAMES: [&str; 13] = [
 fn resolve_dev(ctx: &ThreadContext, path: &[&[u8]]) -> SysResult<Node> {
     Ok(match path {
         // `pts` is the first devpts instance.
-        [b"pts", rest @ ..] => return resolve_devpts(ctx, rest),
+        [b"pts", rest @ ..] => return resolve_devpts(ctx, 0, rest),
         [] => Node::Dir(Dir::DevRoot),
         [b"null"] => Node::Device(DevNode::Plain(Device::Null)),
         [b"zero"] => Node::Device(DevNode::Plain(Device::Zero)),
@@ -423,17 +428,29 @@ fn resolve_dev(ctx: &ThreadContext, path: &[&[u8]]) -> SysResult<Node> {
     })
 }
 
-fn resolve_devpts(ctx: &ThreadContext, path: &[&[u8]]) -> SysResult<Node> {
+fn resolve_devpts(ctx: &ThreadContext, instance: u32, path: &[&[u8]]) -> SysResult<Node> {
     match path {
-        [] => Ok(Node::Dir(Dir::DevptsRoot)),
+        [] => Ok(Node::Dir(Dir::DevptsRoot(instance))),
         [b"ptmx"] => Ok(Node::Device(DevNode::Ptmx)),
         [n] => {
             let i = number(n).ok_or(Errno::ENOENT)?;
-            let i = u32::try_from(i).map_err(|_| Errno::ENOENT)?;
-            ctx.kernel.pseudo.devpts.terminal(i).ok_or(Errno::ENOENT)?;
-            Ok(Node::Device(DevNode::Pts(i)))
+            let index = u32::try_from(i).map_err(|_| Errno::ENOENT)?;
+            devpts::instance(ctx, instance)?
+                .terminal(index)
+                .ok_or(Errno::ENOENT)?;
+            Ok(Node::Device(DevNode::Pts { instance, index }))
         }
         _ => Err(Errno::ENOENT),
+    }
+}
+
+/// The devpts instance a node of `tree` at `inner` belongs to: a devpts tree's own, the first for
+/// `/dev/pts` and below it, none elsewhere.
+fn devpts_instance_of(tree: Tree, inner: &[u8]) -> Option<u32> {
+    match tree {
+        Tree::Devpts(n) => Some(n),
+        Tree::Dev if names(inner).first() == Some(&&b"pts"[..]) => Some(0),
+        _ => None,
     }
 }
 
@@ -461,12 +478,11 @@ pub fn stat_of(ctx: &ThreadContext, tree: Tree, inner: &[u8], node: &Node) -> Sy
         inode(&canonical(tree, inner))
     };
     // `/dev/pts` shows the first devpts instance, with its device.
-    let devpts =
-        tree == Tree::Devpts || (tree == Tree::Dev && names(inner).first() == Some(&&b"pts"[..]));
-    let dev = if devpts {
-        tree_dev(Tree::Devpts)
-    } else {
-        tree_dev(tree)
+    let instance = devpts_instance_of(tree, inner);
+    let devpts = instance.is_some();
+    let dev = match instance {
+        Some(n) => tree_dev(Tree::Devpts(n)),
+        None => tree_dev(tree),
     };
     let base = Stat {
         dev,
@@ -537,8 +553,8 @@ pub fn stat_of(ctx: &ThreadContext, tree: Tree, inner: &[u8], node: &Node) -> Sy
                 DevNode::Tty => (make_dev(5, 0), 0o666, 0, 0, ino),
                 DevNode::Ptmx => (
                     make_dev(5, 2),
-                    if devpts {
-                        ctx.kernel.pseudo.devpts.options.ptmxmode
+                    if let Some(n) = instance {
+                        devpts::instance(ctx, n)?.options.ptmxmode
                     } else {
                         0o666
                     },
@@ -546,10 +562,12 @@ pub fn stat_of(ctx: &ThreadContext, tree: Tree, inner: &[u8], node: &Node) -> Sy
                     0,
                     if devpts { 2 } else { ino },
                 ),
-                DevNode::Pts(n) => {
-                    let t = ctx.kernel.pseudo.devpts.terminal(*n).ok_or(Errno::ENOENT)?;
+                DevNode::Pts { instance, index } => {
+                    let t = devpts::instance(ctx, *instance)?
+                        .terminal(*index)
+                        .ok_or(Errno::ENOENT)?;
                     let (uid, gid, mode) = *t.node.lock();
-                    (pty::pts_dev(*n), mode, uid, gid, u64::from(*n) + 3)
+                    (pty::pts_dev(*index), mode, uid, gid, u64::from(*index) + 3)
                 }
             };
             Stat {
@@ -710,9 +728,9 @@ pub fn list(ctx: &ThreadContext, dir: &Dir) -> SysResult<Vec<(Vec<u8>, u8)>> {
                 add(n.trim_start_matches("pressure/"), DT_REG);
             }
         }
-        Dir::DevptsRoot => {
+        Dir::DevptsRoot(n) => {
             add("ptmx", DT_CHR);
-            for i in ctx.kernel.pseudo.devpts.indexes() {
+            for i in devpts::instance(ctx, *n)?.indexes() {
                 add(&i.to_string(), DT_CHR);
             }
         }
@@ -1029,7 +1047,7 @@ impl SentryFile for PseudoDir {
     }
 
     fn fsync(&self) -> SysResult<()> {
-        if matches!(self.tree, Tree::Dev | Tree::Devpts) {
+        if matches!(self.tree, Tree::Dev | Tree::Devpts(_)) {
             Ok(())
         } else {
             Err(Errno::EINVAL)
@@ -1110,13 +1128,26 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
             if flags & O_DIRECTORY != 0 {
                 return Err(Errno::ENOTDIR);
             }
-            let devpts = Arc::clone(&ctx.kernel.pseudo.devpts);
             match d {
                 DevNode::Plain(device) => Ok(dev::open(device, flags)),
-                DevNode::Tty => pty::open_tty(ctx, &devpts, flags),
-                DevNode::Ptmx => pty::open_master(ctx, &devpts, flags),
-                DevNode::Pts(n) => {
-                    let t = devpts.terminal(n).ok_or(Errno::ENOENT)?;
+                DevNode::Tty => {
+                    let first = Arc::clone(&ctx.kernel.pseudo.devpts);
+                    pty::open_tty(ctx, &first, flags)
+                }
+                DevNode::Ptmx => {
+                    let n = match devpts_instance_of(tree, inner) {
+                        Some(n) => n,
+                        // `/dev/ptmx`: the instance at the `pts` beside it.
+                        None => {
+                            devpts::dev_mount_path(ctx).map_or(0, |dev| devpts::beside(ctx, &dev))
+                        }
+                    };
+                    let devpts = devpts::instance(ctx, n)?;
+                    pty::open_master(ctx, &devpts, flags)
+                }
+                DevNode::Pts { instance, index } => {
+                    let devpts = devpts::instance(ctx, instance)?;
+                    let t = devpts.terminal(index).ok_or(Errno::ENOENT)?;
                     let (uid, gid, mode) = *t.node.lock();
                     let creds = ctx.thread.creds.get();
                     let want = match flags & O_ACCMODE {

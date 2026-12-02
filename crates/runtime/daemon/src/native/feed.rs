@@ -13,7 +13,13 @@
 //!   gone, and ends the plane's retirement. A `Retire` for an admission no group holds is
 //!   retired at once.
 //!
-//! Nothing here waits for a worker: a send queues a frame for the feed's writer thread.
+//! - A live policy update's `PolicyTransfer` is the one message that waits: [`EgressFeeds::transfer`]
+//!   queues it on the feed of the group that serves the admission (its replacement placed in
+//!   the same group) and waits for the worker's `PolicyTransferAck` of that operation, admission
+//!   and phase on that connection, until the update's deadline; a connection that ends answers
+//!   every transfer waiting on it with a failure.
+//!
+//! Nothing else here waits for a worker: a send queues a frame for the feed's writer thread.
 
 use std::io::{IoSlice, Read, Write};
 use std::mem::MaybeUninit;
@@ -23,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use agentrun_error::BoxError;
 use agentrun_identity::{SandboxId, Uuid};
@@ -103,8 +110,19 @@ fn write_frame(
 
 /// A live connection of a feed.
 struct Connection {
+    id: u64,
     frames: mpsc::Sender<Outgoing>,
     ended: Arc<AtomicBool>,
+}
+
+/// What a transfer's acknowledgement is matched by: its operation, the replacement's key and
+/// the phase.
+type TransferKey = (Vec<u8>, Key, i32);
+
+/// A transfer waiting for its acknowledgement on one connection.
+struct Waiter {
+    connection: u64,
+    answer: mpsc::SyncSender<Result<(), String>>,
 }
 
 /// The feed of one group.
@@ -135,6 +153,7 @@ struct FeedState {
     placed: AHashMap<Key, Placed>,
     retiring: AHashMap<Key, Placed>,
     feeds: AHashMap<Uuid, Feed>,
+    waiters: AHashMap<TransferKey, Waiter>,
 }
 
 /// Where a worker's confirmation of a retirement goes besides the plane and the supervisor.
@@ -152,6 +171,7 @@ pub struct EgressFeeds {
     policies: Arc<dyn PolicySource>,
     on_retired: OnRetired,
     state: Mutex<FeedState>,
+    connections: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for EgressFeeds {
@@ -182,6 +202,7 @@ impl EgressFeeds {
             policies,
             on_retired,
             state: Mutex::new(FeedState::default()),
+            connections: std::sync::atomic::AtomicU64::new(1),
         })
     }
 
@@ -368,6 +389,126 @@ impl EgressFeeds {
         (self.on_retired)(key);
     }
 
+    /// Sends a live update's `phase` of the transfer from `previous` to `next` to the worker
+    /// that serves `previous`, and waits for its acknowledgement until `deadline`. A `Prepare`
+    /// places the replacement in the same group, and sends the replacement's policy first
+    /// where the connection has not had it.
+    pub fn transfer(
+        &self,
+        previous: &wire::AdmissionIdentity,
+        next: &wire::AdmissionIdentity,
+        phase: wire::PolicyTransferPhase,
+        operation: &[u8; 16],
+        deadline: Instant,
+    ) -> Result<(), String> {
+        let key = |identity: &wire::AdmissionIdentity| {
+            key_of(&wire::AdmissionKey {
+                network_epoch: identity.network_epoch.clone(),
+                mark: identity.mark,
+            })
+            .ok_or_else(|| "a transfer names an admission of no epoch".to_owned())
+        };
+        let (previous_key, next_key) = (key(previous)?, key(next)?);
+        let waiting = (operation.to_vec(), next_key, phase as i32);
+        let (answer, answered) = mpsc::sync_channel(1);
+        {
+            let mut state = self.state.lock();
+            let placed = state
+                .placed
+                .get(&previous_key)
+                .or_else(|| state.placed.get(&next_key))
+                .copied()
+                .ok_or_else(|| "no egress worker group serves the admission".to_owned())?;
+            if phase == wire::PolicyTransferPhase::Prepare {
+                state.placed.insert(next_key, placed);
+            }
+            let feed = self.feed(&mut state, placed.group);
+            let Some(connection) = feed.live().map(|connection| connection.id) else {
+                return Err("the egress worker's feed is not connected".to_owned());
+            };
+            let mut frames = Vec::new();
+            let digest = next.policy_digest.clone();
+            if !digest.is_empty()
+                && !feed.prepared.contains(&digest)
+                && let Some(policy) = self.policies.resolve(&digest)
+            {
+                for message in policy.messages(&digest) {
+                    if let Ok(frame) = encode_frame(&envelope(message)) {
+                        frames.push(Outgoing {
+                            frame,
+                            descriptor: None,
+                        });
+                    }
+                }
+                feed.prepared.insert(digest);
+            }
+            let budget = deadline.saturating_duration_since(Instant::now());
+            let message = wire::to_net::Message::PolicyTransfer(wire::PolicyTransfer {
+                operation: operation.to_vec(),
+                previous: Some(previous.clone()),
+                next: Some(next.clone()),
+                phase: phase as i32,
+                budget_ms: u32::try_from(budget.as_millis()).unwrap_or(u32::MAX),
+            });
+            let frame = encode_frame(&envelope(message)).map_err(|error| error.to_string())?;
+            frames.push(Outgoing {
+                frame,
+                descriptor: None,
+            });
+            Self::queue(feed, frames);
+            state.waiters.insert(waiting.clone(), Waiter { connection, answer });
+        }
+        let outcome = answered
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_else(|_| Err("the egress worker did not acknowledge in time".to_owned()));
+        self.state.lock().waiters.remove(&waiting);
+        outcome
+    }
+
+    /// The transfer from `previous` to `next` is published: the execution's place is the
+    /// replacement's from now on.
+    pub fn transferred(&self, previous: Key, next: Key) {
+        let mut state = self.state.lock();
+        if let Some(placed) = state.placed.remove(&previous) {
+            state.placed.entry(next).or_insert(placed);
+        }
+    }
+
+    /// A transfer to `next` was abandoned: the replacement holds no place.
+    pub fn abandoned(&self, next: Key) {
+        self.state.lock().placed.remove(&next);
+    }
+
+    /// A worker acknowledged a transfer on connection `connection`.
+    fn acknowledged(&self, connection: u64, ack: &wire::PolicyTransferAck) {
+        let Some(key) = ack.key.as_ref().and_then(key_of) else {
+            return;
+        };
+        let state = self.state.lock();
+        if let Some(waiter) = state
+            .waiters
+            .get(&(ack.operation.clone(), key, ack.phase))
+            .filter(|waiter| waiter.connection == connection)
+        {
+            let _ = waiter.answer.try_send(match &ack.error {
+                None => Ok(()),
+                Some(error) => Err(error.clone()),
+            });
+        }
+    }
+
+    /// Connection `connection` ended: every transfer waiting on it fails.
+    fn ended(&self, connection: u64) {
+        let state = self.state.lock();
+        for waiter in state.waiters.values() {
+            if waiter.connection == connection {
+                let _ = waiter
+                    .answer
+                    .try_send(Err("the egress worker's feed ended".to_owned()));
+            }
+        }
+    }
+
     /// One maintenance pass: a feed for every group the supervisor holds, each one not
     /// connected dialled again, and the feeds of groups that went dropped. Answers the feeds
     /// connected by this pass.
@@ -425,11 +566,15 @@ impl EgressFeeds {
             })?;
         let feeds = Arc::downgrade(self);
         let reader_ended = Arc::clone(&ended);
+        let id = self.connections.fetch_add(1, Ordering::AcqRel);
         std::thread::Builder::new()
             .name("egress-feed-reader".to_owned())
             .spawn(move || {
-                read_answers(reader, &feeds);
+                read_answers(reader, &feeds, id);
                 reader_ended.store(true, Ordering::Release);
+                if let Some(feeds) = feeds.upgrade() {
+                    feeds.ended(id);
+                }
             })?;
         let mut state = self.state.lock();
         let admissions: Vec<Key> = state
@@ -448,6 +593,7 @@ impl EgressFeeds {
         feed.socket = socket;
         feed.prepared.clear();
         feed.connection = Some(Connection {
+            id,
             frames,
             ended: Arc::clone(&ended),
         });
@@ -478,7 +624,7 @@ impl EgressFeeds {
 }
 
 /// Reads a worker's answers until its connection ends.
-fn read_answers(mut reader: UnixStream, feeds: &std::sync::Weak<EgressFeeds>) {
+fn read_answers(mut reader: UnixStream, feeds: &std::sync::Weak<EgressFeeds>, connection: u64) {
     loop {
         let mut header = [0u8; FRAME_HEADER_BYTES];
         if reader.read_exact(&mut header).is_err() {
@@ -510,6 +656,9 @@ fn read_answers(mut reader: UnixStream, feeds: &std::sync::Weak<EgressFeeds>) {
             Some(wire::from_net::Message::Admitted(admitted)) => {
                 let mark = admitted.key.as_ref().map(|key| key.mark);
                 tracing::debug!(?mark, "an egress worker serves an admission");
+            }
+            Some(wire::from_net::Message::PolicyTransferAck(ack)) => {
+                feeds.acknowledged(connection, &ack);
             }
             Some(wire::from_net::Message::Refused(refused)) => {
                 tracing::warn!(reason = %refused.reason, "an egress worker refused its feed");

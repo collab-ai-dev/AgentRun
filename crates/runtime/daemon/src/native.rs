@@ -44,7 +44,10 @@ use agentrun_net::{
 };
 use agentrun_network_policy::{CanonicalPolicy, Cidr, PolicyDigest};
 use agentrun_node::egress::{EgressSupervisor, ExecutionKey};
-use agentrun_node::subsystems::{EgressAdmission, LentNetwork, NetPlane, NetworkPlane};
+use agentrun_node::subsystems::{
+    EgressAdmission, LentNetwork, NetPlane, NetworkPlane, PolicyEvidence, PolicyStep,
+    PolicyTransfer,
+};
 use agentrun_node_channel::net::v1 as wire;
 use agentrun_node_config::NodeConfiguration;
 use agentrun_node_store::{NodeState, RowChange, RowObserver};
@@ -903,7 +906,280 @@ impl NativeNetwork {
     }
 }
 
+/// An admission's identity as the network channel names it.
+fn identity_of(admission: &EgressAdmission) -> wire::AdmissionIdentity {
+    wire::AdmissionIdentity {
+        network_epoch: format!("e{}", admission.epoch),
+        sandbox_id: admission.sandbox.to_string(),
+        generation: admission.generation,
+        admission: admission.admission,
+        mark: admission.mark,
+        policy_digest: admission.policy_digest.clone(),
+    }
+}
+
+fn refusal(what: impl Into<String>) -> BoxError {
+    BoxError::new(DaemonError::refused(what.into()))
+}
+
+impl NativeNetwork {
+    /// The kernel evidence of `transfer` at `phase`, for its `admission` under `digest`.
+    fn evidence(
+        &self,
+        transfer: &PolicyTransfer,
+        admission: &EgressAdmission,
+        revision: u64,
+        digest: PolicyDigest,
+        phase: agentrun_net::EvidencePhase,
+    ) -> std::result::Result<agentrun_net::Evidence, BoxError> {
+        Ok(agentrun_net::Evidence {
+            fence: transfer.fence,
+            operation: transfer.operation,
+            revision,
+            mark: AdmissionMark::new(self.marks, admission.mark).map_err(BoxError::new)?,
+            phase,
+            digest,
+        })
+    }
+
+    /// The effective digest an admission's digest names: its binding's, else the digest itself.
+    fn effective(&self, digest: &str) -> std::result::Result<PolicyDigest, BoxError> {
+        match self.policies.resolve(digest) {
+            Some(policy) => Ok(policy.effective),
+            None => PolicyDigest::parse(digest)
+                .map_err(|error| refusal(format!("the policy digest {digest}: {error}"))),
+        }
+    }
+
+    /// The evidence the kernel holds of `generation`, read back.
+    fn read_back(
+        &self,
+        generation: SlotGeneration,
+    ) -> std::result::Result<Option<agentrun_net::Evidence>, BoxError> {
+        let table = self.policy.lock().table().clone();
+        let fences = self.kernel.root_elements(&table, "binding_fences")?;
+        let states = self.kernel.root_elements(&table, "binding_states")?;
+        Ok(agentrun_net::read_evidence(
+            generation.mark(),
+            &fences,
+            &states,
+            self.marks,
+        ))
+    }
+
+    /// One step of a live update of `sandbox`, whose slot generation is `generation`.
+    fn update_step(
+        &self,
+        sandbox: SandboxId,
+        generation: SlotGeneration,
+        transfer: &PolicyTransfer,
+        step: PolicyStep,
+    ) -> std::result::Result<(), BoxError> {
+        use agentrun_net::EvidencePhase;
+        let previous_mark =
+            AdmissionMark::new(self.marks, transfer.previous.mark).map_err(BoxError::new)?;
+        let next_mark = AdmissionMark::new(self.marks, transfer.next.mark).map_err(BoxError::new)?;
+        let claim = agentrun_net::nft::model::TableRef::inet(self.names.claim_table());
+        let worker = |phase| {
+            self.feeds
+                .transfer(
+                    &identity_of(&transfer.previous),
+                    &identity_of(&transfer.next),
+                    phase,
+                    &transfer.operation,
+                    transfer.deadline,
+                )
+                .map_err(refusal)
+        };
+        match step {
+            PolicyStep::Stage => {
+                let policy = self
+                    .policies
+                    .resolve(&transfer.next.policy_digest)
+                    .ok_or_else(|| refusal("no content resolves the update's policy"))?;
+                let evidence = self.evidence(
+                    transfer,
+                    &transfer.next,
+                    transfer.revision,
+                    policy.effective,
+                    EvidencePhase::Staged,
+                )?;
+                let stage =
+                    self.policy
+                        .lock()
+                        .stage(&policy.binding(generation), transfer.serial, &evidence);
+                self.kernel.root(&stage, "a live update's stage")
+            }
+            PolicyStep::Prepare => worker(wire::PolicyTransferPhase::Prepare),
+            PolicyStep::Commit => {
+                let policy = self
+                    .policies
+                    .resolve(&transfer.next.policy_digest)
+                    .ok_or_else(|| refusal("no content resolves the update's policy"))?;
+                let binding = policy.binding(generation);
+                let evidence = self.evidence(
+                    transfer,
+                    &transfer.next,
+                    transfer.revision,
+                    policy.effective,
+                    EvidencePhase::Committed,
+                )?;
+                self.kernel.hub(
+                    &self.tables.transfer(previous_mark, next_mark),
+                    "a live update's hub gate",
+                )?;
+                let commit = self
+                    .policy
+                    .lock()
+                    .commit_update(&claim, &binding, previous_mark, &evidence);
+                if let Err(error) = self.kernel.root(&commit, "a live update's commit") {
+                    // A lost acknowledgement is never read as a rollback: the evidence decides.
+                    match self.read_back(generation) {
+                        Ok(Some(read)) if read == evidence => {
+                            tracing::info!(%sandbox, %error, "a commit's answer was lost: its evidence proves it");
+                        }
+                        _ => return Err(error),
+                    }
+                }
+                self.policy.lock().bound(&binding);
+                self.bound.lock().insert(
+                    sandbox,
+                    Bound {
+                        generation,
+                        digest: transfer.next.policy_digest.clone(),
+                    },
+                );
+                if let Err(error) = self.kernel.hub(
+                    &self.tables.bind(generation.mark(), policy.inspected),
+                    "a binding's interception",
+                ) {
+                    tracing::warn!(%sandbox, %error, "an update's interception element was refused");
+                }
+                self.slots
+                    .opened(&sandbox, (transfer.next.epoch, transfer.next.mark));
+                self.net.transferred(
+                    (transfer.previous.epoch, transfer.previous.mark),
+                    &transfer.next,
+                );
+                Ok(())
+            }
+            PolicyStep::Publish => {
+                worker(wire::PolicyTransferPhase::Publish)?;
+                self.feeds.transferred(
+                    (transfer.previous.epoch, transfer.previous.mark),
+                    (transfer.next.epoch, transfer.next.mark),
+                );
+                Ok(())
+            }
+            PolicyStep::Settle => self.kernel.root(
+                &self
+                    .policy
+                    .lock()
+                    .drop_hold(generation.mark(), transfer.serial),
+                "a live update's hold",
+            ),
+            PolicyStep::Abandon => {
+                if let Err(error) = worker(wire::PolicyTransferPhase::Close) {
+                    tracing::debug!(%sandbox, %error, "an abandoned transfer's close was not acknowledged");
+                }
+                self.feeds
+                    .abandoned((transfer.next.epoch, transfer.next.mark));
+                let digest = self.effective(&transfer.previous.policy_digest)?;
+                let restored = self.evidence(
+                    transfer,
+                    &transfer.previous,
+                    transfer.previous_revision,
+                    digest,
+                    EvidencePhase::Committed,
+                )?;
+                // The hub gate goes back to the admission that stands where a commit moved it.
+                self.kernel.hub(
+                    &self.tables.transfer(next_mark, previous_mark),
+                    "a live update's hub gate",
+                )?;
+                let abandon = self.policy.lock().abandon_update(
+                    &claim,
+                    generation.mark(),
+                    next_mark,
+                    transfer.serial,
+                    &restored,
+                );
+                self.kernel.root(&abandon, "a live update's abandon")
+            }
+            PolicyStep::Close => {
+                let digest = self.effective(&transfer.next.policy_digest)?;
+                let closed = self.evidence(
+                    transfer,
+                    &transfer.next,
+                    transfer.revision,
+                    digest,
+                    EvidencePhase::Closed,
+                )?;
+                let mut hub = self.tables.close(previous_mark, generation.mark());
+                hub.append(self.tables.close(next_mark, generation.mark()));
+                self.kernel.hub(&hub, "a live update's close")?;
+                let close = self.policy.lock().close_update(
+                    &claim,
+                    generation.mark(),
+                    &[previous_mark, next_mark],
+                    transfer.serial,
+                    &closed,
+                );
+                self.kernel.root(&close, "a live update's close")?;
+                for admission in [&transfer.previous, &transfer.next] {
+                    self.slots.retiring((admission.epoch, admission.mark));
+                    if let Err(error) = self.net.retire(sandbox, admission.epoch, admission.mark)
+                    {
+                        tracing::warn!(%sandbox, %error, "a closed transfer's retirement was not queued");
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 impl NetworkPlane for NativeNetwork {
+    fn transfers_policy(&self) -> bool {
+        true
+    }
+
+    fn policy_step(
+        &self,
+        sandbox: SandboxId,
+        transfer: &PolicyTransfer,
+        step: PolicyStep,
+    ) -> std::result::Result<(), BoxError> {
+        let (_, claimed) = self
+            .slots
+            .claimed(&sandbox)
+            .ok_or_else(|| refusal("the run holds no network slot"))?;
+        self.update_step(sandbox, claimed.generation, transfer, step)
+    }
+
+    fn policy_evidence(
+        &self,
+        sandbox: SandboxId,
+    ) -> std::result::Result<Option<PolicyEvidence>, BoxError> {
+        let Some((_, claimed)) = self.slots.claimed(&sandbox) else {
+            return Ok(None);
+        };
+        Ok(self.read_back(claimed.generation)?.map(|evidence| {
+            PolicyEvidence {
+                operation: evidence.operation,
+                fence: evidence.fence,
+                revision: evidence.revision,
+                mark: evidence.mark.get(),
+                phase: match evidence.phase {
+                    agentrun_net::EvidencePhase::Staged => 's',
+                    agentrun_net::EvidencePhase::Committed => 'a',
+                    agentrun_net::EvidencePhase::Closed => 'c',
+                },
+                digest: evidence.digest.to_string(),
+            }
+        }))
+    }
+
     fn hand_over(&self, sandbox: SandboxId) -> std::result::Result<(), BoxError> {
         self.net.hand_over(sandbox)
     }

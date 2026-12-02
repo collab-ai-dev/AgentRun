@@ -1476,6 +1476,20 @@ pub struct FakeNetwork {
     pub open: Mutex<BTreeMap<(u64, u32), crate::subsystems::EgressAdmission>>,
     /// The sandboxes whose data plane is held.
     pub held: Mutex<std::collections::BTreeSet<SandboxId>>,
+    /// Whether the plane carries live policy updates.
+    pub transfers: std::sync::atomic::AtomicBool,
+    /// Every live update step run, in order.
+    pub steps: Mutex<Vec<crate::subsystems::PolicyStep>>,
+    /// Steps that fail; a commit listed in `lost` applies and answers a failure.
+    pub fail_steps: Mutex<Vec<crate::subsystems::PolicyStep>>,
+    /// Commits whose answer is lost after they applied.
+    pub lost: std::sync::atomic::AtomicBool,
+    /// Whether the evidence fails to read.
+    pub unreadable: std::sync::atomic::AtomicBool,
+    /// The kernel's evidence of each sandbox's binding.
+    pub evidence: Mutex<BTreeMap<SandboxId, crate::subsystems::PolicyEvidence>>,
+    /// The marks the kernel's gates hold open, by epoch and mark.
+    pub gates: Mutex<std::collections::BTreeSet<(u64, u32)>>,
 }
 
 impl FakeNetwork {
@@ -1516,13 +1530,107 @@ impl crate::subsystems::NetworkPlane for FakeNetwork {
         self.open
             .lock()
             .insert((admission.epoch, admission.mark), admission.clone());
+        self.gates.lock().insert((admission.epoch, admission.mark));
         Ok(())
     }
 
     fn retire(&self, _sandbox: SandboxId, epoch: u64, mark: u32) -> Result<(), BoxError> {
         self.retired.lock().push((epoch, mark));
         self.open.lock().remove(&(epoch, mark));
+        self.gates.lock().remove(&(epoch, mark));
         Ok(())
+    }
+
+    fn transfers_policy(&self) -> bool {
+        self.transfers.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn policy_step(
+        &self,
+        sandbox: SandboxId,
+        transfer: &crate::subsystems::PolicyTransfer,
+        step: crate::subsystems::PolicyStep,
+    ) -> Result<(), BoxError> {
+        use crate::subsystems::{PolicyEvidence, PolicyStep};
+        self.steps.lock().push(step);
+        let lost =
+            step == PolicyStep::Commit && self.lost.load(std::sync::atomic::Ordering::Acquire);
+        if !lost && self.fail_steps.lock().contains(&step) {
+            return Err(BoxError::new(crate::error::EngineError::invalid(format!(
+                "the fake network fails {step:?}"
+            ))));
+        }
+        let evidence =
+            |admission: &crate::subsystems::EgressAdmission, revision, phase| PolicyEvidence {
+                operation: transfer.operation,
+                fence: transfer.fence,
+                revision,
+                mark: admission.mark,
+                phase,
+                digest: admission.policy_digest.clone(),
+            };
+        let previous = (transfer.previous.epoch, transfer.previous.mark);
+        let next = (transfer.next.epoch, transfer.next.mark);
+        match step {
+            PolicyStep::Stage => {
+                self.evidence
+                    .lock()
+                    .insert(sandbox, evidence(&transfer.next, transfer.revision, 's'));
+            }
+            PolicyStep::Commit => {
+                let mut gates = self.gates.lock();
+                gates.remove(&previous);
+                gates.insert(next);
+                drop(gates);
+                let mut open = self.open.lock();
+                open.remove(&previous);
+                open.insert(next, transfer.next.clone());
+                drop(open);
+                self.evidence
+                    .lock()
+                    .insert(sandbox, evidence(&transfer.next, transfer.revision, 'a'));
+                if lost {
+                    return Err(BoxError::new(crate::error::EngineError::invalid(
+                        "the commit's answer was lost",
+                    )));
+                }
+            }
+            PolicyStep::Abandon => {
+                self.gates.lock().remove(&next);
+                self.open.lock().remove(&next);
+                self.evidence.lock().insert(
+                    sandbox,
+                    evidence(&transfer.previous, transfer.previous_revision, 'a'),
+                );
+            }
+            PolicyStep::Close => {
+                let mut gates = self.gates.lock();
+                gates.remove(&previous);
+                gates.remove(&next);
+                drop(gates);
+                let mut open = self.open.lock();
+                open.remove(&previous);
+                open.remove(&next);
+                drop(open);
+                self.evidence
+                    .lock()
+                    .insert(sandbox, evidence(&transfer.next, transfer.revision, 'c'));
+            }
+            PolicyStep::Prepare | PolicyStep::Publish | PolicyStep::Settle => {}
+        }
+        Ok(())
+    }
+
+    fn policy_evidence(
+        &self,
+        sandbox: SandboxId,
+    ) -> Result<Option<crate::subsystems::PolicyEvidence>, BoxError> {
+        if self.unreadable.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(BoxError::new(crate::error::EngineError::invalid(
+                "the evidence does not read",
+            )));
+        }
+        Ok(self.evidence.lock().get(&sandbox).cloned())
     }
 }
 

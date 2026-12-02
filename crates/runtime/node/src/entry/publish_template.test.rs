@@ -442,8 +442,20 @@ impl agentrun_layer_codec::ByteSource for CutBytes {
         self.0.size()
     }
 
+    /// Reads whole blocks of the chain, as the child's reader does.
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Self::Error> {
-        self.0.read(offset, buf)
+        const BLOCK: u64 = 4096;
+        let end = offset + buf.len() as u64;
+        let mut block = vec![0u8; BLOCK as usize];
+        for index in offset / BLOCK..end.div_ceil(BLOCK) {
+            self.0.read_block(index, &mut block)?;
+            let from = (index * BLOCK).max(offset);
+            let to = ((index + 1) * BLOCK).min(end);
+            let at = (from - index * BLOCK) as usize;
+            buf[(from - offset) as usize..(to - offset) as usize]
+                .copy_from_slice(&block[at..at + (to - from) as usize]);
+        }
+        Ok(())
     }
 }
 

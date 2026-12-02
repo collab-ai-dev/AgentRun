@@ -296,6 +296,10 @@ fn open_tree_clones_a_mount_as_a_detached_tree() {
         Ok(0)
     );
     assert!(c.stat(b"/mnt/f").is_ok());
+    // The descriptor follows its tree to where it is attached.
+    let name = c.str(b"f");
+    let f = c.call(nr::OPENAT, &[tree, name, 0, 0]);
+    assert!(f.is_ok(), "{f:?}");
     // A moved mount.
     assert_eq!(c.path_call(nr::MKDIR, b"/src/sub/x", &[0o755]), Ok(0));
     assert_eq!(
@@ -303,6 +307,27 @@ fn open_tree_clones_a_mount_as_a_detached_tree() {
         Ok(0)
     );
     assert!(c.stat(b"/src/sub/x/f").is_ok());
+    let f = c.call(nr::OPENAT, &[tree, name, 0, 0]);
+    assert!(f.is_ok(), "{f:?}");
+    // And moves as the mount it is now.
+    assert_eq!(
+        move_mount(
+            &mut c,
+            tree as i64,
+            b"",
+            -100,
+            b"/mnt",
+            MOVE_MOUNT_F_EMPTY_PATH
+        ),
+        Ok(0)
+    );
+    assert!(c.stat(b"/mnt/f").is_ok());
+    assert!(c.stat(b"/src/sub/x/f").is_err());
+    assert_eq!(c.path_call(nr::MKDIR, b"/src/sub/x2", &[0o755]), Ok(0));
+    assert_eq!(
+        move_mount(&mut c, -100, b"/mnt", -100, b"/src/sub/x2", 0),
+        Ok(0)
+    );
     assert_eq!(
         move_mount(&mut c, -100, b"/src", -100, b"/mnt", 0),
         Err(Errno::EINVAL)

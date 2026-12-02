@@ -16,6 +16,7 @@
 //! | [`trees`] | The nodes of `/proc`, `/sys`, `/dev` and devpts, and their open files |
 
 pub mod dev;
+pub mod devpts;
 pub mod mem;
 pub mod proc;
 pub mod pty;
@@ -42,6 +43,8 @@ pub(crate) fn register(_table: &mut CallTable) {}
 pub struct KernelPart {
     /// The first devpts instance (`/dev/pts`).
     pub devpts: Arc<pty::Devpts>,
+    /// The devpts instances the mounts of `devpts` made.
+    pub instances: devpts::Instances,
     /// The hang-ups the masters' last closes queued.
     pub hangups: Arc<pty::Hangups>,
     /// The host and domain names, as `/proc/sys/kernel` shows them.
@@ -58,6 +61,7 @@ impl KernelPart {
         let hangups = Arc::new(pty::Hangups::default());
         Ok(KernelPart {
             devpts: pty::Devpts::new(pty::Options::first(), Arc::clone(&hangups)),
+            instances: devpts::Instances::default(),
             hangups,
             names: Lock::with_class((b"localhost".to_vec(), b"(none)".to_vec()), "pseudo names"),
             nr_open: AtomicU64::new(1_048_576),

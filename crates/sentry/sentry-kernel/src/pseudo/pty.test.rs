@@ -20,12 +20,12 @@ fn pair(ctx: &mut ThreadContext, slave_flags: u32) -> (i32, i32, u32) {
     // A new terminal is locked until unlocked.
     let path = format!("/{n}").into_bytes();
     assert_eq!(
-        open_tree(ctx, Tree::Devpts, &path, O_RDWR).map(|_| ()),
+        open_tree(ctx, Tree::Devpts(0), &path, O_RDWR).map(|_| ()),
         Err(Errno::EIO)
     );
     poke(ctx, ARG, &0i32.to_ne_bytes());
     call(ctx, nr::IOCTL, &[m as u64, u64::from(TIOCSPTLCK), ARG]).unwrap();
-    let s = open_tree(ctx, Tree::Devpts, &path, O_RDWR | slave_flags).unwrap();
+    let s = open_tree(ctx, Tree::Devpts(0), &path, O_RDWR | slave_flags).unwrap();
     (m, s, n)
 }
 
@@ -271,7 +271,7 @@ fn the_masters_close_hangs_the_slave_up() {
     // The node is gone with its master.
     let path = format!("/{n}").into_bytes();
     assert_eq!(
-        open_tree(&mut ctx, Tree::Devpts, &path, O_RDWR).map(|_| ()),
+        open_tree(&mut ctx, Tree::Devpts(0), &path, O_RDWR).map(|_| ()),
         Err(Errno::ENOENT)
     );
 }

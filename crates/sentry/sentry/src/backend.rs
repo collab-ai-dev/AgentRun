@@ -465,6 +465,7 @@ impl Backend for KernelBackend {
             made: None,
             held: true,
             holds: None,
+            devpts: None,
         };
         self.kernel.fs.first_view.add(mount);
         Ok(())

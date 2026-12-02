@@ -336,6 +336,14 @@ impl NetPlane {
         self.state.lock().retiring.iter().copied().collect()
     }
 
+    /// A live update transferred the admission `previous` to `next`: the plane permits the
+    /// replacement from now on, and its worker re-keyed what it serves (nothing is sent).
+    pub fn transferred(&self, previous: (u64, u32), next: &EgressAdmission) {
+        let mut state = self.state.lock();
+        state.admissions.remove(&previous);
+        state.admissions.insert(key_of(next), next.clone());
+    }
+
     /// The network process says nothing of an admission is left.
     pub fn retired(&self, key: &wire::AdmissionKey) {
         let Some(epoch) = key

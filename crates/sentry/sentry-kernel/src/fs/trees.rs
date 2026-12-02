@@ -18,7 +18,8 @@ pub enum Tree {
     Proc,
     Sys,
     Mqueue,
-    Devpts,
+    /// A devpts instance, by its number in the sentry (0 the first, `/dev/pts`).
+    Devpts(u32),
     /// A bind of a namespace's file: a file with nothing below it.
     Namespace,
     /// The read-only empty directory that covers a masked directory.
@@ -32,7 +33,7 @@ impl Tree {
             Tree::Proc => 0x9fa0,
             Tree::Sys => 0x6265_6572,
             Tree::Dev | Tree::Empty => 0x0102_1994,
-            Tree::Devpts => 0x1cd1,
+            Tree::Devpts(_) => 0x1cd1,
             Tree::Mqueue => 0x1980_0202,
             Tree::Namespace => 0x6e73_6673,
         }
@@ -44,7 +45,7 @@ impl Tree {
             Tree::Proc => b"proc",
             Tree::Sys => b"sysfs",
             Tree::Dev | Tree::Empty => b"tmpfs",
-            Tree::Devpts => b"devpts",
+            Tree::Devpts(_) => b"devpts",
             Tree::Mqueue => b"mqueue",
             Tree::Namespace => b"nsfs",
         }
@@ -59,7 +60,7 @@ impl Tree {
                 Tree::Proc => 22,
                 Tree::Sys => 21,
                 Tree::Mqueue => 19,
-                Tree::Devpts => 23,
+                Tree::Devpts(n) => 0xFFF10 + n % 0xE0,
                 Tree::Namespace => 4,
                 Tree::Empty => 24,
             },

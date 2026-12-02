@@ -129,6 +129,8 @@ pub struct Mount {
     pub held: bool,
     /// For a bind of a namespace's file: the namespace file it holds alive while it is mounted.
     pub holds: Option<Arc<super::fd::OpenFile>>,
+    /// For a mount of a devpts instance a mount made (or a bind of one): the instance it holds.
+    pub devpts: Option<Arc<crate::pseudo::pty::Devpts>>,
 }
 
 impl Mount {
@@ -147,6 +149,7 @@ impl Mount {
             made: None,
             held: false,
             holds: None,
+            devpts: None,
         }
     }
 
@@ -636,6 +639,21 @@ impl View {
     /// The mount of `id`, as the table holds it now.
     pub fn mount(&self, id: u64) -> Option<Arc<Mount>> {
         self.read().mounts.iter().find(|m| m.id == id).cloned()
+    }
+
+    /// A path in the detached place of a tree that `move_mount` has attached since: the same path
+    /// below the tree's root where the root is mounted now. A detached place is named by its
+    /// root's mount ID, so the root is followed through later moves as well; none for a path in
+    /// no detached place, or in a place whose root is still detached or gone.
+    pub fn follow_attached(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let place = place_of(path)?;
+        let id: u64 = std::str::from_utf8(&place[2..]).ok()?.parse().ok()?;
+        let root = self.mount(id)?;
+        if root.detached() {
+            return None;
+        }
+        let rest = &path[place.len()..];
+        Some(join(&root.path, rest.strip_prefix(b"/").unwrap_or(rest)))
     }
 
     /// Whether a visible mount's root is at `path`.

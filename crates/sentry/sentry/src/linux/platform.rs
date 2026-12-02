@@ -408,6 +408,8 @@ impl Platform for LinuxPlatform {
         .map_err(|e| e.0)?;
         let fs = sys::fstatfs(fd).map_err(|e| e.0)?;
         let flags = crate::plan::view_flags(fs.f_flags as u64, None);
+        // A new superblock in the view: the kept filesystem types of devices go.
+        self.host.forget_magics();
         Ok((fd, flags, fs_name(fs.f_type).as_bytes().to_vec()))
     }
 

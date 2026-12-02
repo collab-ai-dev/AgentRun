@@ -107,6 +107,12 @@ kill_points! {
     kp_tp4 => "TP4";
     /// Template publication, every image uploaded, before the outcome is answered.
     kp_tp5 => "TP5";
+    /// Network policy update, the kernel staged, before the worker prepares.
+    kp_np1 => "NP1";
+    /// Network policy update, the kernel committed, before the replacement is recorded.
+    kp_np2 => "NP2";
+    /// Network policy update, the worker published, before the outcome is recorded.
+    kp_np3 => "NP3";
     /// Memory encode, its objects written, before the select transaction.
     kp_e1 => "E1";
     /// Memory encode, after the select committed, before the artifact install.
