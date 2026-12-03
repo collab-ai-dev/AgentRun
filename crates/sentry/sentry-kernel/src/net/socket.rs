@@ -4,7 +4,7 @@
 
 use std::any::Any;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use super::create::Kind;
@@ -43,8 +43,13 @@ pub struct UnixHalf {
     pub tokens: AtomicUsize,
     /// The open file of this half's socket, set at its install.
     pub file: OnceLock<Weak<OpenFile>>,
-    /// The sender of the unread rest of a stream read that filled its buffers.
-    pub unread_sender: Lock<Option<Identity>>,
+    /// The sender of the unread rest of a part that came with a credential token, and how many
+    /// of its bytes are left (unknown: `u64::MAX`).
+    pub unread_sender: Lock<Option<(Identity, u64)>>,
+    /// The length of each part a sender of the sentry wrote to this end with a credential token,
+    /// in the stream's order: a read that takes a token takes its length, so the rest of the
+    /// part keeps its sender whatever the guest shows of it.
+    pub token_parts: Lock<std::collections::VecDeque<Arc<AtomicU64>>>,
     /// The sentry's count of ends with `SO_PASSCRED`, which this half is in while its flag is on.
     ends: OnceLock<Arc<AtomicU32>>,
 }

@@ -106,7 +106,7 @@ fn a_sandbox_whose_mounts_hold_no_live_mount_is_capturable_and_torn_down() {
 }
 
 #[test]
-fn a_boot_carries_a_scratch_disk_that_a_restore_a_take_and_stock_refuse() {
+fn a_boot_and_a_restore_carry_a_scratch_disk_that_a_take_and_stock_refuse() {
     let dir = tempfile::tempdir().unwrap();
     let mounts = plane(dir.path());
     let disk = requested(vec![scratch("cache")]);
@@ -114,11 +114,12 @@ fn a_boot_carries_a_scratch_disk_that_a_restore_a_take_and_stock_refuse() {
     mounts
         .admit_live(booted, StartKind::Boot, &disk)
         .expect("a boot carries the request's scratch disk");
-    for start in [
-        StartKind::Restore,
-        StartKind::Take,
-        StartKind::WarmStockBuild,
-    ] {
+    for start in [StartKind::Restore, StartKind::MovedRestore] {
+        mounts
+            .admit_live(crate::testing::sandbox(), start, &disk)
+            .expect("a restore carries its checkpoint's scratch disk");
+    }
+    for start in [StartKind::Take, StartKind::WarmStockBuild] {
         let refused = mounts
             .admit_live(crate::testing::sandbox(), start, &disk)
             .unwrap_err();
@@ -195,18 +196,69 @@ fn a_firecracker_boot_takes_a_scratch_disk_whose_drive_names_the_shared_base() {
     mounts.release(sandbox).unwrap();
     assert!(disk.path.as_path().exists());
 
-    // A restore keeps its checkpoint's drives: a scratch disk is refused before any room.
-    let refused = mounts
+    // A restore keeps its checkpoint's drives, which carry the disk fresh over its base: no
+    // drive joins, no row is written, and the run's captures drop the disk.
+    let restored = crate::testing::sandbox();
+    mounts
         .admit_live(
-            crate::testing::sandbox(),
+            restored,
             StartKind::Restore,
             &requested(vec![scratch("cache")]),
         )
-        .unwrap_err();
-    match refused {
-        MountRefusal::Infeasible { reason } => assert!(reason.contains("`cache`"), "{reason}"),
-        other => panic!("{other}"),
-    }
+        .unwrap();
+    let mounted = mounts
+        .set_up_live(
+            restored,
+            OperationId::new_create(),
+            Tenancy(1),
+            ExecutionGeneration(1),
+        )
+        .unwrap();
+    assert!(mounted.data_disks.is_empty());
+    assert!(
+        mounts
+            .plane()
+            .ledger()
+            .attachments_of(&restored)
+            .unwrap()
+            .is_empty()
+    );
+    let dropped = mounts.capture_unmounts(restored, true).scratch;
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].data_disk, 0);
+    mounts.release(restored).unwrap();
+}
+
+#[test]
+fn a_restarted_process_knows_the_scratch_disks_a_restore_s_checkpoint_carried() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounts = plane_over(
+        dir.path(),
+        Arc::new(MemoryLedger::new()),
+        Backend::Firecracker,
+    );
+    let sandbox = crate::testing::sandbox();
+    // The row keeps the disk; the ledger holds no row of it.
+    mounts.restore(sandbox, &requested(vec![scratch("cache")]));
+    assert_eq!(mounts.capture_unmounts(sandbox, true).scratch.len(), 1);
+    mounts.plane().reconcile(&|_| false).unwrap();
+    let mounted = mounts
+        .set_up_live(
+            sandbox,
+            OperationId::new_create(),
+            Tenancy(1),
+            ExecutionGeneration(2),
+        )
+        .unwrap();
+    assert!(mounted.data_disks.is_empty());
+    assert!(
+        mounts
+            .plane()
+            .ledger()
+            .attachments_of(&sandbox)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 fn session(dir: &Path) -> SessionRecord {

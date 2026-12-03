@@ -4,7 +4,7 @@ use std::ops::Deref;
 
 use agentrun_aspace_sys::abi::{IO_MAX_BYTES, IO_MAX_RANGES};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::addr::{self, UnixAddr};
 use super::cmsg::{self, Builder, SendControl};
@@ -1493,6 +1493,22 @@ fn send_one(
         None
     };
     let (control_bytes, _held_rights, tokens) = build_control(ctx, &s, &control, to.as_ref())?;
+    // A stream part with a credential token records its length at the receiving end, in the
+    // stream's order: the record goes first, and its length when the send ends.
+    let token_sent = s.kind.family == AF_UNIX
+        && (control.creds.is_some()
+            || (ctx.kernel.net.passcred_ends.load(Ordering::Acquire) > 0
+                && to
+                    .as_ref()
+                    .is_some_and(|h| h.passcred.load(Ordering::Acquire))));
+    let token_part = match (&to, stream, token_sent) {
+        (Some(h), true, true) => {
+            let len = Arc::new(AtomicU64::new(0));
+            h.token_parts.lock().push_back(Arc::clone(&len));
+            Some((Arc::clone(h), len))
+        }
+        _ => None,
+    };
     let blocking = !nonblocking(file) && flags & MSG_DONTWAIT == 0;
     let guest_flags = (flags & !(MSG_NOSIGNAL | MSG_DONTWAIT)) | MSG_DONTWAIT | MSG_NOSIGNAL;
     let mut sent = 0u64;
@@ -1544,6 +1560,14 @@ fn send_one(
             Err(e) => break Err(e),
         }
     };
+    if let Some((h, len)) = token_part {
+        if sent > 0 {
+            len.store(sent, Ordering::Release);
+        } else {
+            // Nothing went: the part is no part.
+            h.token_parts.lock().retain(|p| !Arc::ptr_eq(p, &len));
+        }
+    }
     match result {
         Ok(()) => Ok(sent),
         Err(_) if sent > 0 => Ok(sent),
@@ -2110,6 +2134,14 @@ fn recv_one(
         && s.kind.is_unix_stream()
         && want <= READ_ON_MAX
     {
+        // The token's part: its length, as its sender recorded it (unknown: none recorded).
+        let part_len = |h: &UnixHalf| {
+            h.token_parts
+                .lock()
+                .pop_front()
+                .map_or(u64::MAX, |l| l.load(Ordering::Acquire))
+        };
+        let mut left = part_len(half).saturating_sub(n as u64);
         let any = !half.passcred.load(Ordering::Acquire);
         while data.len() < want {
             if !next_part_from(ctx, raw, sender, any) {
@@ -2121,27 +2153,46 @@ fn recv_one(
                 break;
             };
             let more_rights = cmsg::parse_received(&more.control);
-            drop(rights_in(ctx, &more_rights, false));
+            let (more_token, more_files) = rights_in(ctx, &more_rights, false)?;
+            drop(more_files);
             if k == 0 || more.data.is_empty() {
                 break;
             }
+            // Another part with a token starts; bytes with none are the rest of the last.
+            left = if more_token.is_some() {
+                part_len(half).saturating_sub(k as u64)
+            } else {
+                left.saturating_sub(k as u64)
+            };
             data.extend_from_slice(&more.data);
             count = data.len();
         }
-        // A read that filled its buffers leaves the rest of its part with no token: it keeps
-        // its sender.
-        *half.unread_sender.lock() = (data.len() >= want).then_some(sender);
+        // The rest of the part, still unread, keeps its sender.
+        *half.unread_sender.lock() = (left > 0).then_some((sender, left));
     }
     // A part the guest shows with PID 0 carried no identity: it is no rest of a part that came
     // with a token, whose guest credentials name the sentry.
+    // A part with no token: the rest of a token's part keeps its sender for its length; else a
+    // part the guest shows with PID 0 carried no identity, and any other is the peer's.
+    let rest_sender = match (&s.half, token_sender) {
+        (Some(h), None) if !peek && s.kind.is_unix_stream() => {
+            let mut u = h.unread_sender.lock();
+            let sender = u.map(|(id, _)| id);
+            if let Some((id, left)) = *u {
+                let left = left.saturating_sub(count as u64);
+                *u = (left > 0).then_some((id, left));
+            }
+            sender
+        }
+        (Some(h), None) => h.unread_sender.lock().map(|(id, _)| id),
+        _ => None,
+    };
     let creds = received.creds.map(|(pid, _, _)| {
-        token_sender.or_else(|| {
+        token_sender.or(rest_sender).or_else(|| {
             if pid == 0 {
                 None
             } else {
-                s.half
-                    .as_ref()
-                    .and_then(|h| (*h.unread_sender.lock()).or_else(|| h.peer()))
+                s.half.as_ref().and_then(|h| h.peer())
             }
         })
     });

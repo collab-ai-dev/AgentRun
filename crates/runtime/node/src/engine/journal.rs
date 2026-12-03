@@ -135,6 +135,10 @@ pub struct CheckpointRecord {
     /// checkpoint takes at their indexes and its publication carries; none where it had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toolkits: Option<crate::entry::toolkits::ToolkitStart>,
+    /// The scratch disks the capture dropped, which each restore of the checkpoint lays fresh
+    /// over their bases and its guest mounts again; none where it kept them or had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<Vec<agentrun_mounts::Declaration>>,
 }
 
 /// What a lifecycle operation asked, as its journal entry keeps it: what recovery and a replay

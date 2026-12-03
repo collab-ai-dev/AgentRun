@@ -214,6 +214,13 @@ pub(crate) fn boot_fingerprint(template: &ResolvedTemplate) -> Result<String> {
 }
 
 impl PauseRun {
+    /// Whether the pause's capture drops the scratch disks: one that may leave this node or this
+    /// memory (an archive, a move, the disks alone). A recovery that seals the capture again
+    /// reads it from the journal as the capture chose it.
+    pub(crate) fn drops_scratch(&self) -> bool {
+        self.archive.is_some() || self.handoff.is_some() || self.filesystem_only()
+    }
+
     /// Whether the pause keeps the disks alone.
     pub(crate) fn filesystem_only(&self) -> bool {
         self.operation

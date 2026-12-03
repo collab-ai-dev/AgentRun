@@ -519,3 +519,14 @@ fn a_directory_read_into_a_partly_writable_buffer_gives_the_records_that_fit() {
     let b = c.read(buf, n);
     assert_eq!(&b[19..21], b"..");
 }
+
+#[test]
+fn the_directories_of_a_process_and_a_thread_are_immutable() {
+    assert!(immutable_proc_dir(b"12"));
+    assert!(immutable_proc_dir(b"/12/"));
+    assert!(immutable_proc_dir(b"12/task/13"));
+    assert!(!immutable_proc_dir(b"12/task"));
+    assert!(!immutable_proc_dir(b"12/fd"));
+    assert!(!immutable_proc_dir(b"sys"));
+    assert!(!immutable_proc_dir(b""));
+}

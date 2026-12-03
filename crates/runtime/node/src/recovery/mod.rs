@@ -501,6 +501,7 @@ impl<D: Driver + 'static> Engine<D> {
                         CaptureForm::Ends,
                         core.assembly
                             .memory_form(sandbox, ExecutionGeneration(generation)),
+                        run.drops_scratch(),
                     )?;
                     seal_pause(&self.core, entry, &run, &captured, exiting)?;
                     report.sealed += 1;
@@ -533,12 +534,14 @@ impl<D: Driver + 'static> Engine<D> {
                 core.gate.gate(sandbox, GateState::Unsettled);
                 if sealed_on_disk(core, &run.directory, &run.staging) {
                     // A snapshot's guest runs on: its disks were cut, not sealed in place.
+                    // Any snapshot may be a fork's source: it drops the scratch disks.
                     let captured = captured_on_disk(
                         core,
                         &run.directory,
                         CaptureForm::Resumes,
                         core.assembly
                             .memory_form(sandbox, ExecutionGeneration(generation)),
+                        true,
                     )?;
                     seal_snapshot(&self.core, entry, &run, &captured)?;
                     report.sealed += 1;
@@ -1116,12 +1119,14 @@ impl<D: Driver + 'static> Engine<D> {
 }
 
 /// The capture a crash left sealed on disk, as its backend describes it: `form` says whether its
-/// guest ended (disks sealed in place) or ran on (disks cut).
+/// guest ended (disks sealed in place) or ran on (disks cut), `drops_scratch` whether the
+/// capture dropped the scratch disks, as its operation chose.
 fn captured_on_disk<D: Driver + 'static>(
     core: &Core<D>,
     directory: &Path,
     form: CaptureForm,
     memory: MemoryForm,
+    drops_scratch: bool,
 ) -> Result<Captured> {
     let description =
         describe(core, directory).ok_or_else(|| EngineError::ArtifactUnavailable {
@@ -1138,7 +1143,7 @@ fn captured_on_disk<D: Driver + 'static>(
             disks: Vec::new(),
             description,
             given_back: Vec::new(),
-            drops_scratch: false,
+            drops_scratch,
         },
         directory: directory.to_path_buf(),
     })

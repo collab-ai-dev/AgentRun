@@ -1412,7 +1412,7 @@ fn a_stream_read_reads_on_past_the_parts_of_one_sender() {
         .cloned()
         .unwrap();
     assert_eq!(
-        half.unread_sender.lock().map(|i| i.pid),
+        half.unread_sender.lock().map(|i| i.0.pid),
         Some(ctx.process.id())
     );
     recv_hdr(&world, &ctx, 8, 64);

@@ -1,8 +1,9 @@
 //! Published answers: the high byte of a call's copy descriptor in page 0 marks how the switcher
 //! answers the call with no exit while the thread's answers are on: a fixed value from an answer
-//! slot (`getpid` slot 0, `gettid` slot 1) or the guest's own `sched_yield`. The futex and file
-//! answers need the waiter table and the pages of numbers, which this platform does not map:
-//! their publish answers false and the calls exit as before.
+//! slot (`getpid` slot 0, `gettid` slot 1), the guest's own `sched_yield`, or an uncontended
+//! private futex wake once the space has its waiter table. The file answers need the pages of
+//! numbers, which this platform does not map: their publish answers false and the calls exit as
+//! before.
 
 use std::sync::atomic::Ordering;
 
@@ -14,6 +15,7 @@ use agentrun_sentry_kernel::platform::Answer;
 const GETPID: u64 = 39;
 const GETTID: u64 = 186;
 const SCHED_YIELD: u64 = 24;
+const FUTEX: u64 = 202;
 
 /// The high byte `answer` marks call `nr` with, and the answer slot and value it needs; none for
 /// an answer this platform does not give.
@@ -22,6 +24,7 @@ pub fn mark_of(nr: u64, answer: Answer) -> Option<(u8, Option<(usize, i64)>)> {
         (GETPID, Answer::Value(v)) => Some((AnswerKind::Slot(0).mark(), Some((0, v)))),
         (GETTID, Answer::Value(v)) => Some((AnswerKind::Slot(1).mark(), Some((1, v)))),
         (SCHED_YIELD, Answer::Yield) => Some((AnswerKind::Yield.mark(), None)),
+        (FUTEX, Answer::Futex) => Some((AnswerKind::Futex.mark(), None)),
         _ => None,
     }
 }
@@ -88,7 +91,7 @@ pub fn reset(m: &PageMapping) {
             w.store(0, Ordering::Relaxed);
         }
     }
-    for nr in [GETPID, GETTID, SCHED_YIELD] {
+    for nr in [GETPID, GETTID, SCHED_YIELD, FUTEX] {
         set_high(m, nr, 0);
     }
     for at in [

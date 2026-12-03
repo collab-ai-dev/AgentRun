@@ -21,7 +21,7 @@ fn the_rows_state_the_design() {
     let sim = CapabilityMatrix::simulated();
     assert_eq!(sim.layout_tag, "sim-v1");
     assert!(sim.in_process && !sim.process_pool);
-    assert!(!sim.dirty_tracking && !sim.restore_private_map);
+    assert!(!sim.dirty_tracking && sim.restore_private_map);
     assert_eq!(sim.tools_drive, ToolsDrivePolicy::Ignored);
     assert!(sim.vcpu_resize.available(GuestOs::Linux, false));
     assert!(!sim.cpu_template_catalog);

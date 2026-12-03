@@ -879,12 +879,29 @@ impl<D: Driver + 'static> Engine<D> {
             _ => options,
         };
         let directory = std::path::PathBuf::from(&checkpoint.directory);
-        if crate::restore::describe(core, &directory).is_none() {
+        let Some(saved) = crate::restore::describe(core, &directory) else {
             return Err(EngineError::ArtifactUnavailable {
                 what: format!("the files of checkpoint {artifact_id} are gone"),
                 location: snafu::location!(),
             });
-        }
+        };
+        // The scratch disks are the checkpoint's drives, fresh over their bases: those the start
+        // names, or else those its capture dropped.
+        let carrying;
+        let options = match crate::entry::capture_mounts::restore_mounts(
+            &options.mounts,
+            checkpoint.scratch.as_deref(),
+            &saved,
+        )? {
+            Some(mounts) => {
+                carrying = StartOptions {
+                    mounts,
+                    ..options.clone()
+                };
+                &carrying
+            }
+            None => options,
+        };
         let disk_mib = SandboxDemand::root_disk_mib(checkpoint.disk_mib, request.disk_mib)
             .map_err(|error| EngineError::invalid(error.to_string()))?;
         self.admit_mounts(sandbox, agentrun_mounts::StartKind::Restore, options)?;
@@ -964,7 +981,7 @@ impl<D: Driver + 'static> Engine<D> {
         };
         let admitted = self.admit(request, draft, operation, offer, options)?;
         kp::kp_cr2(&operation);
-        let mounted = match self.set_up_mounts(&admitted) {
+        let mut mounted = match self.set_up_mounts(&admitted) {
             Ok(mounted) => mounted,
             Err(error) => {
                 self.unwind_unborn(&admitted)?;
@@ -1026,6 +1043,13 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         kp::kp_cr3(&operation);
+        // After readiness, the guest mounts each scratch disk from the restored drive.
+        mounted.blocks = crate::entry::capture_mounts::restored_blocks(
+            core,
+            sandbox,
+            &live.vm,
+            entry.record.execution_generation.0,
+        );
         let guest_at = Instant::now();
         let live = match self.bind_start(&admitted, live, &mounted, warm, attempt.deadline()) {
             Ok(live) => live,

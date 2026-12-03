@@ -1825,8 +1825,9 @@ guest ended (an `IN_ONESHOT` watch after its event) go then, with the mirrors no
 other memory, I/O, fork or map request, a fault answering `EFAULT` once), the published answers of `getpid`, `gettid` and
 `sched_yield`, and carried calls: `read` and `pread64` of a regular file, memfd, pipe or FIFO; `write` and `pwrite64` of a regular file
 or memfd with no `RLIMIT_FSIZE`, or of a pipe or FIFO that is non-blocking or takes at most 4,096 bytes; `lseek` of a regular file,
-memfd or directory. Not yet: argument copies, the futex and file answers (the waiter table and the pages of numbers), the FPU part of
-a frame, the blocking socket write with its least count, and the other carried calls of the table.
+memfd or directory. Since: argument copies by the call table, the FPU part of a frame, the blocking socket write with its least
+count, and the futex answer with the space's waiter table. Not yet: the file answers and sinks (the pages of numbers) and the other
+carried calls of the table.
 
 ### A script with no newline
 
@@ -1878,12 +1879,14 @@ again after confinement.
 
 ### The credentials of a stream part that carried no identity
 
-[sentry/network-and-ipc.md](../sentry/network-and-ipc.md#sender-identity) named the sender of an unread part before a part the
-guest shows with PID 0. A read that exactly filled its buffers keeps its sender for the rest of its part, but the guest cannot
-tell whether the part had a rest: the next part, written while the reader had no `SO_PASSCRED`, came with no identity.
-**Reading taken**: a part the guest shows with PID 0 is nobody's, whatever the unread sender; a part with the guest's PID is the
-unread part's sender, else the peer's. A bound socket's listener is keyed by its socket file, looked up through the held
-directory (the walk follows no magic link), so connections made through a path pair their halves as a socket pair does.
+[sentry/network-and-ipc.md](../sentry/network-and-ipc.md#sender-identity) kept the sender of a read that exactly filled its
+buffers for the next read, but the guest cannot tell whether the part had a rest: the next part, written while the reader had no
+`SO_PASSCRED`, came with no identity, and a part with named credentials sent before the reader asked for them shows PID 0 for its
+rest too. **Reading taken**: a send with a token to a paired end records the part's length there, in the stream's order; a read that
+takes a token takes that length, and the rest of the part keeps its sender for exactly its bytes; past them, a part the guest shows
+with PID 0 is nobody's and any other the peer's. A bound socket's listener is keyed by its socket file, looked up through the held
+directory (the walk follows no magic link), so connections made through a path pair their halves as a socket pair does, and an
+accepted connection keeps its listener's name in `/proc/net/unix`.
 
 ### Writes of `ip_local_port_range`
 
@@ -1940,6 +1943,54 @@ limit, bounded only by the most `fs.nr_open` may become (2,147,483,584).
 **Reading taken**: the Linux platform writes the call table's descriptors at each thread's first enter and answers a handler's
 lookup from the copies of the thread's last system call exit of the same space; a fault, a signal, a kick, another enter, a
 drop (traced exit, slow signal delivery, exec) and a thread's reuse end them.
+
+### The FPU part of a frame and the blocking socket write
+
+**Reading taken**: the Linux platform leaves a frame's FPU save, restore or init in page 0 for the next enter of the same space,
+never beside an armed call and at most one; a settle or a thread's reuse takes it back, and an enter consumes it. A `write` of one
+non-empty range to a blocking socket whose bytes the sentry need not see (no credential token, no netlink rewrite, no message one
+request would cut, no ICMP or IPv4 UDP datagram past 65,535 bytes) is carried as `sendto` with `MSG_DONTWAIT | MSG_NOSIGNAL`, its
+least count its length; a short count or any error comes back and the sentry writes the rest, waiting with the socket's send
+timeout. The futex answer publishes once the space's waiter table is mapped and declared at its first futex call; the waiters of private
+words of the space count in it. **Meanwhile**: the file answers and sinks (the pages of numbers) are not built; those calls exit.
+
+### Socket timeouts of `read` and `write`
+
+**Reading taken**: a blocking `read` or `write` of a socket served by the sentry waits until the socket's `SO_RCVTIMEO` or
+`SO_SNDTIMEO` (`EAGAIN`), as `recvfrom` and `sendto` do; a close of the descriptor by another thread changes nothing.
+
+### Scoped `..` races
+
+**Reading taken**: under `RESOLVE_BENEATH` or `RESOLVE_IN_ROOT`, every `..` (at the floor too) answers `EAGAIN` when a rename
+anywhere, or a change of the caller's view's mounts, came since the call's start, as the kernel checks its rename and mount
+sequences.
+
+### A thread's end and its children
+
+**Reading taken**: the end of a thread of a process that lives on passes the children it created to another live thread and
+sends each its parent-death signal, as the kernel does at the end of the creating thread. A finite `RLIMIT_CPU` set by
+`setrlimit` or `prlimit64` puts the process on the CPU tick.
+
+### The tracer of a process's first thread
+
+**Reading taken**: where the first thread of a process is traced by a thread of another process than the parent, its end is held
+for that tracer: the parent's wait finds the zombie and waits on, and hears of it once the tracer's wait reaped the end or the
+tracer ended. A non-leader's `exec` gives `VFORK_DONE` after the wait of a `vfork` parent, where the tracer asked it; `SYSEMU`
+as it was when the call stopped decides the skip; a `PTRACE_KILL` ends a signal-delivery stop with its signal dropped; a detach
+with a signal delivers it.
+
+### The leader's `PIDFD_THREAD` pidfd
+
+**Reading taken**: as the pages say, it polls the process's pipe, so it reads at the process's end whatever the first thread's
+own end; a thread whose `exec` takes the process's ID makes its own `PIDFD_THREAD` pidfds read and hang up. A process whose first
+thread ended while others run shows the state `Z` in its `stat` and `status`.
+
+### mqueue mounts
+
+**Reading taken**: an mqueue mount lists the queues of the reader's IPC namespace (the mounter's in Linux), each a file of the
+queue's owner and mode, size 80; an open of one is the queue's file (the access check of `mq_open`), a read gives its status
+line, and an unlink unlinks the queue. Its root is `01777`. A queue's file polls its eventfd, with `POLLRDNORM` and `POLLWRNORM`
+beside a ready `POLLIN` and `POLLOUT`. `CAP_DAC_READ_SEARCH` grants an open of a queue for reading.
 
 ## Found while building exports, toolkit mounts and live mounts in a guest
 
@@ -2045,9 +2096,20 @@ snapshot, since any may be a fork's source) holds no chain of a scratch drive an
 as its image, so every restore of it lays a fresh writer over the base: the guest finds an empty disk with the declared root again.
 A restore of the run's own checkpoint (a resume, a cold boot of the disks alone) has the guest mount each scratch disk from the
 restored VM's drive with its fresh root before the live mounts, computed from the declarations and the restored layout, not from
-memory; a disk the capture kept the agent answers as mounted. **Still open**: a restore on another node (an archived resume, a
-move's target, a fork child) refuses a scratch disk at its admission, as a restore's start carries live mounts alone; a recovery
-that seals a capture again seals it as keeping the disks.)*
+memory; a disk the capture kept the agent answers as mounted.)* *(Since, reading taken: the eligibility table's "a checkpoint
+whose device mounts differ fails the compatibility check" and the scratch disks' "after a capture that drops the disk, the guest finds
+an empty disk with the declared root again" together say how a disk follows its sandbox: on the checkpoint's drive, fresh over the
+base the seal linked into it, not as a mount the start adds. So a restore's scratch disks are carried by its source, as a template's
+mounts are by its version: those its start names (an archived resume or a move's target names its record's), else those its
+checkpoint's capture dropped, which the checkpoint record now names (a fork's child, a create from the checkpoint). They must be
+exactly the checkpoint's scratch drives, in name order and of their sizes, or the restore is refused as `unsupported` before any side
+effect; a request may not add another. The node builds no base, delta or ledger row for a carried disk (the drive carries it), keeps it
+among the sandbox's mounts (and in the row's mounts section, which a restarted process reads back) so the run's captures drop it,
+and has the guest mount each from the restored drive after readiness, before the live mounts. An archive's commit now releases the
+ended sandbox's mounts, as an ended run does. A recovery that seals a capture again reads whether it drops the disks from its journal
+(a pause's archive, move or disks-alone request; every snapshot drops them). **Still open**: a publication's root carries no scratch
+disk, so a fork's child or a create from a published snapshot on another node, which names none, restores the drive and leaves the
+path parked on its read-only `tmpfs`; should the root carry the dropped declarations as it carries the toolkits?)*
 
 ### Live filesystems in a boot and at a capture
 
@@ -2061,5 +2123,7 @@ detaches its device, whose detach returns once the VMM no longer lists it (which
 reports nothing more; a run that goes on (a snapshot, a refusal, a failed pause) has each device attached again, its socket lent
 from the exporter's path, and the guest mount it again (`mount_filesystems`, `restore_reconcile`). A restore of the run's own
 checkpoint attaches each device to the restored VM, which holds none, and has the guest mount it. `live_fs_checkpoint` now refuses
-only a DAX window or a backend without hotplug and vhost-user (Firecracker). **Still open**: a rollback of a detach that fails is
-logged, not quarantined; whether the exporter's daemon outlives a paused VM's disconnect is the exporter's.)*
+only a DAX window or a backend without hotplug and vhost-user (Firecracker). A detach whose rollback fails is `indeterminate`: the
+capture fails with that disposition and quarantines the sandbox with its VM held, as a capture in doubt does; the rollback lends each
+socket from the exporter's path as an attach does (it lent none before, so a rollback of a detached device always failed). **Still
+open**: whether the exporter's daemon outlives a paused VM's disconnect is the exporter's.)*

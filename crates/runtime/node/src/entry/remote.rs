@@ -492,6 +492,8 @@ impl<D: Driver + 'static> Engine<D> {
             disk_chain: None,
             memory_chain: None,
             toolkits: remote.toolkits.clone(),
+            // A publication carries no scratch disk: a restore of it names its own.
+            scratch: None,
         };
         let sealing = record_checkpoint(core, *artifact_id, SNAPSHOT_KIND, &record, &operation)?;
         kp::kp_rr1(&operation);

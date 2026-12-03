@@ -108,6 +108,8 @@ pub enum FakeFault {
     GuestSilent,
     /// Every checkpoint holds its memory whole as one image (a flag, never taken).
     WholeMemory,
+    /// The next detach of a filesystem device fails before the device is gone.
+    DetachFsFails,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -804,6 +806,13 @@ impl Driver for FakeDriver {
         _tag: &str,
     ) -> agentrun_vmm_driver::Result<()> {
         self.call("detach_fs");
+        if self
+            .host
+            .take(|fault| matches!(fault, FakeFault::DetachFsFails))
+            .is_some()
+        {
+            return Err(failed("detach_fs", Disposition::NotApplied));
+        }
         self.live(vm, "detach_fs")
     }
 
@@ -1134,6 +1143,8 @@ pub struct Script {
     pub remounted_filesystems: Vec<(SandboxId, String)>,
     /// Guests whose live filesystems a process holds: their strict unmount refuses.
     pub filesystems_busy: Vec<SandboxId>,
+    /// Guests that do not mount a live filesystem again.
+    pub filesystems_unmountable: Vec<SandboxId>,
     /// Every mount again after a capture the guest ran on from: the sandbox, its live mounts
     /// and its scratch disks.
     pub mounted_again: Vec<(SandboxId, usize, usize)>,
@@ -1401,6 +1412,11 @@ impl GuestAgent for FakeGuest {
         _deadline: Instant,
     ) -> Result<(), GuestError> {
         let mut script = self.script.lock();
+        if script.filesystems_unmountable.contains(&target.sandbox_id) {
+            return Err(GuestError::Unanswered {
+                reason: "the filesystem's device is absent".to_owned(),
+            });
+        }
         for fs in filesystems {
             script
                 .remounted_filesystems

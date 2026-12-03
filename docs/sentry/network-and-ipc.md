@@ -158,12 +158,14 @@ then another PID that names no process `ESRCH`. They never reach the guest.
 2. With no named credentials and no passcred end in the sentry (one global count), a send pays one load.
 
 3. On receive, a last descriptor that is a token is closed and names the sender; the `SCM_CREDENTIALS` the receiver reads is that
-sender, else nobody where the guest's message says PID 0 (it carried no identity, so it is no rest of a part a token came with), else
-the sender of an unread part (below), else the connection's recorded peer, else nobody (PID 0, IDs 65,534). The PID and IDs are shown as the reader sees them.
+sender, else the sender of the unread rest of a token's part (below), else nobody where the guest's message says PID 0 (it carried no
+identity), else the connection's recorded peer, else nobody (PID 0, IDs 65,534). The PID and IDs are shown as the reader sees them.
 
 4. A stream read with a token sender, not a peek, that fits one request reads on (peeking 1 byte and up to 64 bytes of control first)
-while the next write carries no descriptor and has the same sender, or any sender when the reader has no `SO_PASSCRED`. A read that
-exactly filled its buffers keeps its sender as the sender of the unread rest, for the next read.
+while the next write carries no descriptor and has the same sender, or any sender when the reader has no `SO_PASSCRED`. **A send to a
+paired end of the sentry with a token records the part's length** (the bytes that call sent) at that end, in the stream's order; a
+read that takes a token takes the next length, and the bytes of that part it did not read keep its sender, for that many bytes of the
+next reads, whatever the guest shows of them. A part with no recorded length keeps its sender until a read of no token.
 
 **The token table.** One table of the sentry maps a sender to its token and a token's (device, inode) to its sender. It holds 256
 senders. A new sender past that moves the oldest to a list of 1,024 **former tokens**: a former token stays open, so no other file takes its

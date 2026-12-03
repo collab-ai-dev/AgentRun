@@ -329,12 +329,28 @@ fn below_detached(place: &[u8], path: &[u8]) -> bool {
 /// The mount of `id` and every mount on it, each parent before its children.
 pub fn subtree_of(mounts: &[Arc<Mount>], id: u64) -> Vec<Arc<Mount>> {
     let mut out: Vec<Arc<Mount>> = mounts.iter().filter(|m| m.id == id).cloned().collect();
+    if out.is_empty() {
+        return out;
+    }
+    // The children of each mount, in mount order: one pass, so a tree of many mounts (a
+    // recursive bind's copies) costs a walk of the table, not a walk for each mount.
+    let mut children: FastMap<u64, Vec<usize>> = fast_map();
+    for (i, m) in mounts.iter().enumerate() {
+        if m.parent != m.id {
+            children.entry(m.parent).or_default().push(i);
+        }
+    }
+    let mut seen: FastMap<u64, ()> = fast_map();
+    seen.insert(id, ());
     let mut i = 0;
     while i < out.len() {
         let parent = out[i].id;
-        for m in mounts {
-            if m.parent == parent && m.id != parent && !out.iter().any(|o| o.id == m.id) {
-                out.push(Arc::clone(m));
+        if let Some(kids) = children.get(&parent) {
+            for &k in kids {
+                let m = &mounts[k];
+                if seen.insert(m.id, ()).is_none() {
+                    out.push(Arc::clone(m));
+                }
             }
         }
         i += 1;

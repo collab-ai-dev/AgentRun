@@ -15,19 +15,26 @@
 //!   fails after the unmounts, and a snapshot, has the guest mount them again too: the live
 //!   mounts from their servers (acquired again where the capture released them, the admission
 //!   forwarding their new ports), the scratch disks from the devices their unmount named.
+//! - A detach whose rollback fails leaves the guest without a filesystem it had: the outcome is
+//!   indeterminate ([`disposition_of`]), and the capture quarantines the sandbox.
+//! - A checkpoint that dropped the scratch disks names them: each restore of it (on this node or
+//!   another, a fork's child) lays each fresh over its base, and its guest mounts it with its
+//!   declared root again ([`restore_mounts`], [`restored_blocks`]).
 
 use std::time::{Duration, Instant};
 
+use agentrun_error::Disposition;
 use agentrun_guest_wire::operations::{BlockFilesystem, MountBlockRequest, UnmountBlockRequest};
 use agentrun_identity::OperationId;
-use agentrun_mounts::RemountGeneration;
 use agentrun_mounts::declaration::ScratchFs;
+use agentrun_mounts::{Declaration, RemountGeneration, ScratchShape, SourceKind};
 use agentrun_node_store::SandboxEntry;
-use agentrun_vmm_driver::Driver;
+use agentrun_vmm_driver::{Capture, Driver};
+use agentrun_vmm_ir::VmDescription;
 
 use crate::engine::Core;
-use crate::error::{NotCapturableSnafu, Result};
-use crate::subsystems::GuestTarget;
+use crate::error::{EngineError, NotCapturableSnafu, Result};
+use crate::subsystems::{GuestTarget, LiveMounts};
 
 /// The bound on the guest's unmounts before a capture, and on its mounts again after one.
 pub(crate) const MOUNTS_BOUND: Duration = Duration::from_secs(30);
@@ -66,12 +73,14 @@ pub(crate) fn unmount<D: Driver + 'static>(
         .fail();
     }
     if !filesystems.is_empty() {
+        // A rollback attaches again what was detached: each socket is lent as at an attach.
+        let sockets = sockets_of(&filesystems);
         let devices = agentrun_mounts::checkpoint::DriverFsDevices {
             driver: &core.driver,
             vm,
             operation: *operation,
             epoch: core.identity.process_epoch(),
-            sockets: &[],
+            sockets: &sockets,
         };
         let guest = GuestFilesystems {
             core,
@@ -82,12 +91,16 @@ pub(crate) fn unmount<D: Driver + 'static>(
         match agentrun_mounts::checkpoint::detach_live_filesystems(&devices, &guest, &filesystems) {
             Ok(()) => core.mounts.hold_detached(sandbox, filesystems),
             Err(error) => {
-                // What was detached is attached again and mounted (a rollback that fails left
-                // the guest without a filesystem it had, which the log names).
+                // What was detached is attached again and mounted. A rollback that fails left
+                // the guest without a filesystem it had: indeterminate, and the capture
+                // quarantines the sandbox.
+                mount_again_now(core, target, vm, operation);
                 if matches!(error, agentrun_mounts::MountError::Indeterminate { .. }) {
                     tracing::error!(%sandbox, %error, "a live filesystem's detach was not rolled back");
+                    return Err(EngineError::ambiguous(format!(
+                        "sandbox {sandbox}: a live filesystem's detach was not rolled back: {error}"
+                    )));
                 }
-                mount_again_now(core, target, vm, operation);
                 return NotCapturableSnafu {
                     sandbox,
                     reason: format!("live_fs_busy: {error}"),
@@ -130,6 +143,17 @@ pub(crate) fn unmount<D: Driver + 'static>(
     }
     core.mounts.hold_remounts(sandbox, parked);
     Ok(())
+}
+
+/// The disposition of a capture [`unmount`] refused: `indeterminate` where a live filesystem's
+/// detach was not rolled back (the guest lost a filesystem it had, so the sandbox is
+/// quarantined), `not_applied` where the guest runs on with its mounts.
+pub(crate) fn disposition_of(error: &EngineError) -> Disposition {
+    if matches!(error, EngineError::Ambiguous { .. }) {
+        Disposition::Indeterminate
+    } else {
+        Disposition::NotApplied
+    }
 }
 
 /// Has the guest of a capture that unmounted nothing of the servers' (a refusal before the
@@ -261,21 +285,7 @@ fn attach<D: Driver + 'static>(
     operation: &OperationId,
     filesystems: &[agentrun_mounts::checkpoint::LiveFilesystem],
 ) -> std::result::Result<(), agentrun_mounts::MountError> {
-    let sockets = filesystems
-        .iter()
-        .filter_map(|fs| {
-            agentrun_vmm_driver::EndpointOwner::from_path(
-                format!("filesystem {}", fs.device.tag),
-                agentrun_vmm_driver::EndpointKind::Socket,
-                fs.device.socket.as_path(),
-            )
-            .inspect_err(|error| {
-                tracing::warn!(tag = %fs.device.tag, %error, "a filesystem's socket was not observed");
-            })
-            .ok()
-            .map(|owner| (fs.device.tag.clone(), owner))
-        })
-        .collect::<Vec<_>>();
+    let sockets = sockets_of(filesystems);
     let devices = agentrun_mounts::checkpoint::DriverFsDevices {
         driver: &core.driver,
         vm,
@@ -291,6 +301,27 @@ fn attach<D: Driver + 'static>(
         deadline: Instant::now() + MOUNTS_BOUND,
     };
     agentrun_mounts::checkpoint::reattach_live_filesystems(&devices, &guest, filesystems)
+}
+
+/// Each live filesystem's socket, observed at the path the node's exporter serves, by tag.
+fn sockets_of(
+    filesystems: &[agentrun_mounts::checkpoint::LiveFilesystem],
+) -> Vec<(String, agentrun_vmm_driver::EndpointOwner)> {
+    filesystems
+        .iter()
+        .filter_map(|fs| {
+            agentrun_vmm_driver::EndpointOwner::from_path(
+                format!("filesystem {}", fs.device.tag),
+                agentrun_vmm_driver::EndpointKind::Socket,
+                fs.device.socket.as_path(),
+            )
+            .inspect_err(|error| {
+                tracing::warn!(tag = %fs.device.tag, %error, "a filesystem's socket was not observed");
+            })
+            .ok()
+            .map(|owner| (fs.device.tag.clone(), owner))
+        })
+        .collect()
 }
 
 /// A restore of a checkpoint whose capture detached the run's live filesystems: the restored
@@ -354,6 +385,102 @@ pub(crate) fn mount_restored_scratch<D: Driver + 'static>(
             tracing::warn!(%sandbox, disk = %block.name, %error, "a restored guest did not mount a scratch disk");
         }
     }
+}
+
+/// The scratch disks a capture of `entry` dropped, which its checkpoint names: none where it
+/// kept them or the run had none.
+pub(crate) fn dropped_scratch(entry: &SandboxEntry, capture: &Capture) -> Option<Vec<Declaration>> {
+    if !capture.drops_scratch {
+        return None;
+    }
+    let mut scratch: Vec<Declaration> = crate::entry::slots::mounts_of(entry)?
+        .mounts
+        .into_iter()
+        .filter(|declaration| declaration.kind() == SourceKind::Ephemeral)
+        .collect();
+    scratch.sort_by(|a, b| a.name().cmp(b.name()));
+    (!scratch.is_empty()).then_some(scratch)
+}
+
+/// The mounts a restore of the checkpoint whose VM is `saved` starts with: the scratch disks
+/// the start names (a restore on another node or of an archive names its record's), or else
+/// those the checkpoint's capture dropped (`dropped`; a fork's child, a create from the
+/// checkpoint), beside the start's live mounts. The checkpoint's drives carry each disk, fresh
+/// over its base: the disks named must be exactly its scratch drives, in name order and of
+/// their sizes, or the restore is refused before any side effect. Answers the mounts where they
+/// change.
+pub(crate) fn restore_mounts(
+    mounts: &LiveMounts,
+    dropped: Option<&[Declaration]>,
+    saved: &VmDescription,
+) -> Result<Option<LiveMounts>> {
+    let named: Vec<&Declaration> = mounts
+        .mounts
+        .iter()
+        .filter(|declaration| declaration.kind() == SourceKind::Ephemeral)
+        .collect();
+    let taken = named.is_empty() && dropped.is_some_and(|dropped| !dropped.is_empty());
+    let mut disks = if taken {
+        dropped.unwrap_or_default().iter().collect()
+    } else {
+        named
+    };
+    if disks.is_empty() {
+        return Ok(None);
+    }
+    disks.sort_by(|a, b| a.name().cmp(b.name()));
+    let drives: Vec<u64> = saved
+        .spec()
+        .data_disks
+        .iter()
+        .filter(|disk| disk.scratch)
+        .map(|disk| disk.size_bytes)
+        .collect();
+    let sizes: Vec<u64> = disks
+        .iter()
+        .map(|declaration| {
+            declaration
+                .scratch()
+                .and_then(|spec| ScratchShape::of(spec).ok())
+                .map_or(0, |shape| shape.size_bytes())
+        })
+        .collect();
+    if sizes != drives {
+        let names: Vec<String> = disks
+            .iter()
+            .map(|declaration| declaration.name().to_string())
+            .collect();
+        return Err(EngineError::Unsupported {
+            what: format!(
+                "a restore whose scratch disks ({}) are not its checkpoint's {} scratch drives",
+                names.join(", "),
+                drives.len()
+            ),
+            location: snafu::location!(),
+        });
+    }
+    Ok(taken.then(|| LiveMounts {
+        mounts: mounts
+            .mounts
+            .iter()
+            .cloned()
+            .chain(disks.into_iter().cloned())
+            .collect(),
+        live_fs: mounts.live_fs,
+    }))
+}
+
+/// The guest's mount of each scratch disk of a restore's VM `vm`, from the drive the
+/// checkpoint laid fresh over its base, with its declared root: what the start of a restore
+/// has the guest mount after readiness.
+pub(crate) fn restored_blocks<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: agentrun_identity::SandboxId,
+    vm: &D::Vm,
+    generation: u64,
+) -> Vec<MountBlockRequest> {
+    let scratch = core.mounts.capture_unmounts(sandbox, true).scratch;
+    restored_scratch(core, sandbox, vm, &scratch, generation)
 }
 
 /// The guest's steps around a checkpoint of its live filesystems, over the agent link.

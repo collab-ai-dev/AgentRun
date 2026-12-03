@@ -65,6 +65,25 @@ fn refusal(error: MountError) -> MountRefusal {
 struct Mounted {
     set: MountSet,
     policy: LiveFsCapture,
+    /// The scratch disks a restore's checkpoint carries on its drives, fresh over their bases:
+    /// no row, no base and no delta of the plane's stand for them.
+    carried: Vec<MountName>,
+}
+
+impl Mounted {
+    /// The mounts the plane holds rows of: the set but the disks a checkpoint carries.
+    fn held(&self) -> Result<MountSet, MountError> {
+        if self.carried.is_empty() {
+            return Ok(self.set.clone());
+        }
+        MountSet::new(
+            self.set
+                .iter()
+                .filter(|declaration| !self.carried.contains(declaration.name()))
+                .cloned()
+                .collect(),
+        )
+    }
 }
 
 /// The engine's mount plane over the node's.
@@ -104,7 +123,26 @@ impl PlaneMounts {
 
     /// Tells the adapter the mounts `sandbox`'s start admitted, under `policy`.
     pub fn attach(&self, sandbox: SandboxId, set: MountSet, policy: LiveFsCapture) {
-        self.mounted.lock().insert(sandbox, Mounted { set, policy });
+        self.attach_carrying(sandbox, set, policy, Vec::new());
+    }
+
+    /// Tells the adapter the mounts `sandbox`'s start admitted, under `policy`, of which the
+    /// scratch disks `carried` are on the drives of the checkpoint it restores.
+    fn attach_carrying(
+        &self,
+        sandbox: SandboxId,
+        set: MountSet,
+        policy: LiveFsCapture,
+        carried: Vec<MountName>,
+    ) {
+        self.mounted.lock().insert(
+            sandbox,
+            Mounted {
+                set,
+                policy,
+                carried,
+            },
+        );
     }
 
     /// Reads back the mounts each sandbox holds in the ledger, frozen as its start wrote them,
@@ -138,6 +176,7 @@ impl PlaneMounts {
                 Mounted {
                     set,
                     policy: DEFAULT_LIVE_FS,
+                    carried: Vec::new(),
                 },
             );
             recovered += 1;
@@ -162,17 +201,25 @@ impl PlaneMounts {
     }
 
     /// The mounts the engine cannot hand a VM of this backend at this start: a live
-    /// filesystem's device and a scratch disk join a boot's specification alone (a restore keeps
-    /// its checkpoint's devices and drives). A backend whose guests mount none (the simulated
-    /// one) takes them.
+    /// filesystem's device and a scratch disk join a boot's specification alone. A restore keeps
+    /// its checkpoint's drives: the scratch disks it names are the checkpoint's, which the
+    /// restore checked against them. A backend whose guests mount none (the simulated one) takes
+    /// them.
     fn unjoined<'a>(&self, mounts: &'a LiveMounts, start: StartKind) -> Option<&'a Declaration> {
         if self.plane.matrix().backend == Backend::Simulated || start == StartKind::Boot {
             return None;
         }
         mounts.mounts.iter().find(|declaration| {
-            declaration.is_filesystem() || declaration.kind() == SourceKind::Ephemeral
+            declaration.is_filesystem()
+                || (declaration.kind() == SourceKind::Ephemeral && !carries_scratch(start))
         })
     }
+}
+
+/// Whether a start's source carries the scratch disks it names on its drives: a restore of a
+/// checkpoint.
+fn carries_scratch(start: StartKind) -> bool {
+    matches!(start, StartKind::Restore | StartKind::MovedRestore)
 }
 
 impl MountPlane for PlaneMounts {
@@ -264,13 +311,19 @@ impl MountPlane for PlaneMounts {
             None if live => Some(DEFAULT_LIVE_FS),
             named => named,
         };
+        // A restore's scratch disks are its checkpoint's, as a template's mounts are its
+        // version's: carried by the start, not added by its request.
+        let (carried, request): (Vec<Declaration>, Vec<Declaration>) =
+            mounts.mounts.iter().cloned().partition(|declaration| {
+                declaration.kind() == SourceKind::Ephemeral && carries_scratch(start)
+            });
         let admitted = self
             .plane
             .admit(&AdmissionRequest {
                 sandbox,
                 start,
-                template: &[],
-                request: &mounts.mounts,
+                template: &carried,
+                request: &request,
                 live_fs,
                 os: GuestOs::Linux,
                 networked: true,
@@ -278,7 +331,12 @@ impl MountPlane for PlaneMounts {
                 replication: false,
             })
             .map_err(refusal)?;
-        self.attach(sandbox, admitted.set, live_fs.unwrap_or(DEFAULT_LIVE_FS));
+        self.attach_carrying(
+            sandbox,
+            admitted.set,
+            live_fs.unwrap_or(DEFAULT_LIVE_FS),
+            carried.iter().map(|d| d.name().clone()).collect(),
+        );
         Ok(())
     }
 
@@ -292,8 +350,9 @@ impl MountPlane for PlaneMounts {
         let Some(mounted) = self.mounted(&sandbox) else {
             return Ok(MountedLive::default());
         };
-        self.plane
-            .prepare(sandbox, &mounted.set)
+        mounted
+            .held()
+            .and_then(|held| self.plane.prepare(sandbox, &held))
             .and_then(|()| self.plane.acquire(sandbox, operation))
             .and_then(|()| {
                 self.plane
@@ -422,16 +481,42 @@ impl MountPlane for PlaneMounts {
     fn restore(&self, sandbox: SandboxId, mounts: &LiveMounts) {
         let policy = mounts.live_fs.unwrap_or(DEFAULT_LIVE_FS);
         let mut mounted = self.mounted.lock();
+        // A scratch disk the ledger holds no row of is one a restore's checkpoint carried.
+        let carried = |known: Option<&MountSet>| -> Vec<Declaration> {
+            mounts
+                .mounts
+                .iter()
+                .filter(|declaration| declaration.kind() == SourceKind::Ephemeral)
+                .filter(|declaration| known.is_none_or(|set| set.get(declaration.name()).is_none()))
+                .cloned()
+                .collect()
+        };
         if let Some(known) = mounted.get_mut(&sandbox) {
             // Read back from the ledger, which keeps no policy.
             known.policy = policy;
+            let carried = carried(Some(&known.set));
+            if !carried.is_empty() {
+                let names = carried.iter().map(|d| d.name().clone()).collect::<Vec<_>>();
+                match MountSet::new(known.set.iter().cloned().chain(carried).collect()) {
+                    Ok(set) => {
+                        known.set = set;
+                        known.carried.extend(names);
+                    }
+                    Err(error) => {
+                        tracing::warn!(%sandbox, %error, "a row's scratch disks do not join its mounts");
+                    }
+                }
+            }
             return;
         }
+        let carried = carried(None);
+        let carried_names: Vec<MountName> = carried.iter().map(|d| d.name().clone()).collect();
         let live: Vec<Declaration> = mounts
             .mounts
             .iter()
             .filter(|declaration| declaration.kind() == SourceKind::Provider)
             .cloned()
+            .chain(carried)
             .collect();
         if live.is_empty() {
             return;
@@ -450,7 +535,14 @@ impl MountPlane for PlaneMounts {
             .map(|live| live.provider.clone())
             .collect();
         self.plane.room().restore(sandbox, &providers);
-        mounted.insert(sandbox, Mounted { set, policy });
+        mounted.insert(
+            sandbox,
+            Mounted {
+                set,
+                policy,
+                carried: carried_names,
+            },
+        );
     }
 
     fn activate(&self, sandbox: SandboxId) -> Result<(), BoxError> {

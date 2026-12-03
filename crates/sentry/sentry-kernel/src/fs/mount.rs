@@ -582,29 +582,30 @@ pub(super) fn copies_below(
     dst: &[u8],
 ) -> SysResult<Vec<Mount>> {
     let tree = view.subtree(source.id);
-    let mut ids: Vec<(u64, u64)> = vec![(source.id, root_id)];
-    let mut left_out: Vec<u64> = Vec::new();
+    let mut ids: crate::map::FastMap<u64, u64> = crate::map::fast_map();
+    ids.insert(source.id, root_id);
+    let mut left_out: crate::map::FastMap<u64, ()> = crate::map::fast_map();
     let mut out = Vec::new();
     for m in tree.iter().skip(1) {
         let Some(rest) = below(src, &m.path) else {
             continue;
         };
-        if left_out.contains(&m.parent) {
-            left_out.push(m.id);
+        if left_out.contains_key(&m.parent) {
+            left_out.insert(m.id, ());
             continue;
         }
         if m.has(MNT_UNBINDABLE) {
             if m.locked & LOCKED_MOUNT != 0 {
                 return Err(Errno::EPERM);
             }
-            left_out.push(m.id);
+            left_out.insert(m.id, ());
             continue;
         }
-        let Some(&(_, parent)) = ids.iter().find(|(old, _)| *old == m.parent) else {
+        let Some(&parent) = ids.get(&m.parent) else {
             continue;
         };
         let id = new_mount_id();
-        ids.push((m.id, id));
+        ids.insert(m.id, id);
         let mut c = copy_mount(ctx, m, &join(dst, rest), id)?;
         c.parent = parent;
         out.push(c);

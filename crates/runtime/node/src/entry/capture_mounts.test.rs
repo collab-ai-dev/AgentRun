@@ -303,3 +303,228 @@ fn a_resume_mounts_each_scratch_disk_from_the_restored_drive() {
         "mounted at the boot, and again after the restore"
     );
 }
+
+/// A pause request of an archived pause.
+fn archived_pause() -> crate::PauseRequest {
+    crate::PauseRequest {
+        archived: true,
+        ..pause_request()
+    }
+}
+
+/// A sandbox of `node` started with `mounts`, archived: its row ended, its checkpoint a kept
+/// copy.
+fn archived_with(
+    node: &FakeNode,
+    mounts: Vec<agentrun_mounts::Declaration>,
+) -> (agentrun_identity::SandboxId, agentrun_identity::ArtifactId) {
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), mounted(mounts))
+        .unwrap();
+    let paused = node.engine().pause(id, archived_pause()).unwrap();
+    for _ in 0..6 {
+        node.clock.advance(1_000);
+        node.engine().run_chores();
+        node.engine().run_archives();
+        for status in node.engine().owed_publications().unwrap() {
+            node.engine().turn_publication(status.artifact_id).unwrap();
+        }
+    }
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Ended);
+    (id, paused.checkpoint().unwrap())
+}
+
+/// The archived resume of `id` from `artifact`, under a lease at tenancy 1.
+fn restore_archived(
+    node: &FakeNode,
+    id: agentrun_identity::SandboxId,
+    artifact: agentrun_identity::ArtifactId,
+    mounts: Vec<agentrun_mounts::Declaration>,
+) -> crate::Result<crate::CreateOutcome> {
+    use crate::Clock as _;
+    let mut request = node.boot_request(id);
+    request.source = crate::StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    request.digest = agentrun_identity::SemanticDigest::of_bytes(b"archived resume");
+    node.engine().restore_archived(
+        request,
+        crate::ArchivedLease {
+            tenancy: agentrun_identity::Tenancy(1),
+            lease_until_ms: node.clock.now_ms() + 900_000,
+            execution: None,
+        },
+        None,
+        mounted(mounts),
+    )
+}
+
+/// A restore of an archived sandbox (as on another node, or a move's target) carries the
+/// record's scratch disks: the checkpoint's drive lays each fresh over its base, the guest
+/// mounts it with its declared root again, and the run's own captures drop it as the boot's
+/// did. No base is built here and no row is written: the checkpoint carries the disk.
+#[test]
+fn an_archived_resume_mounts_each_scratch_disk_fresh_from_the_checkpoint_s_drive() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+    let (id, artifact) = archived_with(&node, vec![scratch("cache")]);
+    assert_eq!(
+        node.guest.script.lock().unmounted_blocks,
+        vec![(id, "cache".to_owned())],
+        "the archived pause dropped the disk"
+    );
+    let restored = restore_archived(&node, id, artifact, vec![scratch("cache")]).unwrap();
+    assert_eq!(restored.sandbox.state(), NodeState::Running);
+    assert_eq!(
+        node.guest.script.lock().blocks,
+        vec![(id, "cache".to_owned()), (id, "cache".to_owned())],
+        "mounted at the boot, and fresh after the restore"
+    );
+    let rows = adapter.plane().ledger().attachments().unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    node.engine().snapshot(id, snapshot_request()).unwrap();
+    assert_eq!(
+        node.guest.script.lock().unmounted_blocks,
+        vec![(id, "cache".to_owned()), (id, "cache".to_owned())],
+        "the restored run's snapshot drops it too"
+    );
+}
+
+/// A record whose scratch disks the checkpoint's drives do not hold fails the compatibility
+/// check before any side effect.
+#[test]
+fn a_restore_refuses_a_scratch_disk_its_checkpoint_does_not_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+    let (id, artifact) = archived_with(&node, Vec::new());
+    let error = restore_archived(&node, id, artifact, vec![scratch("cache")]).unwrap_err();
+    assert!(error.to_string().contains("scratch"), "{error}");
+    assert!(node.guest.script.lock().blocks.is_empty());
+    assert!(node.host.live().is_empty());
+}
+
+/// A fork's child restores the source's checkpoint, which dropped the scratch disks: its
+/// guest mounts each fresh from the checkpoint's drive.
+#[test]
+fn a_fork_child_mounts_its_parent_s_scratch_disks_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+    let parent = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(parent), mounted(vec![scratch("cache")]))
+        .unwrap();
+    let forked = node
+        .engine()
+        .fork(
+            parent,
+            crate::entry::fork::ForkRequest {
+                mutation: mutation(),
+                count: 1,
+                hook_timeout_ms: None,
+                child: node.boot_request(sandbox()),
+            },
+        )
+        .unwrap();
+    assert!(forked.failure.is_none(), "{:?}", forked.failure);
+    let child = forked.children[0].sandbox_id();
+    assert_eq!(forked.children[0].state(), NodeState::Running);
+    assert!(
+        node.guest
+            .script
+            .lock()
+            .blocks
+            .contains(&(child, "cache".to_owned())),
+        "the child mounts the disk"
+    );
+}
+
+/// A pause whose capture a crash interrupted is sealed again by recovery as its capture chose:
+/// an archived pause drops its scratch disks, so its checkpoint names them as dropped.
+#[test]
+fn a_pause_sealed_again_after_a_crash_drops_the_scratch_disks_as_its_capture_did() {
+    use crate::kp::{Crash, Point, hook};
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
+    let mut node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), mounted(vec![scratch("cache")]))
+        .unwrap();
+    hook::arm(|point, _| point == Point::Named("P3"));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        node.engine().pause(id, archived_pause())
+    }));
+    hook::disarm();
+    assert!(
+        outcome
+            .expect_err("the pause crashed")
+            .downcast_ref::<Crash>()
+            .is_some()
+    );
+    node.restart();
+    let row = node.engine().get(id).unwrap();
+    let artifact = row.checkpoint().expect("recovery sealed the pause");
+    let record = crate::entry::create::load_checkpoint(&node.engine().core, &artifact).unwrap();
+    let dropped: Vec<String> = record
+        .scratch
+        .unwrap_or_default()
+        .iter()
+        .map(|declaration| declaration.name().to_string())
+        .collect();
+    assert_eq!(dropped, vec!["cache".to_owned()]);
+}
+
+/// A live filesystem's detach that fails and whose rollback fails too leaves the guest
+/// without a filesystem it had: the outcome is indeterminate, and the sandbox is quarantined.
+#[test]
+fn a_detach_whose_rollback_fails_quarantines_the_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::filesystem_mounts(dir.path());
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+    let id = sandbox();
+    node.engine()
+        .create_with_options(
+            node.boot_request(id),
+            mounted(vec![crate::testing::shared_directory(dir.path())]),
+        )
+        .unwrap();
+    node.host.inject(crate::testing::FakeFault::DetachFsFails);
+    node.guest.script.lock().filesystems_unmountable.push(id);
+    node.engine().snapshot(id, snapshot_request()).unwrap_err();
+    assert!(!node.host.calls().contains(&"snapshot"));
+    assert_eq!(
+        node.engine().get(id).unwrap().state(),
+        NodeState::Quarantined
+    );
+}
+
+/// The same at a pause: the sandbox is quarantined, not run on.
+#[test]
+fn a_pause_whose_detach_rollback_fails_quarantines_the_sandbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::filesystem_mounts(dir.path());
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+    let id = sandbox();
+    node.engine()
+        .create_with_options(
+            node.boot_request(id),
+            mounted(vec![crate::testing::shared_directory(dir.path())]),
+        )
+        .unwrap();
+    node.host.inject(crate::testing::FakeFault::DetachFsFails);
+    node.guest.script.lock().filesystems_unmountable.push(id);
+    node.engine().pause(id, pause_request()).unwrap_err();
+    assert!(!node.host.calls().contains(&"checkpoint"));
+    assert_eq!(
+        node.engine().get(id).unwrap().state(),
+        NodeState::Quarantined
+    );
+}

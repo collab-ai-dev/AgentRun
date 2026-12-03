@@ -18,7 +18,8 @@ fn the_stock_has_one_shape() {
 #[test]
 fn a_chain_s_writers_go_to_the_vmm_and_its_sealed_deltas_to_every_vmm_s_group() {
     let dir = tempfile::tempdir().unwrap();
-    let chain = dir.path().join("vms/x");
+    // The files are named by their canonical paths (the temporary directory is a link on macOS).
+    let chain = std::fs::canonicalize(dir.path()).unwrap().join("vms/x");
     std::fs::create_dir_all(&chain).unwrap();
     std::fs::write(chain.join("drive-0.cow"), b"writer").unwrap();
     std::fs::write(chain.join("cp-1.d0.cow"), b"sealed").unwrap();

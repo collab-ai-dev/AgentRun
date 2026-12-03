@@ -44,6 +44,9 @@ pub struct Record {
     fd: OwnedFd,
     serial: u64,
     vdso: u64,
+    /// The space's waiter table, mapped and declared at the first futex call; a failure is kept
+    /// (none: every wake exits).
+    waiters: std::sync::OnceLock<Option<PageMapping>>,
 }
 
 /// One handle of a Linux address space.
@@ -64,6 +67,8 @@ struct ThreadPage {
     /// The call and the space of the system call exit whose argument copies page 1 holds; none
     /// once they were dropped or another exit came.
     copies: Option<(u64, u64)>,
+    /// The FPU part of a signal frame left for the next enter of the space of this serial.
+    fpu: Option<(agentrun_sentry_kernel::platform::FrameFpu, u64)>,
 }
 
 thread_local! {
@@ -91,6 +96,7 @@ impl LinuxSpace {
             first: Arc::new(Record {
                 fd,
                 serial: SERIAL.fetch_add(1, Ordering::Relaxed),
+                waiters: std::sync::OnceLock::new(),
                 vdso,
             }),
             own: None,
@@ -157,6 +163,7 @@ fn attach(shared: &Shared) -> SysResult<ThreadPage> {
         bound: 0,
         results: super::results::Pending::default(),
         copies: None,
+        fpu: None,
     })
 }
 
@@ -169,6 +176,7 @@ pub fn release_thread(shared: &Shared) -> SysResult<()> {
             super::answers::reset(&page.mapping);
             super::copies::drop_all(&page.mapping);
             page.copies = None;
+            take_fpu_op(page);
             device::bind(shared.spare.as_fd())?;
             page.bound = shared.spare_serial;
         }
@@ -181,6 +189,15 @@ pub fn forget_thread(shared: &Shared) {
     let tid = super::sys::gettid();
     shared.pages.lock().retain(|&(t, _)| t != tid);
     PAGE.with(|p| drop(p.borrow_mut().take()));
+}
+
+/// Takes back the FPU part of a frame that no enter made: the page's operation becomes 0.
+fn take_fpu_op(page: &mut ThreadPage) -> Option<agentrun_sentry_kernel::platform::FrameFpu> {
+    let (op, _) = page.fpu.take()?;
+    if let Some(w) = page.mapping.word32(offsets::FPU_OP) {
+        w.store(0, Ordering::Relaxed);
+    }
+    Some(op)
 }
 
 fn store_regs(m: &PageMapping, regs: &Regs) -> SysResult<()> {
@@ -232,9 +249,15 @@ impl SpaceCore for LinuxSpace {
             if !canonical(regs.gsbase) {
                 return Err(Errno::EINVAL);
             }
-            // Results of another space never land here.
+            // Results of another space never land here, nor its FPU part of a frame.
             if page.results.count > 0 && page.results.serial != self.first.serial {
                 super::results::clear(&page.mapping, &mut page.results);
+            }
+            if page
+                .fpu
+                .is_some_and(|(_, serial)| serial != self.first.serial)
+            {
+                take_fpu_op(page);
             }
             store_regs(&page.mapping, regs)?;
             super::cpu::set_gs_base(regs.gsbase);
@@ -250,6 +273,8 @@ impl SpaceCore for LinuxSpace {
                 answer = device::enter();
             }
             page.results = super::results::Pending::default();
+            // The switcher made the FPU part (or left it in the page and answered `ENTER_FPU`).
+            page.fpu = None;
             let m = &page.mapping;
             match answer {
                 Ok(0) => {}
@@ -382,6 +407,57 @@ impl SpaceCore for LinuxSpace {
 
     fn flush_writes(&self) -> SysResult<()> {
         self.flush()
+    }
+
+    fn defer_fpu(&self, op: agentrun_sentry_kernel::platform::FrameFpu) -> bool {
+        use agentrun_aspace_sys::page::{FPU_INIT, FPU_RESTORE, FPU_SAVE};
+        use agentrun_sentry_kernel::platform::FrameFpu;
+        PAGE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let Some(page) = slot.as_mut() else {
+                return false;
+            };
+            // One operation waits at most, and never beside an armed call.
+            if page.fpu.is_some()
+                || page
+                    .mapping
+                    .word32(offsets::CALL_STATE)
+                    .is_none_or(|w| w.load(Ordering::Relaxed) != 0)
+            {
+                return false;
+            }
+            let (code, size, addr) = match op {
+                FrameFpu::Save { addr, size } => {
+                    let Ok(size) = u32::try_from(size) else {
+                        return false;
+                    };
+                    (FPU_SAVE, size, addr)
+                }
+                FrameFpu::Restore { addr } => (FPU_RESTORE, 0, addr),
+                FrameFpu::Init => (FPU_INIT, 0, 0),
+            };
+            let m = &page.mapping;
+            let (Some(o), Some(sz), Some(a)) = (
+                m.word32(offsets::FPU_OP),
+                m.word32(offsets::FPU_SIZE),
+                m.word64(offsets::FPU_ADDR),
+            ) else {
+                return false;
+            };
+            sz.store(size, Ordering::Relaxed);
+            a.store(addr, Ordering::Relaxed);
+            o.store(code, Ordering::Release);
+            page.fpu = Some((op, self.first.serial));
+            true
+        })
+    }
+
+    fn take_fpu(&self) -> Option<agentrun_sentry_kernel::platform::FrameFpu> {
+        PAGE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let page = slot.as_mut()?;
+            take_fpu_op(page)
+        })
     }
 
     fn drop_copied(&self) {
@@ -567,6 +643,26 @@ impl SpaceIo for LinuxSpace {
 }
 
 impl SpaceFutex for LinuxSpace {
+    fn futex_table(&self) -> bool {
+        self.first
+            .waiters
+            .get_or_init(|| {
+                let fd = self.first.fd.as_fd();
+                let table = PageMapping::waiter_table(fd).ok()?;
+                device::futex_table(fd).ok()?;
+                Some(table)
+            })
+            .is_some()
+    }
+
+    fn futex_waiters(&self, addr: u64, delta: i32) {
+        if let Some(Some(table)) = self.first.waiters.get()
+            && let Some(w) = table.word32(4 * agentrun_aspace_sys::numbers::waiter_slot(addr))
+        {
+            w.fetch_add(delta as u32, Ordering::AcqRel);
+        }
+    }
+
     fn futex_atomic(&self, addr: u64, op: AtomicOp) -> SysResult<u32> {
         self.flush()?;
         let op = match op {

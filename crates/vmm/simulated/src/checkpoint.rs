@@ -58,10 +58,8 @@ pub fn write(dir: &Path, checkpoint: &SimCheckpoint) -> io::Result<Vec<CapturedF
     fs::File::create(&temporary)?.write_all(&json)?;
     fs::rename(&temporary, dir.join(CHECKPOINT_FILE))?;
     Ok(vec![
-        CapturedFile {
-            name: MEMORY_FILE.to_string(),
-            size_bytes: memory_len,
-        },
+        // The bytes the capture holds: the holes past the placeholder hold none.
+        file(MEMORY_FILE, MEMORY_PLACEHOLDER.len()),
         file(STATE_FILE, STATE_PLACEHOLDER.len()),
         file(CHECKPOINT_FILE, json.len()),
     ])

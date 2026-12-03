@@ -208,13 +208,15 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
         None => Ok(()),
     };
     if let Err(error) = unmounted {
-        // Refused before the capture: the guest runs on.
+        // Refused before the capture: the guest runs on, unless a live filesystem's detach was
+        // not rolled back.
+        let disposition = crate::entry::capture_mounts::disposition_of(&error);
         return Err(capture_failed(
             core,
             snapshotting,
             &run.operation,
             Some(live),
-            Disposition::NotApplied,
+            disposition,
             error,
         )?);
     }

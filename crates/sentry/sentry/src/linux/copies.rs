@@ -200,7 +200,7 @@ pub fn lookup(
             CopyKind::None => false,
         };
         let end = off.checked_add(len)?.checked_add(usize::from(string))?;
-        if kind_ok && end <= ROOM && off % 8 == 0 {
+        if kind_ok && end <= ROOM && off.is_multiple_of(8) {
             return Some((off, len));
         }
     }

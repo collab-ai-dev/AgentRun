@@ -750,9 +750,14 @@ fn a_booted_guest_that_runs_on_after_its_image_writes_its_next_capture_into_a_la
     assert_eq!(captured.memory, MemoryForm::Layered);
     let requests = vmm.requests();
     let create = &requests[1].body;
+    // The driver names the writer by its canonical path (`/tmp` is a link on macOS).
     assert_eq!(
         create["mem_file_path"].as_str().unwrap(),
-        chain.join("memory.cow").to_str().unwrap()
+        fs::canonicalize(&chain)
+            .unwrap()
+            .join("memory.cow")
+            .to_str()
+            .unwrap()
     );
     assert_eq!(
         create["mem_file_offset"].as_u64().unwrap(),

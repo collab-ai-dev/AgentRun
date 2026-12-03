@@ -440,7 +440,8 @@ pub trait MountPlane: Send + Sync {
     /// The guest mounted its live mounts: they are active.
     /// Restores what a restarted process knows of `sandbox`'s mounts from its row: the live
     /// mounts its start admitted and their capture policy, so a paused sandbox whose servers
-    /// were released resumes with them and a capture follows its policy.
+    /// were released resumes with them and a capture follows its policy, and the scratch disks
+    /// a restore's checkpoint carried, so a capture drops them.
     fn restore(&self, _sandbox: SandboxId, _mounts: &LiveMounts) {}
 
     /// The sandboxes whose mounts the plane holds (what the ledger read back included).

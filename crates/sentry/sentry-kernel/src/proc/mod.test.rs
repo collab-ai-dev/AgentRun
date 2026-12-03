@@ -991,3 +991,20 @@ fn the_end_of_a_namespaces_init_kills_its_members() {
     assert!(member.state.lock().exiting.is_some());
     assert!(init.pidns().init_ended());
 }
+
+#[test]
+fn a_zombie_is_no_child_to_a_wait_without_wexited() {
+    let world = World::new();
+    let mut ctx = world.context();
+    let (child, thread) = child_of(&world, &ctx.process);
+    child.state.lock().exiting = Some(ExitStatus::Exited(0));
+    exit::end_thread(&world.kernel, &child, &thread);
+    // P_ALL with `WSTOPPED` alone: the zombie will neither stop nor continue.
+    let stopped = u64::from(wait::WSTOPPED);
+    assert_eq!(
+        sys(&mut ctx, wait::waitid, [0, 0, 0, stopped, 0, 0]),
+        Err(Errno::ECHILD)
+    );
+    let exited = u64::from(wait::WEXITED);
+    assert_eq!(sys(&mut ctx, wait::waitid, [0, 0, 0, exited, 0, 0]), Ok(0));
+}

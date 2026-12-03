@@ -428,11 +428,19 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     // the admission closed and egress held, mounts detached, memory shed. A capture that may
     // leave this node or this memory (an archive, a move, the disks alone) drops the scratch
     // disks.
-    let drops_scratch = run.archive.is_some() || run.handoff.is_some() || run.filesystem_only();
+    let drops_scratch = run.drops_scratch();
     if let Err(error) =
         crate::entry::capture_mounts::unmount(core, &target, &live.vm, &operation, drops_scratch)
     {
-        return Err(runs_on(core, &pausing, &checkpointing, live, error)?);
+        let disposition = crate::entry::capture_mounts::disposition_of(&error);
+        return Err(capture_failed(
+            core,
+            &pausing,
+            &checkpointing,
+            Some(live),
+            disposition,
+            error,
+        )?);
     }
     let prepared = crate::entry::admit::close_admission(core, &operation, sandbox)
         .and_then(|()| {

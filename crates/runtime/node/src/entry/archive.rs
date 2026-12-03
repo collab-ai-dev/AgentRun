@@ -772,6 +772,10 @@ impl<D: Driver + 'static> Engine<D> {
             &[],
             None,
         )?;
+        // The sandbox ends here: its mounts' rows go, and its live mount count is given back.
+        if let Err(error) = core.mounts.release(entry.sandbox_id) {
+            tracing::warn!(sandbox = %entry.sandbox_id, %error, "an archived sandbox's mounts were not released");
+        }
         self.keep_copy(archive)?;
         delete_archive(core, archive)?;
         if let Err(error) = self.publication_readied(archive.artifact) {

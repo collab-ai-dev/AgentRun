@@ -301,8 +301,9 @@ impl CapabilityMatrix {
         }
     }
 
-    /// The simulated backend's row: no memory backends, no dirty tracking, every resize
-    /// accepted and recorded, a jail's TAP queues accepted structurally, in process.
+    /// The simulated backend's row: no memory device, no dirty tracking, every resize
+    /// accepted and recorded, a jail's TAP queues accepted structurally, in process. It takes
+    /// memory layers as Firecracker does (it maps nothing), so a node over it captures layers.
     pub fn simulated() -> Self {
         CapabilityMatrix {
             backend: Backend::Simulated,
@@ -314,7 +315,7 @@ impl CapabilityMatrix {
             pmem_over_served_device: Support::No,
             tools_drive: ToolsDrivePolicy::Ignored,
             vhost_user_fs: Feature::NO,
-            restore_private_map: false,
+            restore_private_map: true,
             restore_memory_device: Support::No,
             free_page_reporting: Feature::NO,
             dirty_tracking: false,
