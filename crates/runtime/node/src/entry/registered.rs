@@ -334,6 +334,29 @@ pub(crate) fn decoded_path(data_dir: &Path, document: &DiskChainDocument) -> Pat
         .join(format!("{}.img", document.assembly_digest()).replace(':', "-"))
 }
 
+/// Points each overlay image of a restored run at this node's decoded store: a checkpoint names
+/// the images where the node that captured it decoded them, and every node decodes a template's
+/// images under its own data directory by the same name. An image this node does not hold is
+/// left as named.
+pub(crate) fn localize_overlay(overlay: Option<&mut OverlayStack>, data_dir: &Path) {
+    let Some(overlay) = overlay else {
+        return;
+    };
+    let decoded = data_dir.join("decoded");
+    for image in &mut overlay.images {
+        let Some(name) = image.path.as_path().file_name() else {
+            continue;
+        };
+        let local = decoded.join(name);
+        if local.as_path() == image.path.as_path() || !local.is_file() {
+            continue;
+        }
+        if let Ok(path) = HostPath::from_path(&local) {
+            image.path = path;
+        }
+    }
+}
+
 fn host_path(path: &Path) -> Result<HostPath> {
     HostPath::from_path(path).map_err(|error| invalid(error.to_string()))
 }

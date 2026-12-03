@@ -9,9 +9,10 @@
 //!   CPU template the node has not qualified and an agent wire it does not restore. The closure's
 //!   bytes are read at the restore from the publication the handoff stored.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use agentrun_identity::{OperationId, SandboxId, SemanticDigest};
+use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest};
 use agentrun_internal_api::models as internal;
 use agentrun_launch::SandboxDemand;
 use agentrun_node::{HandoffRecord, LaneKind, Mutation};
@@ -138,6 +139,29 @@ pub(crate) async fn release_inbound<D: Driver + 'static>(
     ))
 }
 
+/// The holds of a handoff's closure in flight on this node, by artifact: a hold sent again (a
+/// commit the API server did not answer in time is sent again every second) waits for the one
+/// that imports, then links what it installed, so one closure is fetched once.
+#[derive(Debug, Default)]
+pub(crate) struct HoldFlights {
+    flights: parking_lot::Mutex<ahash::AHashMap<ArtifactId, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl HoldFlights {
+    /// The turn of `artifact`'s holds; every turn no hold waits for any more is forgotten.
+    pub(crate) fn of(&self, artifact: ArtifactId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut flights = self.flights.lock();
+        flights.retain(|_, turn| Arc::strong_count(turn) > 1);
+        Arc::clone(flights.entry(artifact).or_default())
+    }
+
+    /// The artifacts with a turn kept.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.flights.lock().len()
+    }
+}
+
 /// `artifacts/{id}:hold`: the target's hold of a handoff's closure before the commit.
 pub(crate) async fn artifact_hold<D: Driver + 'static>(
     shared: &Shared<D>,
@@ -175,6 +199,8 @@ pub(crate) async fn artifact_hold<D: Driver + 'static>(
     }
     let artifact = agentrun_identity::ArtifactId::parse(&request.held.artifact_id)
         .context(IdentitySnafu { what: "artifact" })?;
+    let flight = shared.holds.of(artifact);
+    let _turn = flight.lock().await;
     let already_held = shared
         .run(LaneKind::Reads, move |engine| {
             Ok(engine.holds_artifact(&artifact))

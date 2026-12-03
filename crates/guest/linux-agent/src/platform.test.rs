@@ -58,6 +58,17 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
             reclaim_min_age_ms: Mutex::new(None),
             freezer: Arc::new(crate::freeze::Freezer::of_system()),
         },
+        diagnostics: crate::diagnostics::Recorder::new(
+            crate::diagnostics::DiagnosticsPaths {
+                proc: dir.join("proc"),
+                cpu_online: dir.join("online"),
+                workload: None,
+                root: dir.to_path_buf(),
+                sentry_index: dir.join("index"),
+            },
+            Arc::new(GuardShared::default()),
+            Arc::new(OomRecord::default()),
+        ),
         guard: Arc::new(GuardShared::default()),
         oom: Arc::new(OomRecord::default()),
         metadata: Arc::new(Metadata::default()),
@@ -424,6 +435,39 @@ async fn a_hook_runs_as_a_process_of_the_guest_with_the_sandbox_environment() {
     assert_eq!(ran.stderr_tail.as_deref(), Some("failing\n"));
     // A freeze holds the supervised checks.
     assert!(!platform.checks_held());
+}
+
+#[tokio::test]
+async fn the_diagnostics_requests_reach_the_recorder() {
+    let dir = tempfile::tempdir().unwrap();
+    let platform = Arc::new(guest(dir.path()));
+    let agent = Agent::new(Arc::clone(&platform), AgentBounds::DEFAULT);
+    let mut host = Host::connect(&agent);
+    host.hello(None).await;
+    let asked = json!({
+        "lease_ms": 60_000, "period_ms": 1000, "top_n": 4, "watermark_percent": 0, "sentry": true,
+    });
+    let id = host.request("get_diagnostics", Some(asked.clone())).await;
+    let AgentResponse::Diagnostics(first) = host.answer(id).await else {
+        panic!("no diagnostics");
+    };
+    assert!(first.samples.is_empty());
+    assert_eq!(first.sentries, Some(Vec::new()));
+    let mut too_often = asked.clone();
+    too_often["period_ms"] = json!(10);
+    let id = host.request("get_diagnostics", Some(too_often)).await;
+    assert!(matches!(
+        host.control().await,
+        GuestFrame::Error(error) if error.request_id == Some(id)
+    ));
+    let id = host
+        .request("get_sentry_dumps", Some(json!({"containers": ["web"]})))
+        .await;
+    let AgentResponse::SentryDumps(dumps) = host.answer(id).await else {
+        panic!("no dumps");
+    };
+    assert!(dumps.sentries.is_empty());
+    platform.diagnostics.forget();
 }
 
 #[test]

@@ -23,6 +23,27 @@ use crate::oom::OomRecord;
 use crate::seed::SeedTaker;
 use crate::spawn::{Births, Launcher, drive, start_blocking};
 
+/// Runs `work`, which blocks on files and sockets, on a thread of its own.
+fn off_thread(
+    name: &str,
+    work: impl FnOnce() -> AgentResponse + Send + 'static,
+) -> BoxFuture<Result<AgentResponse, AgentError>> {
+    let (done, answer) = tokio::sync::oneshot::channel();
+    let started = std::thread::Builder::new()
+        .name(format!("agentrun-{name}"))
+        .spawn(move || {
+            let _ = done.send(work());
+        });
+    Box::pin(async move {
+        started.map_err(|error| {
+            agentrun_agent_core::internal(format!("the thread did not start: {error}"))
+        })?;
+        answer
+            .await
+            .map_err(|_| agentrun_agent_core::internal("the thread stopped"))
+    })
+}
+
 /// The agent's build.
 pub const BUILD: &str = concat!("agentrun-agent ", env!("CARGO_PKG_VERSION"));
 
@@ -62,6 +83,8 @@ pub struct LinuxGuest {
     pub resize: crate::memory::Resize,
     /// The reclaim steps before a capture.
     pub reclaim: crate::reclaim::Reclaim,
+    /// The diagnostics recorder.
+    pub diagnostics: crate::diagnostics::Recorder,
 }
 
 impl std::fmt::Debug for LinuxGuest {
@@ -180,7 +203,12 @@ impl GuestPlatform for LinuxGuest {
     }
 
     fn take_seed(&self, plan: &SeedPlan) -> Result<(), AgentError> {
-        self.seed.take(plan)
+        self.seed.take(plan)?;
+        if plan.write_machine_id.is_some() {
+            // A new restore forgets the recording.
+            self.diagnostics.forget();
+        }
+        Ok(())
     }
 
     fn spawn(&self, spec: LaunchSpec) -> BoxFuture<Result<SpawnedProcess, SpawnError>> {
@@ -268,6 +296,24 @@ impl GuestPlatform for LinuxGuest {
                         .restart(&key, &request, &environment)
                         .await
                         .map(AgentResponse::Application)
+                });
+            }
+            AgentRequest::GetDiagnostics(request) => {
+                if let Err(error) = crate::diagnostics::check(&request) {
+                    return Box::pin(async move { Err(error) });
+                }
+                let recorder = self.diagnostics.clone();
+                return off_thread("diagnostics", move || {
+                    AgentResponse::Diagnostics(recorder.answer(&request))
+                });
+            }
+            AgentRequest::GetSentryDumps(request) => {
+                if let Err(error) = crate::diagnostics::check_dumps(&request) {
+                    return Box::pin(async move { Err(error) });
+                }
+                let recorder = self.diagnostics.clone();
+                return off_thread("sentry-dumps", move || {
+                    AgentResponse::SentryDumps(recorder.dumps(&request))
                 });
             }
             AgentRequest::ServeMetadata(request) => {

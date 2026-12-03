@@ -182,6 +182,11 @@ mod linux {
                     floor: AtomicU64::new(0),
                 }),
             ),
+            diagnostics: crate::diagnostics::Recorder::new(
+                crate::diagnostics::DiagnosticsPaths::of_guest(pid1),
+                Arc::clone(&guard_shared),
+                Arc::clone(&oom),
+            ),
             guard: Arc::clone(&guard_shared),
             oom: Arc::clone(&oom),
             metadata: Arc::new(Metadata {

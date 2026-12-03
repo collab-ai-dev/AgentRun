@@ -35,7 +35,7 @@ pub use backings::{
     OpenedRoot, RemoteBackings, ServedBackings, ServedMemory, ServedRoot, records_dir,
 };
 pub use guest::{
-    ApplicationRestart, CancelFlag, EnvironmentDelivery, EnvironmentMode, GuestAgent,
+    ApplicationRestart, CancelFlag, CommandEnd, EnvironmentDelivery, EnvironmentMode, GuestAgent,
     GuestApplication, GuestEnvironment, GuestError, GuestTarget, HookOutcome, HookPoint,
 };
 pub use link::LinkedGuest;

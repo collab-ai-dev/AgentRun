@@ -25,6 +25,7 @@ pub mod api;
 mod capture;
 pub mod config;
 pub mod data_runs;
+mod device_nodes;
 mod driver;
 mod error;
 pub mod host;

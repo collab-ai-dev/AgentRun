@@ -500,6 +500,32 @@ impl FirecrackerDriver {
                     )));
                 }
             }
+            // A drive standing on a served device opens it through a node in the run directory,
+            // owned by user 0 and readable by the VMMs' group: the VMM opens no node of `/dev`.
+            for alias in crate::device_nodes::served_aliases(&dir) {
+                let Some(name) = alias.file_name() else {
+                    continue;
+                };
+                let node = launched.run_dir.path().join(name);
+                let made = make_device_node(&alias, &node)
+                    .and_then(|()| self.host.share(&node))
+                    .and_then(|()| {
+                        fs::set_permissions(
+                            &node,
+                            std::os::unix::fs::PermissionsExt::from_mode(0o440),
+                        )
+                    })
+                    .and_then(|()| crate::device_nodes::repoint(&alias, &node));
+                if let Err(error) = made {
+                    return Err(Box::new((
+                        parts,
+                        FirecrackerError::host(
+                            format!("give the VMM a node of {}", alias.display()),
+                            error,
+                        ),
+                    )));
+                }
+            }
         }
         let manifest = OwnerManifest {
             version: OWNER_MANIFEST_VERSION,

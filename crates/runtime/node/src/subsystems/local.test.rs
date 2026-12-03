@@ -1292,7 +1292,13 @@ fn a_checkpoint_that_drops_its_scratch_disks_restores_each_fresh_over_its_base()
 
     let laid = fixture
         .assembly
-        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &description, None)
+        .lay_out_restore(
+            sandbox,
+            ExecutionGeneration(2),
+            &capture.dir,
+            &description,
+            None,
+        )
         .unwrap();
     let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
     let writer = laid.spec.data_disks[position].path.as_path().to_path_buf();
@@ -1337,7 +1343,10 @@ fn a_start_that_took_its_process_lays_out_into_the_process_directory() {
     assert_eq!(writer.parent().unwrap(), own, "{}", writer.display());
     assert!(writer.exists());
     let link = fixture.assembly.run_dir(sandbox, ExecutionGeneration(1));
-    assert_eq!(fs::read_link(&link).unwrap(), Path::new(&process.to_string()));
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        Path::new(&process.to_string())
+    );
     // The launch names nothing more; the release removes the directory and its link.
     fixture
         .assembly

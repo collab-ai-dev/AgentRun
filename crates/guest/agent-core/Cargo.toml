@@ -19,6 +19,7 @@ publish.workspace = true
 agentrun-agent-state.workspace = true
 agentrun-error.workspace = true
 agentrun-guest-wire.workspace = true
+agentrun-sentry-control.workspace = true
 base64.workspace = true
 bytes.workspace = true
 parking_lot.workspace = true

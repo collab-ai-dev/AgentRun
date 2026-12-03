@@ -49,6 +49,10 @@ pub(crate) struct Shared<D: Driver + 'static> {
     pub(crate) inventory_revision: u64,
     /// The template targets the cell pushed last and this node accepted.
     pub(crate) targets: parking_lot::Mutex<crate::targets::Targets>,
+    /// The holds of a handoff's closure in flight, one at a time per artifact.
+    pub(crate) holds: crate::mobility::HoldFlights,
+    /// The startup builds this process started.
+    pub(crate) prepares: Arc<crate::prepare::StartupBuilds>,
 }
 
 impl<D: Driver + 'static> Shared<D> {
@@ -190,6 +194,8 @@ impl<D: Driver + 'static> NodeApi<D> {
                 streams: Arc::new(AtomicUsize::new(0)),
                 inventory_revision,
                 targets: parking_lot::Mutex::new(crate::targets::Targets::default()),
+                holds: crate::mobility::HoldFlights::default(),
+                prepares: crate::prepare::StartupBuilds::new(),
             }),
         })
     }
@@ -197,6 +203,12 @@ impl<D: Driver + 'static> NodeApi<D> {
     /// The engine.
     pub fn engine(&self) -> &Engine<D> {
         &self.shared.engine
+    }
+
+    /// Whether the node states a peer endpoint to its cell: the endpoint its handoffs' targets
+    /// import closures from.
+    pub fn states_peer_endpoint(&self) -> bool {
+        self.shared.settings.peer_endpoint.get().is_some()
     }
 
     pub(crate) fn shared(&self) -> &Shared<D> {

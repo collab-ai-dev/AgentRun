@@ -8,6 +8,8 @@
 //!   calls, the readiness evidence and the operations that are its own.
 //! - [`Forwarder`]: the port-forward line protocol.
 //! - [`files`]: the file operations a Unix platform shares.
+//! - [`sentries`]: the guest's sentries read from outside: their index, logs past a cursor,
+//!   metrics, checks and dumps.
 //!
 //! The core is platform-independent and runs over any byte transport, so every exchange is
 //! tested over in-memory pipes.
@@ -25,6 +27,7 @@ mod hooks;
 mod operations;
 mod platform;
 mod process;
+pub mod sentries;
 mod supervise;
 mod transfer;
 mod writer;

@@ -81,6 +81,9 @@ pub(crate) struct BootRecord {
     /// The template's application, which a boot launches once the environment is delivered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub application: Option<StartApplicationRequest>,
+    /// The template's hooks, which a boot hands over before the application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<agentrun_guest_wire::operations::SetHooksRequest>,
 }
 
 impl BootRecord {
@@ -656,6 +659,12 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
         }
         None => None,
     };
+    if let Some(hooks) = record.hooks.as_ref()
+        && let Err(error) =
+            crate::entry::create::set_hooks(core, &target, boot.operation, hooks, boot.deadline)
+    {
+        return Err(end_after_failure(core, boot.operation, live, error));
+    }
     if let Some(application) = record.application.as_ref()
         && let Err(error) = crate::entry::create::start_application(
             core,

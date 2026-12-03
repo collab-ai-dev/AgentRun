@@ -171,6 +171,28 @@ pub struct ApplicationRestart {
     pub expected_generation: Option<u64>,
 }
 
+/// How a command the node ran in a guest ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommandEnd {
+    /// It exited with this code within its bound.
+    Exited {
+        /// Its exit code.
+        exit_code: i64,
+    },
+    /// The guest did not run it: refused, or its setup failed.
+    Refused {
+        /// What the guest said.
+        reason: String,
+    },
+    /// It ran past its bound, the node ended it, and saw it end.
+    TimedOut,
+    /// It started and the node did not see it end: it may run on.
+    Unseen {
+        /// Why its end was not seen.
+        reason: String,
+    },
+}
+
 /// Why the engine could not have what it asked of a guest.
 #[derive(Debug)]
 pub enum GuestError {
@@ -240,6 +262,34 @@ pub trait GuestAgent: Send + Sync {
         drop_page_cache: bool,
         step_budget: Duration,
     ) -> Result<(), GuestError>;
+
+    /// Runs the guest reclaim `request` under `key`, bounded by `bound`; answers each step's
+    /// outcome in request order. A link that speaks no reclaim answers that it has no answer.
+    fn reclaim(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _request: &agentrun_guest_wire::ReclaimGuestRequest,
+        _bound: Duration,
+    ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link runs no reclaim".to_owned(),
+        })
+    }
+
+    /// Runs `argv` as root under `key` and waits for its end within `bound`; one that runs past
+    /// it is ended. A link that runs no command answers that it has no answer.
+    fn run_command(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _argv: &[String],
+        _bound: Duration,
+    ) -> Result<CommandEnd, GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link runs no command".to_owned(),
+        })
+    }
 
     /// Has the guest freeze its filesystems under `key`, bounded by `bound`: a capture of its
     /// disks alone, which keeps no page cache, then reads whole filesystems. A link that speaks
@@ -521,6 +571,20 @@ pub trait GuestAgent: Send + Sync {
     ) -> Result<(), GuestError> {
         Err(GuestError::Unanswered {
             reason: "the agent link sets no memory guard".to_owned(),
+        })
+    }
+
+    /// Hands the template's hooks to a booted guest before its start, under `key`, bounded by
+    /// `bound`.
+    fn set_hooks(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _hooks: &agentrun_guest_wire::operations::SetHooksRequest,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link hands over no hooks".to_owned(),
         })
     }
 

@@ -19,12 +19,15 @@ use agentrun_guest_wire::{
 use tokio::runtime::Handle;
 
 use crate::subsystems::{
-    ApplicationRestart, CancelFlag, EnvironmentDelivery, EnvironmentMode, GuestAgent,
+    ApplicationRestart, CancelFlag, CommandEnd, EnvironmentDelivery, EnvironmentMode, GuestAgent,
     GuestApplication, GuestEnvironment, GuestError, GuestTarget, HookOutcome, HookPoint,
 };
 
 /// How often a readiness wait looks at its cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(10);
+
+/// How long a command ended past its bound has to report its end.
+const COMMAND_END_WAIT: Duration = Duration::from_secs(1);
 
 /// The longest step budget of a guest reclaim the agent wire takes.
 const STEP_BUDGET_MAX_MS: u32 = 60_000;
@@ -585,6 +588,100 @@ impl GuestAgent for LinkedGuest {
             .map(|_| ())
     }
 
+    fn reclaim(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        request: &ReclaimGuestRequest,
+        bound: Duration,
+    ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
+        match self.ask(
+            target,
+            key,
+            AgentRequest::ReclaimGuest(request.clone()),
+            bound,
+        )? {
+            AgentResponse::GuestReclaimed(reclaimed) => Ok(reclaimed.steps),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn run_command(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        argv: &[String],
+        bound: Duration,
+    ) -> Result<CommandEnd, GuestError> {
+        use agentrun_guest_wire::operations::{ExecRequest, RunAs, RunAsRoot};
+        let key =
+            IdempotencyKey::try_from(key.to_owned()).map_err(|reason| GuestError::Unanswered {
+                reason: format!("the command's key is refused: {reason}"),
+            })?;
+        let started = Instant::now();
+        let connected = self.connect(target, bound)?;
+        let session = connected.session;
+        let deadline = tokio::time::Instant::now() + bound.saturating_sub(started.elapsed());
+        let exec = ExecRequest {
+            argv: argv.to_vec(),
+            cwd: None,
+            env: None,
+            run_as: Some(RunAs::Root(RunAsRoot {})),
+            confinement: None,
+            name: None,
+            supervision: None,
+            oom_score_adj: None,
+        };
+        let end = self.runtime.block_on(async {
+            let (accepted, mut stream) = match session.execute(key, exec, deadline).await {
+                Ok(opened) => opened,
+                // An answer that refuses the command: it never ran.
+                Err(
+                    error @ (LinkError::Refused { .. }
+                    | LinkError::Unsupported { .. }
+                    | LinkError::WireTooOld { .. }),
+                ) => {
+                    return CommandEnd::Refused {
+                        reason: error.to_string(),
+                    };
+                }
+                Err(error) => {
+                    return CommandEnd::Unseen {
+                        reason: error.to_string(),
+                    };
+                }
+            };
+            match tokio::time::timeout_at(deadline, exit_of(&mut stream)).await {
+                Ok(Some(result)) => match result.setup_error {
+                    Some(reason) => CommandEnd::Refused { reason },
+                    None => CommandEnd::Exited {
+                        exit_code: result.exit_code,
+                    },
+                },
+                Ok(None) => CommandEnd::Unseen {
+                    reason: "the command's stream closed before its end".to_owned(),
+                },
+                Err(_) => {
+                    // Past its bound: the node ends it, and waits a short while for its end.
+                    if let Err(error) = session.kill_execution(accepted.execution_id, None).await {
+                        return CommandEnd::Unseen {
+                            reason: format!("the command ran past its bound: {error}"),
+                        };
+                    }
+                    match tokio::time::timeout(COMMAND_END_WAIT, exit_of(&mut stream)).await {
+                        Ok(Some(_)) => CommandEnd::TimedOut,
+                        _ => CommandEnd::Unseen {
+                            reason: "the command ran past its bound and its end was not seen"
+                                .to_owned(),
+                        },
+                    }
+                }
+            }
+        });
+        session.close();
+        Ok(end)
+    }
+
     fn freeze_filesystems(
         &self,
         target: &GuestTarget,
@@ -782,6 +879,19 @@ impl GuestAgent for LinkedGuest {
         }
     }
 
+    fn set_hooks(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        hooks: &agentrun_guest_wire::operations::SetHooksRequest,
+        bound: Duration,
+    ) -> Result<(), GuestError> {
+        match self.ask(target, key, AgentRequest::SetHooks(hooks.clone()), bound)? {
+            AgentResponse::HooksSet => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     fn sentry_dumps(
         &self,
         target: &GuestTarget,
@@ -960,6 +1070,18 @@ impl GuestAgent for LinkedGuest {
             other => Err(unexpected(&other)),
         }
     }
+}
+
+/// The end of an execution's stream, where it reports one.
+async fn exit_of(
+    stream: &mut agentrun_agent_link::ProcessStream,
+) -> Option<agentrun_guest_wire::operations::ExecResult> {
+    while let Some(event) = stream.next().await {
+        if let agentrun_agent_link::ProcessEvent::Exit(result) = event {
+            return Some(result);
+        }
+    }
+    None
 }
 
 /// The guest's view of live filesystems: each tag at its mount point.

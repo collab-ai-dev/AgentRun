@@ -3,7 +3,7 @@
 use agentrun_internal_api::models as internal;
 use serde_json::json;
 
-use super::{handoff_plan, handoff_record};
+use super::{HoldFlights, handoff_plan, handoff_record};
 
 fn plan(mode: serde_json::Value) -> internal::HandoffPlan {
     serde_json::from_value(json!({
@@ -97,4 +97,24 @@ fn a_hold_imports_from_each_holder_that_states_a_peer_endpoint() {
         super::imports_of(&open, artifact, 1_000_000)[0].deadline_unix_millis,
         1_000_000 + super::IMPORT_MOST_MS
     );
+}
+
+#[test]
+fn holds_of_one_closure_take_turns_and_an_ended_turn_is_forgotten() {
+    let flights = HoldFlights::default();
+    let tenant = agentrun_identity::TenantId::parse("t0a1b2c3").unwrap();
+    let one = agentrun_identity::ArtifactId::new_v7(false, tenant);
+    let other = agentrun_identity::ArtifactId::new_v7(false, tenant);
+    let first = flights.of(one);
+    // A hold of the same closure sent again waits for the first; another closure does not.
+    let again = flights.of(one);
+    assert!(std::sync::Arc::ptr_eq(&first, &again));
+    let turn = first.try_lock().unwrap();
+    assert!(again.try_lock().is_err());
+    assert!(flights.of(other).try_lock().is_ok());
+    drop(turn);
+    drop((first, again));
+    // Every turn ended: the next hold of anything forgets them.
+    let _ = flights.of(other);
+    assert_eq!(flights.len(), 1);
 }

@@ -1117,12 +1117,23 @@ impl ApiService {
         if readable.held.is_some() && !readable.durable_locations.is_empty() {
             readable.state = internal::ArtifactState::Ready;
         }
-        let mut ready = convert::ready_descriptor(&readable).ok_or_else(|| {
-            ApiError::refused(
-                PublicCode::ArtifactUnavailable,
-                "the checkpoint has no durable location to restore from",
-            )
-        })?;
+        let Some(mut ready) = convert::ready_descriptor(&readable) else {
+            // A handoff publishes to no origin: its checkpoint only its peers hold, and the
+            // target imported it at its hold.
+            let held = held_descriptor(&artifact, peers, &self.nodes().view()).ok_or_else(|| {
+                ApiError::refused(
+                    PublicCode::ArtifactUnavailable,
+                    "the checkpoint has no durable location to restore from",
+                )
+            })?;
+            return Ok(internal::AuthorizedArtifactDescriptor {
+                kind: internal::AuthorizedArtifactKind::Held,
+                sealed: None,
+                committed: None,
+                ready: None,
+                held: Some(held),
+            });
+        };
         if let Some(peers) = peers {
             ready.holders = Some(
                 peers
@@ -1369,6 +1380,40 @@ fn next_tenancy(tenancy: &str) -> String {
 /// A holder as a handoff's target dials it: the peer endpoint its incarnation registered. A
 /// holder that states none is named by its node, which no peer read reaches: the target then
 /// reads the closure from the durable origin.
+/// The descriptor of a checkpoint only its peers hold (`peers`, else the ones its record
+/// names): its root and holders. None where no peer holds it or the record lacks what a
+/// restore checks.
+fn held_descriptor(
+    record: &internal::InternalArtifactRecord,
+    peers: Option<&internal::PeerHeld>,
+    view: &nodes::NodeView,
+) -> Option<internal::HeldArtifactDescriptor> {
+    let peers = peers.or(record.held.as_ref())?;
+    Some(internal::HeldArtifactDescriptor {
+        artifact_id: record.artifact_id.clone(),
+        kind: record.kind,
+        manifest_digest: record.manifest_digest.clone()?,
+        tenant_id: record.tenant_id.clone(),
+        compatibility_fingerprint: record.compatibility_fingerprint.clone()?,
+        cpu_template: record.cpu_template.clone()?,
+        restore_format: record.restore_format.clone()?,
+        agent_wire: record.agent_wire.clone()?,
+        memory_base: record.memory_base.clone(),
+        boot_fingerprint: record.boot_fingerprint.clone()?,
+        vcpus: record.vcpus?,
+        mem_mib: record.mem_mib?,
+        disk_mib: record.disk_mib?,
+        root: peers.root.clone(),
+        holders: peers
+            .holders
+            .iter()
+            .map(|holder| peer_holder(view, holder))
+            .collect(),
+        memory_chain: record.memory_chain.clone(),
+        rootfs_chain: record.rootfs_chain.clone(),
+    })
+}
+
 fn peer_holder(view: &nodes::NodeView, holder: &internal::NodeInstanceKey) -> internal::PeerHolder {
     let stated = agentrun_identity::NodeId::parse(&holder.node_id)
         .ok()

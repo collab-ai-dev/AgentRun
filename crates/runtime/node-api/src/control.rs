@@ -116,7 +116,7 @@ impl ControlVerbs {
             .route("/internal/v1/template-targets", put(template_targets::<D>))
             .route(
                 "/internal/v1/templates:prepare-startup",
-                post(prepare_startup),
+                post(prepare_startup::<D>),
             )
             .route("/internal/v1/toolkits:build", post(toolkit_build::<D>))
             .route(
@@ -1504,6 +1504,9 @@ async fn disposition_inner<D: Driver + 'static>(
     {
         return Ok(json(StatusCode::OK, &answer));
     }
+    if let Some(answer) = shared.prepares.disposition(operation.uuid()) {
+        return Ok(json(StatusCode::OK, &answer));
+    }
     let owner = shared.owner.clone();
     let request_id = crate::answer::request_id();
     let answer = shared
@@ -2284,8 +2287,71 @@ async fn template_targets<D: Driver + 'static>(
     answer(result, OperationKind::Other)
 }
 
-async fn prepare_startup(body: Bytes) -> Response {
-    unsupported::<internal::NodeTemplatePrepareRequest>(&body, "a startup checkpoint")
+async fn prepare_startup<D: Driver + 'static>(
+    State(shared): State<Arc<Shared<D>>>,
+    body: Bytes,
+) -> Response {
+    answer(
+        prepare_startup_inner(&shared, &body).await,
+        OperationKind::Other,
+    )
+}
+
+/// A startup build of a template: checked, then started on a thread of its own and answered
+/// `202`; the cell reads its outcome from the operation's disposition.
+async fn prepare_startup_inner<D: Driver + 'static>(
+    shared: &Shared<D>,
+    body: &[u8],
+) -> Result<Response> {
+    let request: internal::NodeTemplatePrepareRequest = decode(body)?;
+    shared.serving()?;
+    let identity = shared.engine.identity();
+    let order = crate::prepare::order_of(&request, identity.instance(), identity.node_tag())?;
+    let tenant = order.sandbox.tenant();
+    let budget = Duration::from_millis(request.workload.budget_ms);
+    crate::start::ensure_policies(
+        &shared.settings.native(),
+        shared.settings.policy_sync.as_ref(),
+        &tenant,
+        &request.workload.network,
+        budget,
+    )
+    .await?;
+    let mut start = workload_start(
+        &request.workload,
+        Some(&request.resources),
+        Attempt {
+            sandbox: order.sandbox,
+            placement_operation_id: None,
+            target_instance: Some(identity.instance()),
+            not_after_ms: None,
+            digest: crate::start::digest_of("a startup build", &request)?,
+        },
+        shared.engine.settings().max_create_budget,
+        shared.settings.native(),
+    )?;
+    // A build sandbox lives at most its build's budget and a grace, whatever lifecycle the
+    // request names.
+    start.create.lifecycle = agentrun_node::build_lifecycle(start.create.budget);
+    shared.prepares.start(
+        shared.engine.clone(),
+        shared.settings.resolver.clone(),
+        shared.owner.clone(),
+        order,
+        start,
+    )?;
+    let operation = order.operation.uuid();
+    Ok(json(
+        StatusCode::ACCEPTED,
+        &internal::NodeOperationAccepted {
+            operation_id: operation,
+            disposition_url: format!(
+                "node://{}/internal/v1/operations/{operation}/disposition",
+                identity.node_id()
+            ),
+            current_phase: internal::NodeOperationPhase::Checkpointing,
+        },
+    ))
 }
 
 async fn toolkit_build<D: Driver + 'static>(

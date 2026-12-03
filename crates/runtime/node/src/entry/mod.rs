@@ -21,6 +21,7 @@ mod kill;
 mod patch;
 pub(crate) mod pause;
 pub(crate) mod policy_update;
+mod prepare;
 mod probe;
 pub(crate) mod publish;
 pub(crate) mod publish_template;
@@ -69,6 +70,7 @@ pub use handoff::{HandoffFailure, HandoffOutcome};
 pub use kill::KillOutcome;
 pub use patch::PatchRequest;
 pub use policy_update::{MAX_BUDGET as MAX_POLICY_BUDGET, MAX_PREPARATIONS, PolicyUpdate};
+pub use prepare::{BUILD_GRACE, build_lifecycle};
 pub use probe::ProbeReport;
 pub use publish::{JobPhase, PublicationKind, PublicationOrder, PublicationStatus};
 pub use publish_template::{
@@ -90,7 +92,7 @@ pub use registered::{
 pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk};
 pub use replica::{ReplicaReport, ReplicaStage};
 pub use resume::{ResumeRequest, resume_size};
-pub use startup::{StartupCheckpoint, node_tenant};
+pub use startup::{StartupBuildSettings, StartupCheckpoint, node_tenant};
 pub use sweep::SweepReport;
 pub use toolkits::{ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart};
 pub use unarchive::{DiscardOutcome, FenceOutcome, RestoreStatus};

@@ -1483,3 +1483,97 @@ async fn an_export_call_reaches_the_engine_which_refuses_a_sandbox_with_no_expor
     let hidden = call(&router, "POST", &path, Some(CONTROL), &[], Some(other)).await;
     assert_eq!(hidden.status, StatusCode::NOT_FOUND, "{:#}", hidden.body);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_startup_build_boots_settles_and_seals_its_staged_checkpoint() {
+    use agentrun_identity::{ArtifactId, ArtifactPurpose, SandboxId};
+
+    let node = TestNode::new();
+    let router = node.router();
+    let mutation = mutation(tenant());
+    let operation: Uuid = serde_json::from_value(mutation["operation_id"].clone()).unwrap();
+    let op = OperationId::from_uuid(operation);
+    let sandbox = SandboxId::create_attempt(tenant(), op, node.instance(), node.tag());
+    let artifact =
+        ArtifactId::of_operation(false, tenant(), op, ArtifactPurpose::StartupCheckpoint);
+    let body = json!({
+        "mutation": mutation,
+        "sandbox_id": sandbox.to_string(),
+        "workload": workload(tenant().as_str()),
+        "resources": {"vcpus": 1, "mem_mib": 512, "disk_mib": 1024},
+        "artifact_id": artifact.to_string(),
+        "class": null,
+        "hydrate": true
+    });
+    let accepted = call(
+        &router,
+        "POST",
+        "/internal/v1/templates:prepare-startup",
+        Some(CONTROL),
+        &[],
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{:#}", accepted.body);
+    valid::<internal::NodeOperationAccepted>(&accepted.body);
+    let path = format!("/internal/v1/operations/{operation}/disposition");
+    let mut disposition = Value::Null;
+    for _ in 0..500 {
+        disposition = call(&router, "GET", &path, Some(CONTROL), &[], None)
+            .await
+            .body;
+        if disposition["disposition"] != json!("indeterminate") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    valid::<internal::NodeOperationDisposition>(&disposition);
+    assert_eq!(
+        disposition["disposition"],
+        json!("applied"),
+        "{disposition:#}"
+    );
+    let sealed = &disposition["fork_source_sealed"];
+    assert_eq!(sealed["sandbox_id"], json!(sandbox.to_string()));
+    assert_eq!(
+        sealed["artifact"]["artifact_id"],
+        json!(artifact.to_string())
+    );
+    assert!(node.engine().holds_artifact(&artifact));
+    // The build sandbox ended.
+    let ended = node
+        .engine()
+        .get(sandbox)
+        .map(|view| view.state() != agentrun_node_store::NodeState::Running)
+        .unwrap_or(true);
+    assert!(ended, "the build sandbox ended");
+    // A repeat of the request answers the build that ran.
+    let again = call(
+        &router,
+        "POST",
+        "/internal/v1/templates:prepare-startup",
+        Some(CONTROL),
+        &[],
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::ACCEPTED);
+    // A build of a sandbox its operation does not derive is refused.
+    let mut wrong = body;
+    wrong["sandbox_id"] = json!(node.create().to_string());
+    let refused = call(
+        &router,
+        "POST",
+        "/internal/v1/templates:prepare-startup",
+        Some(CONTROL),
+        &[],
+        Some(wrong),
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::BAD_REQUEST,
+        "{:#}",
+        refused.body
+    );
+}

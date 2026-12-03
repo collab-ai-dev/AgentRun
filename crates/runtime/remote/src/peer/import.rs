@@ -11,7 +11,7 @@
 //! A cancel writes a permanent marker; a busy writer makes the cancel retryable and leaves its
 //! files intact.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -65,6 +65,9 @@ pub struct PeerImports {
     workers: Arc<Semaphore>,
     fetches: Arc<Semaphore>,
     running: Mutex<HashSet<OperationId>>,
+    /// The turn of each closure's imports: one imports at a time, and the next links what it
+    /// installed.
+    turns: Mutex<HashMap<agentrun_identity::ArtifactId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 struct RunningAttempt<'a> {
@@ -102,7 +105,24 @@ impl PeerImports {
             workers: Arc::new(Semaphore::new(IMPORT_WORKERS)),
             fetches: Arc::new(Semaphore::new(PEER_FETCHES)),
             running: Mutex::new(HashSet::new()),
+            turns: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// The turn of `artifact`'s imports; every turn no import waits for any more is forgotten.
+    pub(crate) fn turn_of(
+        &self,
+        artifact: agentrun_identity::ArtifactId,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.turns.lock();
+        turns.retain(|_, turn| Arc::strong_count(turn) > 1);
+        Arc::clone(turns.entry(artifact).or_default())
+    }
+
+    /// The closures with a turn kept.
+    #[cfg(test)]
+    pub(crate) fn turns(&self) -> usize {
+        self.turns.lock().len()
     }
 
     /// The client.
@@ -127,6 +147,12 @@ impl PeerImports {
         let Some(until) = deadline(request.deadline_unix_millis) else {
             return Err(RemoteError::refused("the import's deadline passed", true));
         };
+        // Imports of one closure take turns: a hold sent again while the first still fetches
+        // links what the first installed instead of fetching it a second time.
+        let turn = self.turn_of(request.artifact);
+        let _turn = tokio::time::timeout_at(until, turn.lock())
+            .await
+            .map_err(|_| RemoteError::refused("the import's deadline passed", true))?;
         let worker = tokio::time::timeout_at(until, Arc::clone(&self.workers).acquire_owned())
             .await
             .map_err(|_| RemoteError::refused("no import worker before the deadline", true))?

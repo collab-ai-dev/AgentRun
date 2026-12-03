@@ -811,9 +811,11 @@ impl<D: Driver + 'static> Engine<D> {
                     artifact_id: artifact,
                     manifest_digest: content.manifest_digest,
                     uploads: job.record.uploads.clone(),
-                    // A handoff moves no byte through the origin.
+                    // A handoff moves no byte through the origin where its target imports the
+                    // closure from this node.
                     peers_only: job.record.kind == PublicationKind::Archive
-                        && job.record.encode.class == StepClass::Handoff,
+                        && job.record.encode.class == StepClass::Handoff
+                        && core.archives.handoffs_to_peers(),
                 })
             }
         };
@@ -911,7 +913,9 @@ impl<D: Driver + 'static> Engine<D> {
                 record.next_at_ms = 0;
                 record.reason = None;
             }
-            Next::Outcome(PublicationOutcome::Held { root }) if moved.phase == JobPhase::Sending => {
+            Next::Outcome(PublicationOutcome::Held { root })
+                if moved.phase == JobPhase::Sending =>
+            {
                 moved.phase = JobPhase::Published;
                 let record = &mut moved.record;
                 record.location = None;

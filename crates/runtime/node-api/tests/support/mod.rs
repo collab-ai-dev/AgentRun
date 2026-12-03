@@ -852,6 +852,25 @@ impl GuestAgent for FakeGuest {
         Ok(())
     }
 
+    fn reclaim(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        request: &agentrun_guest_wire::ReclaimGuestRequest,
+        _bound: Duration,
+    ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
+        Ok(request
+            .steps
+            .iter()
+            .map(|step| agentrun_guest_wire::operations::ReclaimStepOutcome {
+                step: *step,
+                outcome: agentrun_guest_wire::operations::ReclaimResult::Ran,
+                elapsed_ms: 0,
+                bytes: None,
+            })
+            .collect())
+    }
+
     fn apply_size(
         &self,
         target: &GuestTarget,
@@ -1097,6 +1116,7 @@ impl TestNode {
         settings.seal_retry_gap = Duration::from_millis(1);
         settings.agent_probe_check_bound = Duration::from_millis(50);
         settings.orphan_age_guard = Duration::ZERO;
+        settings.startup_build.settle_wait = Duration::ZERO;
         let mut api_settings = NodeApiSettings {
             version: "0.1.0-test".to_owned(),
             data_plane_address: "https://node1.example:7443".to_owned(),

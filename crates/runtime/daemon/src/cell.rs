@@ -318,6 +318,10 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
         true
     }
 
+    fn handoffs_to_peers(&self) -> bool {
+        self.api.get().is_some_and(NodeApi::states_peer_endpoint)
+    }
+
     fn commit(&self, attempt: &ArchiveAttempt) -> std::result::Result<ArchiveAnswer, BoxError> {
         let api = self
             .api

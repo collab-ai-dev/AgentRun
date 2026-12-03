@@ -136,3 +136,48 @@ fn a_holder_is_named_by_the_peer_endpoint_its_incarnation_registered() {
     other.instance_uid = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(5));
     assert_eq!(super::peer_holder(&view, &other).endpoint_id, "nodea");
 }
+
+#[test]
+fn a_checkpoint_only_its_peers_hold_restores_from_a_held_descriptor() {
+    let instance = agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1));
+    let holder = internal::NodeInstanceKey {
+        node_id: "nodea".to_owned(),
+        instance_uid: instance,
+    };
+    let root = "sha256:807fc2c0680a9e3b1c9f0427a58aa9e86d00740f3bdf714b5c1f97c31cea3e27";
+    let record = internal::InternalArtifactRecord {
+        artifact_id: "art1-t0a1b2c3-24ebb526ef4883f3aa2aa5435a50d02d".to_owned(),
+        tenant_id: "t0a1b2c3".to_owned(),
+        kind: internal::ArtifactKind::Snapshot,
+        state: internal::ArtifactState::Sealed,
+        manifest_digest: Some(format!("sha256:{}", "1".repeat(64))),
+        compatibility_fingerprint: Some("fp".to_owned()),
+        cpu_template: Some("T2".to_owned()),
+        restore_format: Some(internal::RestoreFormat::default()),
+        agent_wire: Some("1.0".to_owned()),
+        boot_fingerprint: Some("boot".to_owned()),
+        vcpus: Some(2),
+        mem_mib: Some(256),
+        disk_mib: Some(1024),
+        held: Some(internal::PeerHeld::new(root.to_owned(), vec![holder.clone()])),
+        ..internal::InternalArtifactRecord::default()
+    };
+    let view = crate::nodes::NodeTable::new().view();
+    let held = super::held_descriptor(&record, None, &view).unwrap();
+    assert_eq!(held.artifact_id, record.artifact_id);
+    assert_eq!(held.root, root);
+    assert_eq!(held.mem_mib, 256);
+    assert_eq!(held.holders.len(), 1);
+    assert_eq!(held.holders[0].instance, holder);
+    // A record that names no peers, or lacks what a restore checks, gives none.
+    let unheld = internal::InternalArtifactRecord {
+        held: None,
+        ..record.clone()
+    };
+    assert!(super::held_descriptor(&unheld, None, &view).is_none());
+    let partial = internal::InternalArtifactRecord {
+        agent_wire: None,
+        ..record
+    };
+    assert!(super::held_descriptor(&partial, None, &view).is_none());
+}

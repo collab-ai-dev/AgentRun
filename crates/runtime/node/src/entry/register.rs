@@ -314,6 +314,35 @@ pub fn application_of(
         .map_err(|error| invalid(format!("a start's application: {error}")))
 }
 
+/// The hooks a template's start declares, as the agent takes them: with the start's user,
+/// directory and environment; none for a start that declares no hook.
+pub fn hooks_of(
+    start: &serde_json::Value,
+) -> Result<Option<agentrun_guest_wire::operations::SetHooksRequest>> {
+    use serde_json::json;
+    let Some(hooks) = start
+        .get("hooks")
+        .and_then(serde_json::Value::as_object)
+        .filter(|hooks| hooks.values().any(|hook| !hook.is_null()))
+    else {
+        return Ok(None);
+    };
+    let mut request = json!({ "env": start_environment(start) });
+    if let Some(cwd) = start.get("cwd").filter(|cwd| !cwd.is_null()) {
+        request["cwd"] = cwd.clone();
+    }
+    match start.get("user").and_then(serde_json::Value::as_str) {
+        None | Some("root") => {}
+        Some(user) => request["run_as"] = json!({ "kind": "user", "name": user }),
+    }
+    for (point, hook) in hooks.iter().filter(|(_, hook)| !hook.is_null()) {
+        request[point.as_str()] = hook.clone();
+    }
+    serde_json::from_value(request)
+        .map(Some)
+        .map_err(|error| invalid(format!("a start's hooks: {error}")))
+}
+
 /// The environment a start's `env` gives every sandbox of the template.
 pub fn start_environment(start: &serde_json::Value) -> std::collections::BTreeMap<String, String> {
     start
@@ -632,6 +661,7 @@ fn check_start(start: Option<&serde_json::Value>) -> Result<()> {
         ));
     }
     application_of(start)?;
+    hooks_of(start)?;
     Ok(())
 }
 

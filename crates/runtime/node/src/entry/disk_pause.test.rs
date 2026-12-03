@@ -632,6 +632,32 @@ fn a_cold_boot_launches_the_application_of_its_boot_record() {
 }
 
 #[test]
+fn a_cold_boot_hands_over_the_hooks_of_its_boot_record() {
+    let node = FakeNode::local();
+    let id = create_with_env(&node);
+    node.engine().pause(id, pause_disks()).unwrap();
+    let hooks: agentrun_guest_wire::operations::SetHooksRequest =
+        serde_json::from_value(serde_json::json!({
+            "env": {},
+            "before_checkpoint": {
+                "action": {"kind": "exec", "argv": ["flush"]},
+                "mode": "sync",
+                "on_failure": "ignore",
+                "timeout_ms": 1000,
+            },
+        }))
+        .unwrap();
+    let held = hooks.clone();
+    rewrite_boot(&node, id, |boot| boot.hooks = Some(held));
+    node.engine().run_chores();
+    node.engine().resume(id, mutation()).unwrap();
+    let script = node.guest.script.lock();
+    assert_eq!(script.hooks_set.len(), 1);
+    assert_eq!(script.hooks_set[0].0, id);
+    assert_eq!(script.hooks_set[0].2, hooks);
+}
+
+#[test]
 fn a_cold_boot_whose_application_is_never_ready_stays_paused() {
     let node = FakeNode::local();
     let id = create_with_env(&node);

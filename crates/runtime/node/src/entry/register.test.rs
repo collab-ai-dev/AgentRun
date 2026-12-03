@@ -12,7 +12,7 @@ use agentrun_vmm_driver::Driver as _;
 use agentrun_vmm_ir::{DiskAtime, GuestArch, GuestRuntime, HostPath, ImageFile, ToolsDrive};
 
 use super::{
-    GuestKit, RegisterOutcome, TemplateRegistration, application_of, check_template_name,
+    GuestKit, RegisterOutcome, TemplateRegistration, application_of, check_template_name, hooks_of,
     sentry_boot_line, sentry_of,
 };
 use crate::subsystems::{StartAssembly, TemplateHooks};
@@ -200,6 +200,73 @@ fn a_registered_template_boots_and_a_second_registration_is_idempotent() {
         )]
     );
     assert!(script.probes >= 1);
+}
+
+#[test]
+fn a_start_s_hooks_convert_to_the_agent_s_hand_over() {
+    let hooks = hooks_of(&serde_json::json!({
+        "argv": ["srv"],
+        "user": "app",
+        "cwd": "/srv",
+        "env": {"MODE": "prod"},
+        "hooks": {
+            "before_checkpoint": {
+                "action": {"kind": "exec", "argv": ["srv", "--flush"]},
+                "mode": "sync",
+                "on_failure": "abort",
+                "timeout_ms": 30_000,
+                "on_expiry_abort": "filesystem_only",
+            },
+            "after_restore": null,
+        },
+    }))
+    .unwrap()
+    .unwrap();
+    assert_eq!(hooks.cwd.as_deref(), Some("/srv"));
+    assert_eq!(hooks.env.get("MODE").map(String::as_str), Some("prod"));
+    assert!(matches!(
+        hooks.run_as,
+        Some(agentrun_guest_wire::operations::RunAs::User(ref user)) if user.name == "app"
+    ));
+    assert!(hooks.before_checkpoint.is_some());
+    assert!(hooks.after_restore.is_none());
+    assert!(
+        hooks_of(&serde_json::json!({"argv": ["srv"]}))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        hooks_of(&serde_json::json!({"hooks": {"before_checkpoint": {"mode": "sync"}}})).is_err()
+    );
+}
+
+#[test]
+fn a_boot_hands_its_start_s_hooks_over_before_the_application() {
+    let node = node();
+    let work = node.dir.path().join("work");
+    fs::create_dir_all(&work).unwrap();
+    let manifest = overlay_root(&work, &work.join("origin"), 1, 0x41);
+    let engine = node.engine();
+    let mut asked = registration(&node, "hooked", manifest);
+    asked.start = Some(serde_json::json!({
+        "argv": ["server"],
+        "readiness": {"probe": {"kind": "tcp", "port": 80}, "period_ms": 100, "timeout_secs": 5},
+        "hooks": {"after_restore": {
+            "action": {"kind": "http", "port": 80, "path": "/restored"},
+            "mode": "async",
+            "on_failure": "ignore",
+            "timeout_ms": 5000,
+        }},
+    }));
+    engine.register_template(&asked).unwrap();
+    engine
+        .create(node.template_request(sandbox(), "hooked"))
+        .unwrap();
+    let script = node.guest.script.lock();
+    assert_eq!(script.hooks_set.len(), 1);
+    assert!(script.hooks_set[0].1.ends_with(":hooks"));
+    assert!(script.hooks_set[0].2.after_restore.is_some());
+    assert_eq!(script.launched.len(), 1);
 }
 
 #[test]

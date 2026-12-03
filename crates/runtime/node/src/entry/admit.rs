@@ -542,7 +542,6 @@ pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize
     told
 }
 
-
 /// The VMM process a start took before it laid out its disks ([`Driver::take_process`]): its ID
 /// names the chain directory the disks are laid out in, and the start's `create` or `restore`
 /// claims it. Dropped, it is given back: a process no VM started in ends with its directories,

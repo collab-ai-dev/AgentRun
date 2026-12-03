@@ -13,7 +13,7 @@ use agentrun_node_store::NodeState;
 use agentrun_vmm_ir::{DiskAtime, GuestArch, GuestRuntime, Root, RootBacking};
 use sha2::Digest as _;
 
-use super::{RegisteredTemplate, decoded_path, read_registered};
+use super::{RegisteredTemplate, decoded_path, localize_overlay, read_registered};
 use crate::entry::GuestBase;
 use crate::entry::register::tests::overlay_root;
 use crate::subsystems::PublicationReads;
@@ -404,4 +404,35 @@ fn the_decoded_path_is_named_by_the_assembly() {
     let path = decoded_path(Path::new("/data"), &document);
     assert!(path.starts_with("/data/decoded"));
     assert!(!path.to_string_lossy().contains(':'));
+}
+
+#[test]
+fn a_restore_reads_each_overlay_image_from_this_node_s_decoded_store() {
+    let own = tempfile::tempdir().unwrap();
+    let decoded = own.path().join("decoded");
+    fs::create_dir_all(&decoded).unwrap();
+    let name = "sha256-fa1b0cc67d4e5fc1cb854bf993330458053e29003800832a878ddd36991ec65a.img";
+    fs::write(decoded.join(name), b"").unwrap();
+    let image = |path: &str| agentrun_vmm_ir::ImageFile {
+        path: agentrun_vmm_ir::HostPath::new(path).unwrap(),
+        digest: agentrun_identity::ObjectDigest::from_bytes([7; 32]),
+        size_bytes: 10 * MIB,
+    };
+    let mut overlay = Some(agentrun_vmm_ir::OverlayStack {
+        images: vec![
+            // The node the checkpoint was captured on decoded it under its own data directory.
+            image(&format!("/var/lib/source/system/decoded/{name}")),
+            // An image this node does not hold is left as it is: the restore refuses it later.
+            image("/var/lib/source/system/decoded/sha256-00.img"),
+        ],
+        direct: Vec::new(),
+        transport: agentrun_vmm_ir::OverlayTransport::Block,
+    });
+    localize_overlay(overlay.as_mut(), own.path());
+    let images = overlay.unwrap().images;
+    assert_eq!(images[0].path.as_path(), decoded.join(name));
+    assert_eq!(
+        images[1].path.as_str(),
+        "/var/lib/source/system/decoded/sha256-00.img"
+    );
 }

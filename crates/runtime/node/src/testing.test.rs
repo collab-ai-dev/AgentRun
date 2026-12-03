@@ -1160,6 +1160,12 @@ pub struct Script {
     pub applications: BTreeMap<SandboxId, (u64, String)>,
     /// Every memory guard setting: the sandbox and its early kills.
     pub guards: Vec<(SandboxId, bool)>,
+    /// Every hand-over of hooks: the sandbox, its key and the hooks.
+    pub hooks_set: Vec<(
+        SandboxId,
+        String,
+        agentrun_guest_wire::operations::SetHooksRequest,
+    )>,
     /// Guests whose replaced application fails its readiness check.
     pub fail_readiness: Vec<SandboxId>,
     /// Every drain of diagnostics: the sandbox and the offer it confirmed.
@@ -1185,6 +1191,21 @@ pub struct Script {
     )>,
     /// Every export a guest looked up: the sandbox, its export path and the name.
     pub exported: Vec<(SandboxId, String, String)>,
+    /// Every reclaim request: the sandbox, its key and its steps.
+    pub reclaims: Vec<(
+        SandboxId,
+        String,
+        Vec<agentrun_guest_wire::operations::ReclaimStep>,
+    )>,
+    /// What every reclaim step answers where it is named here; any other answers `ran`.
+    pub reclaim_answers: BTreeMap<
+        agentrun_guest_wire::operations::ReclaimStep,
+        agentrun_guest_wire::operations::ReclaimResult,
+    >,
+    /// Every command the node ran: the sandbox and its argv.
+    pub commands: Vec<(SandboxId, Vec<String>)>,
+    /// How every command ends; none exits 0.
+    pub command_end: Option<crate::subsystems::CommandEnd>,
 }
 
 /// A fake guest's diagnostic sample of sequence `seq`, taken by the timer.
@@ -1294,6 +1315,48 @@ impl GuestAgent for FakeGuest {
         _bound: Duration,
     ) -> Result<(), GuestError> {
         Ok(())
+    }
+
+    fn reclaim(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        request: &agentrun_guest_wire::ReclaimGuestRequest,
+        _bound: Duration,
+    ) -> Result<Vec<agentrun_guest_wire::operations::ReclaimStepOutcome>, GuestError> {
+        let mut script = self.script.lock();
+        script
+            .reclaims
+            .push((target.sandbox_id, key.to_owned(), request.steps.clone()));
+        Ok(request
+            .steps
+            .iter()
+            .map(|step| agentrun_guest_wire::operations::ReclaimStepOutcome {
+                step: *step,
+                outcome: script
+                    .reclaim_answers
+                    .get(step)
+                    .copied()
+                    .unwrap_or(agentrun_guest_wire::operations::ReclaimResult::Ran),
+                elapsed_ms: 0,
+                bytes: None,
+            })
+            .collect())
+    }
+
+    fn run_command(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        argv: &[String],
+        _bound: Duration,
+    ) -> Result<crate::subsystems::CommandEnd, GuestError> {
+        let mut script = self.script.lock();
+        script.commands.push((target.sandbox_id, argv.to_vec()));
+        Ok(script
+            .command_end
+            .clone()
+            .unwrap_or(crate::subsystems::CommandEnd::Exited { exit_code: 0 }))
     }
 
     fn freeze_filesystems(
@@ -1740,6 +1803,25 @@ impl GuestAgent for FakeGuest {
             environment_revision: current.environment_revision,
             failure: (phase == "failed").then(|| "the readiness check failed".to_owned()),
         })
+    }
+
+    fn set_hooks(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        hooks: &agentrun_guest_wire::operations::SetHooksRequest,
+        _bound: Duration,
+    ) -> Result<(), GuestError> {
+        if !self.host.answers(target.backend_id) {
+            return Err(GuestError::Unanswered {
+                reason: "the guest is silent".into(),
+            });
+        }
+        self.script
+            .lock()
+            .hooks_set
+            .push((target.sandbox_id, key.to_owned(), hooks.clone()));
+        Ok(())
     }
 
     fn set_memory_guard(
@@ -2569,6 +2651,7 @@ impl FakeNode {
         settings.orphan_age_guard = Duration::ZERO;
         // A native start takes a network slot of the launch ledger and of the charge.
         settings.max_network_slots = 64;
+        settings.startup_build.settle_wait = Duration::ZERO;
         tune(&mut settings);
         let host = FakeHost::default();
         if layered {

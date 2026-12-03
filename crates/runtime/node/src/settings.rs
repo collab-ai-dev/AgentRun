@@ -168,6 +168,8 @@ pub struct EngineSettings {
     pub diagnostics: DiagnosticsSettings,
     /// How a publication stores a memory image's generation.
     pub memory_object_compression: agentrun_publication::Compression,
+    /// The steps of a startup build between its ready guest and its capture.
+    pub startup_build: crate::entry::StartupBuildSettings,
 }
 
 /// The diagnostics store and its drain: what the store keeps, how often the guests that asked
@@ -274,6 +276,7 @@ impl EngineSettings {
             artifact_root: None,
             diagnostics: DiagnosticsSettings::default(),
             memory_object_compression: agentrun_publication::Compression::MEMORY_DEFAULT,
+            startup_build: crate::entry::StartupBuildSettings::default(),
         }
     }
 
@@ -316,6 +319,8 @@ impl EngineSettings {
         settings.publication_deadline = Duration::from_secs(lifecycle.publication_deadline_secs);
         settings.kept_copy_max_age = Duration::from_secs(lifecycle.kept_copy_max_age_secs);
         settings.reclaim_step_budget = Duration::from_millis(control.reclaim.step_budget_ms.max(1));
+        settings.startup_build =
+            crate::entry::StartupBuildSettings::from_config(control.template, control.reclaim)?;
         let overhead = Overhead {
             memory_base_mib: capacity.overhead.memory_base_mib,
             memory_per_guest_gib_mib: capacity.overhead.memory_per_guest_gib_mib,

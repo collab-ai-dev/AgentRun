@@ -1,4 +1,20 @@
-//! A node-configured template's startup checkpoint: the template booted at a shape, ready, its
+//! Startup checkpoints: the steps of every startup build between its ready guest and its
+//! capture, and a node-configured template's startup checkpoint.
+//!
+//! **The steps** (a registered template's build and a node-configured one's alike):
+//!
+//! 1. **Settle.** The agent runs each settle command as root within its bound; one the guest
+//!    refuses, that fails or that runs past its bound (ended by the node) is logged and the build
+//!    goes on; one whose end the node did not see fails it, as the capture could hold it running.
+//!    Then the node waits a fixed time.
+//! 2. **Trim.** The guest trims its disks within the trim budget, as before every capture: best
+//!    effort, a trim that does not run is logged. It comes before the shed, so the shed drops the
+//!    block bitmaps the trim read.
+//! 3. **Shed and stop.** One reclaim request carries the configured steps and, last,
+//!    `stop_reclaim`, each within the step budget. A step or a stop that does not answer `ran`
+//!    fails the build; a stop answered `unsupported` (a guest that runs no reclaim) does not.
+//!
+//! **A node-configured template's checkpoint** is the template booted at a shape, ready, its
 //! `before_checkpoint` hook run, captured, and the build sandbox ended. A start of the template
 //! from its startup checkpoint is a restore of that capture; until one exists it answers
 //! `snapshot_not_ready`.
@@ -10,7 +26,11 @@
 //!   checkpoint is the template's, restored by every tenant that starts it.
 //! - The record is kept in the node database's metadata, by template name.
 
+use std::time::Duration;
+
 use agentrun_domain::{SandboxClass, SandboxLimits, Size};
+use agentrun_guest_wire::ReclaimGuestRequest;
+use agentrun_guest_wire::operations::{ReclaimResult, ReclaimStep};
 use agentrun_identity::{ArtifactId, OperationId, SandboxId, SemanticDigest, TenantId, Uuid};
 use agentrun_node_store::WriterUse;
 use agentrun_vmm_driver::Driver;
@@ -18,11 +38,121 @@ use serde::{Deserialize, Serialize};
 use snafu::ResultExt;
 
 use crate::engine::Engine;
-use crate::entry::{CreateRequest, LifecyclePolicy, Mutation, SnapshotRequest, StartSource};
+use crate::entry::{CreateRequest, StartSource, live_row};
 use crate::error::{EngineError, Result, StoreSnafu};
+use crate::restore::guest_failure;
+use crate::subsystems::{CommandEnd, GuestError};
 
 /// The metadata key prefix of a template's startup checkpoint.
 const KEY_PREFIX: &str = "startup-checkpoint:";
+
+/// The longest step budget the agent wire takes.
+const STEP_BUDGET_MAX: Duration = Duration::from_secs(60);
+
+/// The bounds of a startup build's steps between its ready guest and its capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupBuildSettings {
+    /// The settle's commands, each an argv the agent runs as root.
+    pub settle_commands: Vec<Vec<String>>,
+    /// Each settle command's bound.
+    pub settle_command_budget: Duration,
+    /// The fixed wait after the settle's commands.
+    pub settle_wait: Duration,
+    /// The guest's trim of its disks.
+    pub trim_budget: Duration,
+    /// The shed's steps, before `stop_reclaim`.
+    pub reclaim_steps: Vec<ReclaimStep>,
+    /// Each shed step's bound, the stop's included.
+    pub reclaim_step_budget: Duration,
+}
+
+impl Default for StartupBuildSettings {
+    fn default() -> Self {
+        StartupBuildSettings {
+            settle_commands: vec![vec!["ls".to_owned(), "-al".to_owned(), "/".to_owned()]],
+            settle_command_budget: Duration::from_millis(5_000),
+            settle_wait: Duration::from_millis(3_000),
+            trim_budget: Duration::from_millis(1_000),
+            reclaim_steps: Vec::new(),
+            reclaim_step_budget: Duration::from_millis(5_000),
+        }
+    }
+}
+
+impl StartupBuildSettings {
+    /// The steps the node file's `[template]` and `[reclaim]` sections set. A shed step the
+    /// agent wire does not name, or one a startup build sends on its own, is refused.
+    pub fn from_config(
+        template: &agentrun_node_config::TemplateSettings,
+        reclaim: &agentrun_node_config::ReclaimSettings,
+    ) -> Result<Self> {
+        let reclaim_steps = template
+            .startup_reclaim
+            .steps
+            .iter()
+            .map(|step| {
+                serde_json::from_value::<ReclaimStep>(serde_json::Value::String(step.clone()))
+                    .ok()
+                    .filter(|step| !matches!(step, ReclaimStep::Fstrim | ReclaimStep::StopReclaim))
+                    .ok_or_else(|| {
+                        EngineError::invalid(format!(
+                            "template.startup_reclaim.steps: `{step}` is no shed step"
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(StartupBuildSettings {
+            settle_commands: template.startup_settle.commands.clone(),
+            settle_command_budget: Duration::from_millis(
+                template.startup_settle.command_budget_ms.max(1),
+            ),
+            settle_wait: Duration::from_millis(template.startup_settle.wait_ms),
+            trim_budget: Duration::from_millis(reclaim.trim_budget_ms.max(1)),
+            reclaim_steps,
+            reclaim_step_budget: Duration::from_millis(
+                template.startup_reclaim.step_budget_ms.max(1),
+            ),
+        })
+    }
+}
+
+/// A step budget as the agent wire carries it: 1 ms to 60 s.
+fn wire_budget(budget: Duration) -> u32 {
+    u32::try_from(
+        budget
+            .clamp(Duration::from_millis(1), STEP_BUDGET_MAX)
+            .as_millis(),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+/// The bound of a reclaim request of `steps` steps of `budget` each: every step, and one budget
+/// more for the exchange itself.
+fn reclaim_bound(budget: Duration, steps: usize) -> Duration {
+    budget.saturating_mul(u32::try_from(steps).unwrap_or(u32::MAX).saturating_add(1))
+}
+
+/// A build's trim of its guest's disks at `generation`, as before every capture.
+pub(crate) fn trim_request(generation: u64, plan: &StartupBuildSettings) -> ReclaimGuestRequest {
+    ReclaimGuestRequest {
+        generation,
+        steps: vec![ReclaimStep::Fstrim],
+        step_budget_ms: wire_budget(plan.trim_budget),
+        trim_round: None,
+    }
+}
+
+/// A build's shed of its guest at `generation`: the plan's steps, then `stop_reclaim`.
+pub(crate) fn shed_request(generation: u64, plan: &StartupBuildSettings) -> ReclaimGuestRequest {
+    let mut steps = plan.reclaim_steps.clone();
+    steps.push(ReclaimStep::StopReclaim);
+    ReclaimGuestRequest {
+        generation,
+        steps,
+        step_budget_ms: wire_budget(plan.reclaim_step_budget),
+        trim_round: None,
+    }
+}
 
 /// The node's own tenant: the owner of what the node builds for itself, `00000000`, which no
 /// tenant bearer names.
@@ -62,14 +192,6 @@ fn key(template: &str) -> String {
     format!("{KEY_PREFIX}{template}")
 }
 
-fn mutation(operation: OperationId, what: &str) -> Mutation {
-    Mutation {
-        operation_id: operation,
-        digest: SemanticDigest::of_bytes(format!("{what}:{operation}").as_bytes()),
-        run: None,
-    }
-}
-
 impl<D: Driver + 'static> Engine<D> {
     /// The startup checkpoint of `template`, where one was built.
     pub fn startup_checkpoint(&self, template: &str) -> Result<Option<StartupCheckpoint>> {
@@ -101,8 +223,96 @@ impl<D: Driver + 'static> Engine<D> {
             })
     }
 
+    /// The steps of a startup build between its ready guest `sandbox` and its capture: the
+    /// settle, the trim, and the shed with the stop of the guest's reclaim, keyed by `operation`.
+    pub(crate) fn startup_steps(&self, sandbox: SandboxId, operation: OperationId) -> Result<()> {
+        let core = &self.core;
+        let plan = &core.settings.startup_build;
+        let entry = live_row(core, sandbox)?;
+        let Some((backend, generation)) = core.live.filed(&sandbox) else {
+            return Err(EngineError::recovering(format!(
+                "sandbox {sandbox}: the node does not hold its VM"
+            )));
+        };
+        let target = core
+            .target(&entry, backend, generation)
+            .ok_or_else(|| EngineError::invalid("a running row names no execution"))?;
+        let failed = |reason: String| EngineError::StartFailed {
+            sandbox,
+            reason,
+            location: snafu::location!(),
+        };
+        for (index, argv) in plan.settle_commands.iter().enumerate() {
+            let key = format!("{operation}:settle:{index}");
+            match core
+                .guest
+                .run_command(&target, &key, argv, plan.settle_command_budget)
+            {
+                Ok(CommandEnd::Exited { exit_code: 0 }) => {}
+                Ok(CommandEnd::Exited { exit_code }) => {
+                    tracing::info!(%sandbox, ?argv, exit_code, "a settle command failed");
+                }
+                Ok(CommandEnd::Refused { reason }) | Err(GuestError::Unanswered { reason }) => {
+                    tracing::info!(%sandbox, ?argv, reason, "a settle command did not run");
+                }
+                Ok(CommandEnd::TimedOut) => {
+                    tracing::info!(%sandbox, ?argv, "a settle command ran past its bound");
+                }
+                Ok(CommandEnd::Unseen { reason }) => {
+                    return Err(failed(format!(
+                        "the settle command {argv:?} may run on: {reason}"
+                    )));
+                }
+                Err(error) => return Err(guest_failure(sandbox, error)),
+            }
+        }
+        std::thread::sleep(plan.settle_wait);
+        let trim = trim_request(generation.0, plan);
+        match core.guest.reclaim(
+            &target,
+            &format!("{operation}:trim"),
+            &trim,
+            reclaim_bound(plan.trim_budget, 1),
+        ) {
+            Ok(outcomes) => {
+                for outcome in outcomes.iter().filter(|o| o.outcome != ReclaimResult::Ran) {
+                    tracing::info!(%sandbox, outcome = %outcome.outcome, "the build's trim did not run whole");
+                }
+            }
+            Err(error) => tracing::info!(%sandbox, %error, "the build's trim did not run"),
+        }
+        let shed = shed_request(generation.0, plan);
+        let steps = shed.steps.clone();
+        let outcomes = core
+            .guest
+            .reclaim(
+                &target,
+                &format!("{operation}:shed"),
+                &shed,
+                reclaim_bound(plan.reclaim_step_budget, steps.len()),
+            )
+            .map_err(|error| failed(format!("the guest's shed did not answer: {error}")))?;
+        for step in &steps {
+            let outcome = outcomes
+                .iter()
+                .find(|outcome| outcome.step == *step)
+                .map(|outcome| outcome.outcome);
+            match (step, outcome) {
+                (_, Some(ReclaimResult::Ran))
+                | (ReclaimStep::StopReclaim, Some(ReclaimResult::Unsupported)) => {}
+                (step, Some(outcome)) => {
+                    return Err(failed(format!("the shed's step {step} answered {outcome}")));
+                }
+                (step, None) => {
+                    return Err(failed(format!("the shed's step {step} has no answer")));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Builds the startup checkpoint of the held template `template` at `size`: a boot, ready,
-    /// captured with its `before_checkpoint` hook run, then ended. A build during another build
+    /// settled, trimmed and shed, captured with its `before_checkpoint` hook run, then ended. A build during another build
     /// of the template is refused, retryable; an aborting hook fails the build.
     pub fn build_startup(&self, template: &str, size: Size) -> Result<StartupCheckpoint> {
         let core = &self.core;
@@ -139,31 +349,16 @@ impl<D: Driver + 'static> Engine<D> {
             mem_resize: None,
             class: SandboxClass::LatencySensitive,
             limits: SandboxLimits::UNLIMITED,
-            lifecycle: LifecyclePolicy::default(),
+            lifecycle: crate::entry::prepare::build_lifecycle(core.settings.max_create_budget),
             labels: std::collections::BTreeMap::new(),
             metadata: std::collections::BTreeMap::new(),
             disk_mib: None,
         };
         self.create(request)?;
-        let captured = self.snapshot(
-            sandbox,
-            SnapshotRequest {
-                mutation: mutation(operation, "startup-capture"),
-                hook_timeout_ms: None,
-            },
-        );
-        // The build sandbox ends whatever the capture did; a kill that is not recorded yet is
-        // recorded by the sweep.
-        let kill = OperationId::from_uuid(Uuid::now_v7());
-        if let Err(error) = self.kill(sandbox, mutation(kill, "startup-end")) {
-            tracing::warn!(%sandbox, %error, "a startup build's sandbox did not end");
-        } else if let Err(error) = self.delete_row(sandbox, None) {
-            tracing::debug!(%sandbox, %error, "a startup build's row stays until the sweep");
-        }
-        let captured = captured?;
+        let captured = self.capture_startup(sandbox, operation, None, true)?;
         let startup = StartupCheckpoint {
             template: template.to_owned(),
-            artifact_id: captured.artifact_id,
+            artifact_id: captured,
             vcpus: size.vcpus(),
             mem_mib: size.mem_mib(),
             built_at_ms: core.now_ms(),

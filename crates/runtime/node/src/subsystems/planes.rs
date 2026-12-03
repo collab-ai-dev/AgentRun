@@ -628,6 +628,12 @@ pub trait ArchiveAuthority: Send + Sync {
     fn abandon(&self, attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError>;
     /// `archives:fail`, best effort: tells the archive's operation why it ended.
     fn fail(&self, attempt: &ArchiveAttempt, reason: &str) -> Result<(), BoxError>;
+    /// Whether a handoff's closure reaches its target over the peer transport alone: the node
+    /// states a peer endpoint, which the target's hold imports from. Else the handoff's
+    /// publication goes to the origin, which the target reads.
+    fn handoffs_to_peers(&self) -> bool {
+        false
+    }
     /// `archives:handoff`: the commit of a handoff's attempt.
     fn handoff(&self, attempt: &ArchiveAttempt) -> Result<ArchiveAnswer, BoxError> {
         let _ = attempt;

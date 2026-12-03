@@ -98,7 +98,9 @@ fn a_handoff_names_the_root_its_publication_kept_for_the_peers() {
     assert_eq!(handoff_root(&held).as_deref(), Some(root));
     // Sent by an earlier process: the location names it.
     let sent = ArchiveAttempt {
-        location: Some(format!("origin://o1/roots/{root}.01a23c5efb7b71bc920fc4460d8f3ac8")),
+        location: Some(format!(
+            "origin://o1/roots/{root}.01a23c5efb7b71bc920fc4460d8f3ac8"
+        )),
         ..attempt(None)
     };
     assert_eq!(handoff_root(&sent).as_deref(), Some(root));

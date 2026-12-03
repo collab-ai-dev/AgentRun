@@ -37,6 +37,7 @@ mod error;
 mod facts;
 pub mod mobility;
 mod placement;
+mod prepare;
 mod profiles;
 mod public;
 pub mod publish;

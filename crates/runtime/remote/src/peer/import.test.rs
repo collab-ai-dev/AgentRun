@@ -114,3 +114,25 @@ fn a_held_object_is_linked_at_its_size_only() {
         &dir.path().join("x")
     ));
 }
+
+#[tokio::test]
+async fn imports_of_one_closure_take_turns_and_wait_no_longer_than_their_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let imports = imports(dir.path(), Vec::new());
+    let first = imports.turn_of(artifact());
+    let held = first.lock().await;
+    // A second import of the same closure waits for the first: it links what the first
+    // installed instead of fetching it again.
+    let mut again = request(unix_millis() + 300);
+    again.attempt = OperationId::parse("0190f1e2d3c47a5b8c6d7e8f90a1b2c4").unwrap();
+    let started = std::time::Instant::now();
+    let error = imports.import(again).await.unwrap_err();
+    assert!(error.to_string().contains("deadline"), "{error}");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(200));
+    assert!(!dir.path().join("attempts").exists(), "nothing is bound while it waits");
+    drop(held);
+    drop(first);
+    // Every turn ended: the next asks forget them.
+    let _ = imports.turn_of(artifact());
+    assert_eq!(imports.turns(), 1);
+}

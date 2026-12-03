@@ -509,6 +509,14 @@ impl<D: Driver + 'static> Engine<D> {
             Ok(application) => application.flatten(),
             Err(error) => return Err(self.end_failed(admitted, live, error)),
         };
+        let hooks = match start
+            .as_ref()
+            .map(crate::entry::register::hooks_of)
+            .transpose()
+        {
+            Ok(hooks) => hooks.flatten(),
+            Err(error) => return Err(self.end_failed(admitted, live, error)),
+        };
         // The boot record: the guest's whole map where the start knows it (a boot's, or what a
         // restore replaced its map with), and the application a boot over the disks launches.
         // Stock's map is its take's.
@@ -525,10 +533,24 @@ impl<D: Driver + 'static> Engine<D> {
                 *boot = Some(crate::entry::disk_pause::BootRecord {
                     environment: known.then(|| environment.clone()),
                     application: application.clone(),
+                    hooks: hooks.clone(),
                 });
             }
         }
         drop(boot);
+        // A boot hands the template's hooks over before its start.
+        if let Some(hooks) = hooks {
+            let Some(target) = target_of(core, &admitted.entry, &live) else {
+                return Err(self.end_failed(
+                    admitted,
+                    live,
+                    EngineError::invalid("a started row names no execution"),
+                ));
+            };
+            if let Err(error) = set_hooks(core, &target, admitted.operation, &hooks, deadline) {
+                return Err(self.end_failed(admitted, live, error));
+            }
+        }
         if let Some(application) = application {
             let Some(target) = target_of(core, &admitted.entry, &live) else {
                 return Err(self.end_failed(
@@ -1808,6 +1830,20 @@ fn millis(duration: std::time::Duration) -> u64 {
 
 /// The longest one try of an application's readiness probe.
 const PROBE_BOUND: Duration = Duration::from_secs(5);
+
+/// Hands a boot's hooks to its guest under `<op>:hooks`, before the deadline.
+pub(crate) fn set_hooks<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &crate::subsystems::GuestTarget,
+    operation: OperationId,
+    hooks: &agentrun_guest_wire::operations::SetHooksRequest,
+    deadline: Instant,
+) -> Result<()> {
+    let bound = deadline.saturating_duration_since(Instant::now());
+    core.guest
+        .set_hooks(target, &format!("{operation}:hooks"), hooks, bound)
+        .map_err(|error| guest_failure(target.sandbox_id, error))
+}
 
 /// Launches a boot's application and waits for its readiness check: the probe every period,
 /// within the readiness timeout and the start's deadline. A guest that answers the launch
