@@ -37,6 +37,7 @@ use tokio::time::Instant;
 use crate::agent::{ConnectionSlot, Reply, Shared};
 use crate::error::{conflict, exhausted, indeterminate, internal, invalid, not_found, unsupported};
 use crate::frames::{HostMessage, decode_host};
+use crate::hooks::check_set;
 use crate::operations::check;
 use crate::platform::{
     DownloadSource, GuestPlatform, LaunchKind, LaunchSpec, PlatformOperation, UploadOpen,
@@ -110,8 +111,8 @@ struct Context<P> {
 }
 
 /// A request's failure, and whether its outcome cannot be known.
-struct Failure {
-    error: AgentError,
+pub(crate) struct Failure {
+    pub(crate) error: AgentError,
     indeterminate: bool,
 }
 
@@ -396,9 +397,12 @@ impl<P: GuestPlatform> Connection<P> {
                     .and_then(|plan| {
                         shared.platform.take_seed(&plan)?;
                         seeds.commit(&plan);
-                        Ok(())
+                        Ok(plan.write_machine_id.is_some())
                     });
                 drop(seeds);
+                if let Ok(true) = taken {
+                    shared.restored();
+                }
                 if let Err(error) = taken {
                     shared
                         .platform
@@ -421,7 +425,7 @@ impl<P: GuestPlatform> Connection<P> {
             }),
             restored,
             vm_generation_device: Some(evidence.vm_generation_device),
-            hooks: evidence.hooks,
+            hooks: evidence.hooks.or_else(|| Some(shared.hooks.points())),
         });
         self.send(&ack)?;
         self.send(&ready)?;
@@ -835,6 +839,9 @@ async fn remembered<P: GuestPlatform>(job: &Job<P>) -> Result<Handled, AgentErro
                 Err(failure) if failure.indeterminate => Outcome::Indeterminate,
                 Err(failure) => Outcome::Unchanged(Reply::Refused(failure.error.clone())),
             };
+            if matches!(job.request, AgentRequest::RunHook(_)) && result.is_ok() {
+                shared.hooks.answered(job.key.as_str());
+            }
             let woken = shared.idempotency.lock().finish(ticket, outcome);
             for (waiter, resolution) in woken {
                 let _ = waiter.send(resolution);
@@ -924,18 +931,37 @@ async fn handle<P: GuestPlatform>(job: &Job<P>) -> Result<Handled, Failure> {
         AgentRequest::SessionInput(_) | AgentRequest::ResizePty(_) => {
             Err(internal("the request is of the reader's class").into())
         }
+        AgentRequest::SetHooks(request) => {
+            check_set(request)?;
+            shared.hooks.set(request.clone());
+            Ok(Handled::answer(AgentResponse::HooksSet))
+        }
+        AgentRequest::RunHook(request) => {
+            let ran = shared.hooks.run(&shared.platform, *request).await;
+            Ok(Handled::answer(AgentResponse::HookRan(ran)))
+        }
         request => {
             let operation = PlatformOperation {
                 request: request.clone(),
                 idempotency_key: job.key.clone(),
             };
-            let answer = shared.platform.operate(operation).await?;
+            let mut answer = shared.platform.operate(operation).await?;
+            if let AgentResponse::Metrics(metrics) = &mut answer {
+                if metrics.hooks.is_none() {
+                    metrics.hooks = shared.hooks.latest();
+                }
+                if metrics.supervised.is_empty() {
+                    metrics.supervised = shared.supervisor.report();
+                }
+            }
             Ok(Handled::answer(answer))
         }
     }
 }
 
-fn env_pairs(env: &Option<std::collections::BTreeMap<String, String>>) -> Vec<(String, String)> {
+pub(crate) fn env_pairs(
+    env: &Option<std::collections::BTreeMap<String, String>>,
+) -> Vec<(String, String)> {
     env.iter()
         .flatten()
         .map(|(name, value)| (name.clone(), value.clone()))
@@ -944,6 +970,11 @@ fn env_pairs(env: &Option<std::collections::BTreeMap<String, String>>) -> Vec<(S
 
 async fn execute<P: GuestPlatform>(job: &Job<P>, request: ExecRequest) -> Result<Handled, Failure> {
     let shared = &job.context.shared;
+    if request.supervision.is_some()
+        && let Some(name) = &request.name
+    {
+        shared.supervisor.room(name)?;
+    }
     let reserved = shared
         .processes
         .lock()
@@ -969,14 +1000,19 @@ async fn execute<P: GuestPlatform>(job: &Job<P>, request: ExecRequest) -> Result
     };
     let spec = LaunchSpec {
         kind: LaunchKind::Pipes,
-        argv: request.argv,
+        argv: request.argv.clone(),
         env: env_pairs(&request.env),
-        cwd: request.cwd,
-        run_as: request.run_as,
-        confinement: request.confinement,
+        cwd: request.cwd.clone(),
+        run_as: request.run_as.clone(),
+        confinement: request.confinement.clone(),
         oom_score_adj: request.oom_score_adj,
     };
-    let process = launch(shared, reference, request.name, spec).await?;
+    let process = launch(shared, reference, request.name.clone(), spec).await?;
+    match (&request.name, request.supervision.is_some()) {
+        (Some(_), true) => crate::supervise::adopt(shared, request, Arc::clone(&process)),
+        (Some(name), false) => shared.supervisor.release(name),
+        (None, _) => {}
+    }
     let (_, _, _, generation) = process.attach(&[]);
     Ok(Handled {
         answer: AgentResponse::ExecAccepted(ExecAccepted {
@@ -1033,7 +1069,7 @@ async fn create_session<P: GuestPlatform>(
 
 /// Starts a reserved process and its tasks: a reader for each stream, a feeder for its input,
 /// and a waiter for its end.
-async fn launch<P: GuestPlatform>(
+pub(crate) async fn launch<P: GuestPlatform>(
     shared: &Arc<Shared<P>>,
     reference: ProcessRef,
     name: Option<String>,

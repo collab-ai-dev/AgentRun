@@ -51,7 +51,8 @@ pub struct ReadyEvidence {
     pub rootfs: RootfsState,
     /// Whether the kernel binds a VM generation device.
     pub vm_generation_device: bool,
-    /// The hook points the agent holds.
+    /// The hook points the agent holds; the core answers its own where the platform names
+    /// none.
     pub hooks: Option<HookPoints>,
 }
 
@@ -247,6 +248,17 @@ pub trait GuestPlatform: Send + Sync + 'static {
             "this guest does not run `{}`",
             operation.name()
         )))
+    }
+
+    /// The sandbox environment a hook's process takes under the hooks' own.
+    fn sandbox_environment(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Whether the guest's own state holds every supervised liveness check now: its
+    /// filesystems are frozen.
+    fn checks_held(&self) -> bool {
+        false
     }
 
     /// A line for the agent's log.

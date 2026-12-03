@@ -24,6 +24,7 @@ pub mod oom;
 pub mod placeholders;
 pub mod platform;
 pub mod reaper;
+pub mod reclaim;
 pub mod seed;
 pub mod spawn;
 pub mod start;

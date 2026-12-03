@@ -177,6 +177,11 @@ impl Process {
         self.tasks.lock().push(task);
     }
 
+    /// Whether the guest's OOM handling ended the leader.
+    pub(crate) fn oom_killed(&self) -> bool {
+        self.oom_killed.load(Ordering::Acquire)
+    }
+
     /// The guest's OOM handling ended the leader; marks it only while it is unreaped.
     pub(crate) fn mark_oom_killed(&self) -> bool {
         let state = self.state.lock();

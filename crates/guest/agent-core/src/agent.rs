@@ -13,8 +13,10 @@ use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
+use crate::hooks::Hooks;
 use crate::platform::GuestPlatform;
 use crate::process::{Budgets, Process};
+use crate::supervise::{SupervisionTimings, Supervisor};
 use crate::transfer::{Upload, UploadEnd};
 
 /// The silence after which a connection sends a keepalive.
@@ -75,6 +77,8 @@ pub(crate) struct Shared<P> {
     pub(crate) next_transfer: AtomicU64,
     pub(crate) next_connection: AtomicU64,
     pub(crate) seeds: Mutex<SeedLedger>,
+    pub(crate) hooks: Arc<Hooks>,
+    pub(crate) supervisor: Supervisor,
 }
 
 /// The agent core over one platform. Clones share the agent.
@@ -134,6 +138,8 @@ impl<P: GuestPlatform> Agent<P> {
                 next_transfer: AtomicU64::new(1),
                 next_connection: AtomicU64::new(1),
                 seeds: Mutex::new(SeedLedger::new()),
+                hooks: Arc::new(Hooks::default()),
+                supervisor: Supervisor::default(),
             }),
         }
     }
@@ -146,6 +152,11 @@ impl<P: GuestPlatform> Agent<P> {
         self.shared
             .keepalive_after_ms
             .store(millis, Ordering::Release);
+    }
+
+    /// Sets the pauses and graces of supervision (tests shorten them).
+    pub fn set_supervision_timings(&self, timings: SupervisionTimings) {
+        self.shared.supervisor.set_timings(timings);
     }
 
     /// The platform.
@@ -212,6 +223,18 @@ impl<P: GuestPlatform> Agent<P> {
 }
 
 impl<P: GuestPlatform> Shared<P> {
+    /// The guest took a new restore's seed: every supervised check waits out its initial delay
+    /// again, the hooks' hold ends and the keys of their runs before it are forgotten, so the
+    /// same key runs the hook again.
+    pub(crate) fn restored(&self) {
+        self.supervisor.restored();
+        let keys = self.hooks.restored();
+        let mut table = self.idempotency.lock();
+        for key in keys {
+            table.forget(&key);
+        }
+    }
+
     /// Gives back output budget: the exited processes' bytes past their floor, the first to exit
     /// first, until `need` is free.
     pub(crate) fn reclaim_output(&self, need: u64) {

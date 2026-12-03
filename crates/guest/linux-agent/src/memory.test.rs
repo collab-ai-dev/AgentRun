@@ -53,7 +53,11 @@ fn the_reclaim_ranges_are_every_system_ram_range_with_near_ones_joined() {
 fn resize_dirs(sentry: bool, damon: bool) -> (tempfile::TempDir, Resize) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    std::fs::write(root.join("meminfo"), "MemTotal:        1048576 kB\nMemFree: 1 kB\n").unwrap();
+    std::fs::write(
+        root.join("meminfo"),
+        "MemTotal:        1048576 kB\nMemFree: 1 kB\n",
+    )
+    .unwrap();
     std::fs::write(root.join("iomem"), MAP).unwrap();
     std::fs::create_dir_all(root.join("user")).unwrap();
     std::fs::write(root.join("user/memory.max"), "1\n").unwrap();
@@ -101,8 +105,13 @@ fn a_resize_commits_the_ranges_to_the_running_damon_context() {
     let (dir, resize) = resize_dirs(false, true);
     let applied = resize.apply(&GuardShared::default()).unwrap();
     assert_eq!(applied.reclaim_ranges, 2);
-    let regions = dir.path().join("damon/kdamonds/0/contexts/0/targets/0/regions");
-    assert_eq!(std::fs::read_to_string(regions.join("nr_regions")).unwrap(), "2");
+    let regions = dir
+        .path()
+        .join("damon/kdamonds/0/contexts/0/targets/0/regions");
+    assert_eq!(
+        std::fs::read_to_string(regions.join("nr_regions")).unwrap(),
+        "2"
+    );
     let read = |file: &str| std::fs::read_to_string(regions.join(file)).unwrap();
     assert_eq!(read("0/start"), 0x4000_0000u64.to_string());
     assert_eq!(read("0/end"), 0x8000_0000u64.to_string());

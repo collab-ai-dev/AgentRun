@@ -336,6 +336,20 @@ impl<A: Clone, W> IdempotencyTable<A, W> {
             .collect()
     }
 
+    /// Forgets the remembered answer of `key`, so the next request under it runs again: a
+    /// running claim or an indeterminate key is kept. Answers whether an answer was forgotten.
+    pub fn forget(&mut self, key: &str) -> bool {
+        if !matches!(self.entries.get(key), Some(Entry::Remembered { .. })) {
+            return false;
+        }
+        if let Some(Entry::Remembered { bytes, .. }) = self.entries.remove(key) {
+            self.remembered -= 1;
+            self.remembered_bytes -= bytes;
+        }
+        self.order.retain(|(held, _)| held != key);
+        true
+    }
+
     fn remember(
         &mut self,
         ticket: ClaimTicket,

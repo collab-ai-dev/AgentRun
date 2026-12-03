@@ -332,3 +332,35 @@ fn a_key_freed_and_claimed_again_is_not_evicted_by_its_old_order() {
         Claim::Answer(_)
     ));
 }
+
+#[test]
+fn a_forgotten_answer_runs_again() {
+    let mut table = Table::new(limits());
+    let ticket = run(&mut table, "a", 1);
+    table.finish(
+        ticket,
+        Outcome::Answer {
+            answer: answer("one"),
+            bytes: 10,
+        },
+    );
+    assert_eq!(table.remembered(), 1);
+    assert!(table.forget("a"));
+    assert!(!table.forget("a"));
+    assert_eq!(table.remembered(), 0);
+    assert_eq!(table.remembered_bytes(), 0);
+    let again = run(&mut table, "a", 1);
+    // A running claim is not forgotten.
+    assert!(!table.forget("a"));
+    table.finish(
+        again,
+        Outcome::Answer {
+            answer: answer("two"),
+            bytes: 10,
+        },
+    );
+    assert_eq!(
+        table.remembered_answer(&key("a"), &[1; 32]),
+        Some(answer("two"))
+    );
+}

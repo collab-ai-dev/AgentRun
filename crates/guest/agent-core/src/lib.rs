@@ -21,9 +21,11 @@ mod error;
 pub mod files;
 mod forward;
 mod frames;
+mod hooks;
 mod operations;
 mod platform;
 mod process;
+mod supervise;
 mod transfer;
 mod writer;
 
@@ -37,3 +39,4 @@ pub use platform::{
     ProcessControl, ProcessInput, ProcessOutput, ReadyEvidence, Signal, SpawnError, SpawnedProcess,
     UploadOpen, UploadSink,
 };
+pub use supervise::{SUPERVISED_MOST, SupervisionTimings};

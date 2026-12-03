@@ -150,6 +150,7 @@ mod linux {
                 launcher: launcher.clone(),
             },
         )));
+        let reclaim_hold = Arc::new(AtomicBool::new(false));
         let guest = Arc::new(LinuxGuest {
             rootfs,
             vm_generation_device: vm_generation_device("/sys/bus/platform/drivers/vmgenid"),
@@ -168,11 +169,19 @@ mod linux {
             application,
             seed: SeedTaker {
                 machine_id_file: MACHINE_ID_FILE.into(),
-                reclaim_hold: Arc::new(AtomicBool::new(false)),
+                reclaim_hold: Arc::clone(&reclaim_hold),
                 sets_clock: pid1,
                 reclaim_min_age_ms: Mutex::new(boot.reclaim_min_age_ms),
                 freezer: Arc::new(crate::freeze::Freezer::of_system()),
             },
+            reclaim: crate::reclaim::Reclaim::new(
+                Arc::new(crate::reclaim::KernelReclaim),
+                crate::reclaim::ReclaimPaths::of_guest(),
+                Arc::new(crate::reclaim::ReclaimHold {
+                    held: reclaim_hold,
+                    floor: AtomicU64::new(0),
+                }),
+            ),
             guard: Arc::clone(&guard_shared),
             oom: Arc::clone(&oom),
             metadata: Arc::new(Metadata {

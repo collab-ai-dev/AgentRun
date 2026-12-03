@@ -1,6 +1,7 @@
 //! The checks the core makes of the operations it runs itself, past what the operation schema
 //! holds: no NUL in what becomes a process's arguments, environment or paths, an atomic upload
-//! that replaces the whole file, and a supervision this agent does not run yet. Every request
+//! that replaces the whole file, and a supervision with a name and, for a liveness, a process on
+//! the guest's network. Every request
 //! reached the core through the schema's check, so its lengths, bounds and counts hold.
 
 use std::collections::BTreeMap;
@@ -11,7 +12,7 @@ use agentrun_guest_wire::operations::{
     TransferDirection,
 };
 
-use crate::error::{invalid, unsupported};
+use crate::error::invalid;
 
 /// Checks a request the core runs itself; every other request is the platform's to check.
 pub(crate) fn check(request: &AgentRequest) -> Result<(), AgentError> {
@@ -27,13 +28,7 @@ pub(crate) fn check(request: &AgentRequest) -> Result<(), AgentError> {
 fn check_exec(request: &ExecRequest) -> Result<(), AgentError> {
     check_process(&request.argv, request.cwd.as_deref(), &request.env)?;
     check_user(&request.run_as)?;
-    if request.supervision.is_some() {
-        if request.name.is_none() {
-            return Err(invalid("a supervision needs a name"));
-        }
-        return Err(unsupported("this agent supervises no execution"));
-    }
-    Ok(())
+    crate::supervise::check(request)
 }
 
 fn check_session(request: &CreateSessionRequest) -> Result<(), AgentError> {

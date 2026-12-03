@@ -90,13 +90,28 @@ fn an_execute_out_of_its_bounds_is_invalid() {
         read("execute", None).unwrap_err().code,
         AgentErrorCode::InvalidRequest
     );
-    // A supervision with a name is well formed, but this agent supervises nothing yet.
+    // A supervision with a name reads; a liveness of a process off the guest's network does not.
+    read(
+        "execute",
+        Some(json!({"argv": ["x"], "name": "n", "supervision": {"restart": "always"}})),
+    )
+    .unwrap();
+    let liveness = json!({"probe": {"kind": "tcp", "port": 80}, "period_ms": 1000, "timeout_ms": 100, "failure_threshold": 1});
+    read(
+        "execute",
+        Some(
+            json!({"argv": ["x"], "name": "n", "supervision": {"liveness": liveness},
+            "confinement": {"kind": "sandbox", "network": "shared", "timeout_ms": 1000}}),
+        ),
+    )
+    .unwrap();
     assert_eq!(
         invalid_code(
             "execute",
-            json!({"argv": ["x"], "name": "n", "supervision": {"restart": "always"}})
+            json!({"argv": ["x"], "name": "n", "supervision": {"liveness": liveness},
+                "confinement": {"kind": "sandbox", "network": "private", "timeout_ms": 1000}})
         ),
-        AgentErrorCode::Unsupported
+        AgentErrorCode::InvalidRequest
     );
 }
 

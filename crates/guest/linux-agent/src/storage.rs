@@ -536,6 +536,15 @@ impl Storage {
         Ok(MountExportResponse { path: exported })
     }
 
+    /// The devices of the scratch disks the agent mounted.
+    pub fn scratch_devices(&self) -> Vec<String> {
+        self.blocks
+            .lock()
+            .values()
+            .map(|block| block.device.clone())
+            .collect()
+    }
+
     /// Answers `mount_block`.
     pub fn mount_block(
         &self,

@@ -46,6 +46,11 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         ready_uptime_us: AtomicU64::new(20),
         births,
         launcher,
+        reclaim: crate::reclaim::Reclaim::new(
+            Arc::new(crate::reclaim::KernelReclaim),
+            crate::reclaim::ReclaimPaths::of_guest(),
+            Arc::new(crate::reclaim::ReclaimHold::default()),
+        ),
         seed: SeedTaker {
             machine_id_file: dir.join("machine-id"),
             reclaim_hold: Arc::new(AtomicBool::new(true)),
@@ -375,6 +380,50 @@ async fn a_restore_seed_writes_the_machine_id_and_releases_the_reclaim_hold() {
         format!("{machine}\n")
     );
     assert!(!platform.seed.reclaim_hold.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn a_hook_runs_as_a_process_of_the_guest_with_the_sandbox_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let platform = Arc::new(guest(dir.path()));
+    platform
+        .environment
+        .lock()
+        .entries
+        .insert("FROM_SANDBOX".to_string(), "s".to_string());
+    let agent = Agent::new(Arc::clone(&platform), AgentBounds::DEFAULT);
+    let mut host = Host::connect(&agent);
+    host.hello(None).await;
+    let script = "test \"$FROM_SANDBOX$OWN$AGENTRUN_HOOK$AGENTRUN_HOOK_REASON\" = \
+                  sobefore_checkpointcheckpoint || exit 9; echo failing >&2; exit 2";
+    let id = host
+        .request(
+            "set_hooks",
+            Some(json!({
+                "env": {"OWN": "o"},
+                "before_checkpoint": {
+                    "action": {"kind": "exec", "argv": ["/bin/sh", "-c", script]},
+                    "mode": "sync",
+                    "on_failure": "abort",
+                    "timeout_ms": 10_000,
+                },
+            })),
+        )
+        .await;
+    assert_eq!(host.answer(id).await, AgentResponse::HooksSet);
+    let id = host
+        .request(
+            "run_hook",
+            Some(json!({"point": "before_checkpoint", "reason": "checkpoint", "wait_ms": 10_000})),
+        )
+        .await;
+    let AgentResponse::HookRan(ran) = host.answer(id).await else {
+        panic!("no hook ran");
+    };
+    assert_eq!(ran.exit_code, Some(2), "{ran:?}");
+    assert_eq!(ran.stderr_tail.as_deref(), Some("failing\n"));
+    // A freeze holds the supervised checks.
+    assert!(!platform.checks_held());
 }
 
 #[test]

@@ -60,6 +60,8 @@ pub struct LinuxGuest {
     pub storage: crate::storage::Storage,
     /// What a memory resize writes once the plugged memory is online.
     pub resize: crate::memory::Resize,
+    /// The reclaim steps before a capture.
+    pub reclaim: crate::reclaim::Reclaim,
 }
 
 impl std::fmt::Debug for LinuxGuest {
@@ -331,6 +333,9 @@ impl GuestPlatform for LinuxGuest {
                 .storage
                 .unmount_block(&crate::storage::KernelMounts, &request)
                 .map(AgentResponse::BlockUnmounted),
+            AgentRequest::ReclaimGuest(request) => Ok(AgentResponse::GuestReclaimed(
+                self.reclaim.run(&request, &self.storage.scratch_devices()),
+            )),
             AgentRequest::SetOnlineVcpus(request) => {
                 crate::cpus::Cpus::new(crate::cpus::CPU_DIR, crate::cpus::WRITE_BOUND)
                     .set_online(&request)
@@ -353,6 +358,19 @@ impl GuestPlatform for LinuxGuest {
                 request.operation()
             ))),
         }
+    }
+
+    fn sandbox_environment(&self) -> Vec<(String, String)> {
+        self.environment
+            .lock()
+            .entries
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect()
+    }
+
+    fn checks_held(&self) -> bool {
+        self.seed.freezer.holds()
     }
 
     fn note(&self, line: &str) {
