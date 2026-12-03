@@ -268,3 +268,152 @@ fn a_lineage_whose_regions_disagree_with_its_size_is_refused() {
         "{error:?}"
     );
 }
+
+/// A file of `pages` pages at their offsets: each `(page, byte)` written whole, the rest holes.
+fn round_file(path: &std::path::Path, pages: u64, written: &[(u64, u8)]) {
+    use std::os::unix::fs::FileExt;
+    let file = File::create(path).unwrap();
+    file.set_len(pages * PAGE).unwrap();
+    for (page, byte) in written {
+        file.write_all_at(&vec![*byte; PAGE as usize], page * PAGE)
+            .unwrap();
+    }
+}
+
+fn over<'a>(
+    file: &'a std::path::Path,
+    parent: Option<ChainIdentity>,
+    subject: ArtifactId,
+) -> GenerationOver<'a> {
+    GenerationOver {
+        file,
+        parent,
+        regions: None,
+        vmm: None,
+        state: None,
+        compression: Compression::Lz4,
+        subject,
+        producer: "agentrun-test 1",
+        reserve: 1,
+        owned: None,
+    }
+}
+
+#[test]
+fn rounds_are_generations_over_the_round_before_and_the_stop_names_the_vmm() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let subject = checkpoint.artifact;
+    // Round 1 of a booted guest: a seed, every page it did not copy zero.
+    let first = root.path().join("1.memory");
+    round_file(&first, PAGES, &[(1, 0x11), (2, 0x12), (3, 0x13)]);
+    let one = encode_over(&store, &over(&first, None, subject), &Stop::new()).unwrap();
+    let document = one.document.document();
+    assert_eq!(document.generations.len(), 1);
+    assert_eq!(document.vmm.backend, ROUNDS_VMM);
+    assert_eq!(document.state.size, 0);
+    let mut expected = vec![0u8; (PAGES * PAGE) as usize];
+    for (page, byte) in [(1u64, 0x11u8), (2, 0x12), (3, 0x13)] {
+        expected[(page * PAGE) as usize..((page + 1) * PAGE) as usize].fill(byte);
+    }
+    assert_eq!(read_memory(document, &from_store(&store)), expected);
+
+    // Round 2 owns only what it copied: a page rewritten, and a page written with zeros.
+    let second = root.path().join("2.memory");
+    round_file(&second, PAGES, &[(2, 0x22), (3, 0)]);
+    // Where the filesystem shows no holes page by page, the round's pages are named.
+    let named: Vec<std::ops::Range<u64>> = std::iter::once(2 * PAGE..4 * PAGE).collect();
+    let holes = shows_holes(root.path()).unwrap();
+    if !holes {
+        assert!(matches!(
+            encode_over(
+                &store,
+                &over(&second, Some(one.identity()), subject),
+                &Stop::new()
+            ),
+            Err(crate::PublicationError::Refused { .. })
+        ));
+    }
+    let two = encode_over(
+        &store,
+        &GenerationOver {
+            owned: (!holes).then_some(&named[..]),
+            ..over(&second, Some(one.identity()), subject)
+        },
+        &Stop::new(),
+    )
+    .unwrap();
+    let document = two.document.document();
+    assert_eq!(document.generations.len(), 2);
+    assert_eq!(document.generations[1].owned_pages, 2);
+    assert_eq!(document.generations[1].zero_pages, 1);
+    expected[(2 * PAGE) as usize..(3 * PAGE) as usize].fill(0x22);
+    expected[(3 * PAGE) as usize..(4 * PAGE) as usize].fill(0);
+    assert_eq!(read_memory(document, &from_store(&store)), expected);
+
+    // The stop names the regions, the VMM and its state.
+    let stop = root.path().join("diff.memory");
+    round_file(&stop, PAGES, &[(9, 0x99)]);
+    let named: Vec<std::ops::Range<u64>> = std::iter::once(9 * PAGE..10 * PAGE).collect();
+    let regions = [Region {
+        guest_base: 0,
+        len: PAGES * PAGE,
+    }];
+    let last = encode_over(
+        &store,
+        &GenerationOver {
+            regions: Some(&regions),
+            vmm: Some(VmmIdentity {
+                backend: "firecracker".to_owned(),
+                snapshot_format: "firecracker-14".to_owned(),
+                cpu_template: "T2S".to_owned(),
+            }),
+            state: Some(&checkpoint.dir.join("vmstate.bin")),
+            reserve: 0,
+            owned: (!holes).then_some(&named[..]),
+            ..over(&stop, Some(two.identity()), subject)
+        },
+        &Stop::new(),
+    )
+    .unwrap();
+    let document = last.document.document();
+    assert_eq!(document.generations.len(), 3);
+    assert_eq!(document.vmm.backend, "firecracker");
+    assert_eq!(document.state.size, 8192);
+    expected[(9 * PAGE) as usize..(10 * PAGE) as usize].fill(0x99);
+    assert_eq!(read_memory(document, &from_store(&store)), expected);
+    assert!(last.objects.iter().all(|o| store.holds(&o.name, o.size)));
+}
+
+#[test]
+fn a_generation_past_the_deepest_or_of_another_checkpoint_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let file = root.path().join("1.memory");
+    round_file(&file, PAGES, &[(1, 0x11)]);
+    let one = encode_over(
+        &store,
+        &over(&file, None, checkpoint.artifact),
+        &Stop::new(),
+    )
+    .unwrap();
+    let deep = GenerationOver {
+        reserve: usize::from(MAX_GENERATION_DEPTH) - 1,
+        ..over(&file, Some(one.identity()), checkpoint.artifact)
+    };
+    assert!(matches!(
+        encode_over(&store, &deep, &Stop::new()),
+        Err(crate::PublicationError::TooLarge { .. })
+    ));
+    let named: Vec<std::ops::Range<u64>> = std::iter::once(PAGE..2 * PAGE).collect();
+    let other = GenerationOver {
+        owned: Some(&named[..]),
+        ..over(&file, Some(one.identity()), crate::testkit::artifact())
+    };
+    assert!(matches!(
+        encode_over(&store, &other, &Stop::new()),
+        Err(crate::PublicationError::Refused { .. })
+    ));
+}

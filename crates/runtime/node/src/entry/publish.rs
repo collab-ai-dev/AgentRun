@@ -635,6 +635,61 @@ fn lineage_plan<D: Driver + 'static>(
 }
 
 impl<D: Driver + 'static> Engine<D> {
+    /// The memory's encode plan of a running handoff's held capture taken after rounds: its
+    /// diff encoded by the publisher that encoded the rounds as the last generation of their
+    /// chain, which the pending encode names, and taken by the publication as a sealed chain
+    /// standing for the diff file. None
+    /// where no encode over a chain is owed.
+    fn over_rounds_plan(
+        &self,
+        checkpoint: &crate::engine::CheckpointRecord,
+        artifact: ArtifactId,
+    ) -> Result<
+        Option<(
+            agentrun_publication::MemoryPlan,
+            agentrun_identity::ChainIdentity,
+        )>,
+    > {
+        let core = &self.core;
+        let Some(parent) = self.pending_parent(artifact)? else {
+            return Ok(None);
+        };
+        let directory = std::path::Path::new(&checkpoint.directory);
+        let unavailable = |what: String| EngineError::ArtifactUnavailable {
+            what,
+            location: snafu::location!(),
+        };
+        // The capture holds only the pages written since the last round: without the rounds'
+        // chain its memory is not whole, so a failure refuses the publication.
+        let layout = core
+            .driver
+            .memory_diff_layout(directory)
+            .map_err(|error| unavailable(format!("the diff of {artifact}: {error}")))?
+            .ok_or_else(|| unavailable(format!("{artifact} holds no diff over its rounds")))?;
+        let chain = core
+            .publication
+            .encode_stop(&crate::subsystems::StopEncode {
+                artifact,
+                dir: directory,
+                layout: &layout,
+                cpu_template: &checkpoint.cpu_template,
+                parent,
+            })
+            .map_err(|error| {
+                unavailable(format!(
+                    "the memory of {artifact} over its rounds' chain {parent}: {error}"
+                ))
+            })?;
+        tracing::info!(%artifact, %parent, %chain, "a held capture's diff is encoded over its rounds");
+        Ok(Some((
+            agentrun_publication::MemoryPlan::Sealed {
+                file: layout.image,
+                chain,
+            },
+            chain,
+        )))
+    }
+
     /// Ensures the publication of a checkpoint the node holds: the first ensure writes the job's
     /// row, every later one finds it. Never refused for want of a turn: the schedule turns the
     /// oldest owed jobs as turns free.
@@ -656,6 +711,14 @@ impl<D: Driver + 'static> Engine<D> {
         }
         if order.encode.memory.is_none() {
             order.encode.memory = memory_plan(core, &checkpoint)?;
+        }
+        if order.encode.memory.is_none()
+            && let Some((plan, chain)) = self.over_rounds_plan(&checkpoint, order.artifact_id)?
+        {
+            if let Some(artifact) = order.encode.artifact.as_mut() {
+                artifact.memory_chain = Some(chain);
+            }
+            order.encode.memory = Some(plan);
         }
         if order.encode.memory.is_none() {
             // A layered checkpoint's memory is encoded here, once per artifact; a second caller

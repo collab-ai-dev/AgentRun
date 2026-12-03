@@ -73,6 +73,10 @@ pub struct EncodeRecord {
     /// The selected result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<SelectedRecord>,
+    /// The chain the memory is one more generation of: a running handoff's rounds, which the
+    /// held capture's diff completes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 impl EncodeRecord {
@@ -81,7 +85,15 @@ impl EncodeRecord {
         EncodeRecord {
             state: "pending".to_owned(),
             selected: None,
+            parent: None,
         }
+    }
+
+    /// The chain it is one more generation of.
+    pub fn parent(&self) -> Option<ChainIdentity> {
+        self.parent
+            .as_deref()
+            .and_then(|text| ChainIdentity::parse(text).ok())
     }
 }
 
@@ -414,6 +426,36 @@ pub(crate) fn end_pause_encode<D: Driver + 'static>(core: &Core<D>, sandbox: San
     }
 }
 
+/// Owes the encode of the memory of `artifact`, a running handoff's held capture taken after
+/// rounds, as one more generation of the rounds' chain `parent`: a pending row the pause owns,
+/// written once.
+pub(crate) fn owe_encode_over<D: Driver + 'static>(
+    core: &Core<D>,
+    artifact: ArtifactId,
+    sandbox: SandboxId,
+    parent: ChainIdentity,
+) -> Result<()> {
+    let record = EncodeRecord {
+        parent: Some(parent.to_string()),
+        ..EncodeRecord::pending()
+    };
+    let body = BodyCodec::json(TABLE, &record).context(StoreSnafu)?;
+    core.store
+        .node()
+        .write(WriterUse::StepRecords, |txn| {
+            if txn.memory_encode(&artifact)?.is_none() {
+                txn.put_memory_encode(&MemoryEncodeRow {
+                    artifact_id: artifact,
+                    sandbox_id: sandbox,
+                    owner: agentrun_node_store::EncodeOwner::Pause,
+                    body: body.clone(),
+                })?;
+            }
+            Ok(())
+        })
+        .context(StoreSnafu)
+}
+
 /// Polls a future that never waits (every store call above is answered at once) to its end.
 fn at_once<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
@@ -452,6 +494,22 @@ impl<D: Driver + 'static> Engine<D> {
                 Ok(())
             })
             .context(StoreSnafu)
+    }
+
+    /// The chain the pending encode of `artifact` is one more generation of, where a row owes
+    /// one.
+    pub(crate) fn pending_parent(&self, artifact: ArtifactId) -> Result<Option<ChainIdentity>> {
+        let row = self
+            .core
+            .store
+            .node()
+            .read(|view| view.memory_encode(&artifact))
+            .context(StoreSnafu)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let record: EncodeRecord = row.body.decode(TABLE).context(StoreSnafu)?;
+        Ok(record.parent())
     }
 
     /// Settles the encode of `artifact` from its row: encodes with `encoder` only where the

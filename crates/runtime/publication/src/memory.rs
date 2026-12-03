@@ -143,6 +143,14 @@ pub struct LineageInput<'a> {
 enum Pages<'a> {
     /// A full image: its holes read as zero and are not read.
     Image(&'a File),
+    /// A file of pages at their image offsets, perhaps shorter than the image: its holes and
+    /// what lies past its end are not read.
+    File(&'a File),
+    /// A file of pages at their image offsets, of which only the runs named are read.
+    Named {
+        file: &'a File,
+        runs: &'a [std::ops::Range<u64>],
+    },
     /// The chain's view over its base: only the runs the base holds data in or a layer owns
     /// are read, each page from the layer that holds it.
     Chain {
@@ -290,6 +298,203 @@ pub fn encode_lineage(
     outcome
 }
 
+/// What the chains of a running handoff's rounds name of the VMM until the stop's capture names
+/// its own.
+pub const ROUNDS_VMM: &str = "rounds";
+
+/// One more generation of a running handoff's chain: a round's pages, or the stop's.
+#[derive(Clone, Debug)]
+pub struct GenerationOver<'a> {
+    /// The pages, at their image offsets: each page the file holds data in is owned, and a
+    /// hole is not; what lies past its end is a hole.
+    pub file: &'a Path,
+    /// The chain it is one more generation of; none for a guest's first round, whose memory
+    /// holds no page but those the round copied: a seed, every page it does not hold zero.
+    pub parent: Option<ChainIdentity>,
+    /// The guest's regions; none keeps the parent's, or makes a first round's one region of
+    /// the file's length.
+    pub regions: Option<&'a [Region]>,
+    /// The VMM; none keeps the parent's, or names [`ROUNDS_VMM`].
+    pub vmm: Option<VmmIdentity>,
+    /// The VMM state file; none keeps the parent's, or names an empty state.
+    pub state: Option<&'a Path>,
+    /// How the data is stored.
+    pub compression: Compression,
+    /// The artifact the chain realizes.
+    pub subject: ArtifactId,
+    /// The producer build the document names.
+    pub producer: &'a str,
+    /// The generations that must stay free beside this one (a round leaves one for the stop).
+    pub reserve: usize,
+    /// The byte runs of the pages it owns, where the caller names them; none takes the file's
+    /// data runs, on a filesystem that shows holes page by page.
+    pub owned: Option<&'a [std::ops::Range<u64>]>,
+}
+
+/// Encodes one more generation of a running handoff's chain: a round's or the stop's pages,
+/// over the round before. It compares nothing: each page the file holds is stored, a zero page
+/// as zero.
+pub fn encode_over(
+    store: &PublicationStore,
+    input: &GenerationOver<'_>,
+    stop: &Stop,
+) -> Result<EncodedMemory> {
+    let file = File::open(input.file).context(IoSnafu {
+        op: "open",
+        path: input.file,
+    })?;
+    let len = file
+        .metadata()
+        .context(IoSnafu {
+            op: "stat",
+            path: input.file,
+        })?
+        .len();
+    let parent = input
+        .parent
+        .map(|chain| stored_document(store, chain))
+        .transpose()?;
+    if let Some(parent) = &parent
+        && parent.subject != input.subject
+    {
+        return refused(format!(
+            "a parent chain whose subject is {}",
+            parent.subject
+        ));
+    }
+    let image = [Region {
+        guest_base: 0,
+        len: len.div_ceil(PAGE_SIZE) * PAGE_SIZE,
+    }];
+    let regions: Vec<Region> = match (input.regions, &parent) {
+        (Some(regions), _) => regions.to_vec(),
+        (None, Some(parent)) => parent.regions.clone(),
+        (None, None) => image.to_vec(),
+    };
+    let pages = regions
+        .iter()
+        .map(|r| r.len / PAGE_SIZE)
+        .fold(0u64, u64::saturating_add);
+    if pages == 0
+        || len > pages * PAGE_SIZE
+        || parent
+            .as_ref()
+            .is_some_and(|parent| parent.total_pages() != pages)
+    {
+        return refused(format!(
+            "a generation of {len} bytes over regions of {pages} pages"
+        ));
+    }
+    let depth = parent.as_ref().map_or(0, |parent| parent.generations.len());
+    if depth + 1 + input.reserve > usize::from(MAX_GENERATION_DEPTH) {
+        return TooLargeSnafu {
+            reason: "a memory chain at its deepest",
+        }
+        .fail();
+    }
+    if input.compression != Compression::None
+        && (pages * PAGE_SIZE).div_ceil(FRAME_BYTES) > MAX_FRAMES
+    {
+        return TooLargeSnafu {
+            reason: "compressed memory above 1 TiB",
+        }
+        .fail();
+    }
+    // An extension owns the pages its file holds data in: a filesystem that shows no holes
+    // would make it own every page, each hole as zero over the round before.
+    if parent.is_some()
+        && input.owned.is_none()
+        && !shows_holes(input.file.parent().unwrap_or(Path::new(".")))?
+    {
+        return refused("a generation over a filesystem that shows no holes");
+    }
+    let (staged, out) = store.create_staged("generation")?;
+    let named;
+    let source = match input.owned {
+        Some(runs) => {
+            named = runs.to_vec();
+            Pages::Named {
+                file: &file,
+                runs: &named,
+            }
+        }
+        None => Pages::File(&file),
+    };
+    let generation = encode_generation(
+        store,
+        &GenerationInput {
+            source: &source,
+            path: input.file,
+            pages,
+            compression: input.compression,
+            owned_only: parent.is_some(),
+        },
+        &staged,
+        out,
+        stop,
+    );
+    let _ = std::fs::remove_file(&staged);
+    let generation = generation?;
+    let state = match (input.state, &parent) {
+        (Some(path), _) => link_state(store, path)?,
+        (None, Some(parent)) => parent.state.clone(),
+        (None, None) => put_content(store, &[], DATA_MEDIA_TYPE)?.chain_object(),
+    };
+    let rounds = || VmmIdentity {
+        backend: ROUNDS_VMM.to_owned(),
+        snapshot_format: ROUNDS_VMM.to_owned(),
+        cpu_template: ROUNDS_VMM.to_owned(),
+    };
+    let vmm = match (&input.vmm, &parent) {
+        (Some(vmm), _) => vmm.clone(),
+        (None, Some(parent)) => parent.vmm.clone(),
+        (None, None) => rounds(),
+    };
+    let mut generations = parent
+        .as_ref()
+        .map(|parent| parent.generations.clone())
+        .unwrap_or_default();
+    generations.push(generation);
+    let document = MemoryChainDocument {
+        minimum_reader_major: CHAIN_MAJOR,
+        subject: input.subject,
+        regions,
+        vmm,
+        generations,
+        state,
+        max_generation_depth: MAX_GENERATION_DEPTH,
+        producer: input.producer.to_owned(),
+        prefetch: Vec::new(),
+    }
+    .freeze()
+    .context(FormatSnafu {
+        what: "a memory chain document",
+    })?;
+    finish(store, document)
+}
+
+/// Whether the filesystem of `dir` shows a file's holes page by page: a probe of 16 pages whose
+/// second page alone is written must read as data there and nowhere else.
+pub fn shows_holes(dir: &Path) -> Result<bool> {
+    // Elsewhere (APFS) a file's holes come and go with how it was written.
+    if !cfg!(target_os = "linux") {
+        return Ok(false);
+    }
+    let probe = dir.join(format!(".hole-probe-{}", std::process::id()));
+    let outcome = (|| -> std::io::Result<bool> {
+        let file = File::create(&probe)?;
+        file.set_len(16 * PAGE_SIZE)?;
+        file.write_all_at(&[1u8; PAGE_SIZE as usize], PAGE_SIZE)?;
+        let runs = DataExtents::collect(&file, 0..16 * PAGE_SIZE).map_err(std::io::Error::other)?;
+        Ok(matches!(runs.as_slice(), [only] if *only == (PAGE_SIZE..2 * PAGE_SIZE)))
+    })();
+    let _ = std::fs::remove_file(&probe);
+    outcome.context(IoSnafu {
+        op: "probe the holes of",
+        path: dir,
+    })
+}
+
 /// The byte runs of the pages a bitmap of `pages` pages sets, in order.
 fn page_runs(words: &[u64], pages: u64) -> Vec<std::ops::Range<u64>> {
     let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
@@ -318,9 +523,81 @@ fn encode_pages(
     file: File,
     stop: &Stop,
 ) -> Result<EncodedMemory> {
+    let generation = encode_generation(
+        store,
+        &GenerationInput {
+            source,
+            path: input.image,
+            pages,
+            compression: input.compression,
+            owned_only: false,
+        },
+        staged,
+        file,
+        stop,
+    )?;
+    let state = link_state(store, input.state)?;
+    let document = MemoryChainDocument {
+        minimum_reader_major: CHAIN_MAJOR,
+        subject: input.subject,
+        regions: input.regions.to_vec(),
+        vmm: input.vmm.clone(),
+        generations: vec![generation],
+        state,
+        max_generation_depth: MAX_GENERATION_DEPTH,
+        producer: input.producer.to_owned(),
+        prefetch: Vec::new(),
+    }
+    .freeze()
+    .context(FormatSnafu {
+        what: "a memory chain document",
+    })?;
+    finish(store, document)
+}
+
+/// Stores the VMM state file at `path` by its content; answers the object.
+fn link_state(store: &PublicationStore, path: &Path) -> Result<ChainObject> {
+    let digest = hash_file(path)?;
+    let name = ObjectName::Content(digest);
+    let size = std::fs::metadata(path)
+        .context(IoSnafu { op: "stat", path })?
+        .len();
+    store.link_object(&name, path, size)?;
+    Ok(ChainObject {
+        media_type: DATA_MEDIA_TYPE.to_owned(),
+        name,
+        size,
+    })
+}
+
+/// What one generation is encoded from.
+struct GenerationInput<'a, 'b> {
+    source: &'a Pages<'b>,
+    /// The file the pages are read from, for errors.
+    path: &'a Path,
+    /// The guest's pages.
+    pages: u64,
+    compression: Compression,
+    /// Whether the generation owns only the pages the source's runs cover (an extension), or
+    /// every page, the rest as zero (a seed).
+    owned_only: bool,
+}
+
+/// Encodes one generation into the store: its owned and zero bitmaps and its data, the data
+/// pages in page order.
+fn encode_generation(
+    store: &PublicationStore,
+    input: &GenerationInput<'_, '_>,
+    staged: &Path,
+    file: File,
+    stop: &Stop,
+) -> Result<Generation> {
+    let pages = input.pages;
+    let source = input.source;
     let mut zero_words = vec![0u64; pages.div_ceil(64) as usize];
-    let mut set_zero = |page: u64| {
-        if let Some(word) = zero_words.get_mut((page / 64) as usize) {
+    let mut owned_words = vec![0u64; pages.div_ceil(64) as usize];
+    let set = |words: &mut Vec<u64>, page: u64| {
+        if let Some(word) = words.get_mut((page / 64) as usize) {
             *word |= 1 << (page % 64);
         }
     };
@@ -344,21 +621,27 @@ fn encode_pages(
     };
     let mut packed = Sha256::new();
     let mut data_pages = 0u64;
+    let mut owned_pages = 0u64;
     let mut buf = vec![0u8; (PIECE_PAGES * PAGE_SIZE) as usize];
     let mut next = 0u64;
     let size = pages * PAGE_SIZE;
     let runs: Box<dyn Iterator<Item = Result<std::ops::Range<u64>>> + '_> = match source {
-        Pages::Image(image) => Box::new(
+        Pages::Image(image) | Pages::File(image) => Box::new(
             DataExtents::new(image, 0..size)
-                .map(|run| run.context(ExtentsSnafu { path: input.image })),
+                .map(|run| run.context(ExtentsSnafu { path: input.path })),
         ),
         Pages::Chain { runs, .. } => Box::new(runs.iter().cloned().map(Ok)),
+        Pages::Named { runs, .. } => Box::new(runs.iter().cloned().map(Ok)),
     };
     for run in runs {
         let run = run?;
         let first = (run.start / PAGE_SIZE).max(next);
         let end = run.end.div_ceil(PAGE_SIZE).min(pages);
-        (next..first).for_each(&mut set_zero);
+        if !input.owned_only {
+            for page in next..first {
+                set(&mut zero_words, page);
+            }
+        }
         let mut page = first;
         while page < end {
             stop.check()?;
@@ -370,16 +653,25 @@ fn encode_pages(
                         .read_exact_at(piece, page * PAGE_SIZE)
                         .context(IoSnafu {
                             op: "read",
-                            path: input.image,
+                            path: input.path,
                         })?
+                }
+                Pages::File(file) | Pages::Named { file, .. } => {
+                    read_full(file, piece, page * PAGE_SIZE).context(IoSnafu {
+                        op: "read",
+                        path: input.path,
+                    })?
                 }
                 Pages::Chain { reader, .. } => {
                     reader.read(page * PAGE_SIZE, piece).context(ChainSnafu)?
                 }
             }
             for (i, bytes) in piece.chunks_exact(PAGE_SIZE as usize).enumerate() {
+                let at = page + i as u64;
+                set(&mut owned_words, at);
+                owned_pages += 1;
                 if bytes.iter().all(|&b| b == 0) {
-                    set_zero(page + i as u64);
+                    set(&mut zero_words, at);
                 } else {
                     sink.push(bytes, staged)?;
                     packed.update(bytes);
@@ -390,18 +682,22 @@ fn encode_pages(
         }
         next = next.max(end);
     }
-    (next..pages).for_each(&mut set_zero);
-    let packed: [u8; 32] = packed.finalize().into();
-
-    let mut owned_words = vec![u64::MAX; pages.div_ceil(64) as usize];
-    if let Some(last) = owned_words.last_mut()
-        && !pages.is_multiple_of(64)
-    {
-        *last = (1u64 << (pages % 64)) - 1;
+    if !input.owned_only {
+        for page in next..pages {
+            set(&mut zero_words, page);
+        }
+        owned_words.fill(u64::MAX);
+        if let Some(last) = owned_words.last_mut()
+            && !pages.is_multiple_of(64)
+        {
+            *last = (1u64 << (pages % 64)) - 1;
+        }
+        owned_pages = pages;
     }
+    let packed: [u8; 32] = packed.finalize().into();
     let owned = put_bitmap(store, &owned_words, pages)?;
     let zero = put_bitmap(store, &zero_words, pages)?;
-    let zero_pages = pages - data_pages;
+    let zero_pages = owned_pages - data_pages;
 
     let data = match sink {
         _ if data_pages == 0 => GenerationData::Empty,
@@ -444,41 +740,31 @@ fn encode_pages(
             }
         }
     };
-    let state_digest = hash_file(input.state)?;
-    let state_name = ObjectName::Content(state_digest);
-    let state_size = std::fs::metadata(input.state)
-        .context(IoSnafu {
-            op: "stat",
-            path: input.state,
-        })?
-        .len();
-    store.link_object(&state_name, input.state, state_size)?;
-    let document = MemoryChainDocument {
-        minimum_reader_major: CHAIN_MAJOR,
-        subject: input.subject,
-        regions: input.regions.to_vec(),
-        vmm: input.vmm.clone(),
-        generations: vec![Generation {
-            owned: owned.chain_object(),
-            zero: zero.chain_object(),
-            data,
-            owned_pages: pages,
-            zero_pages,
-        }],
-        state: ChainObject {
-            media_type: DATA_MEDIA_TYPE.to_owned(),
-            name: state_name,
-            size: state_size,
-        },
-        max_generation_depth: MAX_GENERATION_DEPTH,
-        producer: input.producer.to_owned(),
-        prefetch: Vec::new(),
+    Ok(Generation {
+        owned: owned.chain_object(),
+        zero: zero.chain_object(),
+        data,
+        owned_pages,
+        zero_pages,
+    })
+}
+
+/// Reads all of `buf` at `offset`; past the file's end reads as zero.
+fn read_full(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < buf.len() {
+        let n = match file.read_at(&mut buf[done..], offset + done as u64) {
+            Ok(n) => n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if n == 0 {
+            buf[done..].fill(0);
+            break;
+        }
+        done += n;
     }
-    .freeze()
-    .context(FormatSnafu {
-        what: "a memory chain document",
-    })?;
-    finish(store, document)
+    Ok(())
 }
 
 fn finish(
@@ -602,20 +888,18 @@ fn verify_frames(
     Ok(())
 }
 
-/// The chain the control process encoded into the store: its document checked against its
-/// identity and the artifact, and every object it names held at its size.
-pub fn sealed_chain(
+/// The document of the chain `chain` the store holds, checked against its identity.
+fn stored_document(
     store: &PublicationStore,
     chain: ChainIdentity,
-    subject: ArtifactId,
-) -> Result<EncodedMemory> {
+) -> Result<Frozen<MemoryChainDocument>> {
     let name = ObjectName::Content(ObjectDigest::from_bytes(*chain.as_bytes()));
     let path = store.object_path(&name);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return GoneSnafu {
-                what: format!("the sealed memory chain {chain}"),
+                what: format!("the memory chain {chain}"),
             }
             .fail();
         }
@@ -627,7 +911,7 @@ pub fn sealed_chain(
         }
     };
     let document = MemoryChainDocument::decode(&bytes).context(FormatSnafu {
-        what: "a sealed memory chain document",
+        what: "a stored memory chain document",
     })?;
     if document.identity() != chain {
         return VerifySnafu {
@@ -635,6 +919,17 @@ pub fn sealed_chain(
         }
         .fail();
     }
+    Ok(document)
+}
+
+/// The chain the control process encoded into the store: its document checked against its
+/// identity and the artifact, and every object it names held at its size.
+pub fn sealed_chain(
+    store: &PublicationStore,
+    chain: ChainIdentity,
+    subject: ArtifactId,
+) -> Result<EncodedMemory> {
+    let document = stored_document(store, chain)?;
     if document.subject != subject {
         return refused(format!(
             "a sealed chain whose subject is {}",

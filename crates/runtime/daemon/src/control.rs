@@ -21,7 +21,7 @@ use agentrun_metrics::Registry;
 use agentrun_node::egress::EgressSupervisor;
 use agentrun_node::subsystems::{
     ArchiveAuthority, GuestAgent, LinkedGuest, LocalAssembly, LocalSettings, NetPlane, NoLink,
-    PublishedReader, RemoteBackings, RemoteChannel, RemotePublication, StartAssembly,
+    PublishedReader, RemoteBackings, RemoteChannel, RemotePublication, RoundEncoder, StartAssembly,
 };
 use agentrun_node::{Background, Engine, EngineParts, EngineSettings, NodeIdentity};
 use agentrun_node_api::{
@@ -1004,6 +1004,8 @@ impl<B: Backend> ControlProcess<B> {
             &data_dir,
             &settings,
         )?);
+        // The node encodes a running handoff's rounds into its own publication store.
+        let rounds = RoundEncoder::of(&settings);
         let mut parts = EngineParts::new(settings, store, driver, node_identity, guest, assembly);
         // The host's memory as it stands now: the first admission reads no placeholder.
         if let Some(reading) = std::fs::read_to_string("/proc/meminfo")
@@ -1023,7 +1025,7 @@ impl<B: Backend> ControlProcess<B> {
         // A start of a published checkpoint the node does not hold reads its root through the
         // remote process.
         let published = Arc::new(PublishedReader::new(Arc::new(remote.clone())));
-        parts.publication = Arc::new(RemotePublication::new(remote));
+        parts.publication = Arc::new(RemotePublication::new(remote).with_rounds(rounds));
         if let Some(archives) = archives {
             parts.archives = archives;
         }

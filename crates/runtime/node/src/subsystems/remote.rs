@@ -930,6 +930,7 @@ impl RemoteStore for RemoteChannel {
 pub struct RemotePublication {
     channel: RemoteChannel,
     jobs: Mutex<AHashMap<SandboxId, Vec<(ArtifactId, u64)>>>,
+    rounds: Option<super::RoundEncoder>,
 }
 
 impl RemotePublication {
@@ -938,7 +939,15 @@ impl RemotePublication {
         RemotePublication {
             channel,
             jobs: Mutex::new(AHashMap::new()),
+            rounds: None,
         }
+    }
+
+    /// The publication carries a running handoff's rounds, which `rounds` encodes into the
+    /// node's publication store.
+    pub fn with_rounds(mut self, rounds: super::RoundEncoder) -> Self {
+        self.rounds = Some(rounds);
+        self
     }
 
     /// The jobs of `sandbox` in flight.
@@ -948,6 +957,36 @@ impl RemotePublication {
 }
 
 impl Publication for RemotePublication {
+    fn encodes_rounds(&self) -> bool {
+        self.rounds.is_some()
+    }
+
+    fn encode_round(
+        &self,
+        round: &super::RoundEncode<'_>,
+    ) -> Result<super::EncodedRound, BoxError> {
+        match &self.rounds {
+            Some(rounds) => rounds.encode(round),
+            None => Err(BoxError::new(crate::error::EngineError::Unsupported {
+                what: "a round's encode on a node that encodes no round".to_owned(),
+                location: snafu::location!(),
+            })),
+        }
+    }
+
+    fn encode_stop(
+        &self,
+        stop: &super::StopEncode<'_>,
+    ) -> Result<agentrun_identity::ChainIdentity, BoxError> {
+        match &self.rounds {
+            Some(rounds) => rounds.encode_stop(stop),
+            None => Err(BoxError::new(crate::error::EngineError::Unsupported {
+                what: "a stop's encode on a node that encodes no round".to_owned(),
+                location: snafu::location!(),
+            })),
+        }
+    }
+
     fn stop(&self, sandbox: SandboxId) -> Result<(), BoxError> {
         let jobs = self.jobs.lock().remove(&sandbox).unwrap_or_default();
         for (artifact, fence) in jobs {

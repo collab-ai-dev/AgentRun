@@ -585,6 +585,15 @@ pub trait Driver: Send + Sync {
         Ok(None)
     }
 
+    /// The layout of a checkpoint's memory where the checkpoint holds only the pages written
+    /// since the guest was paged in, as a diff file at their image offsets: the regions back to
+    /// back as in an image, the VMM's state file, `image` the diff file in the checkpoint's
+    /// directory. None for any other checkpoint, or a backend that says nothing.
+    fn memory_diff_layout(&self, dir: &Path) -> Result<Option<MemoryImageLayout>> {
+        let _ = dir;
+        Ok(None)
+    }
+
     /// Checks that this node can restore a checkpoint.
     fn validate_snapshot(&self, dir: &Path) -> Result<()> {
         let _ = dir;

@@ -161,8 +161,19 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
     };
     kp::kp_p3(&operation);
     // The held capture is the rest of the rounds, which the VMM's journal keeps until the
-    // commit is decided; their directory has served its purpose.
+    // commit is decided: its memory is owed as one more generation of their chain. Then their
+    // directory has served its purpose.
+    let owed = crate::entry::rounds::owe_stop(core, run, sandbox);
     crate::entry::rounds::remove_rounds(&run.directory);
+    if let Err(error) = owed {
+        // Nothing names the capture yet: the VM ends, and the seal's failure ends the run.
+        if let Err((handle, _)) = core.end_vm(operation, live)
+            && let Some(live) = handle
+        {
+            core.live.outlive(live);
+        }
+        return Err(seal_failed(core, pausing, checkpointing, error)?);
+    }
     capture.dir = run.directory.clone();
     let captured = Captured {
         capture: capture.clone(),

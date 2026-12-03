@@ -470,3 +470,161 @@ fn memory_chain(value: &serde_json::Value) -> Option<serde_json::Value> {
         _ => None,
     }
 }
+
+/// A running handoff's plan that takes up to `max_rounds` rounds.
+fn running_handoff(max_rounds: u32) -> crate::engine::HandoffRecord {
+    crate::engine::HandoffRecord {
+        plan: serde_json::json!({
+            "migration": "test",
+            "mode": {
+                "kind": "running",
+                "stop_timeout_secs": 20,
+                "rounds": {
+                    "max_rounds": max_rounds,
+                    "residual_mib": 1,
+                    "residual_ms": 60000,
+                    "budget_secs": 30,
+                    "on_timeout": "abort"
+                }
+            }
+        }),
+        migration: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
+            0x0190_f000_0000_7000_8000_0000_0000_0042,
+        )),
+        running: true,
+        stop_timeout_secs: 20,
+        stopped_at_ms: 0,
+    }
+}
+
+/// A node whose publisher carries rounds and whose closure goes to its peers; its VMs take
+/// rounds that copy `pages`.
+fn rounds_node(pages: &[u64]) -> FakeNode {
+    let node = FakeNode::new();
+    node.publisher.state.lock().encodes_rounds = true;
+    node.archives
+        .peers
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    node.host.take_rounds(pages);
+    node
+}
+
+/// Runs the archives and the publication jobs a few times.
+fn settle(node: &FakeNode) {
+    for _ in 0..4 {
+        let engine = node.engine();
+        engine.run_archives();
+        for status in engine.owed_publications().unwrap() {
+            engine.turn_publication(status.artifact_id).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_held_capture_after_rounds_is_published_as_the_last_generation_of_their_chain() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    node.engine()
+        .handoff_pause(id, mutation(), running_handoff(8))
+        .unwrap();
+    let relayed = node.archives.handoff_rounds.lock().clone();
+    assert_eq!(relayed.len(), 2);
+    settle(&node);
+    // The stop's encode lies over the last round's chain, and the publication takes its chain
+    // as sealed, standing for the capture's memory file.
+    let state = node.publisher.state.lock();
+    let last = agentrun_identity::ChainIdentity::from_bytes(*relayed[1].memory_chain.as_bytes());
+    assert_eq!(state.stop_encodes.len(), 1, "{:?}", state.stop_encodes);
+    assert_eq!(state.stop_encodes[0].1, last);
+    let plan = state
+        .steps
+        .iter()
+        .find_map(memory_plan)
+        .expect("a memory plan");
+    assert_eq!(
+        plan["sealed"]["file"],
+        crate::testing::MEMORY_FILE,
+        "{plan}"
+    );
+    let artifact = state.stop_encodes[0].0;
+    assert_eq!(
+        plan["sealed"]["chain"],
+        agentrun_identity::ChainIdentity::of_bytes(format!("{artifact}:stop").as_bytes())
+            .to_string()
+    );
+}
+
+#[test]
+fn rounds_and_their_stop_are_encoded_into_the_node_s_publication_store() {
+    let node = rounds_node(&[20]);
+    node.publisher.state.lock().round_encoder =
+        Some(crate::subsystems::RoundEncoder::of(&node.settings));
+    let id = node.create();
+    node.engine()
+        .handoff_pause(id, mutation(), running_handoff(8))
+        .unwrap();
+    // One round, which converged: a seed of the booted guest's memory, one page of it written.
+    let relayed = node.archives.handoff_rounds.lock().clone();
+    assert_eq!(relayed.len(), 1);
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let first = agentrun_identity::ChainIdentity::from_bytes(*relayed[0].memory_chain.as_bytes());
+    let round =
+        agentrun_publication::memory::sealed_chain(&store, first, relayed[0].artifact).unwrap();
+    let round = round.document.document();
+    assert_eq!(round.generations.len(), 1);
+    assert_eq!(round.generations[0].owned_pages, round.total_pages());
+    settle(&node);
+    let state = node.publisher.state.lock();
+    // Each ensure that found no chain tried again, always over the round's.
+    assert!(!state.stop_encodes.is_empty());
+    assert!(
+        state
+            .stop_encodes
+            .iter()
+            .all(|(_, parent)| *parent == first)
+    );
+    let plan = state.steps.iter().find_map(memory_plan);
+    let holes = agentrun_publication::memory::shows_holes(&node.settings.data_dir).unwrap();
+    if !holes {
+        // A filesystem that shows no holes page by page cannot say what the stop's diff holds:
+        // the publication waits, and the guest's memory is never sent short.
+        assert!(plan.is_none(), "{plan:?}");
+        return;
+    }
+    let plan = plan.expect("a memory plan");
+    let chain =
+        agentrun_identity::ChainIdentity::parse(plan["sealed"]["chain"].as_str().unwrap()).unwrap();
+    let stop =
+        agentrun_publication::memory::sealed_chain(&store, chain, relayed[0].artifact).unwrap();
+    let stop = stop.document.document();
+    assert_eq!(stop.generations.len(), 2, "the round's and the stop's");
+    assert_eq!(stop.vmm.backend, "fake");
+}
+
+#[test]
+fn a_guest_resumed_from_a_checkpoint_takes_no_round() {
+    let node = rounds_node(&[20]);
+    let id = node.create();
+    node.engine()
+        .pause(
+            id,
+            crate::PauseRequest {
+                mutation: mutation(),
+                filesystem_only: false,
+                drop_page_cache: false,
+                hook_timeout_ms: None,
+                archived: false,
+            },
+        )
+        .unwrap();
+    node.engine().resume(id, mutation()).unwrap();
+    node.engine()
+        .handoff_pause(id, mutation(), running_handoff(8))
+        .unwrap();
+    // Its first round would lie over the checkpoint it was paged from: the stop captures every
+    // page, and no encode over rounds is owed.
+    assert!(!node.host.calls().contains(&"take_round"));
+    assert!(node.archives.handoff_rounds.lock().is_empty());
+    settle(&node);
+    assert!(node.publisher.state.lock().stop_encodes.is_empty());
+}

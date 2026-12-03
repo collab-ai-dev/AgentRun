@@ -19,6 +19,7 @@ mod net;
 mod planes;
 mod published;
 mod remote;
+mod rounds;
 mod runs;
 mod served;
 
@@ -53,7 +54,7 @@ pub use planes::{
     NetworkPlane, NoArchives, NoMounts, NoNetwork, NoPublication, NoSessions, PolicyEvidence,
     PolicyStep, PolicyTransfer, Publication, ReplicaAnswer, ReplicaRound, SessionActivity,
 };
-pub use planes::{EncodedRound, HandoffRound, RoundEncode, RoundFetched};
+pub use planes::{EncodedRound, HandoffRound, RoundEncode, RoundFetched, StopEncode};
 pub use published::{
     KEPT_ROOT_BYTES, PublicationReads, PublishedCheckpoint, PublishedReader, SEED_LIFE_SECS,
     seed_of,
@@ -63,4 +64,5 @@ pub use remote::{
     RELEASE_BOUND, RemoteChannel, RemoteFile, RemotePublication, RemoteStore, RemoteWatch,
     RootRead, StoredObjects,
 };
+pub use rounds::{ROUND_MEMORY, RoundEncoder};
 pub use runs::derive as derive_run_table;

@@ -181,7 +181,7 @@ pub(crate) struct RoundsRecord {
 }
 
 impl RoundsRecord {
-    fn read(dir: &Path) -> io::Result<Option<RoundsRecord>> {
+    pub(crate) fn read(dir: &Path) -> io::Result<Option<RoundsRecord>> {
         match fs::read(dir.join(RECORD_FILE)) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map(Some)
@@ -208,6 +208,37 @@ pub(crate) fn rounds_dir(directory: &Path) -> PathBuf {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     directory.with_file_name(format!(".{name}.rounds"))
+}
+
+/// Owes the encode of a held capture taken after rounds over the rounds' chain, as the record
+/// of the rounds names it; a capture with no rounds standing owes nothing.
+pub(crate) fn owe_stop<D: Driver + 'static>(
+    core: &Core<D>,
+    run: &PauseRun,
+    sandbox: agentrun_identity::SandboxId,
+) -> crate::error::Result<()> {
+    let dir = rounds_dir(&run.directory);
+    let record = RoundsRecord::read(&dir).map_err(|error| crate::error::EngineError::Io {
+        what: "read the record of a handoff's rounds",
+        path: dir.clone(),
+        error,
+        location: snafu::location!(),
+    })?;
+    let Some(record) = record.filter(|record| record.rounds > 0) else {
+        return Ok(());
+    };
+    // A seal over another chain would lose the rounds' pages.
+    let parent = record
+        .memory_chain
+        .as_deref()
+        .and_then(|text| agentrun_identity::ChainIdentity::parse(text).ok())
+        .filter(|_| !record.in_flight && record.checkpoint == run.artifact_id.to_string())
+        .ok_or_else(|| {
+            crate::error::EngineError::invalid(
+                "the record of the handoff's rounds names no chain of this checkpoint",
+            )
+        })?;
+    crate::entry::encode::owe_encode_over(core, run.artifact_id, sandbox, parent)
 }
 
 /// Removes a pause's rounds once its checkpoint no longer needs them.
@@ -241,16 +272,32 @@ pub(crate) enum RoundsOutcome {
 }
 
 /// Whether a handoff's guest takes rounds: a running handoff whose plan budgets them, a
-/// publisher that carries them, a VM that takes them, a guest with no shared RAM (a virtiofs
-/// mount).
-fn takes_rounds<D: Driver + 'static>(core: &Core<D>, live: &LiveVm<D::Vm>) -> bool {
+/// publisher that carries them, a guest whose memory holds no page but those it wrote since it
+/// booted (its first round is then the whole of it), a VM that takes them, a guest with no
+/// shared RAM (a virtiofs mount).
+fn takes_rounds<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+    live: &LiveVm<D::Vm>,
+) -> bool {
     core.publication.encodes_rounds()
+        && booted(entry)
         && core.archives.handoffs_to_peers()
         && core.driver.takes_rounds(&live.vm)
         && core
             .driver
             .vm_description(&live.vm)
             .is_none_or(|description| description.spec().filesystems.is_empty())
+}
+
+/// Whether the guest's memory is a booted guest's: a boot of a template, served neither from a
+/// warm stock nor from a checkpoint, never paused since. A restored guest's first round would
+/// lie over the chain it was paged from, which the node does not name.
+fn booted(entry: &SandboxEntry) -> bool {
+    let record = &entry.record;
+    record.start.kind == agentrun_node_store::StartKind::Boot
+        && record.snapshot.is_none()
+        && record.served_from != Some(agentrun_node_store::ServedFrom::Warm)
 }
 
 /// Runs a running handoff's rounds; answers how they ended.
@@ -282,7 +329,7 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
     let Some(budget) = RoundsBudget::of(handoff) else {
         return RoundsOutcome::None;
     };
-    if !takes_rounds(core, live) {
+    if !takes_rounds(core, entry, live) {
         return RoundsOutcome::None;
     }
     let started = Instant::now();

@@ -304,6 +304,19 @@ pub fn memory_layers_of(
     layout_of(manifest)
 }
 
+/// The layout of a checkpoint's memory where the checkpoint holds a diff in its own file, named
+/// in its directory: the regions back to back as an image of the manifest's size would hold
+/// them. None for an image or layers, a file named outside the directory, or a description no
+/// layout covers.
+pub fn memory_diff_of(
+    manifest: &CheckpointManifest,
+) -> Option<agentrun_vmm_driver::MemoryImageLayout> {
+    if manifest.memory_form != MemoryForm::Diff || !in_dir(&manifest.memory_path) {
+        return None;
+    }
+    layout_of(manifest)
+}
+
 fn in_dir(name: &str) -> bool {
     !name.is_empty() && !name.contains('/')
 }

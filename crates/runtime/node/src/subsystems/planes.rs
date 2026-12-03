@@ -548,6 +548,35 @@ pub trait Publication: Send + Sync {
             location: snafu::location!(),
         }))
     }
+
+    /// Encodes the held capture taken after a running handoff's rounds as the last generation
+    /// of their chain; answers the chain.
+    fn encode_stop(
+        &self,
+        stop: &StopEncode<'_>,
+    ) -> Result<agentrun_identity::ChainIdentity, BoxError> {
+        let _ = stop;
+        Err(BoxError::new(crate::error::EngineError::Unsupported {
+            what: "a stop's encode on a node that encodes no round".to_owned(),
+            location: snafu::location!(),
+        }))
+    }
+}
+
+/// The held capture of a running handoff taken after rounds, to encode as the last generation
+/// of the rounds' chain.
+#[derive(Clone, Copy, Debug)]
+pub struct StopEncode<'a> {
+    /// The handoff's checkpoint, which the chain is named for.
+    pub artifact: ArtifactId,
+    /// The capture's directory.
+    pub dir: &'a std::path::Path,
+    /// The layout of its memory: the diff file, the VMM's state and the regions.
+    pub layout: &'a agentrun_vmm_driver::MemoryImageLayout,
+    /// The CPU template the checkpoint names.
+    pub cpu_template: &'a str,
+    /// The chain of the last round.
+    pub parent: agentrun_identity::ChainIdentity,
 }
 
 /// One round of a running handoff to encode.

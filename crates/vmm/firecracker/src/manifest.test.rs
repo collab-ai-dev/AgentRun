@@ -173,3 +173,28 @@ fn a_checkpoint_of_layers_has_the_layout_of_its_base() {
     assert!(memory_layers_of(&whole).is_none());
     assert!(memory_layers_of(&manifest(&description)).is_none());
 }
+
+#[test]
+fn a_checkpoint_of_a_diff_in_its_own_file_has_the_layout_of_an_image() {
+    let description = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
+    let layout = crate::memory_layout::MemoryLayout::of(&description).unwrap();
+    let mut diff = manifest(&description);
+    diff.memory_form = MemoryForm::Diff;
+    diff.memory_size = layout.image_bytes;
+    diff.memory_path = MEMORY_FILE.into();
+    let image = memory_diff_of(&diff).unwrap();
+    assert_eq!(image.image, MEMORY_FILE);
+    assert_eq!(
+        image.regions.iter().map(|(_, len)| len).sum::<u64>(),
+        layout.image_bytes
+    );
+    // An image and layers are no diff; a diff named outside the directory has none.
+    assert!(memory_image_of(&diff).is_none());
+    assert!(memory_layers_of(&diff).is_none());
+    let mut outside = diff.clone();
+    outside.memory_path = "/elsewhere/memory".into();
+    assert!(memory_diff_of(&outside).is_none());
+    let mut whole = diff;
+    whole.memory_form = MemoryForm::Image;
+    assert!(memory_diff_of(&whole).is_none());
+}
