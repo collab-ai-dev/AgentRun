@@ -134,7 +134,7 @@ fn deltas_over_a_registered_chain_reference_its_layers() {
 }
 
 #[test]
-fn a_chain_past_its_bases_depth_does_not_fit() {
+fn a_chain_past_its_bases_depth_folds_its_tail() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());
     let store = PublicationStore::open(&root.path().join("published")).unwrap();
@@ -142,13 +142,103 @@ fn a_chain_past_its_bases_depth_does_not_fit() {
     let base = encoder(&store, Compression::Lz4, &stop)
         .flat(&checkpoint.base, None)
         .unwrap();
+    // One lower and two deltas over a base qualified to two: the layers from position 0 fold
+    // into one, so the chain keeps one slot.
     let mut shallow = base.document.document().clone();
     shallow.max_layer_depth = 2;
     let shallow = shallow.freeze().unwrap();
-    let error = encoder(&store, Compression::Lz4, &stop)
+    let disk = encoder(&store, Compression::Lz4, &stop)
         .local(LocalBase::Chain(&shallow), &checkpoint.deltas)
-        .unwrap_err();
-    assert_eq!(error.class(), crate::FailureClass::Terminal, "{error}");
+        .unwrap();
+    let document = disk.document.document();
+    assert_eq!(document.lowers.len(), 1);
+    assert!(matches!(document.lowers[0].name, ObjectName::Assigned(_)));
+    assert_eq!(disk.layers.len(), 1, "the folded layer is the chain's own");
+    assert!(
+        document
+            .bootstrap
+            .iter()
+            .all(|extent| extent.object == document.lowers[0].name)
+    );
+    assert_eq!(
+        read_disk(document, &from_store(&store)),
+        checkpoint.disk_bytes()
+    );
+    // Qualified to three, the base's lower stays and the two deltas fold over it.
+    let mut three = base.document.document().clone();
+    three.max_layer_depth = 2 + 1;
+    let three = three.freeze().unwrap();
+    let mut deeper = checkpoint.deltas.clone();
+    deeper.truncate(2);
+    let disk = encoder(&store, Compression::Lz4, &stop)
+        .local(LocalBase::Chain(&three), &deeper)
+        .unwrap();
+    let document = disk.document.document();
+    assert_eq!(document.lowers.len(), 3, "it fits: nothing folds");
+    assert_eq!(document.lowers[0], base.document.lowers[0]);
+}
+
+#[test]
+fn a_fold_past_a_layer_the_store_does_not_hold_does_not_fit() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let stop = Stop::new();
+    let base = encoder(&store, Compression::Lz4, &stop)
+        .flat(&checkpoint.base, None)
+        .unwrap();
+    fs::remove_file(store.object_path(&base.document.lowers[0].name)).unwrap();
+    let mut shallow = base.document.document().clone();
+    shallow.max_layer_depth = 2;
+    let shallow = shallow.freeze().unwrap();
+    assert!(
+        encoder(&store, Compression::Lz4, &stop)
+            .local(LocalBase::Chain(&shallow), &checkpoint.deltas)
+            .is_err()
+    );
+}
+
+#[test]
+fn a_compaction_rewrites_a_window_and_keeps_the_layers_around_it() {
+    for compression in [Compression::Lz4, Compression::None] {
+        let root = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new(root.path());
+        let store = PublicationStore::open(&root.path().join("published")).unwrap();
+        let stop = Stop::new();
+        let chain = encoder(&store, compression, &stop)
+            .local(LocalBase::Image(&checkpoint.base), &checkpoint.deltas)
+            .unwrap();
+        let bytes = checkpoint.disk_bytes();
+        // The two deltas into one: the image's layer stays the exact object below.
+        let compacted = encoder(&store, compression, &stop)
+            .compact(&chain.document, 1..3)
+            .unwrap();
+        let document = compacted.document.document();
+        assert_eq!(document.lowers.len(), 2);
+        assert_eq!(document.lowers[0], chain.document.lowers[0]);
+        assert_eq!(compacted.layers.len(), 1);
+        assert_eq!(compacted.layers[0].name, document.lowers[1].name);
+        assert_eq!(document.subject, chain.document.subject);
+        assert!(document.bootstrap.iter().all(|extent| {
+            extent.object == document.lowers[0].name || extent.object == document.lowers[1].name
+        }));
+        assert_eq!(read_disk(document, &from_store(&store)), bytes);
+        // The whole chain into one.
+        let whole = encoder(&store, compression, &stop)
+            .compact(&chain.document, 0..3)
+            .unwrap();
+        assert_eq!(whole.document.lowers.len(), 1);
+        assert_eq!(
+            read_disk(whole.document.document(), &from_store(&store)),
+            bytes
+        );
+        // A window of one compacts nothing.
+        assert!(
+            encoder(&store, compression, &stop)
+                .compact(&chain.document, 1..2)
+                .is_err()
+        );
+    }
 }
 
 #[test]
@@ -220,4 +310,28 @@ fn a_zeroed_view_covers_only_whole_zeroed_runs() {
     assert!(zeroed(&view, 4, 12));
     assert!(!zeroed(&view, 4, 20));
     assert!(!zeroed(&view, 24, 32));
+}
+
+#[test]
+fn a_delta_the_guest_wrote_nothing_to_is_no_layer() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let stop = Stop::new();
+    let head = &checkpoint.deltas[0];
+    let dir = head.parent().unwrap();
+    let parent = head.file_name().unwrap().to_string_lossy().into_owned();
+    agentrun_chains::Writer::create_child(dir, "empty", &parent, false).unwrap();
+    agentrun_chains::writer::seal(&dir.join("empty")).unwrap();
+    let mut deltas = vec![dir.join("empty")];
+    deltas.extend(checkpoint.deltas.iter().cloned());
+    let disk = encoder(&store, Compression::Lz4, &stop)
+        .local(LocalBase::Image(&checkpoint.base), &deltas)
+        .unwrap();
+    let document = disk.document.document();
+    assert_eq!(document.lowers.len(), 3, "the empty delta adds no layer");
+    assert_eq!(
+        read_disk(document, &from_store(&store)),
+        checkpoint.disk_bytes()
+    );
 }

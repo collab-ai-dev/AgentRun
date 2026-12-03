@@ -8,8 +8,8 @@
 //!   vCPUs and thaws the guest, then discharges the row. A freeze that fails thaws what froze,
 //!   drops the row and refuses the publication; a crash between the row and its discharge is
 //!   mended by the next start, which resumes and thaws the guest before it serves. Nothing of
-//!   the journal, the encode or the upload runs inside the freeze. Cloud Hypervisor refuses a
-//!   frozen cut before the guest is touched.
+//!   the journal, the encode or the upload runs inside the freeze. Every backend that cuts a
+//!   running root (Firecracker, Cloud Hypervisor, the simulated one) takes it.
 //! - **The pin**: the cut's chain is linked under `pins/publish-<operation>/` of the node's delta
 //!   root with its base retained, so the encode reads it whole whatever the sandbox does next.
 //!   The publication drops the pin when it ends; the driver's start sweeps every pin.
@@ -42,7 +42,6 @@ use agentrun_image_builder::{
 use agentrun_internal_api::models as internal;
 use agentrun_node_store::{BodyCodec, RootfsCutRow, WriterUse};
 use agentrun_vmm_driver::{Driver, RootCut};
-use agentrun_vmm_ir::Backend;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use snafu::ResultExt;
@@ -257,7 +256,7 @@ fn tooling(what: &'static str) -> impl FnOnce(BoxError) -> EngineError {
 }
 
 /// The SHA-256 of a file, `sha256:<hex>`, and its size.
-fn file_digest(path: &Path) -> Result<(String, u64)> {
+pub(crate) fn file_digest(path: &Path) -> Result<(String, u64)> {
     let mut file = std::fs::File::open(path).map_err(io("open an image object", path))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
@@ -537,11 +536,6 @@ impl<D: Driver + 'static> Engine<D> {
         source: &SourceRoot,
     ) -> Result<PinnedCut> {
         let core = &self.core;
-        if core.driver.capabilities().backend == Backend::CloudHypervisor {
-            return Err(unsupported(
-                "a frozen cut of a Cloud Hypervisor guest's disk",
-            ));
-        }
         let _lock = core.lock(sandbox, Access::Mutate)?;
         let entry = live_row(core, sandbox)?;
         check_accepts(&entry, Command::Snapshot)?;

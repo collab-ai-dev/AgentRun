@@ -847,6 +847,7 @@ pub fn cloud_hypervisor_config(
 impl Backend for CloudHypervisorDriver {
     const KIND: BackendKind = BackendKind::CloudHypervisor;
     const MEMORY_FILE: &'static str = agentrun_vmm_cloud_hypervisor::restore::MEMORY_FILE;
+    const LAYERED_MEMORY: bool = true;
 
     fn compose(inputs: &BackendInputs<'_>) -> Result<Self> {
         let config = cloud_hypervisor_config(inputs)?;

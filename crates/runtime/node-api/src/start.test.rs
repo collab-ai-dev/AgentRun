@@ -142,7 +142,10 @@ fn a_start_binds_its_network_and_names_its_registered_snapshot() {
         start.create.source,
         StartSource::Checkpoint { .. }
     ));
-    assert_eq!(start.options.start.as_ref().unwrap()["argv"], json!(["/app"]));
+    assert_eq!(
+        start.options.start.as_ref().unwrap()["argv"],
+        json!(["/app"])
+    );
     let mut warm = serde_json::to_value(&startup).unwrap();
     warm["start"]["warm"] = json!({"key": "k"});
     if let Ok(warm) = serde_json::from_value::<internal::NodeWorkload>(warm) {

@@ -8,6 +8,8 @@
 //! - `artifacts/{id}:hold` is the target's hold of the closure before the commit: it refuses a
 //!   CPU template the node has not qualified and an agent wire it does not restore. The closure's
 //!   bytes are read at the restore from the publication the handoff stored.
+//! - `artifacts/{id}:prefetch` is the target's fetch of a running handoff's round from the
+//!   source as its peer, at most 2 at once.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -249,6 +251,102 @@ pub(crate) async fn artifact_hold<D: Driver + 'static>(
     ))
 }
 
+/// The most rounds a node fetches at once.
+pub const PREFETCHES_AT_ONCE: usize = 2;
+
+/// The longest a round's fetch runs.
+pub const PREFETCH_MOST_MS: u64 = 20_000;
+
+/// The rounds fetched now, at most [`PREFETCHES_AT_ONCE`].
+static PREFETCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(PREFETCHES_AT_ONCE);
+
+/// `artifacts/{id}:prefetch`: the target's fetch of a running handoff's round from the source
+/// as its peer, into the hydration store, ahead of the restore. A round waits its turn behind
+/// the rounds fetched now, until its deadline, and is fetched on a blocking thread of its own.
+pub(crate) async fn artifact_prefetch<D: Driver + 'static>(
+    shared: &Shared<D>,
+    id: &str,
+    body: &[u8],
+) -> Result<Response> {
+    let request: internal::NodeArtifactPrefetchRequest = decode(body)?;
+    let artifact = ArtifactId::parse(id).context(IdentitySnafu { what: "artifact" })?;
+    let now = now_ms();
+    let prefetch = prefetch_of(&request, artifact, now)?;
+    let left = Duration::from_millis(prefetch.deadline_unix_millis.saturating_sub(now));
+    let _turn = tokio::time::timeout(left, PREFETCHES.acquire())
+        .await
+        .ok()
+        .and_then(|turn| turn.ok())
+        .ok_or_else(|| {
+            NodeApiError::refused(
+                agentrun_error::InternalCode::CapacityUnavailable,
+                "no round's fetch came free before the deadline",
+            )
+        })?;
+    let engine = shared.engine.clone();
+    let fetched = tokio::task::spawn_blocking(move || engine.prefetch_round(&prefetch))
+        .await
+        .map_err(|error| {
+            NodeApiError::refused(
+                agentrun_error::InternalCode::Conflict,
+                format!("a round's fetch ended: {error}"),
+            )
+        })??;
+    Ok(json(
+        StatusCode::OK,
+        &internal::NodeArtifactPrefetchResult {
+            objects: fetched.objects,
+            bytes: fetched.bytes,
+            fetched_bytes: fetched.fetched_bytes,
+        },
+    ))
+}
+
+/// The engine's fetch of a round: its chains named, its holders that state a peer endpoint,
+/// until its deadline and at most 20 s.
+fn prefetch_of(
+    request: &internal::NodeArtifactPrefetchRequest,
+    artifact: ArtifactId,
+    now_ms: u64,
+) -> Result<agentrun_node::RoundPrefetch> {
+    let chain = |text: &str| {
+        agentrun_identity::ContentDigest::parse(text)
+            .map_err(|error| NodeApiError::invalid(format!("a round's chain: {error}")))
+    };
+    let memory_chain = chain(&request.memory_chain)?;
+    let rootfs_chain = request.rootfs_chain.as_deref().map(chain).transpose()?;
+    let holders: Vec<_> = request.holders.iter().filter_map(named_peer).collect();
+    if holders.is_empty() {
+        return Err(NodeApiError::refused(
+            agentrun_error::InternalCode::Infeasible,
+            "no holder of the round states a peer endpoint",
+        ));
+    }
+    if request.deadline_at <= now_ms {
+        return Err(NodeApiError::refused(
+            agentrun_error::InternalCode::Conflict,
+            "the round's deadline passed",
+        ));
+    }
+    Ok(agentrun_node::RoundPrefetch {
+        artifact,
+        memory_chain,
+        rootfs_chain,
+        holders,
+        deadline_unix_millis: request.deadline_at.min(now_ms + PREFETCH_MOST_MS),
+    })
+}
+
+fn now_ms() -> u64 {
+    u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0),
+    )
+    .unwrap_or(u64::MAX)
+}
+
 /// The most objects, bytes, document bytes and depth a hold's import asks.
 pub const IMPORT_LIMITS: agentrun_node::subsystems::ImportLimits =
     agentrun_node::subsystems::ImportLimits {
@@ -282,38 +380,43 @@ fn imports_of(
         .held
         .holders
         .iter()
-        .filter(|holder| {
-            holder.endpoint_id.len() == 64
-                && holder
-                    .endpoint_id
-                    .bytes()
-                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        })
-        .filter_map(|holder| {
-            let addresses = holder
-                .direct_addresses
-                .iter()
-                .filter_map(|address| address.parse().ok())
-                .collect::<Vec<std::net::SocketAddr>>();
-            (!addresses.is_empty()).then(|| agentrun_node::subsystems::PeerImport {
-                attempt: OperationId::new_create(),
-                holder: String::new(),
-                artifact,
-                manifest,
-                root,
-                source: agentrun_node::subsystems::NamedPeer {
-                    endpoint: holder.endpoint_id.clone(),
-                    instance: format!(
-                        "{}/{}",
-                        holder.instance.node_id, holder.instance.instance_uid
-                    ),
-                    addresses,
-                },
-                limits: IMPORT_LIMITS,
-                deadline_unix_millis: deadline,
-            })
+        .filter_map(named_peer)
+        .map(|source| agentrun_node::subsystems::PeerImport {
+            attempt: OperationId::new_create(),
+            holder: String::new(),
+            artifact,
+            manifest,
+            root,
+            source,
+            limits: IMPORT_LIMITS,
+            deadline_unix_millis: deadline,
         })
         .collect()
+}
+
+/// The peer a holder names, where it states a peer endpoint and an address to dial.
+fn named_peer(holder: &internal::PeerHolder) -> Option<agentrun_node::subsystems::NamedPeer> {
+    let endpoint = &holder.endpoint_id;
+    if endpoint.len() != 64
+        || !endpoint
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let addresses = holder
+        .direct_addresses
+        .iter()
+        .filter_map(|address| address.parse().ok())
+        .collect::<Vec<std::net::SocketAddr>>();
+    (!addresses.is_empty()).then(|| agentrun_node::subsystems::NamedPeer {
+        endpoint: endpoint.clone(),
+        instance: format!(
+            "{}/{}",
+            holder.instance.node_id, holder.instance.instance_uid
+        ),
+        addresses,
+    })
 }
 
 #[cfg(test)]

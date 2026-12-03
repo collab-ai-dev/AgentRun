@@ -1,7 +1,8 @@
 //! Background work: the lifecycle sweep, the agent probe, the VMM exit watch's chore threads,
-//! the settling of guests still unanswered since a restart, the host memory sampler and the
-//! node store's checkpointer. Each loop has a fallback period; each stops at [`Background::stop`]
-//! or at the engine's halt.
+//! the settling of guests still unanswered since a restart, the host memory sampler, the
+//! maintenance loop of root-disk checkpoints and chain heads, and the node store's
+//! checkpointer. Each loop has a fallback period; each stops at [`Background::stop`] or at the
+//! engine's halt.
 
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -182,6 +183,24 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
         })?);
+
+        // The maintenance loop: the export of due root-disk checkpoints, compaction, the
+        // publication of chain heads through the remote process where it runs.
+        let maintenance_period = settings.rootfs.maintenance_interval;
+        let remote_socket = settings.run_dir.join("remote.sock");
+        threads.push(
+            self.spawn("engine-maintenance", &stopper, move |engine, stopper| {
+                let remote = crate::subsystems::RemoteChannel::new(remote_socket.clone());
+                while !stopper.wait(maintenance_period) {
+                    let heads: Option<&dyn crate::entry::HeadStore> =
+                        remote_socket.exists().then_some(&remote);
+                    let report = engine.maintain(heads);
+                    if report != crate::entry::MaintenanceReport::default() {
+                        tracing::debug!(?report, "a maintenance pass ended");
+                    }
+                }
+            })?,
+        );
 
         for index in 0..CHORE_THREADS {
             threads.push(self.spawn(

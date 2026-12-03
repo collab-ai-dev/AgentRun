@@ -1,0 +1,833 @@
+//! The node's maintenance loop (`remote_block.maintenance_interval_secs`): in order, the export
+//! of due root-disk checkpoints, the compaction of chains near their ceiling, the publication of
+//! chain heads, and the retirement of objects nothing names. Publication comes last because
+//! what a consumer is owed is the chain the node settled on.
+//!
+//! - **Export** of a `captured` cut: the held chain encoded into the publication store, its
+//!   objects recorded as reclamation candidates, then in one transaction the head installed by
+//!   compare-and-set in reserved-revision order and the cut moved to `releasing`; then the hold
+//!   and its owner removed and the cut `sealed`. Encoding holds no sandbox lock. A miss is tried
+//!   again at the next pass; a cut whose sandbox left its execution can never install and is
+//!   released and abandoned.
+//! - **Compaction** of a head whose layers plus a reserve of [`COMPACTION_RESERVE`] reach its
+//!   ceiling, only while its sandbox runs at the head's execution with no cut unfinished: the
+//!   newest run of layers the store holds whole (at most [`WINDOW_LAYERS`] layers and
+//!   [`WINDOW_BYTES`] encoded) rewritten into one, spliced, installed at the next revision.
+//! - **Publication** of each head the origin does not hold at its revision: every object it owns
+//!   checked at its encoded size and stored under a fresh copy, the document last, then the copies
+//!   recorded by compare-and-set on the same revision.
+//! - **Retirement** of candidates older than `lifecycle.orphan_age_guard_secs` that no head names
+//!   and no unfinished cut still owns: an object under an assigned name leaves the store; one named
+//!   by its content may be another publication's and stays.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::time::Duration;
+
+use agentrun_artifact_format::{DiskChainDocument, Frozen, ObjectName};
+use agentrun_chains::{DataDirectory, DiskChain};
+use agentrun_error::BoxError;
+use agentrun_identity::{CopyId, ExecutionId, OperationId, SandboxId, TenantId};
+use agentrun_node_store::{BodyCodec, NodeState, RootfsHeadRow, RootfsObjectRow, WriterUse};
+use agentrun_publication::disk::{DiskEncoder, EncodedDisk, LocalBase, depth_ceiling};
+use agentrun_publication::store::{PublicationStore, StoredObject};
+use agentrun_publication::{Compression, Stop};
+use agentrun_vmm_driver::Driver;
+use serde::{Deserialize, Serialize};
+use snafu::ResultExt;
+
+use crate::engine::{Access, Core, Engine};
+use crate::entry::publish_template::file_digest;
+use crate::entry::rootfs_cut::{
+    HeldBase, RootfsRow, abandon, phase, put_row, release_hold, rows_in, rows_of,
+};
+use crate::error::{ChainSnafu, EngineError, Result, StoreSnafu};
+
+/// The table a head's record is encoded for.
+const HEADS: &str = "rootfs_heads";
+
+/// The table a reclamation candidate's record is encoded for.
+const OBJECTS: &str = "rootfs_objects";
+
+/// The layers of headroom below its ceiling that make a chain due for compaction.
+pub const COMPACTION_RESERVE: usize = 8;
+
+/// The most layers a compaction window spans.
+pub const WINDOW_LAYERS: usize = 16;
+
+/// The most encoded bytes a compaction window spans.
+pub const WINDOW_BYTES: u64 = 4 << 30;
+
+/// The most reclamation candidates one pass reads.
+const RETIRE_BATCH: usize = 256;
+
+/// The bound of one object's upload.
+const STORE_BOUND: Duration = Duration::from_secs(600);
+
+/// The directory of the publication store under the artifact root.
+const PUBLISHED_DIR: &str = "published";
+
+/// Where a head's objects are stored: the durable origin, through the remote process.
+pub trait HeadStore: Send + Sync {
+    /// Stores the file at `path` (`size` bytes whose SHA-256 is `digest`, `sha256:<hex>`) under
+    /// `key`, within `bound`.
+    fn store(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        digest: &str,
+        bound: Duration,
+    ) -> std::result::Result<(), BoxError>;
+}
+
+impl HeadStore for crate::subsystems::RemoteChannel {
+    fn store(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        digest: &str,
+        bound: Duration,
+    ) -> std::result::Result<(), BoxError> {
+        self.store_file(key, path, size, digest, bound)
+            .map(drop)
+            .map_err(BoxError::new)
+    }
+}
+
+/// An object a head owns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HeadObject {
+    /// The object's name.
+    pub name: String,
+    /// Its encoded size.
+    pub size: u64,
+    /// Its media type.
+    pub media_type: String,
+}
+
+impl From<&StoredObject> for HeadObject {
+    fn from(object: &StoredObject) -> Self {
+        HeadObject {
+            name: object.name.to_string(),
+            size: object.size,
+            media_type: object.media_type.clone(),
+        }
+    }
+}
+
+/// What the origin holds of a head.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PublishedHead {
+    /// The revision stored.
+    pub revision: u64,
+    /// The copy each object was stored under.
+    pub copies: BTreeMap<String, String>,
+    /// The document's key in the origin.
+    pub location: String,
+}
+
+/// A head's record, the body of its `rootfs_heads` row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HeadRecord {
+    /// The capture or compaction that installed it.
+    pub operation_id: String,
+    /// The chain document, as its canonical text.
+    pub document: String,
+    /// The objects the head owns, its document last: every layer not of a referenced chain.
+    pub objects: Vec<HeadObject>,
+    /// What the origin holds of the head.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub published: Option<PublishedHead>,
+}
+
+impl HeadRecord {
+    fn of(operation: OperationId, disk: &EncodedDisk) -> Result<Self> {
+        let document = String::from_utf8(disk.document.bytes().to_vec())
+            .map_err(|_| EngineError::invalid("a chain document that is not UTF-8"))?;
+        let mut objects: Vec<HeadObject> = disk.layers.iter().map(HeadObject::from).collect();
+        objects.push(HeadObject::from(&disk.document_object));
+        Ok(HeadRecord {
+            operation_id: operation.to_string(),
+            document,
+            objects,
+            published: None,
+        })
+    }
+
+    fn document(&self) -> Result<Frozen<DiskChainDocument>> {
+        DiskChainDocument::decode(self.document.as_bytes()).map_err(|error| {
+            EngineError::invalid(format!("a head's chain document does not decode: {error}"))
+        })
+    }
+
+    fn row(
+        &self,
+        sandbox: SandboxId,
+        execution: ExecutionId,
+        revision: u64,
+    ) -> Result<RootfsHeadRow> {
+        Ok(RootfsHeadRow {
+            sandbox_id: sandbox,
+            execution_id: execution,
+            revision,
+            body: BodyCodec::json(HEADS, self).context(StoreSnafu)?,
+        })
+    }
+}
+
+/// What a reclamation candidate records: who produced it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CandidateRecord {
+    /// The sandbox whose chain named it.
+    sandbox_id: String,
+    /// The cut or compaction that produced or replaced it.
+    operation_id: String,
+}
+
+/// What one maintenance pass did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MaintenanceReport {
+    /// Cuts whose head was installed.
+    pub exported: usize,
+    /// Cuts whose hold was released.
+    pub released: usize,
+    /// Cuts that can never install, released and abandoned.
+    pub abandoned: usize,
+    /// Cuts whose export failed or waits for its turn; tried again at the next pass.
+    pub waiting: usize,
+    /// Chains compacted.
+    pub compacted: usize,
+    /// Chains due whose window had fewer than two layers.
+    pub unselectable: usize,
+    /// Compactions refused or failed.
+    pub refused: usize,
+    /// Heads stored in the origin.
+    pub published: usize,
+    /// Objects retired from the publication store.
+    pub retired: usize,
+}
+
+fn decode_head(row: &RootfsHeadRow) -> Result<HeadRecord> {
+    row.body.decode::<HeadRecord>(HEADS).context(StoreSnafu)
+}
+
+fn chain_error(what: &'static str) -> impl FnOnce(agentrun_chains::ChainError) -> EngineError {
+    move |source| ChainSnafu { what }.into_error(source)
+}
+
+fn publication(
+    what: &'static str,
+) -> impl FnOnce(agentrun_publication::PublicationError) -> EngineError {
+    move |error| EngineError::Subsystem {
+        subsystem: "publication store",
+        what,
+        error: BoxError::new(error),
+        location: snafu::location!(),
+    }
+}
+
+use snafu::IntoError as _;
+
+/// The window a compaction of `document` rewrites: walked from the newest layer down while each
+/// layer's object is held whole, before it passes [`WINDOW_LAYERS`] layers or [`WINDOW_BYTES`];
+/// none where it spans fewer than two.
+pub(crate) fn compaction_window(
+    document: &DiskChainDocument,
+    holds: impl Fn(&ObjectName, u64) -> bool,
+) -> Option<std::ops::Range<usize>> {
+    let end = document.lowers.len();
+    let mut start = end;
+    let mut bytes = 0u64;
+    for lower in document.lowers.iter().rev() {
+        if end - start >= WINDOW_LAYERS
+            || bytes.saturating_add(lower.encoded_size) > WINDOW_BYTES
+            || !holds(&lower.name, lower.encoded_size)
+        {
+            break;
+        }
+        bytes = bytes.saturating_add(lower.encoded_size);
+        start -= 1;
+    }
+    (end - start >= 2).then_some(start..end)
+}
+
+/// Whether a chain of `depth` layers under `max_layer_depth` is due for compaction.
+pub(crate) fn compaction_due(depth: usize, max_layer_depth: u16) -> bool {
+    depth + COMPACTION_RESERVE >= depth_ceiling(max_layer_depth)
+}
+
+impl<D: Driver + 'static> Engine<D> {
+    /// The publication store the node's exports write: `published/` under the artifact root.
+    fn publication_store(&self) -> Result<PublicationStore> {
+        let settings = &self.core.settings;
+        let root = settings
+            .artifact_root
+            .clone()
+            .unwrap_or_else(|| settings.data_dir.join("artifacts"));
+        PublicationStore::open(&root.join(PUBLISHED_DIR))
+            .map_err(publication("open the publication store"))
+    }
+
+    fn encoder<'a>(
+        store: &'a PublicationStore,
+        compression: Compression,
+        tenant: TenantId,
+        producer: &'a str,
+        stop: &'a Stop,
+    ) -> DiskEncoder<'a> {
+        DiskEncoder {
+            store,
+            compression,
+            tenant,
+            producer,
+            stop,
+        }
+    }
+
+    /// One pass of the maintenance loop: the mend of captures cut short, the export of due cuts,
+    /// the release of installed ones, the compaction of chains near their ceiling, the publication
+    /// of heads where `heads` stores them, and the retirement of objects nothing names.
+    pub fn maintain(&self, heads: Option<&dyn HeadStore>) -> MaintenanceReport {
+        let mut report = MaintenanceReport::default();
+        if self.core.check_alive().is_err() {
+            return report;
+        }
+        self.mend_rootfs_cuts(true);
+        let store = match self.publication_store() {
+            Ok(store) => store,
+            Err(error) => {
+                tracing::warn!(%error, "the maintenance pass has no publication store");
+                return report;
+            }
+        };
+        self.export_due(&store, &mut report);
+        self.release_installed(&mut report);
+        self.compact_heads(&store, &mut report);
+        if let Some(heads) = heads {
+            self.publish_heads(&store, heads, &mut report);
+        }
+        self.retire_objects(&store, &mut report);
+        report
+    }
+
+    fn export_due(&self, store: &PublicationStore, report: &mut MaintenanceReport) {
+        let mut rows = match rows_in(&self.core, phase::CAPTURED) {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, "the captured root-disk checkpoints were not read");
+                return;
+            }
+        };
+        rows.sort_by_key(|row| (row.sandbox, row.capture.installs_revision));
+        for row in rows {
+            match self.export_cut(store, row) {
+                Ok(Export::Installed) => report.exported += 1,
+                Ok(Export::Abandoned) => report.abandoned += 1,
+                Ok(Export::Waiting) => report.waiting += 1,
+                Err((operation, error)) => {
+                    report.waiting += 1;
+                    tracing::warn!(%operation, %error, "a root-disk checkpoint's export failed; tried again at the next pass");
+                }
+            }
+        }
+    }
+
+    /// Exports one captured cut: encode, record its objects, install its head.
+    fn export_cut(
+        &self,
+        store: &PublicationStore,
+        mut row: RootfsRow,
+    ) -> std::result::Result<Export, (OperationId, EngineError)> {
+        let core = &self.core;
+        let operation = row.operation;
+        let fail = |error: EngineError| (operation, error);
+        let execution = ExecutionId::parse(&row.capture.execution_id)
+            .map_err(|_| fail(EngineError::invalid("a cut row names no execution")))?;
+        if !at_execution(core, row.sandbox, execution) {
+            if let Err(error) = release_hold(core, operation) {
+                return Err(fail(error));
+            }
+            abandon(core, &mut row, "the sandbox left the captured execution");
+            return Ok(Export::Abandoned);
+        }
+        let disk = self.encode_hold(store, &row).map_err(fail)?;
+        let head = HeadRecord::of(operation, &disk).map_err(fail)?;
+        record_candidates(
+            core,
+            row.sandbox,
+            operation,
+            head.objects.iter().map(|o| o.name.clone()),
+        )
+        .map_err(fail)?;
+        let revision = row.capture.installs_revision;
+        let head_row = head.row(row.sandbox, execution, revision).map_err(fail)?;
+        let _lock = core.lock(row.sandbox, Access::Mutate).map_err(fail)?;
+        if !at_execution(core, row.sandbox, execution) {
+            return Ok(Export::Waiting);
+        }
+        let mut releasing = row.clone();
+        releasing.phase = phase::RELEASING.to_owned();
+        let releasing_row = releasing.encode().map_err(fail)?;
+        let installed = core
+            .store
+            .node()
+            .write(WriterUse::DiskRecords, |txn| {
+                let still = txn
+                    .rootfs_cut(&operation)?
+                    .is_some_and(|stored| stored.phase == phase::CAPTURED);
+                if !still {
+                    return Ok(false);
+                }
+                let current = txn.rootfs_head(&row.sandbox)?;
+                let swapped = if revision == 1 {
+                    match current {
+                        None => txn.insert_rootfs_head(&head_row)?,
+                        Some(current) if current.execution_id < execution => txn.swap_rootfs_head(
+                            (&current.execution_id, current.revision),
+                            &head_row,
+                        )?,
+                        Some(_) => false,
+                    }
+                } else {
+                    txn.swap_rootfs_head((&execution, revision - 1), &head_row)?
+                };
+                if swapped {
+                    txn.put_rootfs_cut(&releasing_row)?;
+                }
+                Ok(swapped)
+            })
+            .context(StoreSnafu)
+            .map_err(fail)?;
+        if !installed {
+            return Ok(Export::Waiting);
+        }
+        tracing::info!(sandbox = %row.sandbox, %operation, revision, "a root-disk checkpoint's head is installed");
+        Ok(Export::Installed)
+    }
+
+    /// Encodes a captured cut's hold into the publication store.
+    fn encode_hold(&self, store: &PublicationStore, row: &RootfsRow) -> Result<EncodedDisk> {
+        let core = &self.core;
+        let (Some(hold), Some(head), Some(HeldBase::File { name: base })) =
+            (&row.capture.hold, &row.capture.head, &row.capture.base)
+        else {
+            return Err(EngineError::invalid("a captured cut names no hold"));
+        };
+        let data = DataDirectory::open(&core.settings.data_dir)
+            .map_err(chain_error("open the node's data directory"))?;
+        let root = data
+            .delta_root()
+            .map_err(chain_error("open the delta root"))?;
+        let dir = root.holds().join(hold);
+        let chain =
+            DiskChain::from_head(&dir, head).map_err(chain_error("walk a held cut's chain"))?;
+        let deltas: Vec<_> = chain.sealed().iter().map(|s| dir.join(&s.name)).collect();
+        let tenant = TenantId::parse(&row.capture.tenant_id)
+            .map_err(|_| EngineError::invalid("a cut row names no tenant"))?;
+        let compression =
+            Compression::parse(&row.capture.compression).map_err(EngineError::invalid)?;
+        let producer = producer();
+        let stop = Stop::new();
+        Self::encoder(store, compression, tenant, &producer, &stop)
+            .local(LocalBase::Image(&dir.join(base)), &deltas)
+            .map_err(publication("encode a held cut"))
+    }
+
+    /// Releases the hold of each installed cut and records it `sealed`.
+    fn release_installed(&self, report: &mut MaintenanceReport) {
+        let core = &self.core;
+        let Ok(rows) = rows_in(core, phase::RELEASING) else {
+            return;
+        };
+        for mut row in rows {
+            if let Err(error) = release_hold(core, row.operation) {
+                tracing::warn!(operation = %row.operation, %error, "a hold was not released; tried again at the next pass");
+                continue;
+            }
+            row.phase = phase::SEALED.to_owned();
+            if let Err(error) = put_row(core, &row) {
+                tracing::warn!(operation = %row.operation, %error, "a released cut was not recorded; tried again at the next pass");
+                continue;
+            }
+            report.released += 1;
+        }
+    }
+
+    fn compact_heads(&self, store: &PublicationStore, report: &mut MaintenanceReport) {
+        let heads = match self.core.store.node().read(|view| view.rootfs_heads()) {
+            Ok(heads) => heads,
+            Err(error) => {
+                tracing::warn!(%error, "the heads were not read");
+                return;
+            }
+        };
+        for head in heads {
+            match self.compact_head(store, &head) {
+                Ok(Compaction::NotDue) => {}
+                Ok(Compaction::Compacted) => report.compacted += 1,
+                Ok(Compaction::Unselectable) => report.unselectable += 1,
+                Err(error) => {
+                    report.refused += 1;
+                    tracing::warn!(sandbox = %head.sandbox_id, %error, "a chain's compaction failed");
+                }
+            }
+        }
+    }
+
+    /// Compacts one head where it is due.
+    fn compact_head(&self, store: &PublicationStore, head: &RootfsHeadRow) -> Result<Compaction> {
+        let core = &self.core;
+        let sandbox = head.sandbox_id;
+        let running = core.row(&sandbox).is_some_and(|entry| {
+            entry.state == NodeState::Running
+                && entry.record.execution_id == Some(head.execution_id)
+        });
+        if !running {
+            return Ok(Compaction::NotDue);
+        }
+        let record = decode_head(head)?;
+        let document = record.document()?;
+        if !compaction_due(document.lowers.len(), document.max_layer_depth) {
+            return Ok(Compaction::NotDue);
+        }
+        if unfinished(core, sandbox)? {
+            return Err(EngineError::invalid("a cut of the sandbox is not finished"));
+        }
+        let Some(window) = compaction_window(&document, |name, size| store.holds(name, size))
+        else {
+            return Ok(Compaction::Unselectable);
+        };
+        let tenant = record
+            .objects
+            .iter()
+            .find_map(|object| match ObjectName::parse(&object.name) {
+                Ok(ObjectName::Assigned(name)) => Some(name.tenant()),
+                _ => None,
+            })
+            .ok_or_else(|| EngineError::invalid("a head owns no layer of its tenant"))?;
+        let operation = OperationId::new_create();
+        let producer = producer();
+        let stop = Stop::new();
+        let replaced: Vec<String> = document.lowers[window.clone()]
+            .iter()
+            .map(|lower| lower.name.to_string())
+            .collect();
+        let compacted = Self::encoder(
+            store,
+            core.settings.rootfs.compression,
+            tenant,
+            &producer,
+            &stop,
+        )
+        .compact(&document, window)
+        .map_err(publication("compact a chain"))?;
+        let mut next = HeadRecord::of(operation, &compacted)?;
+        // The head's own objects: those that remain, then the new layer and document.
+        let lowers: BTreeSet<String> = compacted
+            .document
+            .lowers
+            .iter()
+            .map(|lower| lower.name.to_string())
+            .collect();
+        let mut objects: Vec<HeadObject> = record
+            .objects
+            .iter()
+            .filter(|object| lowers.contains(&object.name))
+            .cloned()
+            .collect();
+        objects.append(&mut next.objects);
+        next.objects = objects;
+        record_candidates(
+            core,
+            sandbox,
+            operation,
+            next.objects.iter().map(|o| o.name.clone()),
+        )?;
+        let row = next.row(sandbox, head.execution_id, head.revision + 1)?;
+        let _lock = core.lock(sandbox, Access::Mutate)?;
+        if unfinished(core, sandbox)? {
+            return Err(EngineError::invalid(
+                "a cut of the sandbox was planned meanwhile",
+            ));
+        }
+        let swapped = core
+            .store
+            .node()
+            .write(WriterUse::DiskRecords, |txn| {
+                txn.swap_rootfs_head((&head.execution_id, head.revision), &row)
+            })
+            .context(StoreSnafu)?;
+        if !swapped {
+            return Err(EngineError::invalid("the head moved meanwhile"));
+        }
+        // The replaced objects and the old document are candidates once nothing names them.
+        let mut old = replaced;
+        old.extend(record.objects.last().map(|object| object.name.clone()));
+        record_candidates(core, sandbox, operation, old.into_iter())?;
+        tracing::info!(%sandbox, revision = head.revision + 1, "a chain near its ceiling is compacted");
+        Ok(Compaction::Compacted)
+    }
+
+    fn publish_heads(
+        &self,
+        store: &PublicationStore,
+        heads: &dyn HeadStore,
+        report: &mut MaintenanceReport,
+    ) {
+        let rows = match self.core.store.node().read(|view| view.rootfs_heads()) {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%error, "the heads were not read");
+                return;
+            }
+        };
+        for row in rows {
+            match self.publish_head(store, heads, &row) {
+                Ok(true) => report.published += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(sandbox = %row.sandbox_id, %error, "a head was not published; tried again at the next pass");
+                }
+            }
+        }
+    }
+
+    /// Stores one head in the origin where it does not hold its revision; answers whether it did.
+    fn publish_head(
+        &self,
+        store: &PublicationStore,
+        heads: &dyn HeadStore,
+        row: &RootfsHeadRow,
+    ) -> Result<bool> {
+        let core = &self.core;
+        let sandbox = row.sandbox_id;
+        let record = decode_head(row)?;
+        if record
+            .published
+            .as_ref()
+            .is_some_and(|published| published.revision == row.revision)
+            || unfinished(core, sandbox)?
+        {
+            return Ok(false);
+        }
+        // The document must be the head's, and every object it owns held at its size.
+        let document = record.document()?;
+        let Some(last) = record.objects.last() else {
+            return Err(EngineError::invalid("a head owns no document"));
+        };
+        if ObjectName::Content(agentrun_identity::ObjectDigest::from_bytes(
+            *document.identity().as_bytes(),
+        ))
+        .to_string()
+            != last.name
+        {
+            return Err(EngineError::invalid(
+                "a head's document is not the one it owns",
+            ));
+        }
+        let earlier = record
+            .published
+            .as_ref()
+            .map(|published| published.copies.clone())
+            .unwrap_or_default();
+        let mut copies = BTreeMap::new();
+        let mut location = String::new();
+        for object in &record.objects {
+            let name = ObjectName::parse(&object.name)
+                .map_err(|_| EngineError::invalid("a head names an object of no name"))?;
+            if !store.holds(&name, object.size) {
+                return Err(EngineError::ArtifactUnavailable {
+                    what: format!("the head's object {} is not held whole", object.name),
+                    location: snafu::location!(),
+                });
+            }
+            let copy = match earlier.get(&object.name) {
+                Some(copy) => copy.clone(),
+                None => {
+                    let path = store.object_path(&name);
+                    let (digest, size) = file_digest(&path)?;
+                    let copy = CopyId::new_v7().to_string();
+                    let key = format!("objects/{}.{copy}", object.name);
+                    heads
+                        .store(&key, &path, size, &digest, STORE_BOUND)
+                        .map_err(|error| EngineError::Subsystem {
+                            subsystem: "remote process",
+                            what: "store a head's object",
+                            error,
+                            location: snafu::location!(),
+                        })?;
+                    copy
+                }
+            };
+            location = format!("objects/{}.{copy}", object.name);
+            copies.insert(object.name.clone(), copy);
+        }
+        let mut published = record.clone();
+        published.published = Some(PublishedHead {
+            revision: row.revision,
+            copies,
+            location,
+        });
+        let next = published.row(sandbox, row.execution_id, row.revision)?;
+        let _lock = core.lock(sandbox, Access::Mutate)?;
+        let swapped = core
+            .store
+            .node()
+            .write(WriterUse::DiskRecords, |txn| {
+                txn.swap_rootfs_head((&row.execution_id, row.revision), &next)
+            })
+            .context(StoreSnafu)?;
+        if swapped {
+            tracing::info!(%sandbox, revision = row.revision, "a chain head is stored in the origin");
+        }
+        Ok(swapped)
+    }
+
+    /// Retires the candidates older than the orphan guard that nothing names.
+    fn retire_objects(&self, store: &PublicationStore, report: &mut MaintenanceReport) {
+        let core = &self.core;
+        let cutoff = core.now_ms().saturating_sub(
+            i64::try_from(core.settings.orphan_age_guard.as_millis()).unwrap_or(i64::MAX),
+        );
+        let read = core.store.node().read(|view| {
+            Ok((
+                view.rootfs_objects_before(cutoff, RETIRE_BATCH)?,
+                view.rootfs_heads()?,
+            ))
+        });
+        let (candidates, heads) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                tracing::warn!(%error, "the reclamation candidates were not read");
+                return;
+            }
+        };
+        let mut named = BTreeSet::new();
+        for head in &heads {
+            if let Ok(record) = decode_head(head) {
+                if let Ok(document) = record.document() {
+                    named.extend(document.lowers.iter().map(|lower| lower.name.to_string()));
+                }
+                named.extend(record.objects.into_iter().map(|object| object.name));
+            }
+        }
+        for candidate in candidates {
+            if !named.contains(&candidate.digest) && owned_by_unfinished(core, &candidate) {
+                continue;
+            }
+            if !named.contains(&candidate.digest)
+                && let Ok(name @ ObjectName::Assigned(_)) = ObjectName::parse(&candidate.digest)
+            {
+                let path = store.object_path(&name);
+                match std::fs::remove_file(&path) {
+                    Ok(()) => report.retired += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        tracing::warn!(object = %candidate.digest, %error, "an object was not retired");
+                        continue;
+                    }
+                }
+            }
+            if let Err(error) = core.store.node().write(WriterUse::DiskRecords, |txn| {
+                txn.delete_rootfs_object(&candidate.digest)
+            }) {
+                tracing::warn!(object = %candidate.digest, %error, "a candidate was not dropped");
+            }
+        }
+    }
+}
+
+/// How an export ended.
+enum Export {
+    Installed,
+    Waiting,
+    Abandoned,
+}
+
+/// How a compaction ended.
+enum Compaction {
+    NotDue,
+    Compacted,
+    Unselectable,
+}
+
+fn producer() -> String {
+    format!("agentrun-node {}", env!("CARGO_PKG_VERSION"))
+}
+
+/// Whether `sandbox` is still at `execution`.
+fn at_execution<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    execution: ExecutionId,
+) -> bool {
+    core.row(&sandbox)
+        .is_some_and(|entry| entry.record.execution_id == Some(execution))
+}
+
+/// Whether `sandbox` has a cut not finished.
+fn unfinished<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) -> Result<bool> {
+    Ok(rows_of(core, sandbox)?
+        .iter()
+        .any(|row| phase::PENDING.contains(&row.phase.as_str())))
+}
+
+/// Whether a candidate's producing cut is still unfinished: its objects are not yet installed.
+fn owned_by_unfinished<D: Driver + 'static>(core: &Core<D>, candidate: &RootfsObjectRow) -> bool {
+    let Ok(record) = candidate.body.decode::<CandidateRecord>(OBJECTS) else {
+        return false;
+    };
+    let Ok(operation) = OperationId::parse(&record.operation_id) else {
+        return false;
+    };
+    core.store
+        .node()
+        .read(|view| view.rootfs_cut(&operation))
+        .ok()
+        .flatten()
+        .is_some_and(|row| phase::PENDING.contains(&row.phase.as_str()))
+}
+
+/// Records each of `names` as a reclamation candidate of `operation`.
+fn record_candidates<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    operation: OperationId,
+    names: impl Iterator<Item = String>,
+) -> Result<()> {
+    let body = BodyCodec::json(
+        OBJECTS,
+        &CandidateRecord {
+            sandbox_id: sandbox.to_string(),
+            operation_id: operation.to_string(),
+        },
+    )
+    .context(StoreSnafu)?;
+    let now = core.now_ms();
+    let rows: Vec<RootfsObjectRow> = names
+        .map(|digest| RootfsObjectRow {
+            digest,
+            recorded_at_ms: now,
+            body: body.clone(),
+        })
+        .collect();
+    core.store
+        .node()
+        .write(WriterUse::DiskRecords, |txn| {
+            for row in &rows {
+                txn.put_rootfs_object(row)?;
+            }
+            Ok(())
+        })
+        .context(StoreSnafu)
+}
+
+#[cfg(test)]
+#[path = "maintenance.test.rs"]
+mod tests;

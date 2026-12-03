@@ -419,6 +419,7 @@ fn every_node_table_round_trips() {
             assert_eq!(view.rootfs_cuts_in("exporting")?, vec![cut.clone()]);
             assert_eq!(view.rootfs_cuts_of(&sandbox)?, vec![cut.clone()]);
             assert_eq!(view.rootfs_head(&sandbox)?, Some(head.clone()));
+            assert_eq!(view.rootfs_heads()?, vec![head.clone()]);
             assert_eq!(view.rootfs_object("sha256:ab")?, Some(object.clone()));
             assert_eq!(view.rootfs_objects_before(15, 10)?, vec![object.clone()]);
             assert_eq!(view.mount_session("s-1")?, Some(session.clone()));

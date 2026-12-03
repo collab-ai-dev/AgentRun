@@ -90,6 +90,32 @@ pub trait RemoteStore: Send + Sync {
             location: snafu::location!(),
         }))
     }
+
+    /// Fetches one document whole from one named peer, before its deadline.
+    fn fetch_peer_document(
+        &self,
+        _fetch: &agentrun_node_channel::records::peer::PeerDocumentFetch,
+    ) -> Result<Vec<u8>, BoxError> {
+        Err(no_peer("a peer's document"))
+    }
+
+    /// Fetches into the hydration store the objects of one chain that one named peer holds and
+    /// the store lacks, before its deadline; answers what the store holds of them.
+    fn fetch_peer_objects(
+        &self,
+        _fetch: &agentrun_node_channel::records::peer::PeerObjectsFetch,
+    ) -> Result<agentrun_node_channel::records::peer::PeerFetched, BoxError> {
+        Err(no_peer("a peer's objects"))
+    }
+}
+
+fn no_peer(what: &str) -> BoxError {
+    BoxError::new(EngineError::RemoteRefused {
+        what: what.to_owned(),
+        reason: "this node dials no peer".to_owned(),
+        retryable: false,
+        location: snafu::location!(),
+    })
 }
 
 /// A node with no remote process: it holds every checkpoint it restores.
@@ -881,6 +907,20 @@ impl RemoteStore for RemoteChannel {
         import: &agentrun_node_channel::records::peer::PeerImport,
     ) -> Result<agentrun_node_channel::records::peer::PeerImported, BoxError> {
         RemoteChannel::import_peer(self, import).map_err(BoxError::new)
+    }
+
+    fn fetch_peer_document(
+        &self,
+        fetch: &agentrun_node_channel::records::peer::PeerDocumentFetch,
+    ) -> Result<Vec<u8>, BoxError> {
+        RemoteChannel::fetch_peer_document(self, fetch).map_err(BoxError::new)
+    }
+
+    fn fetch_peer_objects(
+        &self,
+        fetch: &agentrun_node_channel::records::peer::PeerObjectsFetch,
+    ) -> Result<agentrun_node_channel::records::peer::PeerFetched, BoxError> {
+        RemoteChannel::fetch_peer_objects(self, fetch).map_err(BoxError::new)
     }
 }
 

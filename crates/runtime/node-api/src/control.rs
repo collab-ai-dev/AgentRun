@@ -2635,9 +2635,10 @@ async fn artifact_action<D: Driver + 'static>(
             crate::mobility::artifact_hold(&shared, id, &body).await,
             OperationKind::Other,
         ),
-        Some("prefetch") => {
-            unsupported::<internal::NodeArtifactPrefetchRequest>(&body, "an artifact prefetch")
-        }
+        Some("prefetch") => answer(
+            crate::mobility::artifact_prefetch(&shared, id, &body).await,
+            OperationKind::Other,
+        ),
         other => refused(
             UnknownActionSnafu {
                 action: other.unwrap_or_default(),

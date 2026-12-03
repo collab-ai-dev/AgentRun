@@ -762,6 +762,88 @@ pub fn delta_layer(
     Ok(layer)
 }
 
+/// The deepest chain this producer publishes: the portable ceiling, or a document's own bound
+/// where it is lower.
+pub fn depth_ceiling(max_layer_depth: u16) -> usize {
+    usize::from(max_layer_depth.min(MAX_LAYER_DEPTH)).min(MAX_LAYERS)
+}
+
+/// The copy buffer of a fold.
+const FOLD_PIECE: u64 = 256 << 10;
+
+/// A layer object the store holds, open for a fold's reads.
+fn open_held(store: &PublicationStore, layer: &DiskLayer) -> Result<OpenLayer<FileSource>> {
+    if !store.holds(&layer.name, layer.encoded_size) {
+        return refused(format!(
+            "a fold reads layer {}, which the publication store does not hold whole",
+            layer.name
+        ));
+    }
+    let path = store.object_path(&layer.name);
+    OpenLayer::open_payload(FileSource::open(&path)?, layer.payload).context(LayerSnafu {
+        what: "a layer a fold reads",
+    })
+}
+
+/// Rewrites `layers` (base first, each an object the store holds whole) into one layer under an
+/// assigned name of `tenant`: each sector from the newest layer that maps it, absences kept
+/// absent and explicit zeros kept as zeros, so the layer stands in their place over the same
+/// layers below.
+pub fn fold_layers(
+    store: &PublicationStore,
+    layers: &[DiskLayer],
+    virtual_size: u64,
+    compression: Compression,
+    tenant: TenantId,
+    stop: &Stop,
+) -> Result<EncodedLayer> {
+    if layers.is_empty() {
+        return refused("a fold of no layer");
+    }
+    let opened = layers
+        .iter()
+        .map(|layer| open_held(store, layer))
+        .collect::<Result<Vec<_>>>()?;
+    let reader = ChainReader::from_layers(virtual_size, opened).context(LayerSnafu {
+        what: "the layers a fold reads",
+    })?;
+    write_layer(
+        store,
+        virtual_size,
+        compression,
+        Naming::Assigned(tenant),
+        &mut |sink| feed_view(&reader, stop, sink),
+    )
+}
+
+/// Feeds what the merged view of `reader` maps, in disk order: data read through the view in
+/// pieces of [`FOLD_PIECE`], zeros as zeros.
+fn feed_view(reader: &ChainReader<FileSource>, stop: &Stop, sink: &mut dyn RunSink) -> Result<()> {
+    let mut scratch = ReadScratch::new();
+    let mut buf = vec![0u8; FOLD_PIECE as usize];
+    for mapping in reader.view() {
+        let start = mapping.offset() * SECTOR;
+        let end = mapping.end() * SECTOR;
+        if mapping.zeroed() {
+            sink.zero(start, end - start)?;
+            continue;
+        }
+        let mut at = start;
+        while at < end {
+            stop.check()?;
+            let n = (end - at).min(FOLD_PIECE) as usize;
+            reader
+                .read(at, &mut buf[..n], &mut scratch)
+                .context(LayerSnafu {
+                    what: "the layers a fold reads",
+                })?;
+            sink.data(at, &buf[..n])?;
+            at += n as u64;
+        }
+    }
+    Ok(())
+}
+
 /// A disk chain the store holds: its document, and the objects the publication stores for it.
 #[derive(Clone, Debug)]
 pub struct EncodedDisk {
@@ -864,13 +946,11 @@ impl DiskEncoder<'_> {
         }
         for delta in deltas.iter().rev() {
             self.stop.check()?;
-            layers.push(delta_layer(
-                self.store,
-                delta,
-                self.compression,
-                self.tenant,
-                self.stop,
-            )?);
+            let layer = delta_layer(self.store, delta, self.compression, self.tenant, self.stop)?;
+            // A delta the guest wrote nothing to changes no block: it is no layer.
+            if layer.index_entries > 0 {
+                layers.push(layer);
+            }
         }
         match base {
             LocalBase::Chain(document) => self.over(document, layers),
@@ -925,19 +1005,17 @@ impl DiskEncoder<'_> {
         if layers.iter().any(|l| l.virtual_size != base.virtual_size) {
             return refused("a delta of another size than its base's disk");
         }
-        let depth = usize::from(base.max_layer_depth).min(MAX_LAYERS);
-        if base.lowers.len() + layers.len() > depth {
-            return TooLargeSnafu {
-                reason: format!(
-                    "{} layers over a base qualified to {depth}",
-                    base.lowers.len() + layers.len()
-                ),
-            }
-            .fail();
-        }
-        let mut lowers = base.lowers.clone();
+        let ceiling = depth_ceiling(base.max_layer_depth);
+        let (kept, layers) = self.fold_tail(base, layers, ceiling)?;
+        let mut lowers = base.lowers[..kept].to_vec();
         lowers.extend(layers.iter().map(EncodedLayer::disk_layer));
-        let bootstrap = self.bootstrap(&base.bootstrap, &layers, inline_allowed(&base.root))?;
+        let inherited: Vec<BootstrapExtent> = base
+            .bootstrap
+            .iter()
+            .filter(|extent| lowers.iter().any(|lower| lower.name == extent.object))
+            .cloned()
+            .collect();
+        let bootstrap = self.bootstrap(&inherited, &layers, inline_allowed(&base.root))?;
         let document = DiskChainDocument {
             minimum_reader_major: CHAIN_MAJOR,
             subject: ObjectDigest::from_bytes(*base.identity().as_bytes()),
@@ -953,6 +1031,101 @@ impl DiskEncoder<'_> {
             prefetch: base.prefetch.clone(),
         };
         self.finish(document, &layers)
+    }
+
+    /// Folds the tail of a chain that would pass `ceiling`: the layers from position
+    /// `ceiling - 2` to the end (the base's lowers then `layers`) are rewritten into one, so the
+    /// chain is `ceiling - 1` deep and keeps one slot. Answers how many of the base's lowers stay
+    /// and the layers that stand above them. The lowers below the fold never change.
+    fn fold_tail(
+        &self,
+        base: &Frozen<DiskChainDocument>,
+        layers: Vec<EncodedLayer>,
+        ceiling: usize,
+    ) -> Result<(usize, Vec<EncodedLayer>)> {
+        let total = base.lowers.len() + layers.len();
+        if total <= ceiling {
+            return Ok((base.lowers.len(), layers));
+        }
+        if ceiling < 2 {
+            return TooLargeSnafu {
+                reason: format!("{total} layers over a base qualified to {ceiling}"),
+            }
+            .fail();
+        }
+        let from = ceiling - 2;
+        let kept = from.min(base.lowers.len());
+        let mut tail: Vec<DiskLayer> = base.lowers[kept..].to_vec();
+        let stay = from.saturating_sub(base.lowers.len());
+        tail.extend(layers[stay..].iter().map(EncodedLayer::disk_layer));
+        let folded = fold_layers(
+            self.store,
+            &tail,
+            base.virtual_size,
+            self.compression,
+            self.tenant,
+            self.stop,
+        )?;
+        tracing::info!(
+            folded = tail.len(),
+            ceiling,
+            "a publication at its depth ceiling folded its tail"
+        );
+        let mut above: Vec<EncodedLayer> = layers.into_iter().take(stay).collect();
+        above.push(folded);
+        Ok((kept, above))
+    }
+
+    /// Compacts the chain `document` describes: the lowers of `window` (each held whole in the
+    /// store) rewritten into one layer, spliced between the lowers below and above, which stay the
+    /// exact objects. The replaced layers' bootstrap extents go and the new layer's come in.
+    /// Answers the new chain, whose `layers` is the new layer alone.
+    pub fn compact(
+        &self,
+        document: &Frozen<DiskChainDocument>,
+        window: std::ops::Range<usize>,
+    ) -> Result<EncodedDisk> {
+        if window.len() < 2 || window.end > document.lowers.len() {
+            return refused("a compaction window of fewer than two of the chain's layers");
+        }
+        let folded = fold_layers(
+            self.store,
+            &document.lowers[window.clone()],
+            document.virtual_size,
+            self.compression,
+            self.tenant,
+            self.stop,
+        )?;
+        let mut lowers = document.lowers[..window.start].to_vec();
+        lowers.push(folded.disk_layer());
+        lowers.extend(document.lowers[window.end..].iter().cloned());
+        let replaced: Vec<ObjectName> = document.lowers[window]
+            .iter()
+            .map(|lower| lower.name)
+            .collect();
+        let kept: Vec<BootstrapExtent> = document
+            .bootstrap
+            .iter()
+            .filter(|extent| !replaced.contains(&extent.object))
+            .cloned()
+            .collect();
+        let layers = vec![folded];
+        let bootstrap = self.bootstrap(&kept, &layers, inline_allowed(&document.root))?;
+        let compacted = DiskChainDocument {
+            minimum_reader_major: CHAIN_MAJOR,
+            subject: document.subject,
+            logical_block_size: document.logical_block_size,
+            virtual_size: document.virtual_size,
+            filesystem: document.filesystem,
+            root: document.root.clone(),
+            lowers,
+            writable_upper_alignment: document.writable_upper_alignment,
+            max_layer_depth: document.max_layer_depth,
+            producer: self.producer.to_owned(),
+            bootstrap,
+            prefetch: document.prefetch.clone(),
+        };
+        self.finish(compacted, &layers)
     }
 
     /// The base's bootstrap extents and each new layer's; carried inline for all of them or for

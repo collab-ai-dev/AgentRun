@@ -118,3 +118,48 @@ fn holds_of_one_closure_take_turns_and_an_ended_turn_is_forgotten() {
     let _ = flights.of(other);
     assert_eq!(flights.len(), 1);
 }
+
+#[test]
+fn a_round_is_fetched_from_its_holders_that_state_a_peer_endpoint_within_20_s() {
+    let artifact = agentrun_identity::ArtifactId::new_v7(
+        false,
+        agentrun_identity::TenantId::parse("t0a1b2c3").unwrap(),
+    );
+    let holder = |endpoint: &str, address: &str| internal::PeerHolder {
+        instance: internal::NodeInstanceKey {
+            node_id: "node-a".into(),
+            instance_uid: agentrun_identity::Uuid::from_bytes([1; 16]),
+        },
+        endpoint_id: endpoint.to_owned(),
+        direct_addresses: vec![address.to_owned()],
+    };
+    let chain = format!("sha256:{}", "cd".repeat(32));
+    let mut request = internal::NodeArtifactPrefetchRequest {
+        migration_id: agentrun_identity::Uuid::from_bytes([2; 16]),
+        sandbox_id: "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6".into(),
+        memory_chain: chain.clone(),
+        holders: vec![
+            holder("node-a", "10.0.0.1:7443"),
+            holder(&"ab".repeat(32), "not an address"),
+            holder(&"ab".repeat(32), "10.0.0.1:7443"),
+        ],
+        deadline_at: 1_000_000,
+        rootfs_chain: Some(chain.clone()),
+        rootfs_base: None,
+    };
+    let prefetch = super::prefetch_of(&request, artifact, 1_000).unwrap();
+    assert_eq!(prefetch.holders.len(), 1);
+    assert_eq!(prefetch.holders[0].endpoint, "ab".repeat(32));
+    assert_eq!(prefetch.deadline_unix_millis, 21_000);
+    assert_eq!(prefetch.memory_chain.to_string(), chain);
+    assert_eq!(prefetch.rootfs_chain, Some(prefetch.memory_chain));
+    // A round past its deadline, with no holder to dial, or naming no chain is refused.
+    assert!(super::prefetch_of(&request, artifact, 1_000_000).is_err());
+    request.holders.truncate(2);
+    assert!(super::prefetch_of(&request, artifact, 1_000).is_err());
+    request
+        .holders
+        .push(holder(&"ab".repeat(32), "10.0.0.1:7443"));
+    request.memory_chain = "chain".into();
+    assert!(super::prefetch_of(&request, artifact, 1_000).is_err());
+}

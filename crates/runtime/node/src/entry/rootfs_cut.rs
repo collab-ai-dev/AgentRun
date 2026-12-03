@@ -141,17 +141,13 @@ pub struct RootfsDisposition {
     pub disposition: agentrun_error::Disposition,
 }
 
-/// The base a capture's hold keeps under the name the chain gives it.
+/// The base a capture's hold keeps under the name the chain gives it. A served device's chain
+/// is refused: the node holds no chain document of the device's content to encode over.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum HeldBase {
     /// A raw image: a hard link, or across filesystems a copy.
     File {
-        /// Its name in the hold.
-        name: String,
-    },
-    /// A served device: its descriptor.
-    Device {
         /// Its name in the hold.
         name: String,
     },
@@ -244,6 +240,27 @@ pub(crate) fn hold_name(operation: OperationId) -> String {
 /// it stands.
 pub(crate) fn owner_dir(system_dir: &Path, operation: OperationId) -> PathBuf {
     system_dir.join("exports").join(hold_name(operation))
+}
+
+/// The refusal of a root served from a device.
+fn served_root() -> EngineError {
+    unsupported("a root-disk checkpoint of a root served from a device")
+}
+
+/// The kind of base the guest's root chain stands on, where its description names a delta
+/// drive the node can walk.
+fn root_base<D: Driver + 'static>(core: &Core<D>, sandbox: SandboxId) -> Option<ParentKind> {
+    let description = core
+        .live
+        .with(&sandbox, |live| core.driver.vm_description(&live.vm))??;
+    let layout = description.layout();
+    let slot = layout.drive(agentrun_vmm_ir::DriveRole::TemplateDisk)?;
+    let path = slot.path.as_path();
+    let (dir, name) = (path.parent()?, path.file_name()?.to_string_lossy());
+    DiskChain::from_writer(dir, &name)
+        .or_else(|_| DiskChain::from_head(dir, &name))
+        .ok()
+        .map(|chain| chain.base().0)
 }
 
 fn capacity(detail: impl Into<String>) -> EngineError {
@@ -449,6 +466,9 @@ impl<D: Driver + 'static> Engine<D> {
         let target = core
             .target(&entry, backend, generation)
             .ok_or_else(|| EngineError::invalid("a running row names no execution"))?;
+        if root_base(core, sandbox) == Some(ParentKind::DeviceDescriptor) {
+            return Err(served_root());
+        }
 
         // The backlog: a cut that owes its guest or was not accepted refuses; otherwise the
         // count and the bytes of the unfinished captures bound it.
@@ -611,16 +631,7 @@ impl<D: Driver + 'static> Engine<D> {
                 })?;
                 HeldBase::File { name: base }
             }
-            ParentKind::DeviceDescriptor => {
-                let to = hold.dir().join(&base);
-                std::fs::hard_link(dir.join(&base), &to).map_err(|error| EngineError::Io {
-                    what: "hold the chain's device descriptor",
-                    path: to.clone(),
-                    error,
-                    location: snafu::location!(),
-                })?;
-                HeldBase::Device { name: base }
-            }
+            ParentKind::DeviceDescriptor => return Err(served_root()),
             ParentKind::SealedDelta => {
                 return Err(EngineError::invalid("a chain whose base is a delta"));
             }

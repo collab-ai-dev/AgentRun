@@ -1,5 +1,5 @@
-//! The memory of a publication: a full image encoded as a seed, or a chain the control process
-//! encoded, checked.
+//! The memory of a publication: a full image encoded as a seed, a layered checkpoint's memory
+//! encoded as one generation over its lineage, or a chain the control process encoded, checked.
 //!
 //! A seed is one generation whose base owns every page: its zero bitmap names the pages that
 //! read as zero, and its data packs every other page in page order, raw or as a ZFile of 64 KiB
@@ -16,6 +16,7 @@ use agentrun_artifact_format::{
     GenerationData, MAX_FRAMES, MemoryChainDocument, ObjectName, PAGE_SIZE, Region, VmmIdentity,
 };
 use agentrun_block_sys::DataExtents;
+use agentrun_chains::{ChainReader, DiskChain};
 use agentrun_identity::{ArtifactId, ChainIdentity, ObjectDigest};
 use agentrun_layer_codec::{ReadScratch, ZFILE_RECORD_BYTES, ZFile, ZFileEncoder};
 use sha2::{Digest, Sha256};
@@ -23,8 +24,8 @@ use snafu::ResultExt;
 
 use crate::disk::hash_file;
 use crate::error::{
-    ExtentsSnafu, FormatSnafu, GoneSnafu, IoSnafu, LayerSnafu, Result, TooLargeSnafu, VerifySnafu,
-    refused,
+    ChainSnafu, ExtentsSnafu, FormatSnafu, GoneSnafu, IoSnafu, LayerSnafu, Result, TooLargeSnafu,
+    VerifySnafu, refused,
 };
 use crate::record::{AnyCompressor, Compression};
 use crate::stop::Stop;
@@ -126,6 +127,30 @@ pub struct SeedInput<'a> {
     pub producer: &'a str,
 }
 
+/// What a layered checkpoint's memory is encoded from: the layers a hold keeps over the base
+/// the checkpoint keeps.
+#[derive(Clone, Debug)]
+pub struct LineageInput<'a> {
+    /// The seed's input, its `image` the base the oldest layer stands on.
+    pub seed: SeedInput<'a>,
+    /// The directory of the layers.
+    pub dir: &'a Path,
+    /// The newest layer's name in it.
+    pub head: &'a str,
+}
+
+/// Where an encode reads the guest's pages.
+enum Pages<'a> {
+    /// A full image: its holes read as zero and are not read.
+    Image(&'a File),
+    /// The chain's view over its base: only the runs the base holds data in or a layer owns
+    /// are read, each page from the layer that holds it.
+    Chain {
+        reader: &'a ChainReader,
+        runs: Vec<std::ops::Range<u64>>,
+    },
+}
+
 /// The data of a generation in the making.
 enum DataSink {
     Raw(BufWriter<File>),
@@ -182,15 +207,104 @@ pub fn encode_seed(
         .fail();
     }
     let (staged, file) = store.create_staged("generation")?;
-    let outcome = encode_pages(store, input, &image, pages, &staged, file, stop);
+    let outcome = encode_pages(store, input, &Pages::Image(&image), pages, &staged, file, stop);
     let _ = std::fs::remove_file(&staged);
     outcome
+}
+
+/// Encodes a layered checkpoint's memory as one generation over its lineage: the chain of the
+/// layers `input` names over its base, read as the guest's memory and stored as a seed, each
+/// page read from the layer that holds it and each page a layer owns as zero stored as zero. A
+/// chain that stands on a remote part, whose pages only its device serves, is refused.
+pub fn encode_lineage(
+    store: &PublicationStore,
+    input: &LineageInput<'_>,
+    stop: &Stop,
+) -> Result<EncodedMemory> {
+    let seed = &input.seed;
+    let pages = seed
+        .regions
+        .iter()
+        .map(|r| r.len / PAGE_SIZE)
+        .fold(0u64, u64::saturating_add);
+    let chain = DiskChain::from_head(input.dir, input.head).context(ChainSnafu)?;
+    if pages == 0 || chain.size() != pages * PAGE_SIZE {
+        return refused(format!(
+            "a memory chain of {} bytes for regions of {pages} pages",
+            chain.size()
+        ));
+    }
+    if seed.compression != Compression::None
+        && (pages * PAGE_SIZE).div_ceil(FRAME_BYTES) > MAX_FRAMES
+    {
+        return TooLargeSnafu {
+            reason: "compressed memory above 1 TiB",
+        }
+        .fail();
+    }
+    let reader = ChainReader::open(&chain, seed.image).context(ChainSnafu)?;
+    let base = File::open(seed.image).context(IoSnafu {
+        op: "open",
+        path: seed.image,
+    })?;
+    // The pages worth reading: the base's data and every page a layer owns.
+    let mut read = vec![0u64; pages.div_ceil(64) as usize];
+    let mut mark = |page: u64| {
+        if let Some(word) = read.get_mut((page / 64) as usize) {
+            *word |= 1 << (page % 64);
+        }
+    };
+    for run in DataExtents::new(&base, 0..pages * PAGE_SIZE) {
+        let run = run.context(ExtentsSnafu { path: seed.image })?;
+        (run.start / PAGE_SIZE..run.end.div_ceil(PAGE_SIZE).min(pages)).for_each(&mut mark);
+    }
+    let mut position = 0;
+    while let Some(map) = reader.map(position) {
+        stop.check()?;
+        map.owned().for_each(|(block, _)| mark(block));
+        position += 1;
+    }
+    let runs = page_runs(&read, pages);
+    let (staged, file) = store.create_staged("generation")?;
+    let outcome = encode_pages(
+        store,
+        seed,
+        &Pages::Chain {
+            reader: &reader,
+            runs,
+        },
+        pages,
+        &staged,
+        file,
+        stop,
+    );
+    let _ = std::fs::remove_file(&staged);
+    outcome
+}
+
+/// The byte runs of the pages a bitmap of `pages` pages sets, in order.
+fn page_runs(words: &[u64], pages: u64) -> Vec<std::ops::Range<u64>> {
+    let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
+    for page in 0..pages {
+        let set = words
+            .get((page / 64) as usize)
+            .is_some_and(|word| word & (1 << (page % 64)) != 0);
+        if !set {
+            continue;
+        }
+        let at = page * PAGE_SIZE;
+        match runs.last_mut() {
+            Some(last) if last.end == at => last.end = at + PAGE_SIZE,
+            _ => runs.push(at..at + PAGE_SIZE),
+        }
+    }
+    runs
 }
 
 fn encode_pages(
     store: &PublicationStore,
     input: &SeedInput<'_>,
-    image: &File,
+    source: &Pages<'_>,
     pages: u64,
     staged: &Path,
     file: File,
@@ -225,8 +339,15 @@ fn encode_pages(
     let mut buf = vec![0u8; (PIECE_PAGES * PAGE_SIZE) as usize];
     let mut next = 0u64;
     let size = pages * PAGE_SIZE;
-    for run in DataExtents::new(image, 0..size) {
-        let run = run.context(ExtentsSnafu { path: input.image })?;
+    let runs: Box<dyn Iterator<Item = Result<std::ops::Range<u64>>> + '_> = match source {
+        Pages::Image(image) => Box::new(
+            DataExtents::new(image, 0..size)
+                .map(|run| run.context(ExtentsSnafu { path: input.image })),
+        ),
+        Pages::Chain { runs, .. } => Box::new(runs.iter().cloned().map(Ok)),
+    };
+    for run in runs {
+        let run = run?;
         let first = (run.start / PAGE_SIZE).max(next);
         let end = run.end.div_ceil(PAGE_SIZE).min(pages);
         (next..first).for_each(&mut set_zero);
@@ -235,12 +356,19 @@ fn encode_pages(
             stop.check()?;
             let count = (end - page).min(PIECE_PAGES);
             let piece = &mut buf[..(count * PAGE_SIZE) as usize];
-            image
-                .read_exact_at(piece, page * PAGE_SIZE)
-                .context(IoSnafu {
-                    op: "read",
-                    path: input.image,
-                })?;
+            match source {
+                Pages::Image(image) => {
+                    image
+                        .read_exact_at(piece, page * PAGE_SIZE)
+                        .context(IoSnafu {
+                            op: "read",
+                            path: input.image,
+                        })?
+                }
+                Pages::Chain { reader, .. } => {
+                    reader.read(page * PAGE_SIZE, piece).context(ChainSnafu)?
+                }
+            }
             for (i, bytes) in piece.chunks_exact(PAGE_SIZE as usize).enumerate() {
                 if bytes.iter().all(|&b| b == 0) {
                     set_zero(page + i as u64);

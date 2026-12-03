@@ -1,0 +1,282 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use agentrun_artifact_format::ObjectName;
+use agentrun_error::BoxError;
+use agentrun_identity::SandboxId;
+use parking_lot::Mutex;
+
+use super::{HeadRecord, HeadStore, compaction_due, compaction_window, decode_head};
+use crate::entry::rootfs_cut::{RootfsRow, hold_name, phase};
+use crate::testing::{FakeNode, mutation};
+
+/// An origin in a directory.
+struct Origin {
+    dir: PathBuf,
+    keys: Mutex<Vec<String>>,
+}
+
+impl Origin {
+    fn new(dir: &Path) -> Self {
+        fs::create_dir_all(dir.join("objects")).unwrap();
+        Origin {
+            dir: dir.to_path_buf(),
+            keys: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl HeadStore for Origin {
+    fn store(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        digest: &str,
+        _bound: Duration,
+    ) -> Result<(), BoxError> {
+        assert_eq!(fs::metadata(path).unwrap().len(), size);
+        assert!(digest.starts_with("sha256:"));
+        fs::copy(path, self.dir.join(key)).unwrap();
+        self.keys.lock().push(key.to_owned());
+        Ok(())
+    }
+}
+
+/// Lays the sandbox's root base out as an ext4 image of 1 GiB with a little data, before its
+/// first cut.
+fn ext4_base(node: &FakeNode, sandbox: SandboxId) {
+    let (backend, _) = node.engine().core.live.filed(&sandbox).unwrap();
+    let dir = node
+        .settings
+        .system_dir
+        .join("fake-deltas")
+        .join(backend.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    let file = fs::File::create(dir.join("base.img")).unwrap();
+    file.set_len(1 << 30).unwrap();
+    let mut superblock = [0u8; 1024];
+    superblock[0x18..0x1C].copy_from_slice(&2u32.to_le_bytes());
+    superblock[0x38..0x3A].copy_from_slice(&0xEF53u16.to_le_bytes());
+    file.write_all_at(&superblock, 1024).unwrap();
+    file.write_all_at(&[7u8; 4096], 1 << 20).unwrap();
+}
+
+/// Writes a block of `byte` at block `block` of the sandbox's root, as its guest would: the drive
+/// over the base is laid out first where no cut laid it out yet.
+fn write_root(node: &FakeNode, sandbox: SandboxId, block: u64, byte: u8) {
+    let (backend, _) = node.engine().core.live.filed(&sandbox).unwrap();
+    let dir = node
+        .settings
+        .system_dir
+        .join("fake-deltas")
+        .join(backend.to_string());
+    let drive = agentrun_chains::Drive::new(
+        agentrun_chains::VmDir::at(&dir),
+        0,
+        &dir.join("drive-0.link"),
+    );
+    if fs::symlink_metadata(drive.link()).is_err() {
+        drive
+            .create(
+                agentrun_chains::BaseSource::File(&dir.join("base.img")),
+                1 << 30,
+                agentrun_chains::WriterOptions::default(),
+            )
+            .unwrap();
+    }
+    // The fake driver indexes no chain; the engine stands on the index of the writer's parent.
+    agentrun_chains::ensure_parent_index(&drive).unwrap();
+    let mut engine =
+        agentrun_cow::CowEngine::open(drive.link(), agentrun_cow::EngineOptions::default())
+            .unwrap();
+    engine.write(block * 4096, &[byte; 4096]).unwrap();
+    engine.flush().unwrap();
+}
+
+fn cut_phase(node: &FakeNode, operation: agentrun_identity::OperationId) -> String {
+    let stored = node
+        .engine()
+        .store()
+        .node()
+        .read(|view| view.rootfs_cut(&operation))
+        .unwrap()
+        .unwrap();
+    RootfsRow::decode(&stored).unwrap().phase
+}
+
+fn head(node: &FakeNode, sandbox: SandboxId) -> (u64, HeadRecord) {
+    let row = node
+        .engine()
+        .store()
+        .node()
+        .read(|view| view.rootfs_head(&sandbox))
+        .unwrap()
+        .unwrap();
+    (row.revision, decode_head(&row).unwrap())
+}
+
+#[test]
+fn a_pass_exports_a_capture_installs_its_head_releases_its_hold_and_publishes() {
+    let node = FakeNode::new();
+    let id = node.create();
+    ext4_base(&node, id);
+    write_root(&node, id, 300, 1);
+    let first = mutation();
+    node.engine().checkpoint_rootfs(id, first).unwrap();
+    let origin = Origin::new(&node.dir.path().join("origin"));
+
+    let report = node.engine().maintain(Some(&origin));
+    assert_eq!(report.exported, 1, "{report:?}");
+    assert_eq!(report.released, 1, "{report:?}");
+    assert_eq!(report.published, 1, "{report:?}");
+    assert_eq!(cut_phase(&node, first.operation_id), phase::SEALED);
+    let hold = node
+        .settings
+        .data_dir
+        .join("deltas")
+        .join("holds")
+        .join(hold_name(first.operation_id));
+    assert!(!hold.exists(), "the hold goes once the head is installed");
+
+    // The head: revision 1, its document and every object it owns, the document last; the
+    // origin holds each under a copy of its own, the document stored last.
+    let (revision, record) = head(&node, id);
+    assert_eq!(revision, 1);
+    let document = record.document().unwrap();
+    assert_eq!(
+        document.lowers.len(),
+        2,
+        "the base image and the sealed delta"
+    );
+    assert_eq!(record.objects.len(), 3);
+    let published = record.published.clone().unwrap();
+    assert_eq!(published.revision, 1);
+    assert_eq!(published.copies.len(), 3);
+    let keys = origin.keys.lock().clone();
+    assert_eq!(keys.len(), 3);
+    assert_eq!(keys.last(), Some(&published.location));
+    assert!(origin.dir.join(&published.location).is_file());
+
+    // A pass with nothing due stores nothing again.
+    let report = node.engine().maintain(Some(&origin));
+    assert_eq!(report.published, 0);
+    assert_eq!(origin.keys.lock().len(), 3);
+    // The replay of the capture still answers from its row.
+    assert_eq!(
+        node.engine()
+            .checkpoint_rootfs(id, first)
+            .unwrap()
+            .installs_revision,
+        1
+    );
+}
+
+#[test]
+fn heads_install_in_reserved_revision_order() {
+    let node = FakeNode::new();
+    let id = node.create();
+    ext4_base(&node, id);
+    let first = mutation();
+    let second = mutation();
+    write_root(&node, id, 300, 1);
+    node.engine().checkpoint_rootfs(id, first).unwrap();
+    write_root(&node, id, 301, 2);
+    node.engine().checkpoint_rootfs(id, second).unwrap();
+    let report = node.engine().maintain(None);
+    assert_eq!(report.exported, 2, "{report:?}");
+    let (revision, record) = head(&node, id);
+    assert_eq!(revision, 2);
+    assert_eq!(record.operation_id, second.operation_id.to_string());
+    assert_eq!(record.document().unwrap().lowers.len(), 3);
+    assert!(record.published.is_none(), "no origin stores it");
+    // Each capture is whole: the second names every local delta above the base.
+    assert_eq!(cut_phase(&node, first.operation_id), phase::SEALED);
+    assert_eq!(cut_phase(&node, second.operation_id), phase::SEALED);
+}
+
+#[test]
+fn objects_nothing_names_are_retired_after_the_guard() {
+    let node = FakeNode::with(Default::default(), |settings| {
+        settings.orphan_age_guard = Duration::from_secs(1);
+    });
+    let id = node.create();
+    ext4_base(&node, id);
+    write_root(&node, id, 300, 1);
+    node.engine().checkpoint_rootfs(id, mutation()).unwrap();
+    node.engine().maintain(None);
+    let (_, record) = head(&node, id);
+    let store = node.engine().publication_store().unwrap();
+    // An object of the tenant that no head names.
+    let tenant = record
+        .objects
+        .iter()
+        .find_map(|object| match ObjectName::parse(&object.name) {
+            Ok(ObjectName::Assigned(name)) => Some(name.tenant()),
+            _ => None,
+        })
+        .unwrap();
+    let orphan = ObjectName::Assigned(agentrun_identity::AssignedName::new_v7(tenant));
+    store.write_object(&orphan, b"orphan").unwrap();
+    super::record_candidates(
+        &node.engine().core,
+        id,
+        mutation().operation_id,
+        std::iter::once(orphan.to_string()),
+    )
+    .unwrap();
+    node.clock.advance(5_000);
+    let report = node.engine().maintain(None);
+    assert_eq!(report.retired, 1, "{report:?}");
+    assert!(!store.object_path(&orphan).exists());
+    // What the head names stays.
+    for object in &record.objects {
+        let name = ObjectName::parse(&object.name).unwrap();
+        assert!(store.holds(&name, object.size), "{}", object.name);
+    }
+    let left = node
+        .engine()
+        .store()
+        .node()
+        .read(|view| view.rootfs_objects_before(i64::MAX, 100))
+        .unwrap();
+    assert!(left.is_empty(), "every candidate is settled: {left:?}");
+}
+
+#[test]
+fn a_chain_is_due_near_its_ceiling_and_its_window_stops_at_what_the_store_lacks() {
+    assert!(!compaction_due(55, 64));
+    assert!(compaction_due(56, 64));
+    assert!(
+        compaction_due(56, 200),
+        "the portable ceiling bounds a deeper qualification"
+    );
+    assert!(compaction_due(3, 10));
+
+    let node = FakeNode::new();
+    let id = node.create();
+    ext4_base(&node, id);
+    write_root(&node, id, 300, 1);
+    node.engine().checkpoint_rootfs(id, mutation()).unwrap();
+    write_root(&node, id, 301, 2);
+    node.engine().checkpoint_rootfs(id, mutation()).unwrap();
+    node.engine().maintain(None);
+    let (_, record) = head(&node, id);
+    let document = record.document().unwrap();
+    assert_eq!(document.lowers.len(), 3);
+    assert_eq!(compaction_window(&document, |_, _| true), Some(0..3));
+    let newest = document.lowers[2].name;
+    let base = document.lowers[0].name;
+    assert_eq!(
+        compaction_window(&document, |name, _| *name != base),
+        Some(1..3)
+    );
+    assert_eq!(
+        compaction_window(&document, |name, _| *name != newest),
+        None
+    );
+}

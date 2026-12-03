@@ -58,11 +58,11 @@ pub use entry::{
     MAX_POLICY_BUDGET, MAX_PREPARATIONS, Mutation, NetworkBinding, PatchRequest, PauseRequest,
     PolicyUpdate, ProbeReport, PublicationKind, PublicationOrder, PublicationStatus,
     RegisterOutcome, RemoteCheckpoint, RemoteDisk, ReplicaReport, ReplicaStage, ResizeOutcome,
-    ResizeRequest, RestoreStatus, RollbackRequest, SandboxView, SnapshotOutcome, SnapshotRequest,
-    StartOptions, StartSource, StockBuild, SweepReport, TakeRequest, TemplateDisk,
-    TemplateIdentity, TemplatePull, TemplateRegistration, WarmBuildRequest, WarmFailure,
-    WarmKillOutcome, WarmProbeReport, WarmProfile, accepts, check_template_name,
-    configured_registrations,
+    ResizeRequest, RestoreStatus, RollbackRequest, RoundPrefetch, RoundPrefetched, SandboxView,
+    SnapshotOutcome, SnapshotRequest, StartOptions, StartSource, StockBuild, SweepReport,
+    TakeRequest, TemplateDisk, TemplateIdentity, TemplatePull, TemplateRegistration,
+    WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport, WarmProfile, accepts,
+    check_template_name, configured_registrations,
 };
 pub use entry::{
     ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, ConfiguredDrive,
@@ -75,7 +75,7 @@ pub use entry::{
     sentry_boot_line, sentry_of, toolkits,
 };
 pub use entry::{BUILD_GRACE, build_lifecycle};
-pub use entry::{RootfsAccepted, RootfsDisposition, RootfsSettings};
+pub use entry::{HeadStore, MaintenanceReport, RootfsAccepted, RootfsDisposition, RootfsSettings};
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};
 pub use metrics::{EngineMetrics, METRICS};

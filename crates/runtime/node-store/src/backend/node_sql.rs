@@ -571,6 +571,10 @@ pub(crate) fn get_head(conn: &Connection, id: &SandboxId) -> SqlResult<Option<Ro
         .optional()
 }
 
+pub(crate) fn heads(conn: &Connection) -> SqlResult<Vec<RootfsHeadRow>> {
+    collect(conn, &format!("{HEAD} ORDER BY sandbox_id"), [], head)
+}
+
 pub(crate) fn delete_head(conn: &Connection, id: &SandboxId) -> SqlResult<bool> {
     changed(
         conn,

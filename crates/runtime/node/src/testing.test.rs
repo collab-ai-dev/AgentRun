@@ -2628,6 +2628,12 @@ pub struct FakeRemote {
     pub fetches: AtomicU64,
     /// How long each fetch takes.
     pub delay: Mutex<Duration>,
+    /// The documents a peer serves, by digest.
+    pub peer_documents: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Every peer fetch of objects asked.
+    pub peer_fetches: Mutex<Vec<agentrun_node_channel::records::peer::PeerObjectsFetch>>,
+    /// The objects the hydration store holds already, by digest.
+    pub hydrated: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl FakeRemote {
@@ -2678,6 +2684,43 @@ impl crate::subsystems::RemoteStore for FakeRemote {
             };
         }
         Ok(bytes)
+    }
+
+    fn fetch_peer_document(
+        &self,
+        fetch: &agentrun_node_channel::records::peer::PeerDocumentFetch,
+    ) -> Result<Vec<u8>, BoxError> {
+        self.peer_documents
+            .lock()
+            .get(&fetch.digest.to_string())
+            .cloned()
+            .ok_or_else(|| {
+                BoxError::new(crate::EngineError::RemoteRefused {
+                    what: "a peer's document".to_owned(),
+                    reason: format!("the peer holds no {}", fetch.digest),
+                    retryable: false,
+                    location: snafu::location!(),
+                })
+            })
+    }
+
+    fn fetch_peer_objects(
+        &self,
+        fetch: &agentrun_node_channel::records::peer::PeerObjectsFetch,
+    ) -> Result<agentrun_node_channel::records::peer::PeerFetched, BoxError> {
+        self.peer_fetches.lock().push(fetch.clone());
+        let mut hydrated = self.hydrated.lock();
+        let mut fetched_bytes = 0;
+        for object in &fetch.objects {
+            if hydrated.insert(object.digest.to_string()) {
+                fetched_bytes += object.size;
+            }
+        }
+        Ok(agentrun_node_channel::records::peer::PeerFetched {
+            objects: fetch.objects.iter().map(|object| object.digest).collect(),
+            bytes: fetch.objects.iter().map(|object| object.size).sum(),
+            fetched_bytes,
+        })
     }
 }
 

@@ -184,6 +184,8 @@ impl NodeView<'_> {
         rootfs_cuts_of(sandbox: &SandboxId) -> Vec<RootfsCutRow> = node_sql::cuts_of_sandbox;
         /// A sandbox's disk publication head.
         rootfs_head(sandbox: &SandboxId) -> Option<RootfsHeadRow> = node_sql::get_head;
+        /// Every sandbox's disk publication head.
+        rootfs_heads() -> Vec<RootfsHeadRow> = node_sql::heads;
         /// A reclamation candidate.
         rootfs_object(digest: &str) -> Option<RootfsObjectRow> = node_sql::get_object;
         /// Up to `limit` reclamation candidates recorded before `cutoff_ms`, oldest first.

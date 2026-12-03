@@ -2405,3 +2405,36 @@ rounds' chain is still open.
 - The record of the rounds is a file beside the checkpoint's staging directory, written by rename after each round and before
   each harvest. Recovery's run of the pause reads it: a round in flight disagrees with what the VMM may hold, so the capture is
   refused and the guest runs on (`running_on_source`); a whole record has its rounds given back and the stop captures every page.
+
+## Found while building the persistent root-disk checkpoint and the maintenance loop
+
+### A root served from a device has no chain document to encode over
+
+[node/disks/chains.md](../node/disks/chains.md#the-persistent-root-disk-checkpoint) links a device base's descriptor into
+the capture's hold and encodes the held chain over it. A descriptor names only the assembly digest of the chain the device
+serves. The node keeps no map from that digest to a chain document, so it cannot reference the served chain's layers.
+**Reading taken**: a root served from a device is refused (`unsupported`) before the guest is touched, wherever the VM's
+description names a delta drive the node can walk. Only a root over a file base is captured. Its base is linked into the
+hold, or copied across filesystems, and encoded as the chain's first layer under its content name. The publication store's
+index of encoded files reuses that layer at every later capture. A registered template's layers are therefore sent, not
+referenced. Naming them needs the template's chain document at capture time, which the frozen cut does not carry yet.
+
+### Smaller readings of the root-disk checkpoint
+
+- The chain's room is not checked before the freeze when the node cannot walk the root's current writer. The driver's cut
+  then refuses before it changes the disk, and the guest is resumed and thawed. A frozen guest is the cost, not a broken
+  chain.
+- The guest is not trimmed before the lock: the frozen cut owns no trim step yet.
+- A capture whose sandbox left the captured execution before its export can never install its head. It is released and
+  recorded `abandoned` with that reason, rather than retried forever as a capacity miss.
+- `rootfs_heads` revision 1 replaces a head of a lower execution by comparing execution IDs (UUIDv7, so time-ordered).
+- The backing's read record does not become the manifest's prefetch yet: the parent's hint stays (an image base has none).
+- No maintenance ledger exists on the node yet, so exports and compactions take no background charge. They run one at a
+  time on the maintenance thread.
+- Retirement removes only assigned-name objects that no head names and no unfinished cut still owns. A content-named object
+  may be another publication's, so its candidate row is dropped and the object stays.
+- A delta the guest wrote nothing to (a cut with no writes since the last one) encodes to a layer with no mapping, which the
+  chain format refuses. A publication now leaves such a delta out of the chain.
+- A publication past its depth ceiling folds its tail in the disk encoder. The publication store must hold every folded
+  layer whole. A tail that reaches an inherited layer the node does not hold is still refused as too large. A running
+  handoff's round does not yet prepare the fold with a slot reserved for the stop.
