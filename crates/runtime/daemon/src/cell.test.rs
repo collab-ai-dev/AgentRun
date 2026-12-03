@@ -508,3 +508,74 @@ fn the_members_are_read_every_two_seconds_and_written_when_they_change() {
     // not a minute of monotonic time later.
     assert!(members_due(Some((one.as_slice(), expiry)), &one, now + 600));
 }
+
+#[test]
+fn a_handoff_round_reaches_the_cell_and_answers_the_target_s_fetch() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let address = runtime.block_on(async {
+        let seen = Arc::clone(&seen);
+        let router = axum::Router::new().route(
+            "/internal/v1/archives:handoff-round",
+            post(move |Json(body): Json<serde_json::Value>| async move {
+                let refuse = body["round"] == 2;
+                seen.lock().push(body);
+                if refuse {
+                    return (
+                        http::StatusCode::CONFLICT,
+                        Json(serde_json::json!({"code": "conflict"})),
+                    );
+                }
+                (
+                    http::StatusCode::OK,
+                    Json(serde_json::json!({"objects": 3, "bytes": 8192, "fetched_bytes": 4096})),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        address
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let client = CellClient::new(
+        &format!("http://{address}"),
+        "node-token".into(),
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let archives: CellArchives<SimBackend> = CellArchives::new(
+        client,
+        AttemptNames::under(dir.path()),
+        Arc::new(OnceLock::new()),
+        runtime.handle().clone(),
+    );
+    let chain = agentrun_identity::ContentDigest::of_bytes(b"chain");
+    let mut round = agentrun_node::subsystems::HandoffRound {
+        migration: agentrun_identity::Uuid::from_bytes([7; 16]),
+        sandbox: attempt().sandbox,
+        artifact: attempt().artifact,
+        round: 1,
+        memory_chain: chain,
+        rootfs_chain: None,
+        deadline_ms: 5_000,
+    };
+    let fetched = archives.handoff_round(&round).unwrap();
+    assert_eq!(
+        (fetched.objects, fetched.bytes, fetched.fetched_bytes),
+        (3, 8192, 4096)
+    );
+    // A refusal is a round the target did not take.
+    round.round = 2;
+    assert!(archives.handoff_round(&round).is_err());
+    let seen = seen.lock().clone();
+    assert_eq!(seen[0]["memory_chain"], chain.to_string());
+    assert_eq!(seen[0]["round"], 1);
+    assert_eq!(seen[0]["deadline_at"], 5_000);
+    assert_eq!(seen[0]["sandbox_id"], attempt().sandbox.to_string());
+}

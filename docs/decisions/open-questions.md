@@ -2376,3 +2376,32 @@ keeps its own restart and has no liveness.
   `agentrun-sentry-control` would serve both.
 - **Still open**: the agent starts no sentry of its own, so `sentries` lists only the OCI runtime's sentries, and a request of the
   lease paces no watchdog.
+
+## Found while building the rounds of a running handoff
+
+### What carries a round's memory to the checkpoint
+
+[lifecycle/migration.md](../lifecycle/migration.md#4-rounds-while-the-guest-runs) and
+[node/memory/capture.md](../node/memory/capture.md#the-stop-after-rounds) encode each round as one more generation of a chain
+named for the handoff's checkpoint, and the held capture's Diff over that chain as a pending encode. No publisher encodes a
+generation above a seed yet (the publication encodes a whole image only, and publishes any other memory as a blob of the closure),
+and a held capture taken after rounds holds only the pages written since the last round. A checkpoint whose rounds no chain
+carries would lose their pages. **Meanwhile**: the publisher states whether it carries rounds (`Publication::encodes_rounds`); a
+handoff takes rounds only where it does and its closure goes to its peers, and every other handoff takes none and its stop
+captures every page. The node's rounds (harvest, root cut, encode seam, `archives:handoff-round`, the stop rules, give back,
+record and recovery) run against a publisher that encodes them; the remote process's encode of a round and of the stop over the
+rounds' chain is still open.
+
+### Smaller readings of the rounds
+
+- The rounds run after the guest's `before_checkpoint` hook and before the `pausing` commit, so the hook's writes are in the
+  rounds; rounds that abort run `source_resumed`, as an aborted hook does.
+- A round's target fetch that fails (the cell or the target refused it, or no answer came) is a round that failed: every round is
+  given back and the stop captures every page, rather than failing the move. Rounds that cannot be given back refuse the capture:
+  the guest runs on and the migration is told `source_failed`, `running_on_source`.
+- A root cut a driver refuses as unsupported (the root is no local chain) ends the cuts and the rounds go on; any other refusal is
+  read as no room in the root's chain and ends the rounds `deepest`. Each cut takes an operation of its own, since a driver names
+  the sealed delta by it.
+- The record of the rounds is a file beside the checkpoint's staging directory, written by rename after each round and before
+  each harvest. Recovery's run of the pause reads it: a round in flight disagrees with what the VMM may hold, so the capture is
+  refused and the guest runs on (`running_on_source`); a whole record has its rounds given back and the stop captures every page.

@@ -3,6 +3,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
+use agentrun_error::Disposition;
 use agentrun_identity::{SandboxId, Uuid};
 use agentrun_launch::SandboxDemand;
 use agentrun_node_store::NodeState;
@@ -414,4 +415,230 @@ fn a_crash_at_every_point_of_an_abandoned_handoff() {
         &[Some(ArchiveAnswer::Refused), Some(ArchiveAnswer::Abandoned)],
         false,
     );
+}
+
+// ---- the rounds of a running handoff
+
+fn rounds_record(max_rounds: u32, on_timeout: &str) -> HandoffRecord {
+    HandoffRecord {
+        plan: serde_json::json!({
+            "migration": "test",
+            "mode": {
+                "kind": "running",
+                "stop_timeout_secs": 20,
+                "rounds": {
+                    "max_rounds": max_rounds,
+                    "residual_mib": 1,
+                    "residual_ms": 60000,
+                    "budget_secs": 30,
+                    "on_timeout": on_timeout
+                }
+            }
+        }),
+        ..record(true)
+    }
+}
+
+/// A node whose publisher carries rounds and whose closure goes to its peers; its VMs take
+/// rounds that copy `pages`.
+fn rounds_node(pages: &[u64]) -> FakeNode {
+    let node = FakeNode::new();
+    node.publisher.state.lock().encodes_rounds = true;
+    node.archives
+        .peers
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    node.host.take_rounds(pages);
+    node
+}
+
+fn calls(node: &FakeNode, name: &str) -> usize {
+    node.host.calls().iter().filter(|c| **c == name).count()
+}
+
+#[test]
+fn converged_rounds_stand_and_the_held_capture_is_the_rest_of_them() {
+    let node = rounds_node(&[50_000, 20]);
+    let id = node.create();
+    let paused = node
+        .engine()
+        .handoff_pause(id, mutation(), rounds_record(8, "abort"))
+        .unwrap();
+    assert_eq!(paused.state(), NodeState::Paused);
+    assert!(node.engine().holds_vm(&id));
+    assert_eq!(calls(&node, "take_round"), 2, "the second round converged");
+    assert_eq!(calls(&node, "give_back_rounds"), 0);
+    assert_eq!(calls(&node, "cut_root"), 2, "each round cuts the root");
+    let (backend, _) = node.host.live_of(id)[0];
+    assert_eq!(
+        node.host.journal(backend),
+        2,
+        "the held VM keeps its rounds"
+    );
+    let relayed = node.archives.handoff_rounds.lock().clone();
+    assert_eq!(
+        relayed.iter().map(|r| r.round).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert!(relayed.iter().all(|r| r.sandbox == id));
+    let encodes = node.publisher.state.lock().round_encodes.clone();
+    assert_eq!(encodes.len(), 2);
+    assert_eq!(encodes[0].2, None, "the first round stands on no round");
+    assert_eq!(
+        encodes[1].2,
+        Some(relayed[0].memory_chain),
+        "each round is a generation over the round before"
+    );
+    assert!(encodes.iter().all(|e| e.3), "each round names its cut");
+    assert_eq!(relayed[0].artifact, encodes[0].0);
+    settle(&node);
+    assert_eq!(state(&node, id), NodeState::Ended);
+}
+
+#[test]
+fn rounds_that_do_not_converge_abort_the_move_and_the_guest_runs_on() {
+    let node = rounds_node(&[50_000, 50_000]);
+    let id = node.create();
+    let error = node
+        .engine()
+        .handoff_pause(id, mutation(), rounds_record(2, "abort"))
+        .unwrap_err();
+    assert!(error.to_string().contains("most_rounds"), "{error}");
+    assert_eq!(state(&node, id), NodeState::Running);
+    assert!(!node.engine().holds_vm(&id));
+    let (backend, _) = node.host.live_of(id)[0];
+    assert_eq!(node.host.journal(backend), 0, "the rounds went back");
+    assert_eq!(
+        calls(&node, "checkpoint_held"),
+        0,
+        "the guest never stopped"
+    );
+    let told = node.archives.handoff_failures.lock().clone();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].1.reason, "not_converging");
+    assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
+    // The run is whole: a pause works.
+    let paused = node
+        .engine()
+        .pause(
+            id,
+            crate::PauseRequest {
+                mutation: mutation(),
+                filesystem_only: false,
+                drop_page_cache: false,
+                hook_timeout_ms: None,
+                archived: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(paused.state(), NodeState::Paused);
+}
+
+#[test]
+fn rounds_that_do_not_converge_stop_the_guest_all_the_same_where_the_plan_forces() {
+    let node = rounds_node(&[50_000, 50_000]);
+    let id = node.create();
+    let paused = node
+        .engine()
+        .handoff_pause(id, mutation(), rounds_record(2, "force_complete"))
+        .unwrap();
+    assert_eq!(paused.state(), NodeState::Paused);
+    let (backend, _) = node.host.live_of(id)[0];
+    assert_eq!(node.host.journal(backend), 2);
+}
+
+#[test]
+fn a_round_the_target_does_not_take_gives_every_round_back() {
+    let node = rounds_node(&[50_000, 50_000, 50_000]);
+    node.archives
+        .round_refusals
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    let id = node.create();
+    let paused = node
+        .engine()
+        .handoff_pause(id, mutation(), rounds_record(8, "abort"))
+        .unwrap();
+    assert_eq!(
+        paused.state(),
+        NodeState::Paused,
+        "the stop captures every page"
+    );
+    assert_eq!(calls(&node, "take_round"), 1);
+    assert_eq!(calls(&node, "give_back_rounds"), 1);
+    let (backend, _) = node.host.live_of(id)[0];
+    assert_eq!(node.host.journal(backend), 0);
+}
+
+#[test]
+fn a_failed_round_or_encode_gives_every_round_back() {
+    for encode_fails in [false, true] {
+        let node = rounds_node(&[50_000, 50_000, 50_000]);
+        if encode_fails {
+            node.publisher.state.lock().round_encode_fails = 1;
+        } else {
+            node.host.inject(crate::testing::FakeFault::RoundFails(
+                Disposition::NotApplied,
+            ));
+        }
+        let id = node.create();
+        let paused = node
+            .engine()
+            .handoff_pause(id, mutation(), rounds_record(8, "abort"))
+            .unwrap();
+        assert_eq!(paused.state(), NodeState::Paused);
+        assert_eq!(calls(&node, "give_back_rounds"), 1);
+        let (backend, _) = node.host.live_of(id)[0];
+        assert_eq!(node.host.journal(backend), 0);
+    }
+}
+
+#[test]
+fn rounds_that_cannot_go_back_refuse_the_capture() {
+    let node = rounds_node(&[50_000, 50_000]);
+    node.archives
+        .round_refusals
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    node.host.inject(crate::testing::FakeFault::GiveBackFails);
+    let id = node.create();
+    node.engine()
+        .handoff_pause(id, mutation(), rounds_record(8, "abort"))
+        .unwrap_err();
+    assert_eq!(state(&node, id), NodeState::Running);
+    assert_eq!(calls(&node, "checkpoint_held"), 0);
+    let told = node.archives.handoff_failures.lock().clone();
+    assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
+}
+
+#[test]
+fn a_guest_takes_no_round_where_the_publisher_carries_none() {
+    let node = rounds_node(&[50_000]);
+    node.publisher.state.lock().encodes_rounds = false;
+    let id = node.create();
+    node.engine()
+        .handoff_pause(id, mutation(), rounds_record(8, "abort"))
+        .unwrap();
+    assert_eq!(calls(&node, "take_round"), 0);
+    assert!(node.archives.handoff_rounds.lock().is_empty());
+}
+
+#[test]
+fn a_crash_in_a_round_ends_the_delivery_and_recovery_runs_the_guest_on() {
+    let mut node = rounds_node(&[50_000, 50_000, 50_000]);
+    let id = node.create();
+    hook::arm(|point, _| point == Point::Named("H2"));
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        node.engine()
+            .handoff_pause(id, mutation(), rounds_record(8, "abort"))
+            .unwrap();
+    }));
+    hook::disarm();
+    assert!(outcome.unwrap_err().downcast_ref::<Crash>().is_some());
+    node.restart();
+    settle(&node);
+    // The record shows a round in flight: the capture is refused and the guest runs on.
+    assert_eq!(state(&node, id), NodeState::Running);
+    assert_eq!(node.host.live_of(id).len(), 1);
+    assert_eq!(calls(&node, "checkpoint_held"), 0);
+    let told = node.archives.handoff_failures.lock().clone();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].1.outcome, HandoffOutcome::RunningOnSource);
 }

@@ -388,6 +388,29 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
         }
     }
 
+    fn handoff_round(
+        &self,
+        round: &agentrun_node::subsystems::HandoffRound,
+    ) -> std::result::Result<agentrun_node::subsystems::RoundFetched, BoxError> {
+        let request = internal::HandoffRoundRequest {
+            migration_id: round.migration,
+            sandbox_id: round.sandbox.to_string(),
+            artifact_id: round.artifact.to_string(),
+            round: round.round,
+            memory_chain: round.memory_chain.to_string(),
+            deadline_at: u64::try_from(round.deadline_ms).unwrap_or(0),
+            rootfs_chain: round.rootfs_chain.map(|chain| chain.to_string()),
+            rootfs_base: None,
+        };
+        let answer: internal::NodeArtifactPrefetchResult =
+            self.call("/internal/v1/archives:handoff-round", &request)?;
+        Ok(agentrun_node::subsystems::RoundFetched {
+            objects: answer.objects,
+            bytes: answer.bytes,
+            fetched_bytes: answer.fetched_bytes,
+        })
+    }
+
     fn replica_commit(&self, round: &ReplicaRound) -> std::result::Result<ReplicaAnswer, BoxError> {
         let api = self
             .api

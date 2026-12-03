@@ -119,21 +119,11 @@ fn the_stop_rules_end_the_rounds_as_the_table_says() {
     );
     // out_of_time: the next round, as long as the last, would end past the budget.
     assert_eq!(
-        rounds_end(
-            &b,
-            &[taken(100_000, 5_000)],
-            Duration::from_secs(26),
-            false
-        ),
+        rounds_end(&b, &[taken(100_000, 5_000)], Duration::from_secs(26), false),
         Some(RoundsEnd::OutOfTime)
     );
     assert_eq!(
-        rounds_end(
-            &b,
-            &[taken(100_000, 3_000)],
-            Duration::from_secs(26),
-            false
-        ),
+        rounds_end(&b, &[taken(100_000, 3_000)], Duration::from_secs(26), false),
         None
     );
 }

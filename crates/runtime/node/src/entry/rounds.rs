@@ -324,7 +324,11 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
         };
         let mut deepest = false;
         let cut = if cuts {
-            match core.driver.cut_root(operation, &live.vm) {
+            // Each cut takes an operation of its own: a driver names the sealed delta by it.
+            match core
+                .driver
+                .cut_root(agentrun_identity::OperationId::new_create(), &live.vm)
+            {
                 Ok(cut) => Some(cut),
                 Err(error) if unsupported(&error) => {
                     cuts = false;
@@ -363,8 +367,12 @@ pub(crate) fn run_rounds<D: Driver + 'static>(
             memory_chain: encoded.memory_chain,
             rootfs_chain: encoded.rootfs_chain,
             deadline_ms: core.now_ms().saturating_add(
-                i64::try_from(deadline.saturating_duration_since(Instant::now()).as_millis())
-                    .unwrap_or(i64::MAX),
+                i64::try_from(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .as_millis(),
+                )
+                .unwrap_or(i64::MAX),
             ),
         });
         if let Err(error) = fetched {
