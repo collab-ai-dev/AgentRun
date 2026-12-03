@@ -120,10 +120,12 @@ impl RunDir {
     }
 
     /// Moves each file the VMM made in `vmm/` into the run directory before the guest runs,
-    /// checking that each is a socket or a regular file and no link, then removes `vmm/`.
+    /// checking that each is a socket or a regular file and no link, then removes `vmm/`. A
+    /// socket's `<name>.lock`, which a VMM that locks its socket's path keeps beside it, moves
+    /// with it.
     pub fn take_vmm_files(&self, names: &[&str]) -> io::Result<()> {
         let vmm = self.vmm_dir();
-        for name in names {
+        let take = |name: &str| -> io::Result<()> {
             let from = vmm.join(name);
             let kind = fs::symlink_metadata(&from)?.file_type();
             if !(kind.is_socket() || kind.is_file()) {
@@ -132,7 +134,14 @@ impl RunDir {
                     format!("{} is neither a socket nor a file", from.display()),
                 ));
             }
-            fs::rename(&from, self.path.join(name))?;
+            fs::rename(&from, self.path.join(name))
+        };
+        for name in names {
+            take(name)?;
+            let lock = format!("{name}.lock");
+            if fs::symlink_metadata(vmm.join(&lock)).is_ok() {
+                take(&lock)?;
+            }
         }
         fs::remove_dir(&vmm)
     }

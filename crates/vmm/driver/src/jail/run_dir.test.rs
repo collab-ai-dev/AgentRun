@@ -60,3 +60,18 @@ fn a_link_the_vmm_made_is_refused() {
     std::os::unix::fs::symlink("/etc/passwd", run.vmm_dir().join(API_SOCKET)).unwrap();
     assert!(run.take_vmm_files(&[API_SOCKET]).is_err());
 }
+
+#[test]
+fn a_socket_s_lock_file_moves_with_it() {
+    let system = tempfile::tempdir().unwrap();
+    let run = RunDir::new(system.path(), id());
+    run.create(None).unwrap();
+    let _listener = UnixListener::bind(run.vmm_dir().join(API_SOCKET)).unwrap();
+    // A VMM that locks its API socket's path keeps a lock file beside it.
+    let lock = format!("{API_SOCKET}.lock");
+    std::fs::write(run.vmm_dir().join(&lock), b"").unwrap();
+    run.take_vmm_files(&[API_SOCKET]).unwrap();
+    assert!(run.api_socket().exists());
+    assert!(run.path().join(&lock).is_file());
+    assert!(!run.vmm_dir().exists());
+}
