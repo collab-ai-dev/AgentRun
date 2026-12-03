@@ -76,3 +76,10 @@ end or by the next process's take-back.
 
 - `crates/runtime/ublk/src/lifecycle.rs`, `crates/runtime/remote/src/driver/`
 - Issue 0023 (the run that left them), issue 0016
+
+## Updates
+
+- 2026-12-04: the Lima VM was restarted to clear the residue (5 `firecracker` processes in D state
+  and 26 `/dev/ublkb*` devices before the restart, none after). This clears the environment only;
+  the product defect (a VMM over ublk devices hangs on exit once the remote process is gone, and the
+  devices are not deleted) stays open.
