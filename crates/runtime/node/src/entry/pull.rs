@@ -329,63 +329,22 @@ impl<D: Driver + 'static> Engine<D> {
     /// Fetches the template's disk and holds the template.
     fn fetch_template(&self, pull: &TemplatePull, deadline: Instant) -> Result<()> {
         let core = &self.core;
-        let origin = &pull.origin;
-        let data = &core.settings.data_dir;
-        let staging = data.join("decoded").join(format!(
-            ".pull.{}.{}.tmp",
-            std::process::id(),
-            PULLS.fetch_add(1, Ordering::Relaxed)
-        ));
-        prepare_staging(&staging)?;
         let left = deadline.saturating_duration_since(Instant::now());
         let deadline_ms = u64::try_from(core.now_ms())
             .unwrap_or(0)
             .saturating_add(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
-        let reader = None;
-        let fetch = |files: &[RemoteFile]| {
-            core.remote
-                .fetch(files, &staging, deadline_ms, reader)
-                .map_err(|error| fault(origin, format!("the template's objects: {error}")))
-        };
-        let pulled = (|| -> Result<Option<PathBuf>> {
-            match &pull.disk {
-                TemplateDisk::Holes => Ok(None),
-                TemplateDisk::Image(image) => {
-                    let path = super::remote::decoded_image(data, &image.digest);
-                    if fs::metadata(&path).is_ok_and(|meta| meta.len() == image.size) {
-                        return Ok(Some(path));
-                    }
-                    let mut file = image.clone();
-                    file.name = "image".to_owned();
-                    fetch(std::slice::from_ref(&file))?;
-                    place_decoded(&staging.join("image"), &path)?;
-                    Ok(Some(path))
-                }
-                TemplateDisk::Chain { document } => {
-                    decode_fetched(document, &pull.copies, data, &staging, "root", &fetch).map(Some)
-                }
-            }
-        })();
-        // Each image the VM names, then each pinned file of the tools pool.
-        let pulled = pulled.and_then(|base| {
-            for (index, document) in pull.images.iter().enumerate() {
-                decode_fetched(
-                    document,
-                    &pull.copies,
-                    data,
-                    &staging,
-                    &format!("image-{index}"),
-                    &fetch,
-                )?;
-            }
-            for (index, pin) in pull.pool.iter().enumerate() {
-                pool_file(pin, data, &staging, index, &fetch)
-                    .map_err(|error| fault(origin, error.to_string()))?;
-            }
-            Ok(base)
-        });
-        let _ = fs::remove_dir_all(&staging);
-        let base = pulled?;
+        let base = hold_files(
+            core.remote.as_ref(),
+            &core.settings.data_dir,
+            &PulledFiles {
+                origin: &pull.origin,
+                disk: &pull.disk,
+                images: &pull.images,
+                pool: &pull.pool,
+                copies: &pull.copies,
+            },
+            deadline_ms,
+        )?;
         if Instant::now() >= deadline {
             return Err(EngineError::BudgetExhausted {
                 what: "the template's pull did not land by the attempt's deadline".to_owned(),
@@ -394,8 +353,119 @@ impl<D: Driver + 'static> Engine<D> {
         }
         core.assembly
             .install_pulled(&pull.template, base.as_deref())
-            .map_err(|error| fault(origin, format!("the pulled template is not held: {error}")))
+            .map_err(|error| {
+                fault(
+                    &pull.origin,
+                    format!("the pulled template is not held: {error}"),
+                )
+            })
     }
+}
+
+/// The files of a template a pull holds.
+struct PulledFiles<'a> {
+    origin: &'a str,
+    disk: &'a TemplateDisk,
+    images: &'a [Vec<u8>],
+    pool: &'a [PoolPin],
+    copies: &'a BTreeMap<String, String>,
+}
+
+/// Holds `files` under `data`, fetched through `remote` before `deadline_ms`: the disk and each
+/// image decoded into the decoded store, each pinned file in the tools pool. A file held already
+/// is not fetched again. Answers the disk's decoded image, where it has one.
+fn hold_files(
+    remote: &dyn crate::subsystems::RemoteStore,
+    data: &Path,
+    files: &PulledFiles<'_>,
+    deadline_ms: u64,
+) -> Result<Option<PathBuf>> {
+    let origin = files.origin;
+    let staging = data.join("decoded").join(format!(
+        ".pull.{}.{}.tmp",
+        std::process::id(),
+        PULLS.fetch_add(1, Ordering::Relaxed)
+    ));
+    prepare_staging(&staging)?;
+    let fetch = |fetched: &[RemoteFile]| {
+        remote
+            .fetch(fetched, &staging, deadline_ms, None)
+            .map_err(|error| fault(origin, format!("the template's objects: {error}")))
+    };
+    let pulled = (|| -> Result<Option<PathBuf>> {
+        match files.disk {
+            TemplateDisk::Holes => Ok(None),
+            TemplateDisk::Image(image) => {
+                let path = super::remote::decoded_image(data, &image.digest);
+                if fs::metadata(&path).is_ok_and(|meta| meta.len() == image.size) {
+                    return Ok(Some(path));
+                }
+                let mut file = image.clone();
+                file.name = "image".to_owned();
+                fetch(std::slice::from_ref(&file))?;
+                place_decoded(&staging.join("image"), &path)?;
+                Ok(Some(path))
+            }
+            TemplateDisk::Chain { document } => {
+                decode_fetched(document, files.copies, data, &staging, "root", &fetch).map(Some)
+            }
+        }
+    })();
+    // Each image the VM names, then each pinned file of the tools pool.
+    let pulled = pulled.and_then(|base| {
+        for (index, document) in files.images.iter().enumerate() {
+            decode_fetched(
+                document,
+                files.copies,
+                data,
+                &staging,
+                &format!("image-{index}"),
+                &fetch,
+            )?;
+        }
+        for (index, pin) in files.pool.iter().enumerate() {
+            pool_file(pin, data, &staging, index, &fetch)
+                .map_err(|error| fault(origin, error.to_string()))?;
+        }
+        Ok(base)
+    });
+    let _ = fs::remove_dir_all(&staging);
+    pulled
+}
+
+/// Holds what a start of the registered template `root` names fetches, as its pull would: the
+/// root and each image decoded into the decoded store under `data_dir`, the pinned tools image
+/// and kernel in the tools pool, fetched through `remote` before `deadline_unix_ms`. A start of
+/// the template then fetches nothing; that start installs the template. A file held already is
+/// not fetched again.
+pub fn hold_registered_files(
+    remote: &dyn crate::subsystems::RemoteStore,
+    data_dir: &Path,
+    root: &crate::entry::RegisteredRoot,
+    deadline_unix_ms: u64,
+) -> Result<()> {
+    let template = &root.template;
+    let pool: Vec<PoolPin> = template
+        .tools
+        .iter()
+        .map(|tools| tools.file.clone())
+        .chain(template.kernel.iter().cloned())
+        .collect();
+    hold_files(
+        remote,
+        data_dir,
+        &PulledFiles {
+            origin: &template.origin,
+            disk: &TemplateDisk::Chain {
+                document: root.root.clone(),
+            },
+            images: &root.images,
+            pool: &pool,
+            copies: &template.copies,
+        },
+        deadline_unix_ms,
+    )
+    .map(drop)
 }
 
 /// The key an object of a template is fetched by: its copy at the origin, else its name.

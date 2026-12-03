@@ -254,3 +254,43 @@ fn a_held_template_starts_no_pull() {
         .unwrap();
     assert!(node.assembly.pulled.lock().is_empty());
 }
+
+#[test]
+fn files_held_ahead_of_a_start_are_not_fetched_again_by_its_pull() {
+    let node = FakeNode::local();
+    let (disk, _) = node.publish_chain(1 << 30, 1, false);
+    let root = crate::RegisteredRoot {
+        template: crate::RegisteredTemplate {
+            artifact: PULLED.to_owned(),
+            manifest: agentrun_identity::ContentDigest::of_bytes(b"manifest"),
+            origin: ORIGIN.to_owned(),
+            root_key: "objects/root.1".to_owned(),
+            copies: std::collections::BTreeMap::new(),
+            lower_manifests: Vec::new(),
+            tools: None,
+            kernel: None,
+            start: None,
+        },
+        root: disk.document.clone(),
+        images: Vec::new(),
+    };
+    super::hold_registered_files(node.remote.as_ref(), node.dir.path(), &root, u64::MAX).unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    // Held again: nothing is fetched.
+    super::hold_registered_files(node.remote.as_ref(), node.dir.path(), &root, u64::MAX).unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    // The template is not installed by the hold; its first start installs it, fetching nothing.
+    assert!(!node.engine().holds_template(PULLED));
+    let pull = node.template_pull(
+        PULLED,
+        ORIGIN,
+        TemplateDisk::Chain {
+            document: disk.document,
+        },
+    );
+    node.engine()
+        .create_pulling(node.template_request(sandbox(), PULLED), pull)
+        .unwrap();
+    assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 1);
+    assert!(node.engine().holds_template(PULLED));
+}

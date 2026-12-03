@@ -47,6 +47,8 @@ pub(crate) struct Shared<D: Driver + 'static> {
     pub(crate) actor: Arc<agentrun_node::PlacementActor<D>>,
     pub(crate) streams: Arc<AtomicUsize>,
     pub(crate) inventory_revision: u64,
+    /// The inventory's moves within the process, as the remote process starts or stops serving.
+    pub(crate) inventory_moves: crate::facts::inventory::Revision,
     /// The template targets the cell pushed last and this node accepted.
     pub(crate) targets: parking_lot::Mutex<crate::targets::Targets>,
     /// The holds of a handoff's closure in flight, one at a time per artifact.
@@ -91,14 +93,32 @@ impl<D: Driver + 'static> Shared<D> {
         Ok(self.publisher.publish(snapshot))
     }
 
-    /// The node's inventory.
-    pub(crate) fn inventory(&self) -> Result<facts::NodeInventory> {
+    /// The node's inventory, stating what the remote process serves now.
+    pub(crate) async fn inventory(&self) -> Result<facts::NodeInventory> {
+        // A node that states nothing the remote process serves never asks it.
+        let serves = if crate::facts::inventory::states_remote(&self.settings) {
+            self.run(LaneKind::Reads, |engine| Ok(engine.serves_remote()))
+                .await?
+        } else {
+            true
+        };
         crate::facts::inventory(
             &self.engine,
             &self.settings,
             &self.catalog,
-            self.inventory_revision,
+            self.inventory_moves.at(self.inventory_revision, serves),
+            serves,
         )
+    }
+
+    /// The inventory where it moved past `sent`, the revision a stream sent last: a stream
+    /// sends it again at its beat. None where it stands where it was.
+    pub(crate) async fn inventory_moved(&self, sent: u64) -> Result<Option<facts::NodeInventory>> {
+        if !crate::facts::inventory::states_remote(&self.settings) {
+            return Ok(None);
+        }
+        let inventory = self.inventory().await?;
+        Ok((inventory.inventory_revision > sent).then_some(inventory))
     }
 }
 
@@ -193,6 +213,7 @@ impl<D: Driver + 'static> NodeApi<D> {
                 placement,
                 streams: Arc::new(AtomicUsize::new(0)),
                 inventory_revision,
+                inventory_moves: crate::facts::inventory::Revision::default(),
                 targets: parking_lot::Mutex::new(crate::targets::Targets::default()),
                 holds: crate::mobility::HoldFlights::default(),
                 prepares: crate::prepare::StartupBuilds::new(),

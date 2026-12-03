@@ -265,7 +265,11 @@ async fn serve<D: Driver + 'static>(
     let mut ordinals = TenantOrdinals::default();
     let mut encoder = StateEncoder::new(sections, Arc::clone(&shared.catalog));
     let mut cursor: Option<u64> = None;
-    let inventory = shared.inventory().map_err(|error| status_of(&error))?;
+    let inventory = shared
+        .inventory()
+        .await
+        .map_err(|error| status_of(&error))?;
+    let mut sent_inventory = inventory.inventory_revision;
     if !writer.send(FactPayload::inventory(inventory)).await? {
         return Ok(());
     }
@@ -328,7 +332,21 @@ async fn serve<D: Driver + 'static>(
                 }
                 None => return Ok(()),
             },
-            _ = beat.tick() => report_now = true,
+            _ = beat.tick() => {
+                // An inventory that moved (the remote process started or stopped serving)
+                // goes before the beat's report.
+                if let Some(inventory) = shared
+                    .inventory_moved(sent_inventory)
+                    .await
+                    .map_err(|error| status_of(&error))?
+                {
+                    sent_inventory = inventory.inventory_revision;
+                    if !writer.send(FactPayload::inventory(inventory)).await? {
+                        return Ok(());
+                    }
+                }
+                report_now = true;
+            }
             () = &mut changed => {
                 settle(&shared).await;
                 report_now = false;

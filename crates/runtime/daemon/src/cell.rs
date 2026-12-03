@@ -826,8 +826,32 @@ pub async fn keep_members(
     }
 }
 
+/// The durable origin the node file names, by ID: the origins the node reads.
+pub fn origins_of(configuration: &NodeConfiguration) -> Vec<String> {
+    match &configuration.artifact_storage.origin {
+        Some(Origin::S3(s3)) => vec![s3.id.clone()],
+        Some(Origin::Filesystem { id, .. }) => vec![id.clone()],
+        None => Vec::new(),
+    }
+}
+
+/// The root realizations the node file's set names, in its order: a served root stands on a
+/// device of the remote process, an assembled one on what the node lays out.
+pub fn root_realizations(
+    realizations: &[agentrun_node_config::Realization],
+) -> Vec<internal::RootfsRealization> {
+    realizations
+        .iter()
+        .map(|realization| match realization {
+            agentrun_node_config::Realization::Served => internal::RootfsRealization::Served,
+            agentrun_node_config::Realization::Assembled => internal::RootfsRealization::Assembled,
+        })
+        .collect()
+}
+
 /// Fills what the node's interfaces state of the node beside the engine: the durable origin the
-/// node file names, the root realizations its starts serve, the mount plane's live providers,
+/// node file names, the root realizations and memory backends its starts serve (the remote
+/// process's withdrawn while it is down), the mount plane's live providers,
 /// the template holdings under the system directory, the remote process's peer key (read where
 /// its range identity is), the fact stream bound, and on a node with native networking the
 /// network policy catalog its starts bind in (which a managed node's cell fills).
@@ -838,15 +862,11 @@ pub fn fill_settings(
     policies: Option<PolicyCatalog>,
 ) {
     let node = &configuration.node;
-    settings.origins = match &configuration.artifact_storage.origin {
-        Some(Origin::S3(s3)) => vec![s3.id.clone()],
-        Some(Origin::Filesystem { id, .. }) => vec![id.clone()],
-        None => Vec::new(),
-    };
-    // The node's starts assemble their roots locally; a served root or remote memory is stated
-    // once a start serves one.
-    settings.root_realizations = vec![internal::RootfsRealization::Assembled];
-    settings.memory_backends = Vec::new();
+    settings.origins = origins_of(configuration);
+    settings.root_realizations = root_realizations(&configuration.remote_block.realizations);
+    // A closure the node does not hold whole has its memory served on a device of the remote
+    // process; the inventory states it withdrawn while that process is down.
+    settings.memory_backends = vec![internal::RemoteMemoryBackend::Device];
     settings.mount_plane = Some(Arc::clone(mounts.plane()));
     settings.templates = Some(Arc::new(TemplateHoldings::new(
         node.system_dir.join("templates"),

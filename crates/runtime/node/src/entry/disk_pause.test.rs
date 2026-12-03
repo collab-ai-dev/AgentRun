@@ -587,6 +587,7 @@ fn a_cold_boot_delivers_the_environment_the_guest_ran_with() {
                 change: crate::EnvironmentChange::Patch,
                 entries: env(&[("MODE", "b")]),
                 remove: Vec::new(),
+                reader_gid: None,
             },
         )
         .unwrap();

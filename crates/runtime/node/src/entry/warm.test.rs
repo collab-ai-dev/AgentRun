@@ -571,3 +571,53 @@ fn a_take_binds_live_mounts_and_one_with_no_room_gives_the_stock_back() {
     assert_eq!(stock.len(), 1);
     assert!(stock[0].claim.is_none());
 }
+
+#[test]
+fn a_take_binds_its_guard_replicas_recording_and_source_policy() {
+    let node = FakeNode::new();
+    let id = build(&node);
+    let options = crate::StartOptions {
+        early_kill: Some(false),
+        replica_period_secs: Some(60),
+        diagnostics: Some(crate::DiagnosticsAsk {
+            period_secs: Some(5),
+            ..crate::DiagnosticsAsk::default()
+        }),
+        source_policy: Some(serde_json::json!({ "kind": "local_only" })),
+        ..crate::StartOptions::default()
+    };
+    let taken = node.engine().take_with(take(KEY), options).unwrap();
+    assert_eq!(taken.sandbox.sandbox_id(), id);
+    let record = &taken.sandbox.entry().record;
+    assert_eq!(record.replica_period_secs, Some(60));
+    let diagnostics = serde_json::to_value(record.diagnostics.as_ref().unwrap()).unwrap();
+    assert_eq!(diagnostics["period_secs"], 5);
+    assert_eq!(
+        serde_json::to_value(record.start.source_policy.as_ref().unwrap()).unwrap(),
+        serde_json::json!({ "kind": "local_only" })
+    );
+    assert_eq!(node.guest.script.lock().guards, vec![(id, false)]);
+}
+
+#[test]
+fn a_take_that_names_none_of_them_leaves_the_stock_as_built() {
+    let node = FakeNode::new();
+    let id = build(&node);
+    let taken = node
+        .engine()
+        .take_with(take(KEY), crate::StartOptions::default())
+        .unwrap();
+    let record = &taken.sandbox.entry().record;
+    assert_eq!(record.replica_period_secs, None);
+    assert!(record.diagnostics.is_none());
+    assert!(record.start.source_policy.is_none());
+    assert!(
+        !node
+            .guest
+            .script
+            .lock()
+            .guards
+            .iter()
+            .any(|(guarded, _)| *guarded == id)
+    );
+}

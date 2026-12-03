@@ -33,6 +33,7 @@ fn update(
         change,
         entries: map(entries),
         remove: remove.iter().map(|name| (*name).to_owned()).collect(),
+        reader_gid: None,
     }
 }
 
@@ -261,4 +262,24 @@ fn a_restart_answers_ready_or_failed_and_replays_its_outcome() {
     assert!(failed.failure.is_some());
     let row = engine.get(id).unwrap();
     assert!(row.entry().record.application.is_some());
+}
+
+#[test]
+fn an_update_that_names_a_reader_group_delivers_it_and_the_row_keeps_it() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let id = create_with(&node, &[("A", "1")]);
+    let read = engine.environment(id).unwrap();
+    assert_eq!(read.reader_gid, None);
+    let mut asked = update(
+        &read.epoch,
+        read.revision,
+        EnvironmentChange::Replace,
+        &[("A", "2")],
+        &[],
+    );
+    asked.reader_gid = Some(1_001);
+    let updated = engine.update_environment(id, asked).unwrap();
+    assert_eq!(updated.reader_gid, Some(1_001));
+    assert_eq!(engine.environment(id).unwrap().reader_gid, Some(1_001));
 }

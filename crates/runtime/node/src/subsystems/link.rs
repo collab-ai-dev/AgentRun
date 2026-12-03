@@ -767,6 +767,7 @@ impl GuestAgent for LinkedGuest {
                 entries: environment.clone(),
                 epoch: None,
                 revision: None,
+                reader_gid: None,
             },
             deadline,
         )?;
@@ -810,7 +811,7 @@ impl GuestAgent for LinkedGuest {
             mode,
             epoch: delivery.epoch.clone(),
             revision: delivery.revision,
-            reader_gid: None,
+            reader_gid: delivery.reader_gid,
         });
         let bound = deadline.saturating_duration_since(Instant::now());
         match self.ask(target, key, request, bound)? {
@@ -818,6 +819,7 @@ impl GuestAgent for LinkedGuest {
                 epoch: snapshot.epoch,
                 revision: snapshot.revision,
                 entries: snapshot.env,
+                reader_gid: snapshot.reader_gid,
             }),
             other => Err(unexpected(&other)),
         }

@@ -6,17 +6,22 @@
 //! binds the control listener and serves nothing on it, which refuses a warm-up beside a
 //! running control process; it starts no refill, no registration and no placement. It gives
 //! each toolkit image to the node's toolkit holder (fetched from the durable origin through the
-//! remote process and checked against its digest), reads where the set stands every 2 s until
-//! it is complete, the deadline passes or a stop arrives, prints the last report as JSON and
-//! exits zero only when the set is complete. An item is complete when it is held or refused.
+//! remote process and checked against its digest), and holds each distributed template as a
+//! start's pull fetches it: its documents read at the template's durable location, and, past
+//! the `head` level, its root and images decoded into the decoded store and its pinned tools in
+//! the tools pool, so the template's first start fetches nothing. A template of another backend
+//! or of an origin the node does not read is refused. The run reads where the set stands every
+//! 2 s until it is complete, the deadline passes or a stop arrives, prints the last report as
+//! JSON and exits zero only when the set is complete. An item is complete when it is held or
+//! refused.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use agentrun_internal_api::models as internal;
 use agentrun_node::ToolkitImageRef;
-use agentrun_node::subsystems::RemoteChannel;
-use agentrun_node_config::{Listen, NodeConfiguration};
+use agentrun_node::subsystems::{PublicationReads, RemoteChannel, RemoteStore};
+use agentrun_node_config::{Backend, Listen, NodeConfiguration};
 use serde::Serialize;
 
 use crate::error::{DaemonError, Result};
@@ -169,12 +174,86 @@ pub fn hold_listener(configuration: &NodeConfiguration) -> Result<Option<HeldLis
     })
 }
 
+/// Where a warm-up holds its set: the remote process it reads and fetches through, the node's
+/// directories, and the backends and origins whose templates the node takes.
+pub struct WarmUpPlace<'a> {
+    /// What fetches objects of the durable origin.
+    pub remote: &'a dyn RemoteStore,
+    /// What reads a template's documents at its durable location.
+    pub reads: &'a dyn PublicationReads,
+    /// The toolkit images' directory.
+    pub toolkits_dir: &'a Path,
+    /// The data directory: its decoded store and tools pool.
+    pub data_dir: &'a Path,
+    /// The backends the node runs a template of.
+    pub backends: &'a [internal::NodeBackend],
+    /// The origins the node reads.
+    pub origins: &'a [String],
+}
+
+impl std::fmt::Debug for WarmUpPlace<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WarmUpPlace")
+            .field("toolkits_dir", &self.toolkits_dir)
+            .field("data_dir", &self.data_dir)
+            .field("backends", &self.backends)
+            .field("origins", &self.origins)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why the node takes no template of `template`, where it takes none.
+fn template_refusal(
+    template: &internal::RegisteredTemplateRef,
+    place: &WarmUpPlace<'_>,
+) -> Option<String> {
+    if !place.backends.contains(&template.backend) {
+        return Some(format!(
+            "the template runs on {}, a backend this node does not link",
+            template.backend
+        ));
+    }
+    if !place.origins.contains(&template.origin) {
+        return Some(format!(
+            "the template is published to {}, an origin this node does not read",
+            template.origin
+        ));
+    }
+    None
+}
+
+/// One attempt to hold `template` at its level, before `deadline_unix_ms`.
+fn hold_template(
+    template: &internal::RegisteredTemplateRef,
+    place: &WarmUpPlace<'_>,
+    deadline_unix_ms: u64,
+) -> std::result::Result<(), agentrun_error::BoxError> {
+    let root = agentrun_node::read_reference(place.reads, template, deadline_unix_ms)?;
+    if template.level == internal::DistributionLevel::Head {
+        return Ok(());
+    }
+    agentrun_node::hold_registered_files(place.remote, place.data_dir, &root, deadline_unix_ms)
+        .map_err(agentrun_error::BoxError::new)
+}
+
+/// Whether an error of a template's hold refuses it for good, rather than leaving it pending.
+fn refuses(error: &agentrun_error::BoxError) -> bool {
+    agentrun_error::ErrorExt::as_any(error)
+        .downcast_ref::<agentrun_node::EngineError>()
+        .is_some_and(|error| {
+            matches!(
+                error,
+                agentrun_node::EngineError::InvalidRequest { .. }
+                    | agentrun_node::EngineError::Unsupported { .. }
+            )
+        })
+}
+
 /// Holds the set until it is complete, `deadline` passes or `stopped` says so; answers the
 /// last report.
 pub fn hold_set(
     set: &WarmUpSet,
-    remote: &dyn agentrun_node::subsystems::RemoteStore,
-    toolkits_dir: &Path,
+    place: &WarmUpPlace<'_>,
     deadline: Duration,
     stopped: &dyn Fn() -> bool,
 ) -> WarmUpReport {
@@ -182,15 +261,18 @@ pub fn hold_set(
     let mut items: Vec<WarmUpItem> = set
         .templates
         .iter()
-        .map(|template| WarmUpItem {
-            kind: "template",
-            id: template.artifact_id.to_string(),
-            // A template's pull is the cell's template distribution's: the warm-up holds
-            // toolkits, and names each template it leaves to that pull.
-            state: ItemState::Refused,
-            reason: Some(
-                "a template is pulled by the node's template distribution once it joins".to_owned(),
-            ),
+        .map(|template| {
+            let refusal = template_refusal(template, place);
+            WarmUpItem {
+                kind: "template",
+                id: template.artifact_id.to_string(),
+                state: if refusal.is_some() {
+                    ItemState::Refused
+                } else {
+                    ItemState::Pending
+                },
+                reason: refusal,
+            }
         })
         .chain(set.toolkits.iter().map(|toolkit| WarmUpItem {
             kind: "toolkit",
@@ -203,6 +285,26 @@ pub fn hold_set(
         let left = deadline.saturating_sub(started.elapsed());
         let deadline_unix_ms =
             unix_ms().saturating_add(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
+        for (item, template) in items
+            .iter_mut()
+            .filter(|item| item.kind == "template")
+            .zip(set.templates.iter())
+        {
+            if item.state != ItemState::Pending {
+                continue;
+            }
+            match hold_template(template, place, deadline_unix_ms) {
+                Ok(()) => {
+                    item.state = ItemState::Held;
+                    item.reason = None;
+                }
+                Err(error) if refuses(&error) => {
+                    item.state = ItemState::Refused;
+                    item.reason = Some(error.to_string());
+                }
+                Err(error) => item.reason = Some(error.to_string()),
+            }
+        }
         for (item, toolkit) in items
             .iter_mut()
             .filter(|item| item.kind == "toolkit")
@@ -212,8 +314,8 @@ pub fn hold_set(
                 continue;
             }
             match agentrun_node::toolkits::hold_image(
-                remote,
-                toolkits_dir,
+                place.remote,
+                place.toolkits_dir,
                 toolkit,
                 deadline_unix_ms,
             ) {
@@ -254,20 +356,54 @@ pub fn run(
     let _listener = hold_listener(configuration)?;
     let set = read_set(configuration, templates, toolkits)?;
     let remote = RemoteChannel::new(configuration.node.run_dir.join("remote.sock"));
+    let node = &configuration.node;
+    let data_dir = node
+        .data_dirs()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| node.system_dir.clone());
     let dir = configuration
         .artifact_storage
         .root
         .clone()
-        .unwrap_or_else(|| {
-            configuration
-                .node
-                .data_dirs()
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| configuration.node.system_dir.clone())
-        })
+        .unwrap_or_else(|| data_dir.clone())
         .join("toolkits");
-    Ok(hold_set(&set, &remote, &dir, DEADLINE, &|| false))
+    let backends = backends(configuration);
+    let origins = crate::cell::origins_of(configuration);
+    let place = WarmUpPlace {
+        remote: &remote,
+        reads: &remote,
+        toolkits_dir: &dir,
+        data_dir: &data_dir,
+        backends: &backends,
+        origins: &origins,
+    };
+    Ok(hold_set(&set, &place, DEADLINE, &|| false))
+}
+
+/// The backends the node file runs a template of: the one it names, or under `auto` each one
+/// whose binary it names.
+pub fn backends(configuration: &NodeConfiguration) -> Vec<internal::NodeBackend> {
+    let vmm = &configuration.vmm;
+    match vmm.backend {
+        Some(Backend::Firecracker) => vec![internal::NodeBackend::Firecracker],
+        Some(Backend::CloudHv) => vec![internal::NodeBackend::CloudHv],
+        Some(Backend::Simulated) => vec![internal::NodeBackend::Simulated],
+        Some(Backend::Auto) => [
+            (
+                internal::NodeBackend::Firecracker,
+                vmm.firecracker.binary.is_some(),
+            ),
+            (
+                internal::NodeBackend::CloudHv,
+                vmm.cloud_hv.binary.is_some(),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(backend, named)| named.then_some(backend))
+        .collect(),
+        None => Vec::new(),
+    }
 }
 
 #[cfg(test)]

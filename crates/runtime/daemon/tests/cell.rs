@@ -204,7 +204,9 @@ fn a_managed_node_registers_through_a_tag_conflict_and_a_taken_tag_and_adopts_th
             process.fact_addr().unwrap().to_string()
         );
         assert_eq!(body["beat_interval_secs"], 1);
-        assert_eq!(body["rootfs"], serde_json::json!(["assembled"]));
+        // The configured realizations, served first; the inventory withdraws served while the
+        // remote process is down.
+        assert_eq!(body["rootfs"], serde_json::json!(["served", "assembled"]));
         assert!(body["restore_format"]["family"].as_str().is_some());
         assert!(
             body["capabilities"]

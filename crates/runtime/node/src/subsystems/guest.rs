@@ -132,6 +132,8 @@ pub struct EnvironmentDelivery {
     pub epoch: Option<String>,
     /// The revision the guest's map reaches; none lets the agent count.
     pub revision: Option<u64>,
+    /// The group that may read the guest's environment file; none keeps the agent's.
+    pub reader_gid: Option<u32>,
 }
 
 /// The guest's environment once a delivery ended.
@@ -143,6 +145,8 @@ pub struct GuestEnvironment {
     pub revision: u64,
     /// The map; its values never leave the engine.
     pub entries: std::collections::BTreeMap<String, String>,
+    /// The group that may read the guest's environment file, where one is configured.
+    pub reader_gid: Option<u32>,
 }
 
 /// The template's application as the guest reports it.

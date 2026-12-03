@@ -463,8 +463,10 @@ through the node channel) beside `agentrun-internal-api`.
 ### What a node states of its roots, memory and holdings
 
 The fact plane carries the root realizations and memory backends a node serves, while the node's starts take only an assembled root and
-local memory. **Meanwhile**: a node states `assembled` and no memory backend, whatever `remote_block.realizations` lists, until a start
-serves a device; nothing is withdrawn. Its template holdings are the start assembly's template records whose identity resolves (identity
+local memory. **Reading taken**: a node states the realizations `remote_block.realizations` lists and the `device` memory backend; while
+its remote process does not serve (no answer, recovering, no device), `served` and `device` are stated withdrawn and `assembled` stays
+served. The inventory's revision is the process's start plus one for each change of that state, and a stream sends the moved inventory
+at its next beat. Its template holdings are the start assembly's template records whose identity resolves (identity
 digest: the canonical digest of the record's identity), every readiness flag false (no remote root); a node with no such records states
 none, and a node composed without a holdings source sends no holdings section, so a placement does not require it to hold a template. The
 images section names every checkpoint the node sealed (its memory is decoded under its own directory), none mapped. The range provider
@@ -1001,7 +1003,8 @@ lower revision, an equal revision needs equal values, and it keeps a replacement
 restart are committed with their operation once the agent answered; a retry of one whose commit was lost meets the agent's answer again, so
 recovery has nothing to finish. The row keeps the environment's epoch, revision and names, never its values; a patch that removes names
 reads the guest's map and replaces it. A restored run's environment section is dropped (a reseed renews the epoch) and the next read asks
-the guest. A delivery's reader group is refused, and `envd_applied` is not stated, until the SDK daemon's delivery is built.
+the guest. An update's reader group is delivered to the agent, which keeps it for the file from that revision on, and the status answers
+the group the agent states; `envd_applied` is not stated until the SDK daemon's delivery is built.
 
 ### The operation of the resize after a sized resume
 
@@ -1258,8 +1261,11 @@ starts "no control-plane client", while [operations/runbooks.md](../operations/r
 "reads the cell's pushed set". **Reading taken**: each flag's file is optional; a set named by no file is read once from the cell's internal
 read of it (`/internal/v1/templates/distributed`, `/internal/v1/toolkits/pushed`) with the node's token, which no other client of the run
 uses. The run binds the control listener, fetches each pushed toolkit image through the remote process (which must run: start its unit
-first) and checks its digest. **Meanwhile**: a distributed template is reported refused, since a registered template's pull through the
-node's distribution owner is not composed in the warm-up run; the refusal of a store that holds a sandbox is not checked yet.
+first) and checks its digest. A distributed template of another backend or of an origin the node does not read is refused; at `head` its
+documents are read, and at any other level its root and images are decoded into the decoded store and its pinned tools image and kernel
+placed in the tools pool, as a start's pull fetches them, so its first start fetches nothing. **Meanwhile**: the warm-up composes no
+engine, so the template's record is installed by that first start (the holdings section names it from then on), the `hot` level holds the
+whole disk as `disk` does, and no startup checkpoint is held; the refusal of a store that holds a sandbox is not checked yet.
 
 ### The codec of a memory generation and of a disk layer
 
@@ -1447,8 +1453,8 @@ under no environment, which a take's restart replaces.
 [guest/linux-agent.md](../guest/linux-agent.md#the-application-and-its-replacement) keeps the application under the reserved name
 `template-start` of the agent's executions. **Meanwhile**: the Linux agent launches it on its birth threads outside the core's process
 table, so an execute naming `template-start` is not refused, the metrics' `supervised` list does not name it, and its output is read
-and dropped; its restart policy runs (10 s doubling to 300 s, reset by a run of 600 s) and its liveness does not. A reseed after a restore
-keeps the environment's epoch.
+and dropped; its restart policy runs (10 s doubling to 300 s, reset by a run of 600 s) and so does its liveness, under the same holds
+as a named execution's. A reseed after a restore keeps the environment's epoch.
 
 ### A toolkit build's fetch, formats and stored copy
 
@@ -2206,8 +2212,8 @@ files by path and gives the chain to the process it takes; the simulated backend
 `SetOnlineMemory` waits for the plugged memory, then writes the workload's `memory.max` (and `memory.high` under the sentry) again
 from the new `MemTotal`, rebases the memory guard, and raises `/dev/shm` (never lowers it) where the command line did not size it.
 The plugged ranges are committed to reclaim only where a DAMON context runs (`kdamonds/0` `on`): the guest's ranges of `System RAM`,
-those within 1 GiB joined, written as the context's target regions and committed. **Still open**: the Linux agent starts no DAMON
-context, so `reclaim_ranges` is 0 on every guest today; which component starts it, with which scheme, is not written.
+those within 1 GiB joined, written as the context's target regions and committed. The agent's start runs that context where the
+command line names `agentrun_reclaim_min_age_ms` (see the reclaim pacer below), so a guest whose memory grows commits its ranges.
 
 ## Found while building the pages of numbers
 
@@ -2349,15 +2355,24 @@ takes the answer, while the same key after a restore runs the hook again
 - `stop_reclaim` turns off DAMON context 0 where one exists, else the `damon_reclaim` module where it is enabled, and answers
   `unsupported` where neither is there; a kdamond still running at the budget answers `failed`. It records the hold and the floor
   (the file pages at the stop).
-- **Still open**: the agent starts no DAMON context and no reclaim pacer of its own (the start's reclaim step), so nothing
-  consumes the recorded hold and floor except the seed's release of the hold.
+- The start's reclaim step runs only in an agent that is the guest's PID 1. Its context's scheme is DAMON sysfs's: `paddr`,
+  action `pageout`, `nr_accesses` 0 to 0, a minimum age of the given age in aggregation intervals, the quotas and watermarks of
+  the boot contract's reclaim module, and one `anon` filter that matches (so anonymous pages are left alone). A write the kernel
+  refuses during the start is logged and the agent starts without reclaim.
+- The pacer counts a reclaim's run in its looks since the start it saw, and the bytes given back between two looks; the first look
+  of a run has no difference and is not quiet. The module is paced only once a look found it enabled. A stop the pacer makes records
+  the floor as a capture's stop does; a capture's hold keeps it from starting until the seed releases it.
+- A seed's reclaim age is written to the context's scheme at the next look and committed at once where the context runs; where no
+  reclaim runs at all, a seed's age starts the context then (once per guest run).
 
 ### Supervision beside the template's application
 
 The supervision of named executions has liveness (TCP or HTTP), restarts with a 10 s pause doubling to 300 s and reset by a run of
 600 s, and a SIGKILL 10 s after the SIGTERM of a liveness end. Its checks are held while the guest is frozen and from a
-`before_checkpoint` run until the next `after_restore` run or 600 s past the run's wait. **Still open**: the template's application
-keeps its own restart and has no liveness.
+`before_checkpoint` run until the next `after_restore` run or 600 s past the run's wait. The template's application keeps its own
+restart and checks its declared liveness the same way: the same probe, threshold, SIGTERM and SIGKILL 10 s later, the same holds,
+and the initial delay again after a restore's seed; a liveness end counts as a failure for `on_failure`. It is not named in the
+`supervised` list (see the application beside the core's processes).
 
 ### Readings of the diagnostics recorder
 
@@ -2371,9 +2386,8 @@ keeps its own restart and has no liveness.
   `kernel_tasks` is not sampled.
 - The answer's offer also names where each sentry's log was read to; one sequence of offers serves both, and a restore forgets the
   samples and offers but keeps the log cursors.
-- **Still open**: the reader of the OCI runtime's index lives in `agentrun-agent-core`, not in `agentrun-sentry-control`, where
-  [crates.md](../architecture/crates.md) names `SentryIndex`; `agentrun-sentry-oci` keeps its own writer and lister. One reader in
-  `agentrun-sentry-control` would serve both.
+- The OCI runtime's index is parsed and listed by `SentryIndex` of `agentrun-sentry-control`, which the agent's diagnostics and
+  the OCI runtime's lister both use; the writer stays in `agentrun-sentry-oci`, the only process that writes entries.
 - **Still open**: the agent starts no sentry of its own, so `sentries` lists only the OCI runtime's sentries, and a request of the
   lease paces no watchdog.
 
@@ -2500,9 +2514,6 @@ part's device serves, is refused, and its memory stays a blob of the closure, as
 - The encode runs in the publication's ensure, once per artifact. A second ensure waits for it and finds the job the
   first one wrote. A failure that can clear (a disk or a store) refuses the ensure as `artifact_unavailable`, so the
   caller tries again.
-- A running handoff's rounds still take no round: no publisher encodes a round. A round is an extension generation over the
-  memory the guest was paged in from. The node holds no chain of that memory while the guest runs, and the first round has
-  no parent to encode over.
 
 ### The round relay and the target's fetch
 
@@ -2520,3 +2531,68 @@ part's device serves, is refused, and its memory stays a blob of the closure, as
   `capacity_unavailable`.
 - **Still open**: the round's part (placing each round's generation into a part under the base) is not built; the
   restore reads the fetched objects from the hydration store.
+
+## Found while lifting the small refusals of takes, restores and environment updates
+
+### A take's source policy, recording and protection
+
+[contracts/node-control.md](../contracts/node-control.md) gives a take `source_policy`, `diagnostics`, `memory_guard` and
+`replica_period_secs`, and [node/warm-stock.md](../node/warm-stock.md#the-take) validates the source policy without saying what stock
+satisfies it. **Reading taken**: stock is built from what the node holds (a template it holds, or a local checkpoint of one), so every
+source policy admits it; the take records the policy in the row's start. A take with a memory guard tells the guest after the owed
+`after_restore` hook and before an application restart; its replica period and its recording bind on the `running` commit, so the
+replica rounds and the diagnostics drain pick the run up as they do a create's. A row keeps no class, so a taken run's recording names
+`latency_sensitive`.
+
+### An archived restore that restarts the application
+
+[lifecycle/archive.md](../lifecycle/archive.md) admits `restart_application: true` with a guest profile that allows a template start.
+**Reading taken**: the node asks no profile ahead; the agent of a profile with no template start refuses the replacement, which fails
+the restore `start_failed` as a replacement that is not ready does. The application is replaced under the environment the restored memory
+holds, and the answer's `application_start` is `started`. A restore with `activation: pause` and `restart_application` is `invalid`: it
+runs no application to replace. The restore's recording is the request's `diagnostics`, else the restore spec's. The API server sends
+the stored resume's flag with each attempt and waits for the restart's bound.
+
+## Found while building the encode of a running handoff's rounds
+
+### Which guests take rounds, and what the first round lies over
+
+[node/memory/capture.md](../node/memory/capture.md#rounds) encodes each round as one more generation over the round before. It
+encodes the first round over the chain the guest was paged from, over its lineage's chain, or over the chain of no page
+written for a booted guest. A running node does not name the chain a restored guest was paged from. **Reading taken**: only
+a guest whose memory is a booted guest's takes rounds: a boot of a template, served neither from a warm stock nor from a
+checkpoint, and never paused since. Its first round holds every page it wrote since it booted, so it is encoded as a seed in
+which each page it did not copy reads as zero. That is the extension over the chain of no page written, with that chain
+folded in. Every other running handoff takes no round, and its stop captures every page, as for the guests the design
+already lists.
+
+### Where the rounds are encoded
+
+The publisher that carries rounds is the node's remote publisher. It encodes each round into the node's publication store,
+the one the remote process reads: the memory under `snapshot.memory_object_compression` and the root's chain at the
+round's cut under `snapshot.disk_object_compression`. A root over a base that is not a file, or one that does not encode,
+leaves the round's `rootfs_chain` empty, and the target fetches the disk at the stop. The memory generations are named by
+content, not by assigned names. A generation encoded again names the same objects, so a retry needs no selected result.
+A round's document names a placeholder VMM (`rounds`) and an empty VMM state. The stop's generation names the capture's
+regions, VMM and state.
+
+### What a round owns
+
+A round's generation owns the pages its file holds data in: the backend writes each copied page at its image offset into a
+sparse file, and the holes are the pages it did not copy. Only a filesystem that shows holes page by page can say this, so
+an extension over a round is refused on any other. A 16-page probe beside the file checks this, and on macOS (APFS) it
+always fails. There the second round fails and gives every round back, and the stop captures every page. A round does not
+read the backend's set to find its pages, because mapping the set's guest addresses to image offsets needs the backend's
+memory layout. A page the copy could not read (the guest gave it back) is a hole, so it keeps the page beneath. Each round
+leaves one generation free for the stop and is refused where none would stay.
+
+### The stop over the rounds
+
+When the held capture is taken, the record of the rounds names their chain. The node then owes a pending encode for the
+checkpoint (`memory_encodes`, owned by the pause), whose record names that chain as its parent. A record that names
+another checkpoint, or a round still in flight, ends the seal: the VM ends and the run fails, rather than publishing memory
+that is short. When the archive builds the publication's order, the publisher encodes the capture's diff as the last
+generation over the rounds' chain, and the order carries it as sealed, standing for the diff file. The backend states the
+diff's layout through a new driver call, `memory_diff_layout`, which Firecracker answers from its manifest. An encode that
+fails refuses the ensure as `artifact_unavailable`, and the archive tries again. A diff is never published as a blob,
+because a blob would lose the rounds' pages.

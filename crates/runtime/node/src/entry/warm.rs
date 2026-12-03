@@ -604,6 +604,14 @@ impl<D: Driver + 'static> Engine<D> {
                 }
             }
         }
+        // A take that names the memory guard tells the guest, which stock built with the
+        // guest's default.
+        if let Some(early_kill) = options.early_kill {
+            let bound = deadline.saturating_duration_since(Instant::now());
+            core.guest
+                .set_memory_guard(&target, early_kill, bound)
+                .map_err(|error| destroy(guest_failure(sandbox, error)))?;
+        }
         if !request.restart_application {
             return Ok(Arc::clone(entry));
         }
@@ -687,6 +695,7 @@ impl<D: Driver + 'static> Engine<D> {
             super::toolkits::sections_of(&options.toolkits).map_err(TakeFailure::Destroy)?;
         draft.record.toolkits = toolkits;
         draft.record.exports = exports;
+        bind_protection(core, &mut draft.record, options);
         let mut records = Vec::new();
         if let Some((journal, execution, backend)) = restored {
             draft.record.execution_id = Some(execution);
@@ -1153,6 +1162,38 @@ impl<D: Driver + 'static> Engine<D> {
                 charge,
             );
         }
+    }
+}
+
+/// Binds what a take names of the run's protection and recording: its replica period, the
+/// recording of the guest's diagnostics, and its source policy. Stock carries none of them, so
+/// a take that names none leaves the stock's as built.
+fn bind_protection<D: Driver + 'static>(
+    core: &Core<D>,
+    record: &mut agentrun_node_store::SandboxRecord,
+    options: &StartOptions,
+) {
+    if let Some(period) = options.replica_period_secs {
+        record.replica_period_secs = Some(period);
+    }
+    if let Some(ask) = &options.diagnostics {
+        let template = record.start.template_version.clone().unwrap_or_default();
+        let sentry = core
+            .assembly
+            .resolve_template(&template)
+            .is_ok_and(|resolved| resolved.spec.sentry);
+        let disk_mib = crate::engine::demand_of(record).disk_mib;
+        // A row keeps no class: stock is sold as the default class.
+        record.diagnostics = crate::entry::diagnostics::DiagnosticsSection::of(
+            ask,
+            sentry,
+            SandboxClass::LatencySensitive,
+            &template,
+            disk_mib,
+        );
+    }
+    if let Some(policy) = &options.source_policy {
+        record.start.source_policy = agentrun_node_store::Section::new(policy.clone());
     }
 }
 

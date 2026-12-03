@@ -113,6 +113,22 @@ fn diagnostics_ask(
     }))
 }
 
+/// The recording a request's diagnostics turn on, checked; none asks for nothing.
+pub(crate) fn diagnostics_of(
+    asked: Option<&internal::SandboxDiagnosticsRequest>,
+) -> Result<Option<agentrun_node::DiagnosticsAsk>> {
+    match asked {
+        Some(d) => diagnostics_ask(
+            d.enabled,
+            d.period_secs,
+            d.top_n,
+            d.watermark_percent,
+            d.include_cmdline,
+        ),
+        None => Ok(None),
+    }
+}
+
 /// A start's environment, checked against the environment's bounds.
 fn environment_of(
     env: Option<&std::collections::HashMap<String, String>>,
@@ -576,16 +592,7 @@ pub(crate) fn workload_start(
     max_budget: Duration,
     native: impl Into<Native>,
 ) -> Result<WorkloadStart> {
-    let diagnostics = match &workload.diagnostics {
-        Some(d) => diagnostics_ask(
-            d.enabled,
-            d.period_secs,
-            d.top_n,
-            d.watermark_percent,
-            d.include_cmdline,
-        )?,
-        None => None,
-    };
+    let diagnostics = diagnostics_of(workload.diagnostics.as_ref())?;
     if workload
         .replica_period_secs
         .is_some_and(|period| period < crate::mobility::MIN_REPLICA_PERIOD_SECS)

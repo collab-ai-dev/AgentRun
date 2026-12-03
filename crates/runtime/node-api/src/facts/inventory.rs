@@ -1,5 +1,7 @@
 //! The node's inventory: its identity, catalog, what it sells, its capabilities and what it
-//! restores. It moves only with the process: its revision is the engine's start.
+//! restores. Its revision is the engine's start, and moves on within the process only when the
+//! remote process starts or stops serving: a served root and device memory are stated served
+//! while it serves and withdrawn while it is down, and an assembled root is always served.
 
 use agentrun_fact_wire::FACT_PLANE;
 use agentrun_fact_wire::convert::wire_resource_vector;
@@ -101,6 +103,84 @@ fn root_realization(realization: internal::RootfsRealization) -> facts::RootReal
     }
 }
 
+/// The memory backends and root realizations a node states, each served now or withdrawn.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Sources {
+    pub(crate) memory_backends: Vec<i32>,
+    pub(crate) withdrawn_memory_backends: Vec<i32>,
+    pub(crate) root_realizations: Vec<i32>,
+    pub(crate) withdrawn_root_realizations: Vec<i32>,
+}
+
+fn sorted(mut values: Vec<i32>) -> Vec<i32> {
+    values.sort_unstable();
+    values.dedup();
+    values
+}
+
+/// Whether the settings state anything the remote process serves: a served root or a memory
+/// backend. A node that states none has an inventory the remote process never moves.
+pub(crate) fn states_remote(settings: &NodeApiSettings) -> bool {
+    !settings.memory_backends.is_empty()
+        || settings
+            .root_realizations
+            .contains(&internal::RootfsRealization::Served)
+}
+
+/// What the settings state of memory and roots while the remote process `serves` or not: every
+/// memory backend and a served root stand on its devices, an assembled root on none.
+pub(crate) fn sources(settings: &NodeApiSettings, serves: bool) -> Sources {
+    let memory: Vec<i32> = settings
+        .memory_backends
+        .iter()
+        .map(|backend| memory_backend(*backend) as i32)
+        .collect();
+    let (roots, withdrawn_roots): (Vec<_>, Vec<_>) = settings
+        .root_realizations
+        .iter()
+        .partition(|realization| serves || **realization == internal::RootfsRealization::Assembled);
+    let root = |realizations: Vec<&internal::RootfsRealization>| {
+        sorted(
+            realizations
+                .into_iter()
+                .map(|realization| root_realization(*realization) as i32)
+                .collect(),
+        )
+    };
+    let (memory_backends, withdrawn_memory_backends) = if serves {
+        (sorted(memory), Vec::new())
+    } else {
+        (Vec::new(), sorted(memory))
+    };
+    Sources {
+        memory_backends,
+        withdrawn_memory_backends,
+        root_realizations: root(roots),
+        withdrawn_root_realizations: root(withdrawn_roots),
+    }
+}
+
+/// The inventory's revision within the process: the process's start, one more each time the
+/// remote process starts or stops serving.
+#[derive(Debug, Default)]
+pub(crate) struct Revision {
+    seen: parking_lot::Mutex<(Option<bool>, u64)>,
+}
+
+impl Revision {
+    /// The revision once the remote process was seen serving or not: `base`, plus each change
+    /// seen since.
+    pub(crate) fn at(&self, base: u64, serves: bool) -> u64 {
+        let mut seen = self.seen.lock();
+        match seen.0 {
+            Some(last) if last != serves => seen.1 = seen.1.saturating_add(1),
+            _ => {}
+        }
+        seen.0 = Some(serves);
+        base.max(1).saturating_add(seen.1)
+    }
+}
+
 /// The origins the node states: sorted, once each, none empty.
 pub(crate) fn origins(settings: &NodeApiSettings) -> Vec<String> {
     let mut origins: Vec<String> = settings
@@ -120,6 +200,7 @@ pub(crate) fn inventory<D: Driver + 'static>(
     settings: &NodeApiSettings,
     catalog: &CatalogIndex,
     revision: u64,
+    serves: bool,
 ) -> Result<facts::NodeInventory> {
     let identity = engine.identity();
     let allocatable = engine
@@ -130,20 +211,7 @@ pub(crate) fn inventory<D: Driver + 'static>(
     let beat_interval_secs =
         u32::try_from(settings.beat_interval.as_secs().max(1)).unwrap_or(u32::MAX);
     let format = restore_format(engine);
-    let mut memory_backends: Vec<i32> = settings
-        .memory_backends
-        .iter()
-        .map(|backend| memory_backend(*backend) as i32)
-        .collect();
-    memory_backends.sort_unstable();
-    memory_backends.dedup();
-    let mut root_realizations: Vec<i32> = settings
-        .root_realizations
-        .iter()
-        .map(|realization| root_realization(*realization) as i32)
-        .collect();
-    root_realizations.sort_unstable();
-    root_realizations.dedup();
+    let sources = sources(settings, serves);
     Ok(facts::NodeInventory {
         version: Some(FACT_PLANE),
         node_id: identity.node_id().to_string(),
@@ -166,10 +234,10 @@ pub(crate) fn inventory<D: Driver + 'static>(
             revision: format.revision,
         }],
         origins: origins(settings),
-        memory_backends,
-        withdrawn_memory_backends: Vec::new(),
-        root_realizations,
-        withdrawn_root_realizations: Vec::new(),
+        memory_backends: sources.memory_backends,
+        withdrawn_memory_backends: sources.withdrawn_memory_backends,
+        root_realizations: sources.root_realizations,
+        withdrawn_root_realizations: sources.withdrawn_root_realizations,
         agent_wires: settings.agent_wires.clone(),
         mount_providers: mount_providers(settings.mount_plane.as_deref())
             .into_iter()

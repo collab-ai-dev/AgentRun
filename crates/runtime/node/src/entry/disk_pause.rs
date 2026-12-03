@@ -120,6 +120,7 @@ pub(crate) fn refresh_boot_record<D: Driver + 'static>(
             entries: BTreeMap::new(),
             epoch: None,
             revision: None,
+            reader_gid: None,
         },
         Instant::now() + ENVIRONMENT_READ_BOUND,
     ) {

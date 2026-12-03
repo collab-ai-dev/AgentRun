@@ -794,7 +794,12 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
         offers::ensure_ticker(&self.shared);
         let scheduler = hello.scheduler_instance_id.clone();
         attached.push(wire::node_frame::Payload::HelloAck(hello));
-        let inventory = self.shared.inventory().map_err(|error| status_of(&error))?;
+        let inventory = self
+            .shared
+            .inventory()
+            .await
+            .map_err(|error| status_of(&error))?;
+        let sent_inventory = inventory.inventory_revision;
         attached.push(inventory_payload(inventory)?);
         attached.state.request(true);
         let (out, receiver) = mpsc::channel(CHANNEL_OUT);
@@ -823,7 +828,15 @@ impl<D: Driver + 'static> NodePlacement for PlacementServer<D> {
             offers::route(&reader_shared, events);
         });
         tokio::spawn(async move {
-            let ended = write_channel(&shared, sections, &attached, frames_out, &out).await;
+            let ended = write_channel(
+                &shared,
+                sections,
+                &attached,
+                frames_out,
+                &out,
+                sent_inventory,
+            )
+            .await;
             if let Err(status) = ended {
                 let _ = out.send(Err(status)).await;
             }
@@ -1214,6 +1227,7 @@ async fn write_channel<D: Driver + 'static>(
     attached: &Attached,
     mut frames: mpsc::Receiver<wire::node_frame::Payload>,
     out: &mpsc::Sender<Result<wire::NodeFrame, Status>>,
+    mut sent_inventory: u64,
 ) -> Result<(), Status> {
     let mut sequence = 0u64;
     let mut written = 0u64;
@@ -1258,6 +1272,24 @@ async fn write_channel<D: Driver + 'static>(
                 },
                 () = notified => continue,
                 _ = beat.tick() => {
+                    // An inventory that moved (the remote process started or stopped
+                    // serving) goes before the beat's report.
+                    if let Some(inventory) = shared
+                        .inventory_moved(sent_inventory)
+                        .await
+                        .map_err(|error| status_of(&error))?
+                    {
+                        sent_inventory = inventory.inventory_revision;
+                        sequence += 1;
+                        written += 1;
+                        let frame = wire::NodeFrame {
+                            sequence,
+                            payload: Some(inventory_payload(inventory)?),
+                        };
+                        if out.send(Ok(frame)).await.is_err() {
+                            return Ok(());
+                        }
+                    }
                     attached.state.request(false);
                     continue;
                 }

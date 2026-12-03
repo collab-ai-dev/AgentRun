@@ -759,7 +759,29 @@ impl Driver for FakeDriver {
                 .or_default() += 1;
             return Err(failed("take_round", disposition));
         }
-        fs::write(request.dir.join("round.memory"), b"pages").unwrap();
+        // The round's pages at their image offsets: one page of the round's number, past the
+        // first round's page of the guest's boot.
+        let image = self.host.state.lock().procs[&vm.backend_id]
+            .description
+            .memory_bytes()
+            .div_ceil(4096)
+            * 4096;
+        let taken = self
+            .host
+            .state
+            .lock()
+            .journals
+            .get(&vm.backend_id)
+            .copied()
+            .unwrap_or(0);
+        let memory = fs::File::create(request.dir.join("round.memory")).unwrap();
+        memory.set_len(image).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(
+            &memory,
+            &[u8::try_from(taken + 1).unwrap_or(u8::MAX); 4096],
+            u64::from(taken + 1) * 4096,
+        )
+        .unwrap();
         let mut state = self.host.state.lock();
         let pages = match state.rounds.as_mut() {
             Some(script) if !script.is_empty() => script.remove(0),
@@ -1053,6 +1075,26 @@ impl Driver for FakeDriver {
             .iter()
             .any(|fault| matches!(fault, FakeFault::WholeMemory));
         let Some(checkpoint) = FakeDriver::read_checkpoint(dir).filter(|_| whole) else {
+            return Ok(None);
+        };
+        Ok(Some(agentrun_vmm_driver::MemoryImageLayout {
+            image: MEMORY_FILE.to_owned(),
+            state: CHECKPOINT_FILE.to_owned(),
+            page_size: 4096,
+            regions: vec![(0, checkpoint.description.memory_bytes())],
+            backend: "fake".to_owned(),
+            snapshot_format: "fake-v1".to_owned(),
+        }))
+    }
+
+    fn memory_diff_layout(
+        &self,
+        dir: &Path,
+    ) -> agentrun_vmm_driver::Result<Option<agentrun_vmm_driver::MemoryImageLayout>> {
+        // A checkpoint of no layers holds its memory, or its diff, in its own file.
+        let Some(checkpoint) = FakeDriver::read_checkpoint(dir)
+            .filter(|_| !dir.join(crate::subsystems::MEMORY_BASE).exists())
+        else {
             return Ok(None);
         };
         Ok(Some(agentrun_vmm_driver::MemoryImageLayout {
@@ -1736,6 +1778,7 @@ impl GuestAgent for FakeGuest {
                 epoch: held_epoch,
                 revision: held_revision,
                 entries: held_map,
+                reader_gid: None,
             });
         }
         if delivery
@@ -1772,6 +1815,7 @@ impl GuestAgent for FakeGuest {
             epoch: held_epoch,
             revision,
             entries: map,
+            reader_gid: delivery.reader_gid,
         })
     }
 
@@ -2505,6 +2549,10 @@ pub struct PublisherState {
     pub round_encodes: Vec<(ArtifactId, u32, Option<ContentDigest>, bool)>,
     /// The next round encodes fail.
     pub round_encode_fails: u32,
+    /// The rounds are encoded for real, into the node's publication store.
+    pub round_encoder: Option<crate::subsystems::RoundEncoder>,
+    /// Every stop encoded over rounds: its checkpoint and the chain of the last round.
+    pub stop_encodes: Vec<(ArtifactId, agentrun_identity::ChainIdentity)>,
 }
 
 /// The fake remote process's publication steps: each outcome is recorded under its fence
@@ -2609,6 +2657,20 @@ impl crate::subsystems::Publication for FakePublisher {
         self.state.lock().encodes_rounds
     }
 
+    fn encode_stop(
+        &self,
+        stop: &crate::subsystems::StopEncode<'_>,
+    ) -> Result<agentrun_identity::ChainIdentity, BoxError> {
+        let mut state = self.state.lock();
+        state.stop_encodes.push((stop.artifact, stop.parent));
+        if let Some(encoder) = &state.round_encoder {
+            return encoder.encode_stop(stop);
+        }
+        Ok(agentrun_identity::ChainIdentity::of_bytes(
+            format!("{}:stop", stop.artifact).as_bytes(),
+        ))
+    }
+
     fn encode_round(
         &self,
         round: &crate::subsystems::RoundEncode<'_>,
@@ -2629,6 +2691,9 @@ impl crate::subsystems::Publication for FakePublisher {
                 retryable: false,
                 location: snafu::location!(),
             }));
+        }
+        if let Some(encoder) = &state.round_encoder {
+            return encoder.encode(round);
         }
         Ok(crate::subsystems::EncodedRound {
             memory_chain: ContentDigest::of_bytes(

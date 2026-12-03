@@ -1364,6 +1364,18 @@ async fn the_environment_of_a_run_is_read_and_updated_at_its_owner() {
     )
     .await;
     assert!(again.replayed());
+    // A reader group of the environment file is delivered and answered.
+    let grouped_body = mutation(tenant());
+    let mut grouped = update.clone();
+    grouped["mutation"] = grouped_body.clone();
+    grouped["update"]["operation_id"] = grouped_body["operation_id"].clone();
+    grouped["update"]["expected_revision"] = json!(1);
+    grouped["update"]["reader_gid"] = json!(1001);
+    let grouped = call(&router, "PUT", &path, Some(CONTROL), &[], Some(grouped)).await;
+    assert_eq!(grouped.status, StatusCode::OK, "{:#}", grouped.body);
+    valid::<internal::EnvironmentStatus>(&grouped.body);
+    assert_eq!(grouped.body["revision"], 2);
+    assert_eq!(grouped.body["reader_gid"], 1001);
     // Another incarnation is refused.
     let mut stale = update;
     stale["expected_instance"]["instance_uid"] = json!(Uuid::now_v7());

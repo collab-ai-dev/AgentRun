@@ -62,7 +62,7 @@ pub use entry::{
     SnapshotOutcome, SnapshotRequest, StartOptions, StartSource, StockBuild, SweepReport,
     TakeRequest, TemplateDisk, TemplateIdentity, TemplatePull, TemplateRegistration,
     WarmBuildRequest, WarmFailure, WarmKillOutcome, WarmProbeReport, WarmProfile, accepts,
-    check_template_name, configured_registrations,
+    check_template_name, configured_registrations, hold_registered_files,
 };
 pub use entry::{
     ApplicationRestartRequest, ApplicationView, BindingPhase, BindingView, ConfiguredDrive,

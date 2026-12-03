@@ -921,6 +921,7 @@ impl GuestAgent for FakeGuest {
             epoch,
             revision,
             entries: map,
+            reader_gid: delivery.reader_gid,
         })
     }
 

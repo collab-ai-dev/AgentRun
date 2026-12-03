@@ -1106,11 +1106,21 @@ async fn restore<D: Driver + 'static>(
     if InstanceId::from_uuid(request.instance_uid) != shared.engine.identity().instance() {
         return StaleInstanceSnafu.fail();
     }
-    if request.restart_application == Some(true) {
-        return Err(NodeApiError::unsupported(
-            "a restore that restarts the application",
+    let activation_pause = request.activation == Some(internal::RestoreActivation::Pause);
+    // The application is replaced once the restored guest is ready, under the environment its
+    // memory kept; a restore that stays paused runs no application to replace.
+    let restart_application = request.restart_application == Some(true);
+    if restart_application && activation_pause {
+        return Err(NodeApiError::invalid(
+            "a restore that stays paused restarts no application",
         ));
     }
+    let diagnostics = crate::start::diagnostics_of(
+        request
+            .diagnostics
+            .as_ref()
+            .or(request.restore_spec.diagnostics.as_ref()),
+    )?;
     if request
         .replica_period_secs
         .is_some_and(|period| period < crate::mobility::MIN_REPLICA_PERIOD_SECS)
@@ -1136,7 +1146,9 @@ async fn restore<D: Driver + 'static>(
         archive_target: Some(request.archive_target.to_string()),
         archive_after_secs: request.archive_after_secs.filter(|secs| *secs > 0),
         replica_period_secs: request.replica_period_secs,
-        activation_pause: request.activation == Some(internal::RestoreActivation::Pause),
+        activation_pause,
+        restart_application,
+        diagnostics,
         ..StartOptions::default()
     };
     let resolver = shared.settings.resolver.clone();
@@ -1176,10 +1188,12 @@ async fn restore<D: Driver + 'static>(
             };
             let outcome = engine.restore_archived(create, lease, remote, options)?;
             let view = outcome.sandbox;
-            Ok((
-                resume_ready(&view, &owner, disk_mib(engine, &view))?,
-                outcome.replayed,
-            ))
+            let mut ready = resume_ready(&view, &owner, disk_mib(engine, &view))?;
+            if restart_application {
+                // The restore replaced the application, which a ready guest started anew.
+                ready.application_start = internal::ApplicationStart::Started;
+            }
+            Ok((ready, outcome.replayed))
         })
         .await?;
     Ok(replayable(StatusCode::OK, &ready, replayed))
@@ -1327,15 +1341,21 @@ async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
         }
         .build());
     }
-    if request.source_policy.is_some()
-        || request.diagnostics.is_some()
-        || request.memory_guard.is_some()
-        || request.replica_period_secs.is_some()
+    let diagnostics = crate::start::diagnostics_of(request.diagnostics.as_ref())?;
+    if request
+        .replica_period_secs
+        .is_some_and(|period| period < crate::mobility::MIN_REPLICA_PERIOD_SECS)
     {
-        return Err(NodeApiError::unsupported(
-            "a source policy, diagnostics, a memory guard or replicas on a take",
+        return Err(NodeApiError::invalid(
+            "a replica period is at least 30 seconds",
         ));
     }
+    let source_policy = request
+        .source_policy
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|error| NodeApiError::invalid(format!("a source policy: {error}")))?;
     let tenant = TenantId::parse(&request.tenant_id).context(IdentitySnafu { what: "tenant" })?;
     let max = shared.engine.settings().max_create_budget;
     crate::start::ensure_policies(
@@ -1375,6 +1395,10 @@ async fn warm_take_inner<D: Driver + 'static>(shared: &Shared<D>, body: &[u8]) -
             request.toolkit_mounts.as_ref(),
             request.export_path.as_ref(),
         ),
+        early_kill: request.memory_guard.as_ref().map(|guard| guard.early_kill),
+        diagnostics,
+        replica_period_secs: request.replica_period_secs,
+        source_policy,
         ..StartOptions::default()
     };
     let owner = shared.owner.clone();
@@ -2027,7 +2051,7 @@ pub(crate) fn environment_status(
         envd_applied: None,
         operation_id: view.operation_id.map(|operation| operation.uuid()),
         failure: None,
-        reader_gid: None,
+        reader_gid: view.reader_gid.map(u64::from),
     }
 }
 
@@ -2053,11 +2077,15 @@ pub(crate) fn environment_update_of(
     mutation: Mutation,
     update: &internal::UpdateEnvironmentRequest,
 ) -> Result<EnvironmentUpdate> {
-    if update.reader_gid.is_some() {
-        return Err(NodeApiError::unsupported(
-            "a reader group of the environment file",
-        ));
-    }
+    let reader_gid = update
+        .reader_gid
+        .map(|gid| {
+            u32::try_from(gid)
+                .ok()
+                .filter(|gid| *gid != u32::MAX)
+                .ok_or_else(|| NodeApiError::invalid("a reader group is at most 4294967294"))
+        })
+        .transpose()?;
     let entries: std::collections::BTreeMap<String, String> =
         update.env.clone().into_iter().collect();
     agentrun_node::check_environment(&entries)
@@ -2078,6 +2106,7 @@ pub(crate) fn environment_update_of(
         change,
         entries,
         remove: update.remove.clone(),
+        reader_gid,
     })
 }
 

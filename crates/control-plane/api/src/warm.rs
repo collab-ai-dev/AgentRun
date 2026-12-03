@@ -605,10 +605,14 @@ impl CreateBoundary {
                 effective_lifecycle: workload.effective_lifecycle.clone(),
                 network: workload.network.clone(),
                 labels: workload.labels.clone(),
-                source_policy: None,
-                replica_period_secs: None,
-                diagnostics: None,
-                memory_guard: None,
+                // A policy that does not convert takes no stock: the create places instead.
+                source_policy: match &request.source_policy {
+                    Some(policy) => Some(same_shape("source policy", policy).ok()?),
+                    None => None,
+                },
+                replica_period_secs: workload.replica_period_secs,
+                diagnostics: workload.diagnostics.clone(),
+                memory_guard: workload.memory_guard.clone(),
                 mounts: None,
                 live_fs: None,
                 toolkit_mounts: toolkit_mounts.clone(),

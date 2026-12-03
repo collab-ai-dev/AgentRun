@@ -65,6 +65,9 @@ pub struct EnvironmentView {
     /// The operation that delivered it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<OperationId>,
+    /// The group that may read the guest's environment file, where the guest names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader_gid: Option<u32>,
 }
 
 impl EnvironmentView {
@@ -77,6 +80,7 @@ impl EnvironmentView {
             agent_applied: true,
             file_applied: true,
             operation_id: operation,
+            reader_gid: environment.reader_gid,
         }
     }
 }
@@ -105,6 +109,9 @@ pub struct EnvironmentUpdate {
     pub entries: BTreeMap<String, String>,
     /// The names a patch removes.
     pub remove: Vec<String>,
+    /// The group that may read the guest's environment file from this revision on; none keeps
+    /// the one the guest holds.
+    pub reader_gid: Option<u32>,
 }
 
 /// The template's application as the node answers it.
@@ -240,6 +247,7 @@ pub(crate) fn deliver_start<D: Driver + 'static>(
                 entries: entries.clone(),
                 epoch: None,
                 revision: None,
+                reader_gid: None,
             },
             deadline,
         )
@@ -269,6 +277,7 @@ pub(crate) fn replace_at_start<D: Driver + 'static>(
                         entries: BTreeMap::new(),
                         epoch: None,
                         revision: None,
+                        reader_gid: None,
                     },
                     deadline,
                 )
@@ -324,6 +333,7 @@ impl<D: Driver + 'static> Engine<D> {
                     entries: BTreeMap::new(),
                     epoch: None,
                     revision: None,
+                    reader_gid: None,
                 },
                 Instant::now() + GUEST_BOUND,
             )
@@ -370,6 +380,7 @@ impl<D: Driver + 'static> Engine<D> {
                         entries: BTreeMap::new(),
                         epoch: None,
                         revision: None,
+                        reader_gid: None,
                     },
                     deadline,
                 )
@@ -415,6 +426,7 @@ impl<D: Driver + 'static> Engine<D> {
                     entries,
                     epoch: Some(epoch),
                     revision: Some(revision.saturating_add(1)),
+                    reader_gid: update.reader_gid,
                 },
                 deadline,
             )

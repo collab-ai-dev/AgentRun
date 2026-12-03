@@ -40,3 +40,71 @@ fn the_realizations_and_backends_map_to_the_fact_enums() {
         [internal::RootfsRealization::Assembled]
     );
 }
+
+fn remote_settings() -> NodeApiSettings {
+    NodeApiSettings {
+        memory_backends: vec![internal::RemoteMemoryBackend::Device],
+        root_realizations: vec![
+            internal::RootfsRealization::Served,
+            internal::RootfsRealization::Assembled,
+            internal::RootfsRealization::Served,
+        ],
+        ..NodeApiSettings::default()
+    }
+}
+
+#[test]
+fn a_serving_remote_process_states_its_root_and_memory_served() {
+    let stated = sources(&remote_settings(), true);
+    assert_eq!(
+        stated.memory_backends,
+        [facts::MemoryBackend::Device as i32]
+    );
+    assert!(stated.withdrawn_memory_backends.is_empty());
+    let mut roots = vec![
+        facts::RootRealization::Served as i32,
+        facts::RootRealization::Assembled as i32,
+    ];
+    roots.sort_unstable();
+    assert_eq!(stated.root_realizations, roots);
+    assert!(stated.withdrawn_root_realizations.is_empty());
+}
+
+#[test]
+fn a_remote_process_that_is_down_withdraws_its_root_and_memory_alone() {
+    let stated = sources(&remote_settings(), false);
+    assert!(stated.memory_backends.is_empty());
+    assert_eq!(
+        stated.withdrawn_memory_backends,
+        [facts::MemoryBackend::Device as i32]
+    );
+    assert_eq!(
+        stated.root_realizations,
+        [facts::RootRealization::Assembled as i32]
+    );
+    assert_eq!(
+        stated.withdrawn_root_realizations,
+        [facts::RootRealization::Served as i32]
+    );
+}
+
+#[test]
+fn a_node_that_states_nothing_remote_is_never_moved_by_the_remote_process() {
+    assert!(!states_remote(&NodeApiSettings::default()));
+    assert!(states_remote(&remote_settings()));
+    assert_eq!(
+        sources(&NodeApiSettings::default(), false),
+        sources(&NodeApiSettings::default(), true)
+    );
+}
+
+#[test]
+fn the_revision_moves_once_for_each_change_of_the_remote_process() {
+    let revision = Revision::default();
+    assert_eq!(revision.at(100, true), 100);
+    assert_eq!(revision.at(100, true), 100);
+    assert_eq!(revision.at(100, false), 101);
+    assert_eq!(revision.at(100, false), 101);
+    assert_eq!(revision.at(100, true), 102);
+    assert_eq!(Revision::default().at(0, false), 1);
+}
