@@ -110,6 +110,8 @@ impl Fixture {
             memory_bytes: description.memory_bytes(),
             disks: Vec::new(),
             description,
+            given_back: Vec::new(),
+            drops_scratch: false,
         }
     }
 }
@@ -785,6 +787,49 @@ fn a_seal_joins_the_writers_pages_over_a_cheap_gap_into_one_run() {
     assert_eq!(read_memory(&hold, &head, &base, PAGES), expected);
 }
 
+/// The pages the guest gave back over the base's data are the sealed layer's zeros: the run
+/// table maps zero there, and the base's data around them stays.
+#[test]
+fn a_seal_marks_the_pages_the_guest_gave_back_owned_zero() {
+    use std::io::{Seek, Write};
+    const PAGES: u64 = 64;
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let base = layered_guest(&fixture, &spec, PAGES);
+    let mut file = fs::OpenOptions::new().write(true).open(&base).unwrap();
+    file.seek(std::io::SeekFrom::Start(20 * 4096)).unwrap();
+    file.write_all(&[9u8; 4 * 4096]).unwrap();
+    drop(file);
+    let vm = root_writer(&spec).parent().unwrap().to_path_buf();
+    write_memory_page(&vm.join(super::MEMORY_WRITER), 40, 3);
+    let mut capture = fixture.capture("given", &spec, CaptureForm::Ends);
+    capture.memory = MemoryForm::Layered;
+    capture.given_back = std::iter::once(20 * 4096..22 * 4096).collect();
+    let held: HeldChains =
+        serde_json::from_value(fixture.assembly.seal(sandbox, &capture).unwrap().unwrap()).unwrap();
+    let head = held.memory.unwrap();
+    let hold = Hold::open(fixture.assembly.delta_root(), "given").unwrap();
+    let runs: Vec<(u64, u64, agentrun_cow::RunSource)> = run_table(&hold, &head)
+        .runs
+        .iter()
+        .map(|run| (run.first / 4096, run.length / 4096, run.source))
+        .collect();
+    assert_eq!(
+        runs,
+        vec![
+            (20, 2, agentrun_cow::RunSource::Zero),
+            (40, 1, agentrun_cow::RunSource::Layer(1)),
+        ]
+    );
+    let memory = read_memory(&hold, &head, &base, PAGES);
+    let page = |n: usize| &memory[n * 4096..(n + 1) * 4096];
+    assert!(page(20).iter().all(|b| *b == 0));
+    assert!(page(21).iter().all(|b| *b == 0));
+    assert!(page(22).iter().all(|b| *b == 9));
+    assert!(page(40).iter().all(|b| *b == 3));
+}
+
 #[test]
 fn a_seal_that_died_after_its_plan_was_written_plans_and_seals_the_same_again() {
     const PAGES: u64 = 64;
@@ -803,7 +848,7 @@ fn a_seal_that_died_after_its_plan_was_written_plans_and_seals_the_same_again() 
     let data = fixture.assembly.memory_base_data(&vm, &writer).unwrap();
     fixture
         .assembly
-        .plan_memory(&vm, &writer, &data, super::runs::JOIN_PAGES)
+        .plan_memory(&vm, &writer, &data, super::runs::JOIN_PAGES, &[])
         .unwrap();
     assert!(!is_sealed(&writer).unwrap());
     let (hold, head, _) = seal_layered(&fixture, &spec, "replan");
@@ -991,8 +1036,7 @@ fn a_restore_of_an_image_stands_a_memory_writer_on_the_image_and_takes_layers_af
     let mut second = fixture.capture("img-2", &laid.spec, CaptureForm::Ends);
     second.memory = MemoryForm::Layered;
     let held: HeldChains =
-        serde_json::from_value(fixture.assembly.seal(sandbox, &second).unwrap().unwrap())
-            .unwrap();
+        serde_json::from_value(fixture.assembly.seal(sandbox, &second).unwrap().unwrap()).unwrap();
     let head = held.memory.unwrap();
     let hold = Hold::open(fixture.assembly.delta_root(), "img-2").unwrap();
     let kept = second.dir.join(super::MEMORY_BASE);
@@ -1187,5 +1231,77 @@ fn a_fork_of_a_resumed_guest_and_a_fork_of_a_fork_child_are_layers() {
     assert_eq!(
         node.host.memory_forms(),
         vec![MemoryForm::Image, MemoryForm::Layered, MemoryForm::Layered]
+    );
+}
+
+/// A checkpoint that drops the scratch disks keeps none of their data: its hold has no chain of
+/// the scratch drive, the checkpoint names the shared base alone, and the restore lays a fresh
+/// writer over it. A checkpoint that keeps them holds the drive's chain.
+#[test]
+fn a_checkpoint_that_drops_its_scratch_disks_restores_each_fresh_over_its_base() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let base = fixture.dir.path().join("scratch-base.img");
+    fs::write(&base, vec![7u8; 1 << 16]).unwrap();
+    let template = fixture.assembly.resolve_template(TEMPLATE).unwrap();
+    let mut spec = template.spec.clone();
+    spec.data_disks.push(agentrun_vmm_ir::DataDisk {
+        path: agentrun_vmm_ir::HostPath::from_path(&base).unwrap(),
+        size_bytes: 1 << 16,
+        read_only: false,
+        scratch: true,
+        block_size: agentrun_vmm_ir::BlockSize::B4096,
+    });
+    let position = spec.data_disks.len() - 1;
+    let spec = fixture
+        .assembly
+        .lay_out_boot(sandbox, ExecutionGeneration(1), &template, spec)
+        .unwrap();
+    let description = VmDescription::new(spec.clone()).unwrap();
+    let drive = description
+        .layout()
+        .drives()
+        .iter()
+        .find(|slot| slot.role == DriveRole::DataDisk { position })
+        .unwrap()
+        .index;
+    let drive = u32::try_from(drive).unwrap();
+    // The guest wrote its scratch disk.
+    let written = spec.data_disks[position].path.as_path().to_path_buf();
+    write_memory_page(&written, 0, 9);
+
+    let mut capture = fixture.capture("dropped", &spec, CaptureForm::Ends);
+    capture.drops_scratch = true;
+    let held: HeldChains =
+        serde_json::from_value(fixture.assembly.seal(sandbox, &capture).unwrap().unwrap()).unwrap();
+    assert!(
+        held.drives.iter().all(|held| held.drive != drive),
+        "{held:?}"
+    );
+    assert!(
+        held.drives
+            .iter()
+            .any(|held| held.drive == root_drive(&spec))
+    );
+    assert!(capture.dir.join(image_name(drive)).exists());
+    fixture.assembly.release(sandbox, backend(1)).unwrap();
+
+    let laid = fixture
+        .assembly
+        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &description)
+        .unwrap();
+    let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
+    let writer = laid.spec.data_disks[position].path.as_path().to_path_buf();
+    assert!(writer.starts_with(&run), "{}", writer.display());
+    let name = writer.file_name().unwrap().to_string_lossy().into_owned();
+    let chain = DiskChain::from_writer(&run, &name).unwrap();
+    assert!(chain.sealed().is_empty(), "a fresh writer over the base");
+    let reader =
+        agentrun_chains::ChainReader::open(&chain, &capture.dir.join(image_name(drive))).unwrap();
+    let mut page = vec![0u8; 4096];
+    reader.read(0, &mut page).unwrap();
+    assert!(
+        page.iter().all(|byte| *byte == 7),
+        "the base, not what the guest wrote"
     );
 }

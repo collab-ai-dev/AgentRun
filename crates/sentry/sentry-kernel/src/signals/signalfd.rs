@@ -65,6 +65,26 @@ impl SignalFd {
     }
 }
 
+impl SignalFd {
+    /// Whether the mirror's readiness is stale: nothing of the mask waits for the process that
+    /// made the signalfd or any of its threads. A stale mirror is drained (and set again when a
+    /// send crossed the drain), so a wait does not report it.
+    pub fn stale(&self, host: &dyn Host) -> bool {
+        let Some(owner) = self.owner.upgrade() else {
+            return false;
+        };
+        if waits(&owner, self.mask()) {
+            return false;
+        }
+        self.drain(host);
+        if waits(&owner, self.mask()) {
+            self.set(host);
+            return false;
+        }
+        true
+    }
+}
+
 /// Whether a signal of `mask` waits for the process or any of its threads.
 fn waits(process: &Process, mask: u64) -> bool {
     process.signals.pending.set() & mask != 0
@@ -118,9 +138,14 @@ impl SentryFile for SignalFd {
             }
             let host = Arc::clone(ctx.kernel.host());
             let mask = self.mask();
-            match thread.block_until(&host, None, Watch::Park, |_| {
+            // A signal of the mask sent while the reader waits wakes it, as a wait for that
+            // signal, even where the thread blocks it.
+            thread.signals.waitmask.store(mask, Ordering::SeqCst);
+            let waited = thread.block_until(&host, None, Watch::Park, |_| {
                 waits_for(&thread, &process, mask).then_some(())
-            }) {
+            });
+            thread.signals.waitmask.store(0, Ordering::SeqCst);
+            match waited {
                 Ok(()) => {}
                 Err(WaitEnd::Interrupted) => return Err(Errno::ERESTARTSYS),
                 Err(WaitEnd::Timeout) => return Err(Errno::EAGAIN),

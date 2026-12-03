@@ -752,7 +752,22 @@ fn accept_with(ctx: &mut ThreadContext, flags: i32) -> SysResult<u64> {
         h
     });
     let new = registered(ctx, s.kind, Arc::clone(&s.ns), half);
-    new.state.lock().bound = s.state.lock().bound.clone();
+    // The connection shows its listener's name, in `/proc/net/unix` too.
+    let (bound, guest_path) = {
+        let st = s.state.lock();
+        (st.bound.clone(), st.guest_path.clone())
+    };
+    if let (Some(given), Some(guest)) = (&bound, &guest_path) {
+        ctx.kernel
+            .net
+            .listeners
+            .add_path(guest.clone(), given.clone());
+    }
+    {
+        let mut st = new.state.lock();
+        st.bound = bound;
+        st.guest_path = guest_path;
+    }
     let shown = tenant_addr(ctx, &s, &peer_addr);
     drop(s);
     if addr_ptr != 0 {
@@ -1281,8 +1296,7 @@ fn fault_answer(s: &Socket, total: u64) -> Errno {
 /// Whether a write of `total` bytes to `file` is an ICMP echo or an IPv4 UDP datagram longer than
 /// the guest takes (`EMSGSIZE` before any byte is read).
 pub fn write_too_long(file: &OpenFile, total: u64) -> bool {
-    total > 65_535
-        && socket_of(file).is_some_and(|s| fault_answer(s, total) == Errno::EMSGSIZE)
+    total > 65_535 && socket_of(file).is_some_and(|s| fault_answer(s, total) == Errno::EMSGSIZE)
 }
 
 /// The named credentials' checks: unmapped IDs `EINVAL`; another PID needs `CAP_SYS_ADMIN`; a uid

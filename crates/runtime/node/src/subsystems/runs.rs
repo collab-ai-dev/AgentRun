@@ -15,6 +15,13 @@
 //! first (a lazy min-heap, one entry per span with a version stamp), while the count is above
 //! the cap, then while the cheapest costs at most the join bound. The seal then copies into the
 //! writer every lower page of its spans and marks the rest owned zero.
+//!
+//! **Given-back pages** (what the guest gave back since its restore and did not write since) are
+//! the writer's own zeros where the chain below holds data there, and stay as they are where it
+//! already reads as zero. They change no layer's ownership below the writer: a span made only of
+//! pages given back over the base's data is a span the writer may simply not mark, so above the
+//! cap the smallest such spans go back to the base first, and the table, still a function of the
+//! maps, maps the base there.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -236,25 +243,113 @@ struct PlanSpan {
     next: Option<usize>,
 }
 
+/// The chain `top` heads over `below` (newest first).
+fn with_top<'a>(top: &'a OwnershipMap, below: &[&'a OwnershipMap]) -> Vec<&'a OwnershipMap> {
+    std::iter::once(top).chain(below.iter().copied()).collect()
+}
+
+/// Whether the sorted, disjoint `ranges` hold `block`.
+fn holds(ranges: &[Range<u64>], block: u64) -> bool {
+    let at = ranges.partition_point(|range| range.end <= block);
+    ranges.get(at).is_some_and(|range| range.start <= block)
+}
+
+/// Adds `block` to the sorted ranges `ranges`, `block` above every block in them.
+fn push_block(ranges: &mut Vec<Range<u64>>, block: u64) {
+    match ranges.last_mut() {
+        Some(last) if last.end == block => last.end += 1,
+        _ => ranges.push(block..block + 1),
+    }
+}
+
 /// Plans the runs of a seal of `writer` over the layers `below` (newest first) and a base
 /// whose data blocks are `base`, so the chain's table holds at most `cap` runs, then makes each
-/// merge that costs at most `join` pages.
-pub fn plan(
+/// merge that costs at most `join` pages; with the blocks the guest gave back since its restore
+/// and did not write since (`given_back`, sorted and disjoint). Each such block the chain below holds data at (a lower
+/// layer's or the base's) is marked owned zero; one that already reads as zero below stays as
+/// it is. Where the count is above the cap, the smallest spans made only of blocks given back
+/// over base data go back to the base first, at no cost, at most (count − cap) of them: their
+/// blocks stay unmarked and read the base again, which holds nothing the guest relies on.
+pub fn plan_with(
     writer: &OwnershipMap,
     below: &[OwnershipMap],
     base: &[Range<u64>],
     blocks: u64,
     cap: u64,
     join: u64,
+    given_back: &[Range<u64>],
 ) -> RunPlan {
     let base = BaseData { runs: base };
-    let mut maps: Vec<&OwnershipMap> = Vec::with_capacity(below.len() + 1);
-    maps.push(writer);
-    maps.extend(below.iter());
     let below: Vec<&OwnershipMap> = below.iter().collect();
+    // The writer with its given-back marks: what the plan works on.
+    let mut marked = writer.clone();
+    let mut marks: Vec<Range<u64>> = Vec::new();
+    let mut over_base: Vec<Range<u64>> = Vec::new();
+    for range in given_back {
+        for block in range.start..range.end.min(blocks) {
+            if !matches!(writer.get(block), Some(Ownership::Inherit) | None) {
+                continue;
+            }
+            let over = match owner_of(&below, block) {
+                Some((_, data)) => data.then_some(false),
+                None => base.holds(block).then_some(true),
+            };
+            let Some(over_base_data) = over else {
+                continue;
+            };
+            if marked.set(block, Ownership::Zero).is_err() {
+                continue;
+            }
+            push_block(&mut marks, block);
+            if over_base_data {
+                push_block(&mut over_base, block);
+            }
+        }
+    }
+    let found = spans_of(&with_top(&marked, &below), blocks, Some(&base));
+    let above = u64::try_from(found.len())
+        .unwrap_or(u64::MAX)
+        .saturating_sub(cap);
+    let mut back: Vec<Range<u64>> = Vec::new();
+    if above > 0 && !over_base.is_empty() {
+        // A span goes back whole: each of its blocks given back over base data, or a hole of
+        // the base between them.
+        let maps = with_top(&marked, &below);
+        back = found
+            .iter()
+            .filter(|span| span.kind == Kind::Zero)
+            .filter(|span| {
+                (span.start..span.end).all(|block| {
+                    holds(&over_base, block)
+                        || (owner_of(&maps, block).is_none() && !base.holds(block))
+                })
+            })
+            .map(|span| span.start..span.end)
+            .collect();
+        back.sort_by_key(|range| (range.end - range.start, range.start));
+        back.truncate(usize::try_from(above).unwrap_or(usize::MAX));
+        back.sort_by_key(|range| range.start);
+    }
+    let found = if back.is_empty() {
+        found
+    } else {
+        let mut kept = Vec::new();
+        for range in &marks {
+            for block in range.clone() {
+                if holds(&back, block) {
+                    let _ = marked.set(block, Ownership::Inherit);
+                } else {
+                    push_block(&mut kept, block);
+                }
+            }
+        }
+        marks = kept;
+        spans_of(&with_top(&marked, &below), blocks, Some(&base))
+    };
+    let writer = &marked;
     let writer_owns = |block: u64| !matches!(writer.get(block), Some(Ownership::Inherit) | None);
     let pending_in = |range: Range<u64>| range.filter(|block| !writer_owns(*block)).count();
-    let mut spans: Vec<PlanSpan> = spans_of(&maps, blocks, Some(&base))
+    let mut spans: Vec<PlanSpan> = found
         .into_iter()
         .map(|span| PlanSpan {
             start: span.start,
@@ -346,10 +441,7 @@ pub fn plan(
         runs,
         ..RunPlan::default()
     };
-    let push = |ranges: &mut Vec<Range<u64>>, block: u64| match ranges.last_mut() {
-        Some(last) if last.end == block => last.end += 1,
-        _ => ranges.push(block..block + 1),
-    };
+    let push = push_block;
     for span in spans.iter().filter(|span| span.alive) {
         if span.kind != Kind::Layer(1) {
             continue;
@@ -366,6 +458,17 @@ pub fn plan(
                 push(&mut planned.copy, block);
             } else {
                 push(&mut planned.zero, block);
+            }
+        }
+    }
+    // The given-back marks that stay, beside the covered zeros: no block is in both.
+    if !marks.is_empty() {
+        let mut zero: Vec<Range<u64>> = planned.zero.drain(..).chain(marks).collect();
+        zero.sort_by_key(|range| range.start);
+        for range in zero {
+            match planned.zero.last_mut() {
+                Some(last) if last.end == range.start => last.end = range.end,
+                _ => planned.zero.push(range),
             }
         }
     }

@@ -231,6 +231,12 @@ pub struct Capture {
     pub disks: Vec<CapturedDisk>,
     /// The VM's description at the capture, its size included.
     pub description: VmDescription,
+    /// The image bytes a layered guest gave back since its restore and did not write since,
+    /// page-aligned, sorted and disjoint, where the driver read them; empty otherwise.
+    pub given_back: Vec<std::ops::Range<u64>>,
+    /// The checkpoint drops the scratch disks (the node's word, which no driver sets): the
+    /// seal keeps no data of theirs, and a restore finds each fresh over its base.
+    pub drops_scratch: bool,
 }
 
 /// A checkpoint that ended its VM.

@@ -8,6 +8,7 @@ pub mod broker;
 pub mod carried;
 pub mod channel;
 pub mod confine;
+pub mod copies;
 pub mod cpu;
 pub mod host;
 pub mod host_io;

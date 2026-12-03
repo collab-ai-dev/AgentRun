@@ -102,17 +102,19 @@ fn seteuid_round_trip_through_root() {
 }
 
 #[test]
-fn a_no_op_setresuid_keeps_the_filesystem_id() {
+fn a_no_op_setresuid_keeps_the_filesystem_id_and_an_effective_id_resets_it() {
     let mut c = user(1000);
     c.fsuid = 7;
     let same = c
         .set_resuid(1000, NO_ID, 1000)
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(same.fsuid, 7);
+    // An effective ID equal to the old one but not to the filesystem ID is a change: the
+    // filesystem ID follows the effective one.
     let changed = c
         .set_resuid(NO_ID, 1000, NO_ID)
         .unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(changed.fsuid, 7);
+    assert_eq!(changed.fsuid, 1000);
 }
 
 #[test]

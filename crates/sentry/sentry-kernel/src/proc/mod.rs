@@ -223,6 +223,8 @@ pub fn take_leader_id(ctx: &mut ThreadContext) {
         t.insert_thread(Arc::clone(&ctx.thread));
     }
     ctx.process.pidns().detach(old);
+    // The thread's old ID went: its `PIDFD_THREAD` pidfds read.
+    ctx.thread.proc.pidfd.renew(&**ctx.kernel.host());
     let mut s = ctx.process.state.lock();
     s.leader_ended = false;
     for c in &s.children {

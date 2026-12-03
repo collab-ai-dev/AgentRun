@@ -43,7 +43,11 @@ impl ThreadPlacement {
     pub fn read(pid: u32, child_threads: &Path) -> std::io::Result<ThreadPlacement> {
         let mut placement = ThreadPlacement::default();
         for entry in fs::read_dir(format!("/proc/{pid}/task"))?.flatten() {
-            let Some(tid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+            let Some(tid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
                 continue;
             };
             let comm = fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
@@ -104,10 +108,7 @@ impl FirecrackerDriver {
             .map_err(|error| format!("the proof's VMM did not start: {error}"))?;
         let verdict = self.vcpu_proof_on(&launched, kernel, deadline);
         let _ = launched.process.kill();
-        let _ = launched
-            .process
-            .exit()
-            .wait(self.config.timeouts.kill_exit);
+        let _ = launched.process.exit().wait(self.config.timeouts.kill_exit);
         let _ = launched.run_dir.remove();
         self.host.retire(launched.leaf.clone(), true);
         verdict

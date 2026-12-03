@@ -41,10 +41,10 @@ use crate::time::SimClock;
 use agentrun_scheduling::UnixMs;
 
 /// The tenant of every sandbox of a run.
-const TENANT: &str = "tenant01";
+pub(crate) const TENANT: &str = "tenant01";
 
 /// The clock a run starts at.
-const START_MS: u64 = 1_800_000_000_000;
+pub(crate) const START_MS: u64 = 1_800_000_000_000;
 
 /// The name the command line gives the mobility workload.
 pub const MOBILITY_WORKLOAD: &str = "mobility-workload";
@@ -111,14 +111,14 @@ impl std::fmt::Display for MobilityReport {
     }
 }
 
-fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
+pub(crate) fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).map_err(|error| SimError::Config {
         reason: format!("a mobility fixture does not decode: {error}"),
         location: snafu::location!(),
     })
 }
 
-fn hash(seed: &str) -> String {
+pub(crate) fn hash(seed: &str) -> String {
     let mut out = String::with_capacity(64);
     let mut state: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in seed.bytes() {
@@ -135,27 +135,27 @@ fn hash(seed: &str) -> String {
     out
 }
 
-fn digest(seed: &str) -> String {
+pub(crate) fn digest(seed: &str) -> String {
     format!("sha256:{}", hash(seed))
 }
 
-fn key_json(key: &NodeInstanceKey) -> Value {
+pub(crate) fn key_json(key: &NodeInstanceKey) -> Value {
     json!({"node_id": key.node_id, "instance_uid": key.instance_uid.to_string()})
 }
 
-fn instance(n: u128) -> Uuid {
+pub(crate) fn instance(n: u128) -> Uuid {
     Uuid::from_bytes(u128::to_be_bytes(
         0x0190_0000_0000_7000_8000_0000_0000_0000 + n,
     ))
 }
 
-fn uuid(n: u128) -> Uuid {
+pub(crate) fn uuid(n: u128) -> Uuid {
     Uuid::from_bytes(u128::to_be_bytes(
         0x0190_0000_0000_7000_8000_0000_00f0_0000 + n,
     ))
 }
 
-fn node_record(key: &NodeInstanceKey, tag: &str) -> Value {
+pub(crate) fn node_record(key: &NodeInstanceKey, tag: &str) -> Value {
     json!({
         "instance": key_json(key),
         "node_tag": tag,
@@ -184,7 +184,7 @@ fn node_record(key: &NodeInstanceKey, tag: &str) -> Value {
     })
 }
 
-fn restore_spec() -> Value {
+pub(crate) fn restore_spec() -> Value {
     json!({
         "template_ref": "tenant01/base",
         "backend": "firecracker",
@@ -207,7 +207,7 @@ fn restore_spec() -> Value {
     })
 }
 
-fn artifact(artifact_id: &str, pause: Uuid, seed: &str) -> Result<Value> {
+pub(crate) fn artifact(artifact_id: &str, pause: Uuid, seed: &str) -> Result<Value> {
     let manifest = json!({
         "version": 1,
         "artifact_id": artifact_id,

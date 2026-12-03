@@ -1079,7 +1079,9 @@ impl LocalAssembly {
                 match fs::remove_file(&writer) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(io_error("remove a sealed memory writer", &writer)(error)),
+                    Err(error) => {
+                        return Err(io_error("remove a sealed memory writer", &writer)(error));
+                    }
                 }
                 agentrun_chains::Writer::create(
                     dir,
@@ -1139,6 +1141,7 @@ impl LocalAssembly {
         memory_writer: Option<&Path>,
     ) -> Result<HeldChains, BoxError> {
         let mut drives = Vec::with_capacity(slots.len());
+        let spec = capture.description.spec();
         for slot in slots {
             let dir = slot
                 .path
@@ -1147,6 +1150,22 @@ impl LocalAssembly {
             let vm = VmDir::at(dir);
             let drive = drive_of(&vm, slot.index);
             let head = sealed_name(name, slot.index, None);
+            // A scratch disk the checkpoint drops keeps no data of its own: the checkpoint
+            // names its shared base alone, over which every restore lays a fresh writer.
+            let scratch = slot
+                .data_disk
+                .and_then(|at| spec.data_disks.get(at))
+                .is_some_and(|disk| disk.scratch);
+            if capture.drops_scratch && scratch {
+                let base = vm.file(&agentrun_chains::names::base_name(slot.index));
+                if fs::symlink_metadata(&base).is_ok()
+                    && fs::symlink_metadata(capture.dir.join(image_name(slot.index))).is_err()
+                {
+                    link_base_into(&vm, slot.index, &capture.dir)
+                        .map_err(chain_error("link a base into its checkpoint"))?;
+                }
+                continue;
+            }
             let chain = if fs::symlink_metadata(hold.dir().join(&head)).is_ok() {
                 // A seal a crash interrupted after the hold took this drive.
                 hold.chain(&head)
@@ -1263,7 +1282,16 @@ impl LocalAssembly {
                 } else {
                     runs::JOIN_PAGES
                 };
-                self.plan_memory(dir, writer, &base_data, join)?;
+                // The pages the guest gave back are marked owned zero, or go back to the
+                // base where the chain is above its cap.
+                let block = agentrun_cow::delta::BLOCK;
+                let given_back: Vec<std::ops::Range<u64>> = capture
+                    .given_back
+                    .iter()
+                    .map(|range| range.start.div_ceil(block)..range.end / block)
+                    .filter(|range| !range.is_empty())
+                    .collect();
+                self.plan_memory(dir, writer, &base_data, join, &given_back)?;
             }
             let mut updater = NodeUpdater {
                 writer: writer.to_path_buf(),
@@ -1361,6 +1389,7 @@ impl LocalAssembly {
         writer: &Path,
         base: &[std::ops::Range<u64>],
         join: u64,
+        given_back: &[std::ops::Range<u64>],
     ) -> Result<(), BoxError> {
         let chain = DiskChain::from_writer(dir, MEMORY_WRITER)
             .map_err(chain_error("read a memory chain"))?;
@@ -1386,7 +1415,15 @@ impl LocalAssembly {
         let map = engine
             .ownership_map()
             .map_err(engine_error("read a memory writer's map"))?;
-        let planned = runs::plan(&map, &below, base, blocks, runs::run_cap(size), join);
+        let planned = runs::plan_with(
+            &map,
+            &below,
+            base,
+            blocks,
+            runs::run_cap(size),
+            join,
+            given_back,
+        );
         let block = agentrun_cow::delta::BLOCK;
         let mut buffer = vec![0u8; usize::try_from(PLAN_COPY_BLOCKS * block).unwrap_or(1 << 20)];
         for range in &planned.copy {

@@ -20,6 +20,10 @@
 //! - [`admin`], [`admin_io`], [`store`], [`quota`], [`exec`]: the admin worker
 //!   ([`SimActor::Admin`]), its in-process ports, and the deterministic polling of its futures.
 //! - [`workload`]: the [`Workload`]s and the faults each meets.
+//! - [`mobility`] and [`cell`]: the workloads over the production store's transactions alone:
+//!   handoffs, replicas and host loss; and the cell's features (archived resume, fork across
+//!   nodes, snapshot and rollback, templates and their distribution, warm stock with frozen
+//!   takes, copies, policy synchronization and live updates, template publication).
 //! - [`invariants`] and [`report`]: what every step checks (no sandbox placed twice, quota within
 //!   its margin, the fair order and maximum share, every create resolved, one tenure holder per
 //!   fence, no tombstone silence alone wrote), and what a run reports.
@@ -28,6 +32,7 @@
 
 pub mod admin;
 pub mod admin_io;
+pub mod cell;
 pub mod client;
 pub mod error;
 pub mod event;

@@ -1137,6 +1137,8 @@ fn captured_on_disk<D: Driver + 'static>(
             memory_bytes: description.memory_bytes(),
             disks: Vec::new(),
             description,
+            given_back: Vec::new(),
+            drops_scratch: false,
         },
         directory: directory.to_path_buf(),
     })

@@ -329,6 +329,18 @@ impl GuestPlatform for LinuxGuest {
                 .storage
                 .unmount_block(&crate::storage::KernelMounts, &request)
                 .map(AgentResponse::BlockUnmounted),
+            AgentRequest::SetOnlineVcpus(request) => {
+                crate::cpus::Cpus::new(crate::cpus::CPU_DIR, crate::cpus::WRITE_BOUND)
+                    .set_online(&request)
+                    .map(AgentResponse::OnlineVcpusSet)
+            }
+            AgentRequest::SetOnlineMemory(request) => crate::memory::OnlineMemory::new(
+                crate::memory::IOMEM,
+                crate::memory::POLL,
+                crate::memory::WAIT_BOUND,
+            )
+            .wait(&request)
+            .map(AgentResponse::OnlineMemorySet),
             request => Err(agentrun_agent_core::unsupported(format!(
                 "this guest does not run `{}` yet",
                 request.operation()

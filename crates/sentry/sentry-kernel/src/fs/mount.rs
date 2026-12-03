@@ -175,15 +175,34 @@ pub(super) fn walk_at(
     if !walked.exists {
         return Err(Errno::ENOENT);
     }
-    let target = target_of(&state.view, &walked.path, None)?;
+    let mut target = target_of(&state.view, &walked.path, None)?;
     if let Some(tree) = target.tree()
         && follow
-        && matches!(
-            trees::lookup(ctx, tree, &path::tree_path(&target.rel))?,
-            Node::Magic(_) | Node::Object { .. }
-        )
     {
-        return Err(Errno::ENOENT);
+        match trees::lookup(ctx, tree, &path::tree_path(&target.rel))? {
+            // A descriptor's file of a view path (`/proc/self/fd/N` of a regular file) is that
+            // place.
+            Node::Object {
+                text,
+                stat,
+                in_tree: false,
+            } if text.starts_with(b"/") && !text.ends_with(b" (deleted)") => {
+                let again = path::walk(ctx, &state.view, &floor, &floor, &text, false)?;
+                if !again.exists || (is_detached(&again.path) && !detached) {
+                    return Err(Errno::ENOENT);
+                }
+                let t = target_of(&state.view, &again.path, None)?;
+                // The place must hold the descriptor's own file: one a detaching unmount took
+                // out of the view is in no tree of it.
+                let found = path::stat_target(ctx, &t, false)?;
+                if (found.dev, found.ino) != (stat.dev, stat.ino) {
+                    return Err(Errno::EINVAL);
+                }
+                target = t;
+            }
+            Node::Magic(_) | Node::Object { .. } => return Err(Errno::ENOENT),
+            _ => {}
+        }
     }
     let stat = path::stat_target(ctx, &target, false)?;
     Ok(Place {
@@ -636,11 +655,12 @@ fn bind(ctx: &mut ThreadContext, place: &Place, src_addr: u64, rec: bool) -> Sys
     Ok(())
 }
 
-/// A bind whose source is a namespace's file (a link of `/proc/<pid>/ns`, or a bind of one): a
-/// namespace mount that holds the namespace alive while it is mounted. The caller's own mount
-/// namespace or an older one answers `EINVAL` (a namespace inside itself is never freed); a
-/// directory target `ENOTDIR`. `None` when the source is no namespace's file.
-fn namespace_bind(ctx: &mut ThreadContext, place: &Place, src: &[u8]) -> SysResult<Option<Mount>> {
+/// The namespace's file a path names (a link of `/proc/<pid>/ns`, or a bind of one): its link
+/// text and the open namespace file. `None` when the path names no namespace's file.
+pub(super) fn namespace_source(
+    ctx: &mut ThreadContext,
+    src: &[u8],
+) -> SysResult<Option<(Vec<u8>, Arc<super::fd::OpenFile>)>> {
     let state = path::state(ctx);
     let floor = path::floor(&state).to_vec();
     let start: Vec<u8> = if src.starts_with(b"/") {
@@ -664,30 +684,53 @@ fn namespace_bind(ctx: &mut ThreadContext, place: &Place, src: &[u8]) -> SysResu
         _ => return Ok(None),
     };
     let file = trees::open(ctx, tree, &inner, 0, 0)?;
-    let Some(ns) = crate::io::file::object_as::<crate::proc::ns::NsFile>(&file) else {
+    if crate::io::file::object_as::<crate::proc::ns::NsFile>(&file).is_none() {
         return Ok(None);
-    };
-    if let crate::proc::ns::NsRef::Mnt(v) = &ns.ns
-        && v.id() <= state.view.id()
-    {
-        return Err(Errno::EINVAL);
     }
-    if place.stat.is_dir() {
-        return Err(Errno::ENOTDIR);
-    }
+    Ok(Some((text, file)))
+}
+
+/// Whether an open namespace file is a mount namespace no newer than `view`: a mount of it in
+/// that view would hold a namespace inside itself, which is never freed.
+pub(super) fn holds_own_view(file: &super::fd::OpenFile, view: &View) -> bool {
+    crate::io::file::object_as::<crate::proc::ns::NsFile>(file)
+        .is_some_and(|ns| matches!(&ns.ns, crate::proc::ns::NsRef::Mnt(v) if v.id() <= view.id()))
+}
+
+/// A namespace mount of a namespace's file at `path`, holding the namespace alive while it is
+/// mounted.
+pub(super) fn namespace_mount(path: &[u8], text: &[u8], file: Arc<super::fd::OpenFile>) -> Mount {
     let mut m = Mount::plain(
-        place.path(),
+        path,
         Source::Tree {
             tree: Tree::Namespace,
-            inner: text.as_slice().into(),
+            inner: text.into(),
         },
         0,
         b"nsfs",
         b"nsfs",
     );
     m.id = new_mount_id();
-    m.parent = place.mount().id;
     m.holds = Some(file);
+    m
+}
+
+/// A bind whose source is a namespace's file: a namespace mount that holds the namespace alive
+/// while it is mounted. The caller's own mount namespace or an older one answers `EINVAL` (a
+/// namespace inside itself is never freed); a directory target `ENOTDIR`. `None` when the source
+/// is no namespace's file.
+fn namespace_bind(ctx: &mut ThreadContext, place: &Place, src: &[u8]) -> SysResult<Option<Mount>> {
+    let Some((text, file)) = namespace_source(ctx, src)? else {
+        return Ok(None);
+    };
+    if holds_own_view(&file, &place.state.view) {
+        return Err(Errno::EINVAL);
+    }
+    if place.stat.is_dir() {
+        return Err(Errno::ENOTDIR);
+    }
+    let mut m = namespace_mount(place.path(), &text, file);
+    m.parent = place.mount().id;
     Ok(Some(m))
 }
 
@@ -822,14 +865,18 @@ fn new_mount(
             if !admin_over(ctx, view.owner()) {
                 return Err(Errno::EPERM);
             }
-            tree_mount(Tree::Proc, kept)
+            let mut m = tree_mount(Tree::Proc, kept);
+            m.locked |= reveal_rule(&view, Tree::Proc, kept)?;
+            m
         }
         "sysfs" => {
             if !admin_over(ctx, view.owner()) {
                 return Err(Errno::EPERM);
             }
             tree_options(&data, false)?;
-            tree_mount(Tree::Sys, kept)
+            let mut m = tree_mount(Tree::Sys, kept);
+            m.locked |= reveal_rule(&view, Tree::Sys, kept)?;
+            m
         }
         "mqueue" => {
             tree_options(&data, false)?;
@@ -855,6 +902,52 @@ fn new_mount(
     m.src = source.into();
     view.change(|mounts| mounts.push(Arc::new(m)));
     Ok(())
+}
+
+/// The reveal rule of a fresh `proc` or `sysfs` in a view a child user namespace owns: some mount
+/// of the tree's root must show it whole, its locked flags no stricter than the new mount's and
+/// no locked mount below it covering anything (an empty directory of the tree aside), else
+/// `EPERM`. Answers the locked flags the new mount keeps from the one that qualified.
+pub(super) fn reveal_rule(view: &View, tree: Tree, flags: u32) -> SysResult<u32> {
+    if view.owner() == super::view::FIRST_USERNS {
+        return Ok(0);
+    }
+    let mounts = view.mounts();
+    let atime = super::types::MNT_NOATIME
+        | super::types::MNT_NODIRATIME
+        | super::types::MNT_RELATIME
+        | super::types::MNT_STRICTATIME;
+    for m in &mounts {
+        let whole = matches!(&m.source, Source::Tree { tree: t, inner } if *t == tree
+            && inner.iter().all(|&b| b == b'/'));
+        if !whole || super::view::is_detached(&m.path) {
+            continue;
+        }
+        let locked = m.locked
+            | if m.flags & MNT_SB_RDONLY != 0 {
+                MNT_RDONLY
+            } else {
+                0
+            };
+        if locked & MNT_RDONLY != 0 && flags & MNT_RDONLY == 0 {
+            continue;
+        }
+        if locked & atime != 0 && m.flags & atime != flags & atime {
+            continue;
+        }
+        let covered = mounts.iter().any(|c| {
+            c.parent == m.id
+                && c.id != m.id
+                && c.locked & super::view::LOCKED_MOUNT != 0
+                && !(tree == Tree::Proc
+                    && below(&m.path, &c.path).is_some_and(|rest| rest == b"fs"))
+        });
+        if covered {
+            continue;
+        }
+        return Ok(locked & (MNT_RDONLY | atime));
+    }
+    Err(Errno::EPERM)
 }
 
 /// A mount of a sentry tree.

@@ -253,7 +253,8 @@ fn ended(p: &Process) -> bool {
 /// A process's state letter and its word.
 fn state_of(p: &Process, t: Option<&Arc<Thread>>) -> (char, &'static str) {
     let s = p.state.lock();
-    if s.zombie.is_some() {
+    // A process whose first thread ended while others run shows that thread's state: a zombie.
+    if s.zombie.is_some() || (t.is_none() && s.leader_ended) {
         return ('Z', "zombie");
     }
     if s.signals.stopped() {
@@ -279,7 +280,7 @@ pub fn status(
     t: Option<&Arc<Thread>>,
 ) -> SysResult<Vec<u8>> {
     let thread = t.cloned().or_else(|| first_thread(p));
-    let (state, word) = state_of(p, thread.as_ref());
+    let (state, word) = state_of(p, t);
     let (comm, pgid, sid, nthreads) = {
         let s = p.state.lock();
         (
@@ -460,7 +461,7 @@ fn handled_signals(p: &Process) -> (u64, u64) {
 /// `stat`: the kernel's 52 fields.
 pub fn stat(ctx: &ThreadContext, p: &Arc<Process>, t: Option<&Arc<Thread>>) -> SysResult<Vec<u8>> {
     let thread = t.cloned().or_else(|| first_thread(p));
-    let (state, _) = state_of(p, thread.as_ref());
+    let (state, _) = state_of(p, t);
     let (comm, pgid, sid, nthreads, tty, exit) = {
         let s = p.state.lock();
         let exit = s.zombie.map_or(0, |z| z.wait_status());
@@ -1017,7 +1018,10 @@ fn mounts(ctx: &ThreadContext, p: &Process, t: Option<&Arc<Thread>>, info: bool)
             Source::Real { root, .. } => {
                 let dev = crate::fs::HostFs::fstat(&**host, root.raw()).map_or(0, |st| st.dev);
                 let (ma, mi) = major_minor(dev);
-                (format!("{ma}:{mi}"), "/".to_owned())
+                (
+                    format!("{ma}:{mi}"),
+                    String::from_utf8_lossy(&m.root_path).into_owned(),
+                )
             }
             Source::Tree { tree, inner } => (
                 format!("0:{}", tree_minor(*tree)),
@@ -1029,7 +1033,10 @@ fn mounts(ctx: &ThreadContext, p: &Process, t: Option<&Arc<Thread>>, info: bool)
         } else {
             root
         };
-        let parent = if m.parent == 0 { m.id } else { m.parent };
+        // The root of a namespace shows a parent no mount has (1: mount IDs are even and the
+        // cgroup2 lines odd above 1), as a namespace root over a hidden mount does; only the
+        // first root filesystem of a kernel is its own parent.
+        let parent = if m.parent == 0 { 1 } else { m.parent };
         let optional = if m.flags & MNT_UNBINDABLE != 0 {
             " unbindable"
         } else {

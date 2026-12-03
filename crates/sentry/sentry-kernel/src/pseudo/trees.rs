@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use crate::context::ThreadContext;
 use crate::fs::trees::{Node as ViewNode, Tree, Trees};
-use crate::fs::types::{O_CREAT, O_DIRECTORY, O_TRUNC, S_IFCHR, S_IFDIR, S_IFLNK, S_IFREG, Stat, make_dev};
+use crate::fs::types::{
+    O_CREAT, O_DIRECTORY, O_TRUNC, S_IFCHR, S_IFDIR, S_IFLNK, S_IFREG, Stat, make_dev,
+};
 use crate::fs::{FileKind, OpenFile};
 use crate::io::file::{
     Device, FileRef, O_ACCMODE, O_RDONLY, SentryFile, SentryKind, Sink, sentry_file,
@@ -297,6 +299,13 @@ fn resolve_proc(ctx: &ThreadContext, path: &[&[u8]]) -> SysResult<Node> {
         }
         b"mounts" if rest.is_empty() => return Ok(Node::Link(b"self/mounts".to_vec())),
         b"net" if rest.is_empty() => return Ok(Node::Link(b"self/net".to_vec())),
+        // A name below the `net` link: the caller's own `net`, as the link names it.
+        b"net" => {
+            let mut p = vec![ctx.process.id().to_string().into_bytes(), b"net".to_vec()];
+            p.extend(rest.iter().map(|n| n.to_vec()));
+            let refs: Vec<&[u8]> = p.iter().map(Vec::as_slice).collect();
+            return resolve_pid_global(ctx, &refs);
+        }
         b"fs" if rest.is_empty() => return Ok(Node::Dir(Dir::Fixed(&[], b"/fs"))),
         b"pressure" => {
             let has = pressure_files(ctx);
@@ -1088,6 +1097,9 @@ pub struct PseudoFile {
     stat: Option<Stat>,
     /// The node's mirror, opened beside it while a mirror watch sees the node.
     mirror: Option<crate::platform::HostFd>,
+    /// The change watch of a sysctl or of `mounts` and `mountinfo`, with the events the file
+    /// answers when nothing changed.
+    watch: Option<(Arc<crate::change::ChangeWatch>, i16)>,
 }
 
 /// Repeats a read (`IN_ACCESS`) or a write (`IN_MODIFY`) of a mirrored node on its mirror.
@@ -1146,6 +1158,7 @@ impl PseudoFile {
             opener: None,
             stat: None,
             mirror: None,
+            watch: None,
         }
     }
 
@@ -1298,6 +1311,27 @@ impl SentryFile for PseudoFile {
         self.splice
     }
 
+    fn poll_source(&self) -> crate::io::file::PollSource {
+        match self.watch.as_ref().and_then(|(w, _)| w.eventfd()) {
+            Some(fd) => crate::io::file::PollSource::Fd(fd),
+            None => crate::io::file::PollSource::Always(crate::io::file::DEFAULT_POLLMASK),
+        }
+    }
+
+    /// A change not taken answers its events once; else the file's own.
+    fn ready(&self, _events: i16) -> Option<i16> {
+        let (w, base) = self.watch.as_ref()?;
+        Some(if w.take() {
+            crate::change::CHANGED | *base
+        } else {
+            *base
+        })
+    }
+
+    fn change_watch(&self) -> Option<&Arc<crate::change::ChangeWatch>> {
+        self.watch.as_ref().map(|(w, _)| w)
+    }
+
     fn takes_splice(&self) -> bool {
         matches!(
             self.sentry_kind,
@@ -1385,6 +1419,45 @@ impl SentryFile for PseudoDir {
 
     fn list(&self, ctx: &ThreadContext) -> Option<SysResult<Vec<crate::io::file::Entry>>> {
         Some(self.entries(ctx))
+    }
+
+    fn gone(&self) -> bool {
+        match &self.dir {
+            Dir::Pid(p, _) | Dir::Task(p) | Dir::Fd(p) | Dir::Fdinfo(p) | Dir::Net(p, _) => {
+                p.state.lock().reaped
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The change watch of a file that has a change source: the host and domain names, every other
+/// sysctl (which nothing notifies, so always ready), and `mounts` and `mountinfo` (the view of the
+/// process's first thread, whose readable events are `POLLIN | POLLRDNORM`).
+fn change_watch(
+    ctx: &ThreadContext,
+    f: &FileNode,
+) -> Option<(Arc<crate::change::ChangeWatch>, i16)> {
+    let host = ctx.kernel.host();
+    let pseudo = &ctx.kernel.pseudo;
+    match f {
+        FileNode::Sysctl(p) => {
+            let source = match p.as_slice() {
+                b"kernel/hostname" => &pseudo.host_name,
+                b"kernel/domainname" => &pseudo.domain_name,
+                _ => &pseudo.sysctls,
+            };
+            Some((source.watch(host), crate::io::file::DEFAULT_POLLMASK))
+        }
+        FileNode::Pid(p, t, n) if matches!(*n, "mounts" | "mountinfo") => {
+            let thread = t.clone().or_else(|| p.threads().into_iter().next())?;
+            let view = thread.fs.context.get().state().view.clone();
+            Some((
+                view.changes().watch(host),
+                crate::platform::POLLIN | crate::io::file::POLLRDNORM,
+            ))
+        }
+        _ => None,
     }
 }
 
@@ -1477,7 +1550,9 @@ pub fn open(ctx: &mut ThreadContext, tree: Tree, inner: &[u8], flags: u32) -> Sy
                 }
             }
             let stat = stat_of(ctx, tree, inner, &Node::File(f.clone())).ok();
+            let watch = change_watch(ctx, &f);
             let mut file = PseudoFile::new(f, content);
+            file.watch = watch;
             file.opener = Some(ctx.thread.creds.get());
             file.stat = stat;
             file.mirror = open_mirror(ctx, &path, flags & O_ACCMODE);

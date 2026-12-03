@@ -245,6 +245,34 @@ pub fn end_thread_with(
     }
     if let Some(status) = ended {
         process_end(kernel, process, status);
+    } else {
+        creator_ended(kernel, process, tid);
+    }
+}
+
+/// A thread of a process that lives on ended: the children it created pass to another live
+/// thread, and each that set a parent-death signal gets it, as the kernel sends it when the
+/// creating thread exits.
+fn creator_ended(kernel: &Kernel, process: &Arc<Process>, tid: i32) {
+    let (heir, children) = {
+        let s = process.state.lock();
+        let heir = s.threads.first().map_or(0, |t| t.id());
+        (heir, s.children.clone())
+    };
+    let mut deaths = Vec::new();
+    for c in children {
+        let mut cs = c.state.lock();
+        if cs.creator_tid != tid || cs.zombie.is_some() {
+            continue;
+        }
+        cs.creator_tid = heir;
+        if cs.pdeath_signal != 0 {
+            deaths.push((Arc::clone(&c), cs.pdeath_signal));
+        }
+    }
+    for (c, signo) in deaths {
+        let info = SigInfo::sent(signo, signals::SI_USER, 0, 0);
+        let _ = signals::send_process(kernel, &c, info, false);
     }
 }
 
@@ -270,7 +298,14 @@ pub fn process_end(kernel: &Kernel, process: &Arc<Process>, status: ExitStatus) 
         hang_up_orphaned(kernel, pgid);
     }
     leave_session(kernel, process);
-    let parent = process.state.lock().parent.upgrade();
+    let (parent, held) = {
+        let s = process.state.lock();
+        (s.parent.upgrade(), s.held_for_tracer)
+    };
+    // A tracer of the first thread in another process hears first.
+    if held {
+        return;
+    }
     match parent {
         Some(p) if !Arc::ptr_eq(&p, kernel.init()) => notify_parent(kernel, &p, process, status),
         _ => {
@@ -498,6 +533,32 @@ fn notify_parent(kernel: &Kernel, parent: &Arc<Process>, child: &Arc<Process>, s
         let _ = signals::send_process(kernel, parent, info, false);
     }
     parent.signals.waiters.wake(&**kernel.host());
+}
+
+/// The tracer of a process's first thread reaped its end, or went: the parent hears of the end
+/// now (a child of the sentry's process 1 is reaped).
+pub fn release_held(kernel: &Kernel, process: &Arc<Process>) {
+    let (parent, zombie) = {
+        let mut s = process.state.lock();
+        if !s.held_for_tracer {
+            return;
+        }
+        s.held_for_tracer = false;
+        (s.parent.upgrade(), s.zombie)
+    };
+    let Some(status) = zombie else {
+        return;
+    };
+    match parent {
+        Some(p) if !Arc::ptr_eq(&p, kernel.init()) => notify_parent(kernel, &p, process, status),
+        _ => {
+            reap(kernel, process);
+            kernel.emit(KernelEvent::Exited {
+                pid: process.id(),
+                status,
+            });
+        }
+    }
 }
 
 /// Takes a zombie out of the table, its namespace and its parent's children. Its pidfds hang

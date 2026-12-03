@@ -6,6 +6,10 @@
 //! - Each scratch disk a capture drops (an archived pause, a move, a pause of the disks alone, a
 //!   snapshot a fork restores) is unmounted strictly; the guest flushes it and parks its path
 //!   on an empty read-only `tmpfs`, so a write in the gap fails.
+//! - Each live filesystem (virtio-fs) is unmounted strictly by the guest, then its device is
+//!   detached and the VMM waits until the guest gave it up; the run that goes on from the
+//!   capture has each device attached again and the guest mount it again. A restore of a
+//!   checkpoint taken so attaches each device to the restored VM ([`attach_filesystems`]).
 //! - A busy mount refuses the capture as `not_capturable` (`live_fs_busy`, naming the holders the
 //!   guest named), with the guest running on: what was unmounted is mounted again. A capture that
 //!   fails after the unmounts, and a snapshot, has the guest mount them again too: the live
@@ -35,12 +39,14 @@ pub(crate) const MOUNTS_BOUND: Duration = Duration::from_secs(30);
 pub(crate) fn unmount<D: Driver + 'static>(
     core: &Core<D>,
     target: &GuestTarget,
+    vm: &D::Vm,
     operation: &OperationId,
     drops_scratch: bool,
 ) -> Result<()> {
     let sandbox = target.sandbox_id;
     let plan = core.mounts.capture_unmounts(sandbox, drops_scratch);
-    if plan.is_empty() {
+    let filesystems = core.mounts.checkpoint_filesystems(sandbox);
+    if plan.is_empty() && filesystems.is_empty() {
         return Ok(());
     }
     let deadline = Instant::now() + MOUNTS_BOUND;
@@ -52,12 +58,43 @@ pub(crate) fn unmount<D: Driver + 'static>(
             .unmount_live(target, &key, generation, &plan.live, deadline)
     {
         // The guest may have unmounted some before the busy one: each is mounted again.
-        mount_again_now(core, target, operation);
+        mount_again_now(core, target, vm, operation);
         return NotCapturableSnafu {
             sandbox,
             reason: format!("live_fs_busy: {error}"),
         }
         .fail();
+    }
+    if !filesystems.is_empty() {
+        let devices = agentrun_mounts::checkpoint::DriverFsDevices {
+            driver: &core.driver,
+            vm,
+            operation: *operation,
+            epoch: core.identity.process_epoch(),
+            sockets: &[],
+        };
+        let guest = GuestFilesystems {
+            core,
+            target,
+            key: &key,
+            deadline,
+        };
+        match agentrun_mounts::checkpoint::detach_live_filesystems(&devices, &guest, &filesystems) {
+            Ok(()) => core.mounts.hold_detached(sandbox, filesystems),
+            Err(error) => {
+                // What was detached is attached again and mounted (a rollback that fails left
+                // the guest without a filesystem it had, which the log names).
+                if matches!(error, agentrun_mounts::MountError::Indeterminate { .. }) {
+                    tracing::error!(%sandbox, %error, "a live filesystem's detach was not rolled back");
+                }
+                mount_again_now(core, target, vm, operation);
+                return NotCapturableSnafu {
+                    sandbox,
+                    reason: format!("live_fs_busy: {error}"),
+                }
+                .fail();
+            }
+        }
     }
     let mut parked = Vec::with_capacity(plan.scratch.len());
     for disk in &plan.scratch {
@@ -82,7 +119,7 @@ pub(crate) fn unmount<D: Driver + 'static>(
             Ok(None) => {}
             Err(error) => {
                 core.mounts.hold_remounts(sandbox, parked);
-                mount_again_now(core, target, operation);
+                mount_again_now(core, target, vm, operation);
                 return NotCapturableSnafu {
                     sandbox,
                     reason: format!("live_fs_busy: scratch disk `{}`: {error}", disk.name),
@@ -100,8 +137,10 @@ pub(crate) fn unmount<D: Driver + 'static>(
 fn mount_again_now<D: Driver + 'static>(
     core: &Core<D>,
     target: &GuestTarget,
+    vm: &D::Vm,
     operation: &OperationId,
 ) {
+    attach_again(core, target, vm, operation);
     let blocks = core.mounts.take_remounts(target.sandbox_id);
     let live = core
         .mounts
@@ -132,10 +171,20 @@ pub(crate) fn mount_again<D: Driver + 'static>(
     core: &Core<D>,
     entry: &SandboxEntry,
     target: Option<&GuestTarget>,
+    vm: &D::Vm,
     operation: &OperationId,
     reopen: bool,
 ) {
     let sandbox = entry.sandbox_id;
+    // The live filesystems first: their devices attached again, the guest mounting each.
+    match target {
+        Some(target) => attach_again(core, target, vm, operation),
+        None => {
+            if !core.mounts.take_detached(sandbox).is_empty() {
+                tracing::error!(%sandbox, "a run that goes on names no execution: its live filesystems stay detached");
+            }
+        }
+    }
     let generation = target.map_or(entry.record.execution_generation, |t| t.generation);
     let mounted = core
         .mounts
@@ -182,6 +231,198 @@ pub(crate) fn mount_again<D: Driver + 'static>(
         });
     if let Err(error) = mounted_again {
         tracing::warn!(%sandbox, %error, "a guest that runs on did not mount its mounts again");
+    }
+}
+
+/// Attaches again the live filesystems a capture of the run at `target` detached, and has the
+/// guest mount each again. A failure leaves the guest without a filesystem it had, which the
+/// log names.
+fn attach_again<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    vm: &D::Vm,
+    operation: &OperationId,
+) {
+    let detached = core.mounts.take_detached(target.sandbox_id);
+    if detached.is_empty() {
+        return;
+    }
+    if let Err(error) = attach(core, target, vm, operation, &detached) {
+        tracing::error!(sandbox = %target.sandbox_id, %error, "a live filesystem was not attached and mounted again");
+    }
+}
+
+/// Attaches each live filesystem of `filesystems` to `vm`, each socket lent from the path the
+/// node's exporter serves, and has the guest of `target` mount each again.
+fn attach<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    vm: &D::Vm,
+    operation: &OperationId,
+    filesystems: &[agentrun_mounts::checkpoint::LiveFilesystem],
+) -> std::result::Result<(), agentrun_mounts::MountError> {
+    let sockets = filesystems
+        .iter()
+        .filter_map(|fs| {
+            agentrun_vmm_driver::EndpointOwner::from_path(
+                format!("filesystem {}", fs.device.tag),
+                agentrun_vmm_driver::EndpointKind::Socket,
+                fs.device.socket.as_path(),
+            )
+            .inspect_err(|error| {
+                tracing::warn!(tag = %fs.device.tag, %error, "a filesystem's socket was not observed");
+            })
+            .ok()
+            .map(|owner| (fs.device.tag.clone(), owner))
+        })
+        .collect::<Vec<_>>();
+    let devices = agentrun_mounts::checkpoint::DriverFsDevices {
+        driver: &core.driver,
+        vm,
+        operation: *operation,
+        epoch: core.identity.process_epoch(),
+        sockets: &sockets,
+    };
+    let key = operation.to_string();
+    let guest = GuestFilesystems {
+        core,
+        target,
+        key: &key,
+        deadline: Instant::now() + MOUNTS_BOUND,
+    };
+    agentrun_mounts::checkpoint::reattach_live_filesystems(&devices, &guest, filesystems)
+}
+
+/// A restore of a checkpoint whose capture detached the run's live filesystems: the restored
+/// VM holds none of their devices, so each is attached and the guest of `target` mounts it.
+pub(crate) fn attach_filesystems<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    vm: &D::Vm,
+    operation: &OperationId,
+) -> std::result::Result<(), agentrun_mounts::MountError> {
+    let filesystems = core.mounts.checkpoint_filesystems(target.sandbox_id);
+    if filesystems.is_empty() {
+        return Ok(());
+    }
+    attach(core, target, vm, operation, &filesystems)
+}
+
+/// The guest's mount of each scratch disk of the VM `vm` restores: the device of its drive in
+/// the restored layout, its filesystem, and the owner and mode of its fresh root. A disk the
+/// checkpoint dropped is fresh over its base, where the guest's parked path takes it again; one
+/// the checkpoint kept the guest holds mounted already, which its agent answers as mounted.
+pub(crate) fn restored_scratch<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: agentrun_identity::SandboxId,
+    vm: &D::Vm,
+    scratch: &[agentrun_mounts::GuestScratch],
+    generation: u64,
+) -> Vec<MountBlockRequest> {
+    if scratch.is_empty() {
+        return Vec::new();
+    }
+    let Some(laid) = core.driver.vm_description(vm) else {
+        tracing::warn!(%sandbox, "a restored VM describes no drive: its scratch disks stay parked");
+        return Vec::new();
+    };
+    let template_disks = laid
+        .spec()
+        .data_disks
+        .iter()
+        .filter(|disk| !disk.scratch)
+        .count();
+    crate::entry::create::scratch_mounts(&laid, template_disks, scratch, generation)
+}
+
+/// After a restore of the run's own checkpoint: the guest of `target` mounts each scratch disk
+/// from the restored VM's drive (what a capture parked is no longer held), before its live
+/// mounts.
+pub(crate) fn mount_restored_scratch<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    vm: &D::Vm,
+) {
+    let sandbox = target.sandbox_id;
+    // The devices a capture's unmount named belong to the VM that ended.
+    core.mounts.take_remounts(sandbox);
+    let scratch = core.mounts.capture_unmounts(sandbox, true).scratch;
+    let blocks = restored_scratch(core, sandbox, vm, &scratch, target.generation.0);
+    let deadline = Instant::now() + MOUNTS_BOUND;
+    for block in &blocks {
+        if let Err(error) = core.guest.mount_block(target, block, deadline) {
+            tracing::warn!(%sandbox, disk = %block.name, %error, "a restored guest did not mount a scratch disk");
+        }
+    }
+}
+
+/// The guest's steps around a checkpoint of its live filesystems, over the agent link.
+struct GuestFilesystems<'a, D: Driver + 'static> {
+    core: &'a Core<D>,
+    target: &'a GuestTarget,
+    key: &'a str,
+    deadline: Instant,
+}
+
+impl<D: Driver + 'static> GuestFilesystems<'_, D> {
+    fn one(
+        tag: &str,
+        guest_path: &agentrun_domain::GuestPath,
+        read_only: bool,
+    ) -> [agentrun_mounts::plane::GuestFilesystem; 1] {
+        [agentrun_mounts::plane::GuestFilesystem {
+            tag: tag.to_owned(),
+            guest_path: guest_path.clone(),
+            read_only,
+        }]
+    }
+}
+
+impl<D: Driver + 'static> agentrun_mounts::checkpoint::GuestFilesystems
+    for GuestFilesystems<'_, D>
+{
+    fn unmount(
+        &self,
+        tag: &str,
+        guest_path: &agentrun_domain::GuestPath,
+    ) -> std::result::Result<(), agentrun_mounts::checkpoint::GuestUnmount> {
+        // The read-only flag does not take part in an unmount.
+        self.core
+            .guest
+            .unmount_filesystems(
+                self.target,
+                self.key,
+                &Self::one(tag, guest_path, false),
+                self.deadline,
+            )
+            .map_err(|error| {
+                agentrun_mounts::checkpoint::GuestUnmount::Busy(vec![error.to_string()])
+            })
+    }
+
+    fn wait_absent(&self, _tag: &str) -> std::result::Result<(), agentrun_error::BoxError> {
+        // The driver's detach returns once the VMM no longer lists the device, which it drops
+        // only once the guest gave it up.
+        Ok(())
+    }
+
+    fn mount(
+        &self,
+        tag: &str,
+        guest_path: &agentrun_domain::GuestPath,
+        read_only: bool,
+    ) -> std::result::Result<(), agentrun_error::BoxError> {
+        self.core
+            .guest
+            .remount_filesystems(
+                self.target,
+                self.key,
+                &Self::one(tag, guest_path, read_only),
+                self.deadline,
+            )
+            .map_err(|error| {
+                agentrun_error::BoxError::new(crate::EngineError::invalid(error.to_string()))
+            })
     }
 }
 

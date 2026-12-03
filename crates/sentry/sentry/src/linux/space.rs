@@ -61,6 +61,9 @@ struct ThreadPage {
     mapping: PageMapping,
     bound: u64,
     results: super::results::Pending,
+    /// The call and the space of the system call exit whose argument copies page 1 holds; none
+    /// once they were dropped or another exit came.
+    copies: Option<(u64, u64)>,
 }
 
 thread_local! {
@@ -68,6 +71,20 @@ thread_local! {
 }
 
 impl LinuxSpace {
+    /// The copy of `addr` the last exit of this space made, of the kind asked.
+    fn copied(&self, addr: u64, string: bool, want: usize) -> Option<Vec<u8>> {
+        PAGE.with(|cell| {
+            let slot = cell.borrow();
+            let page = slot.as_ref()?;
+            let (nr, serial) = page.copies?;
+            if serial != self.first.serial {
+                return None;
+            }
+            let (off, len) = super::copies::lookup(&page.mapping, nr, addr, string, want)?;
+            super::copies::bytes(&page.mapping, off, len)
+        })
+    }
+
     /// A space of a new descriptor `CREATE` answered.
     pub fn new(fd: OwnedFd, vdso: u64, shared: Arc<Shared>) -> LinuxSpace {
         LinuxSpace {
@@ -127,6 +144,10 @@ fn attach(shared: &Shared) -> SysResult<ThreadPage> {
         Err(e) => return Err(e),
     }
     let mapping = PageMapping::thread_pages(shared.spare.as_fd())?;
+    // The argument copies the switcher makes at each exit, by the sentry's table.
+    if !super::copies::write_table(&mapping) {
+        return Err(Errno::EIO);
+    }
     shared
         .pages
         .lock()
@@ -135,6 +156,7 @@ fn attach(shared: &Shared) -> SysResult<ThreadPage> {
         mapping,
         bound: 0,
         results: super::results::Pending::default(),
+        copies: None,
     })
 }
 
@@ -145,6 +167,8 @@ pub fn release_thread(shared: &Shared) -> SysResult<()> {
         if let Some(page) = p.borrow_mut().as_mut() {
             super::results::clear(&page.mapping, &mut page.results);
             super::answers::reset(&page.mapping);
+            super::copies::drop_all(&page.mapping);
+            page.copies = None;
             device::bind(shared.spare.as_fd())?;
             page.bound = shared.spare_serial;
         }
@@ -214,6 +238,7 @@ impl SpaceCore for LinuxSpace {
             }
             store_regs(&page.mapping, regs)?;
             super::cpu::set_gs_base(regs.gsbase);
+            page.copies = None;
             let mut answer = device::enter();
             // A result that could not land: the call answers `EFAULT`, once.
             if answer == Err(Errno::EFAULT) && page.results.count > 0 {
@@ -255,9 +280,12 @@ impl SpaceCore for LinuxSpace {
             let reason = word32(m, offsets::EXIT_REASON)?;
             let code = word32(m, offsets::EXIT_CODE)?;
             match ExitReason::from_raw(reason) {
-                Some(ExitReason::Syscall) => Ok(Exit::Syscall {
-                    nr: u64::from(code),
-                }),
+                Some(ExitReason::Syscall) => {
+                    page.copies = Some((u64::from(code), self.first.serial));
+                    Ok(Exit::Syscall {
+                        nr: u64::from(code),
+                    })
+                }
                 Some(ExitReason::Fault) => {
                     let f = FaultCode::decode(code);
                     Ok(Exit::Fault {
@@ -354,6 +382,35 @@ impl SpaceCore for LinuxSpace {
 
     fn flush_writes(&self) -> SysResult<()> {
         self.flush()
+    }
+
+    fn drop_copied(&self) {
+        PAGE.with(|cell| {
+            if let Some(page) = cell.borrow_mut().as_mut() {
+                page.copies = None;
+                super::copies::drop_all(&page.mapping);
+            }
+        });
+    }
+
+    fn copied_bytes(&self, addr: u64, buf: &mut [u8]) -> bool {
+        match self.copied(addr, false, buf.len()) {
+            Some(b) if b.len() >= buf.len() => {
+                buf.copy_from_slice(&b[..buf.len()]);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn copied_string(&self, addr: u64, out: &mut Vec<u8>) -> bool {
+        match self.copied(addr, true, 0) {
+            Some(b) => {
+                *out = b;
+                true
+            }
+            None => false,
+        }
     }
 
     fn kick(&self, tid: i32) -> SysResult<()> {

@@ -72,6 +72,8 @@ enum Shape {
     Terminal { room: Option<i32> },
     /// `/dev/random`: the key is its stand-in eventfd.
     Random,
+    /// A file with a change source: the key is its watch's eventfd, and a change answers once.
+    Change,
 }
 
 /// One interest.
@@ -196,6 +198,12 @@ fn target(ctx: &ThreadContext, file: &OpenFile) -> SysResult<(i32, Shape, Option
         let stand_in = crate::pseudo::dev::random_stand_in(ctx.kernel.host(), file)?;
         return Ok((stand_in, Shape::Random, None));
     }
+    if let Some(fd) = crate::io::file::sentry_of(file)
+        .and_then(|o| o.change_watch())
+        .and_then(|w| w.eventfd())
+    {
+        return Ok((fd, Shape::Change, None));
+    }
     match poll_source(file) {
         PollSource::Fd(fd) => Ok((fd, Shape::Plain, None)),
         PollSource::Terminal { read, room } => {
@@ -211,6 +219,7 @@ fn guest_mask(file: &OpenFile, shape: Shape, events: u32) -> u32 {
         Shape::Plain if file.kind == FileKind::PidFd => events & !(EPOLLOUT | EPOLLWRNORM),
         Shape::Plain => events,
         Shape::Terminal { .. } => events & !(EPOLLOUT | EPOLLWRNORM),
+        Shape::Change => EPOLLIN | (events & FLAGS),
         Shape::Random => {
             let input = if events & (EPOLLIN | EPOLLRDNORM) != 0 {
                 EPOLLIN
@@ -555,7 +564,12 @@ fn modify(
 
 /// Maps the guest's events into 12-byte records, once, in the guest's order; answers the count
 /// and the stale keys (of an interest that is gone or whose file died).
-fn map_events(epoll: &Epoll, guest: &[(u32, u64)], out: &mut Vec<u8>) -> (usize, Vec<i32>) {
+fn map_events(
+    host: &dyn crate::platform::Host,
+    epoll: &Epoll,
+    guest: &[(u32, u64)],
+    out: &mut Vec<u8>,
+) -> (usize, Vec<i32>) {
     out.clear();
     let mut stale = Vec::new();
     let mut count = 0usize;
@@ -574,6 +588,17 @@ fn map_events(epoll: &Epoll, guest: &[(u32, u64)], out: &mut Vec<u8>) -> (usize,
                 continue;
             }
             let bits = match i.shape {
+                // A signalfd whose mirror is stale (its signal taken since the mirror was set)
+                // reports nothing.
+                Shape::Plain
+                    if i.file.upgrade().is_some_and(|f| {
+                        f.kind == FileKind::SignalFd
+                            && object_as::<crate::signals::SignalFd>(&f)
+                                .is_some_and(|s| s.stale(host))
+                    }) =>
+                {
+                    0
+                }
                 Shape::Plain => ev,
                 Shape::Terminal { .. } => {
                     let read = (EPOLLIN | EPOLLRDNORM | EPOLLPRI) & i.events;
@@ -584,6 +609,19 @@ fn map_events(epoll: &Epoll, guest: &[(u32, u64)], out: &mut Vec<u8>) -> (usize,
                     }
                 }
                 Shape::Random => (EPOLLIN | EPOLLRDNORM) & i.events,
+                // A change answers once: its events, `EPOLLERR` always among them.
+                Shape::Change => {
+                    let taken = i.file.upgrade().is_some_and(|f| {
+                        crate::io::file::sentry_of(&f)
+                            .and_then(|o| o.change_watch())
+                            .is_some_and(|w| w.take())
+                    });
+                    if taken {
+                        crate::change::CHANGED as u32 & (i.events | EPOLLERR | EPOLLHUP)
+                    } else {
+                        0
+                    }
+                }
             };
             (key, bits)
         } else if let Some(ik) = rooms.as_ref().and_then(|r| r.map.get(&key)).copied() {
@@ -694,7 +732,7 @@ fn wait(
             }
         }
         // 2. Map each event once.
-        let (count, stale) = map_events(epoll, &guest, &mut records);
+        let (count, stale) = map_events(&**ctx.kernel.host(), epoll, &guest, &mut records);
         // 3. Stale events end their interests.
         if !stale.is_empty() {
             end_stale(ctx, epoll, &stale);

@@ -481,7 +481,13 @@ fn closure_row<D: Driver + 'static>(
         manifest_file,
         layout,
         memory_chain: None,
-        toolkits: None,
+        // The root carries the checkpoint's toolkits for a restore on another node.
+        toolkits: checkpoint
+            .toolkits
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|error| EngineError::invalid(format!("a checkpoint's toolkits: {error}")))?,
     })
 }
 

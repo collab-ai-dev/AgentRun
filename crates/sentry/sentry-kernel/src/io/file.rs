@@ -150,6 +150,17 @@ pub trait SentryFile: Any + Send + Sync + fmt::Debug {
         None
     }
 
+    /// A directory of a process that was reaped: a lookup below it answers `ESRCH`.
+    fn gone(&self) -> bool {
+        false
+    }
+
+    /// The change watch of a file with a change source (a sysctl, `mounts`, `mountinfo`): its
+    /// eventfd is the poll source, and an `epoll` answers its change once.
+    fn change_watch(&self) -> Option<&Arc<crate::change::ChangeWatch>> {
+        None
+    }
+
     /// An `ioctl` request the generic requests did not take.
     fn ioctl(
         &self,

@@ -131,6 +131,10 @@ pub struct CheckpointRecord {
     /// Its memory chain, which an encode installs from its selected result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_chain: Option<serde_json::Value>,
+    /// The captured run's toolkit mounts, export path and exports, which a create from the
+    /// checkpoint takes at their indexes and its publication carries; none where it had none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolkits: Option<crate::entry::toolkits::ToolkitStart>,
 }
 
 /// What a lifecycle operation asked, as its journal entry keeps it: what recovery and a replay

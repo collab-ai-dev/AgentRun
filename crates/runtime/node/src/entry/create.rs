@@ -865,6 +865,19 @@ impl<D: Driver + 'static> Engine<D> {
         }
         .map_err(EngineError::refused)?;
         let checkpoint = load_checkpoint(core, &artifact_id)?;
+        // A create from a checkpoint takes the checkpoint's toolkit mounts, export path and
+        // exports at their indexes; a restore of a specification names the same itself.
+        let taken;
+        let options = match &checkpoint.toolkits {
+            Some(toolkits) if options.toolkits.is_empty() => {
+                taken = StartOptions {
+                    toolkits: toolkits.clone(),
+                    ..options.clone()
+                };
+                &taken
+            }
+            _ => options,
+        };
         let directory = std::path::PathBuf::from(&checkpoint.directory);
         if crate::restore::describe(core, &directory).is_none() {
             return Err(EngineError::ArtifactUnavailable {

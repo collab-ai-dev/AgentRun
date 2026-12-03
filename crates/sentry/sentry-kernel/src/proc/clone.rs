@@ -593,6 +593,14 @@ fn make_task(
     }
     if let Some(v) = vfork {
         wait_vfork(ctx, &v);
+        // The child released its parent: the `VFORK_DONE` event, where the tracer asked it.
+        if v.done() {
+            ptrace::event(
+                ctx,
+                crate::ptrace::PTRACE_EVENT_VFORK_DONE,
+                u64::from(caller_local as u32),
+            );
+        }
     }
     Ok(u64::from(caller_local as u32))
 }

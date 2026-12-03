@@ -202,7 +202,9 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
     // disks a fork's children do not carry, for the capture alone.
     let target = core.target(snapshotting, live.backend_id, live.generation);
     let unmounted = match &target {
-        Some(target) => crate::entry::capture_mounts::unmount(core, target, &operation, true),
+        Some(target) => {
+            crate::entry::capture_mounts::unmount(core, target, &live.vm, &operation, true)
+        }
         None => Ok(()),
     };
     if let Err(error) = unmounted {
@@ -231,6 +233,7 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
         core,
         snapshotting,
         target.as_ref(),
+        &live.vm,
         &operation,
         false,
     );
@@ -268,6 +271,8 @@ pub(crate) fn run_snapshot<D: Driver + 'static>(
     }
     let mut capture = capture;
     capture.dir = run.directory.clone();
+    // Any snapshot may be a fork's source: it keeps no scratch disk's data.
+    capture.drops_scratch = true;
     let captured = Captured {
         capture,
         directory: run.directory.clone(),

@@ -29,10 +29,22 @@ fn may_carry(ctx: &ThreadContext) -> bool {
 /// Arms call `nr` with `args` (the real descriptor first) for the next enter, holding the
 /// descriptor's number; false where the thread or its space may not carry it.
 fn arm(ctx: &mut ThreadContext, file: &OpenFile, nr: u32, args: [u64; 6], pass: u32) -> bool {
+    arm_least(ctx, file, nr, args, pass, 0)
+}
+
+/// [`arm`] with a least count: the application takes no count below it.
+fn arm_least(
+    ctx: &mut ThreadContext,
+    file: &OpenFile,
+    nr: u32,
+    args: [u64; 6],
+    pass: u32,
+    least: u64,
+) -> bool {
     let Some(real) = file.real.as_ref() else {
         return false;
     };
-    if !may_carry(ctx) || !ctx.space.arm_call(nr, args, pass, 0) {
+    if !may_carry(ctx) || !ctx.space.arm_call(nr, args, pass, least) {
         return false;
     }
     ctx.fs.hold(real);
@@ -66,7 +78,10 @@ pub fn read(
 }
 
 /// `write`, `pwrite64` of one range: a regular file or a memfd whose whole write fits
-/// `RLIMIT_FSIZE`, or a pipe or FIFO that is non-blocking or takes at most `PIPE_BUF` bytes.
+/// `RLIMIT_FSIZE`, or a pipe or FIFO that is non-blocking or takes at most `PIPE_BUF` bytes. A
+/// `write` of one non-empty range to a blocking socket whose bytes the sentry need not see goes
+/// as `sendto` with `MSG_DONTWAIT | MSG_NOSIGNAL` and no address, its least count the length: the
+/// application takes it only whole, and anything short or failed comes back.
 pub fn write(
     ctx: &mut ThreadContext,
     file: &OpenFile,
@@ -74,6 +89,9 @@ pub fn write(
     count: u64,
     at: Option<u64>,
 ) -> bool {
+    if file.kind == FileKind::Socket {
+        return at.is_none() && blocking_socket_write(ctx, file, buf, count);
+    }
     let fits = match file.kind {
         FileKind::Regular | FileKind::MemFd => {
             ctx.process.fsize_limit() == crate::task::rlimit::RLIM_INFINITY
@@ -93,6 +111,32 @@ pub fn write(
         Some(o) => (nr::PWRITE64, [fd as u64, buf, count, o, 0, 0]),
     };
     arm(ctx, file, call, args, pass)
+}
+
+/// `MSG_DONTWAIT`, `MSG_NOSIGNAL`.
+const SEND_FLAGS: u64 = 0x40 | 0x4000;
+
+fn blocking_socket_write(ctx: &mut ThreadContext, file: &OpenFile, buf: u64, count: u64) -> bool {
+    if count == 0
+        || nonblocking(file)
+        || count > crate::io::user::MAX_RW_COUNT
+        || crate::net::calls::write_needs_send(file)
+        || crate::net::calls::write_too_long(file, count)
+        || crate::net::calls::write_is_one_message(file, count, 1)
+    {
+        return false;
+    }
+    let Some(fd) = file.raw() else {
+        return false;
+    };
+    arm_least(
+        ctx,
+        file,
+        nr::SENDTO,
+        [fd as u64, buf, count, SEND_FLAGS, 0, 0],
+        0,
+        count,
+    )
 }
 
 /// `lseek` of a real file that is no pipe, FIFO or socket: every error passes.

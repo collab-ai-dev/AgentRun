@@ -934,8 +934,8 @@ impl<B: Backend> ControlProcess<B> {
         local.layered_memory = B::LAYERED_MEMORY;
         let assembly: Arc<dyn StartAssembly> = Arc::new(
             LocalAssembly::open(local)
-            .map_err(|error| DaemonError::component("open the local assembly", error))?
-            .with_backings(Arc::new(backings)),
+                .map_err(|error| DaemonError::component("open the local assembly", error))?
+                .with_backings(Arc::new(backings)),
         );
         let net = Arc::new(NetPlane::new(&settings.system_dir, Arc::new(NoLink)));
         net.seed(&store.live_rows());

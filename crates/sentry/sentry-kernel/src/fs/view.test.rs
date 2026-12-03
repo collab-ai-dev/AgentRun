@@ -8,6 +8,7 @@ fn tree(id: u64, parent: u64, path: &[u8], tree: Tree) -> Mount {
         id,
         parent,
         path: path.into(),
+        root_path: std::sync::Arc::from(&b"/"[..]),
         source: Source::Tree {
             tree,
             inner: b"/".as_slice().into(),
@@ -29,6 +30,7 @@ fn real(id: u64, parent: u64, path: &[u8], host: &Arc<dyn Host>, fd: i32) -> Mou
         id,
         parent,
         path: path.into(),
+        root_path: std::sync::Arc::from(&b"/"[..]),
         source: Source::Real {
             root: HostFd::new(fd, Arc::clone(host)),
             file: None,

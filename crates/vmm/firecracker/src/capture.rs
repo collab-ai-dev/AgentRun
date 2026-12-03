@@ -648,7 +648,7 @@ impl FirecrackerDriver {
             memory_form: target.form,
             node_local: (!target.own).then(|| target.file.to_string_lossy().into_owned()),
             remote_base: false,
-            discarded,
+            discarded: discarded.clone(),
             rounds: if form == CaptureForm::Held {
                 state.rounds.taken
             } else {
@@ -712,6 +712,8 @@ impl FirecrackerDriver {
             memory_bytes: image,
             disks,
             description,
+            given_back: discarded.iter().map(|[start, end]| *start..*end).collect(),
+            drops_scratch: false,
         })
     }
 

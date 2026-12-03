@@ -431,8 +431,8 @@ impl FirecrackerDriver {
         {
             for entry in entries.flatten() {
                 let path = entry.path();
-                let sealed = entry.file_type().is_ok_and(|kind| kind.is_file())
-                    && !writers.contains(&path);
+                let sealed =
+                    entry.file_type().is_ok_and(|kind| kind.is_file()) && !writers.contains(&path);
                 if sealed && let Err(error) = self.host.share(&path) {
                     return Err(Box::new((
                         parts,
@@ -777,12 +777,7 @@ impl FirecrackerDriver {
     fn load(&self, op: OperationId, request: &RestoreRequest<'_>) -> Result<FirecrackerVm> {
         let start = &request.start;
         self.preflight(start)?;
-        check_restore(
-            &request.memory,
-            request.mode,
-            &self.matrix,
-            &self.proofs(),
-        )?;
+        check_restore(&request.memory, request.mode, &self.matrix, &self.proofs())?;
         let saved = CheckpointManifest::read(request.checkpoint)
             .map_err(|error| DriverError::unsupported("restore", error.to_string()))?
             .ok_or_else(|| {

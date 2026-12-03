@@ -236,6 +236,10 @@ fn cell_files() -> Outcome {
     let client = cell.client(0)?;
     cell.block_on(async {
         let id = id_of(&create_running(&client).await?)?;
+        if crate::real::is_real() {
+            // The test root has no home directory of its user.
+            exec(&client, &id, &["/bin/mkdir", "-p", "/home/user"]).await?;
+        }
         round_trip(&client, &id, "/home/user/cell.bin", &[7u8; 70_000]).await
     })
 }

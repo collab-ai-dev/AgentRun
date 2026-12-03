@@ -452,6 +452,17 @@ pub fn exit_event(ctx: &mut ThreadContext) {
             *ctx.thread.ptrace.trace.lock() = None;
             set_work_bits(&ctx.thread, 0, WORK_TRACE_MASK);
         } else {
+            // The first thread of a process whose tracer is in another process than its parent:
+            // the tracer hears of the end first, and the parent once the tracer reaped it.
+            if ctx.thread.id() == ctx.process.id()
+                && let Some(tp) = trace.tracer_process.upgrade()
+            {
+                let mut s = ctx.process.state.lock();
+                let parent = s.parent.upgrade();
+                if parent.is_none_or(|p| !Arc::ptr_eq(&p, &tp)) {
+                    s.held_for_tracer = true;
+                }
+            }
             trace.state.lock().exit_status = Some(status);
             if let Some(tp) = trace.tracer_process.upgrade() {
                 tp.signals.waiters.wake(&**ctx.kernel.host());
@@ -499,6 +510,12 @@ pub fn release_tracer(kernel: &Kernel, tracer: &Arc<Thread>, process: &Arc<Proce
         set_work_bits(&t, 0, WORK_TRACE_MASK);
         if kill && let Some(p) = t.process() {
             let _ = send_process(kernel, &p, SigInfo::kernel(SIGKILL), false);
+        }
+        // A first thread whose end waited for this tracer: its parent hears now.
+        if let Some(p) = t.process()
+            && p.id() == t.id()
+        {
+            crate::proc::exit::release_held(kernel, &p);
         }
         t.wake(&**kernel.host());
     }
@@ -561,6 +578,13 @@ pub fn wait_tracees(ctx: &ThreadContext, pid: Option<i32>, options: u32) -> Opti
             };
             if options & WNOWAIT == 0 {
                 st.exit_status = None;
+                drop(st);
+                // The tracer reaped the first thread's end: the parent hears of it now.
+                if let Some(p) = t.process()
+                    && p.id() == t.id()
+                {
+                    crate::proc::exit::release_held(&ctx.kernel, &p);
+                }
             }
             return Some(TraceeReport { tid, status, code });
         }

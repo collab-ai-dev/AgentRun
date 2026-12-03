@@ -487,7 +487,7 @@ impl agentrun_mounts::Provider for OneSocket {
 }
 
 #[test]
-fn a_cloud_hypervisor_boot_joins_a_host_directory_as_a_virtio_fs_device_and_its_capture_is_refused()
+fn a_cloud_hypervisor_boot_joins_a_host_directory_as_a_virtio_fs_device_detached_around_a_capture()
 {
     let dir = tempfile::tempdir().unwrap();
     let shared = dir.path().join("shared");
@@ -545,9 +545,17 @@ fn a_cloud_hypervisor_boot_joins_a_host_directory_as_a_virtio_fs_device_and_its_
         mounted.guest_filesystems[0].guest_path.as_str(),
         "/workspace"
     );
-    // No checkpoint detaches it here: the sandbox is not captured.
-    let refused = mounts.capturable(sandbox).unwrap_err();
-    assert!(refused.contains("live_fs_checkpoint"), "{refused}");
+    // A checkpoint detaches its device around the capture: the sandbox is captured, and the
+    // plane names the device and where the guest mounts it.
+    mounts.capturable(sandbox).unwrap();
+    let filesystems = mounts.checkpoint_filesystems(sandbox);
+    assert_eq!(filesystems.len(), 1);
+    assert_eq!(filesystems[0].device.tag, "work");
+    assert_eq!(filesystems[0].guest_path.as_str(), "/workspace");
+    // What a capture detached is held for the run that goes on, once.
+    mounts.hold_detached(sandbox, filesystems.clone());
+    assert_eq!(mounts.take_detached(sandbox), filesystems);
+    assert!(mounts.take_detached(sandbox).is_empty());
     // A restore keeps its checkpoint's devices: refused before any room.
     let other = crate::testing::sandbox();
     assert!(matches!(
@@ -555,4 +563,47 @@ fn a_cloud_hypervisor_boot_joins_a_host_directory_as_a_virtio_fs_device_and_its_
         Err(MountRefusal::Infeasible { .. })
     ));
     mounts.release(sandbox).unwrap();
+}
+
+/// A backend without hotplug of vhost-user-fs cannot detach a live filesystem around a
+/// checkpoint: the sandbox is not captured.
+#[test]
+fn a_live_filesystem_on_a_backend_without_hotplug_refuses_the_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    let mut matrix = CapabilityMatrix::cloud_hypervisor();
+    matrix.hotplug = agentrun_vmm_ir::Feature::NO;
+    let plane = agentrun_mounts::MountPlane::new(
+        Arc::new(MemoryLedger::new()),
+        Providers::new(Arc::new(ScratchBases::new(
+            host(dir.path(), "scratch-bases"),
+            Arc::new(NoFormat),
+        )))
+        .with_exporter(Arc::new(OneSocket(host(dir.path(), "fs.sock")))),
+        Credentials::new(None),
+        Arc::new(SparseDeltas),
+        matrix,
+        PlaneSettings::new(host(dir.path(), "scratch-deltas"), 1 << 40),
+    );
+    let mounts = PlaneMounts::new(Arc::new(plane));
+    mounts.plane().reconcile(&|_| false).unwrap();
+    let directory = Declaration::new(DeclarationFields {
+        name: MountName::parse("work").unwrap(),
+        guest_path: GuestPath::parse("/workspace").unwrap(),
+        source: Source::HostDirectory(agentrun_mounts::declaration::HostDirectory {
+            path: HostPath::from_path(&shared).unwrap(),
+            access: agentrun_domain::MountAccess::Exclusive,
+        }),
+        snapshot_policy: SnapshotPolicy::Excluded,
+        device_profile: None,
+        cache: None,
+    })
+    .unwrap();
+    let sandbox = crate::testing::sandbox();
+    mounts
+        .admit_live(sandbox, StartKind::Boot, &requested(vec![directory]))
+        .unwrap();
+    let refused = mounts.capturable(sandbox).unwrap_err();
+    assert!(refused.contains("live_fs_checkpoint"), "{refused}");
 }

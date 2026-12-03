@@ -277,6 +277,7 @@ fn a_scoped_dot_dot_after_a_move_answers_eagain() {
     let scope = Scope {
         resolve: RESOLVE_BENEATH,
         moves: c.ctx.kernel.fs.moves(),
+        mounts: 0,
     };
     assert!(walk_scoped(&c.ctx, &state.view, b"/a", b"/a", b"b/../b", true, scope).is_ok());
     c.ctx.kernel.fs.moved(7);

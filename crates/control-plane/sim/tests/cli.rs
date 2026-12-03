@@ -50,3 +50,33 @@ fn an_unknown_workload_is_refused() {
     let ran = sim(&["--workload", "no-such-workload"]);
     assert_eq!(ran.status.code(), Some(2));
 }
+
+#[test]
+fn the_cell_scenarios_run_from_the_command_line() {
+    let ran = sim(&[
+        "--workload",
+        "cell-workload",
+        "--seeds",
+        "0..2",
+        "--rounds",
+        "6",
+        "--json",
+    ]);
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let reports: Vec<serde_json::Value> = String::from_utf8_lossy(&ran.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(reports.len(), 9 * 2, "every scenario under every seed");
+    for report in &reports {
+        assert_eq!(report["violations"], serde_json::json!([]), "{report}");
+    }
+    // One scenario by its name.
+    let one = sim(&["--workload", "archived-resume", "--seed", "4"]);
+    assert!(one.status.success());
+    assert!(String::from_utf8_lossy(&one.stdout).starts_with("archived-resume seed 4: passed"));
+}

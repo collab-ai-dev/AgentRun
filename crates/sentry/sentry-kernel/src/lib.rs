@@ -38,6 +38,7 @@
 #![forbid(unsafe_code)]
 
 pub mod account;
+pub mod change;
 pub mod context;
 pub mod exec;
 pub mod fs;

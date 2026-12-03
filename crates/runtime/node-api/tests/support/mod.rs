@@ -336,6 +336,8 @@ impl FakeDriver {
                 fate: agentrun_vmm_driver::DiskFate::SealedInPlace,
             }],
             description: description.clone(),
+            given_back: Vec::new(),
+            drops_scratch: false,
         };
         (capture, description)
     }

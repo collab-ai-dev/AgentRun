@@ -453,3 +453,121 @@ fn a_start_s_exports_are_checked_against_their_indexes_and_path() {
     start.export_path = None;
     assert!(start.check(std::iter::empty()).is_err(), "no export path");
 }
+
+/// A capture keeps the toolkit mounts, export path and exports in its checkpoint: a create from
+/// the snapshot, whose start names none, takes them at their indexes (every image held, the whole
+/// table admitted, the guest mounting its toolkits), and the snapshot's publication carries them
+/// for a restore on another node.
+#[test]
+fn a_snapshot_keeps_its_toolkits_for_a_create_from_it_and_for_its_publication() {
+    let node = FakeNode::new();
+    let start = toolkit_start(&node);
+    let source = create(&node, start.clone()).unwrap();
+    node.engine()
+        .export(source, export(&node, "tk-data", "data"))
+        .unwrap();
+    let artifact = node
+        .engine()
+        .snapshot(
+            source,
+            crate::SnapshotRequest {
+                mutation: crate::testing::mutation(),
+                hook_timeout_ms: None,
+            },
+        )
+        .unwrap()
+        .artifact_id;
+
+    let id = SandboxId::parse("ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v9-n9x8y7w6").unwrap();
+    let mut request = node.boot_request(id);
+    request.source = crate::StartSource::Checkpoint {
+        artifact_id: artifact,
+    };
+    node.engine()
+        .create_with_options(request, networked(DIGEST))
+        .unwrap();
+    let entry = node.engine().get(id).unwrap();
+    assert_eq!(
+        crate::entry::toolkits::toolkits_of(entry.entry()),
+        start.mounts
+    );
+    let exports = crate::entry::toolkits::exports_of(entry.entry());
+    assert_eq!(exports.export_path.as_deref(), Some("/exports"));
+    assert_eq!(exports.exports.len(), 1);
+    assert_eq!(
+        (exports.exports[0].name.as_str(), exports.exports[0].index),
+        ("data", 2)
+    );
+    let (_, admission) = standing(&node.engine().core, &id).unwrap().unwrap();
+    assert_eq!(admission.exports.unwrap().len(), 3);
+    assert!(
+        node.guest
+            .script
+            .lock()
+            .toolkits
+            .iter()
+            .any(|(sandbox, ..)| *sandbox == id)
+    );
+
+    let operation = agentrun_identity::OperationId::new_create();
+    node.engine()
+        .ensure_publication(crate::PublicationOrder {
+            artifact_id: artifact,
+            operation_id: operation,
+            kind: crate::PublicationKind::Snapshot,
+            encode: agentrun_publication::EncodeOrder {
+                artifact_id: artifact,
+                operation_id: operation,
+                artifact: None,
+                memory: None,
+                disk: None,
+                tools: None,
+                class: agentrun_publication::StepClass::Background,
+            },
+        })
+        .unwrap();
+    node.engine().turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let carried = steps
+        .iter()
+        .find_map(toolkits_in)
+        .expect("the encode's row carries the toolkits");
+    let carried: ToolkitStart = serde_json::from_str(&carried).unwrap();
+    assert_eq!(carried.mounts, start.mounts);
+    assert_eq!(carried.exports.len(), 1);
+}
+
+/// The text of the first `toolkits` member of a step, anywhere in it.
+fn toolkits_in(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get("toolkits")
+            .and_then(|found| found.as_str().map(str::to_owned))
+            .or_else(|| map.values().find_map(toolkits_in)),
+        serde_json::Value::Array(items) => items.iter().find_map(toolkits_in),
+        _ => None,
+    }
+}
+
+/// A restore of a published checkpoint the node does not hold takes the toolkits its root
+/// carries: the fetched closure's record keeps them, and the start serves them.
+#[test]
+fn a_restore_of_a_published_checkpoint_takes_the_toolkits_its_root_carries() {
+    let node = FakeNode::new();
+    let start = toolkit_start(&node);
+    let mut remote = node.publish_remote();
+    remote.toolkits = Some(start.clone());
+    let id = sandbox();
+    let request = node.remote_request(id, &remote);
+    node.engine()
+        .create_from_published_with(request, remote.clone(), Vec::new(), None, networked(DIGEST))
+        .unwrap();
+    let entry = node.engine().get(id).unwrap();
+    assert_eq!(
+        crate::entry::toolkits::toolkits_of(entry.entry()),
+        start.mounts
+    );
+    let record =
+        crate::entry::create::load_checkpoint(&node.engine().core, &remote.artifact_id).unwrap();
+    assert_eq!(record.toolkits, Some(start));
+}

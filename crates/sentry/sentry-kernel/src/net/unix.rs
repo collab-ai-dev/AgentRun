@@ -59,8 +59,13 @@ impl fmt::Debug for Listener {
 #[derive(Debug)]
 pub struct Registry {
     map: Lock<FastMap<ListenKey, Arc<Listener>>>,
-    paths: Lock<FastMap<Vec<u8>, Vec<u8>>>,
+    /// The given name of each bound path, and the count of sockets that show it (a bound
+    /// socket, and each connection it accepted, which shows its listener's path).
+    paths: Lock<FastMap<Vec<u8>, ShownPath>>,
 }
+
+/// A bound path's given name and the count of sockets that show it.
+type ShownPath = (Vec<u8>, usize);
 
 impl Default for Registry {
     fn default() -> Registry {
@@ -72,22 +77,32 @@ impl Default for Registry {
 }
 
 impl Registry {
-    /// Records the path the guest bound for a name the tenant gave.
+    /// Records the path the guest bound for a name the tenant gave, or one more socket that
+    /// shows it.
     #[track_caller]
     pub fn add_path(&self, guest: Vec<u8>, given: Vec<u8>) {
-        self.paths.lock().insert(guest, given);
+        let mut paths = self.paths.lock();
+        let e = paths.entry(guest).or_insert((Vec::new(), 0));
+        e.0 = given;
+        e.1 += 1;
     }
 
     /// The name the tenant gave for a path the guest bound.
     #[track_caller]
     pub fn given(&self, guest: &[u8]) -> Option<Vec<u8>> {
-        self.paths.lock().get(guest).cloned()
+        self.paths.lock().get(guest).map(|e| e.0.clone())
     }
 
-    /// Forgets a path at its socket's end.
+    /// Forgets a path at the end of the last socket that shows it.
     #[track_caller]
     pub fn forget_path(&self, guest: &[u8]) {
-        self.paths.lock().remove(guest);
+        let mut paths = self.paths.lock();
+        if let Some(e) = paths.get_mut(guest) {
+            e.1 = e.1.saturating_sub(1);
+            if e.1 == 0 {
+                paths.remove(guest);
+            }
+        }
     }
 
     /// Registers a listener; answers the one it replaced.

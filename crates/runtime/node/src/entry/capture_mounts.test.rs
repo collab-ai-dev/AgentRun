@@ -177,3 +177,129 @@ fn a_busy_scratch_disk_refuses_the_snapshot_and_the_guest_runs_on() {
     assert!(error.to_string().contains("pid 9"), "{error}");
     assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
 }
+
+fn snapshot_request() -> crate::SnapshotRequest {
+    crate::SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    }
+}
+
+/// The node's calls of the driver, from the first of `first`.
+fn calls_from(node: &FakeNode, first: &str) -> Vec<&'static str> {
+    let calls = node.host.calls();
+    let at = calls
+        .iter()
+        .position(|call| *call == first)
+        .unwrap_or(calls.len());
+    calls[at..].to_vec()
+}
+
+/// A checkpoint of a VM with a live filesystem: the guest unmounts it strictly, the driver
+/// detaches its device, the VMM snapshots, the driver attaches the device again and the guest
+/// that runs on mounts it again.
+#[test]
+fn a_snapshot_detaches_each_live_filesystem_around_its_capture_and_attaches_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::filesystem_mounts(dir.path());
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+    let id = sandbox();
+    node.engine()
+        .create_with_options(
+            node.boot_request(id),
+            mounted(vec![crate::testing::shared_directory(dir.path())]),
+        )
+        .unwrap();
+    node.engine().snapshot(id, snapshot_request()).unwrap();
+    assert_eq!(
+        calls_from(&node, "detach_fs"),
+        vec!["detach_fs", "snapshot", "attach_fs"]
+    );
+    let script = node.guest.script.lock();
+    assert_eq!(script.unmounted_filesystems, vec![(id, "work".to_owned())]);
+    assert_eq!(script.remounted_filesystems, vec![(id, "work".to_owned())]);
+    drop(script);
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+}
+
+/// A live filesystem a process holds refuses the checkpoint before any device is detached, and
+/// the guest runs on with it.
+#[test]
+fn a_busy_live_filesystem_refuses_the_snapshot_and_the_guest_runs_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::filesystem_mounts(dir.path());
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+    let id = sandbox();
+    node.engine()
+        .create_with_options(
+            node.boot_request(id),
+            mounted(vec![crate::testing::shared_directory(dir.path())]),
+        )
+        .unwrap();
+    node.guest.script.lock().filesystems_busy.push(id);
+    let error = node.engine().snapshot(id, snapshot_request()).unwrap_err();
+    assert!(error.to_string().contains("live_fs_busy"), "{error}");
+    assert!(!node.host.calls().contains(&"detach_fs"));
+    assert!(!node.host.calls().contains(&"snapshot"));
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+}
+
+/// A pause detaches the live filesystem before the VMM writes the checkpoint, whose VM then
+/// holds none of its device: the resume attaches it to the restored VM and the guest mounts it.
+#[test]
+fn a_resume_attaches_the_live_filesystems_its_pause_detached() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::filesystem_mounts(dir.path());
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter as _);
+    let id = sandbox();
+    node.engine()
+        .create_with_options(
+            node.boot_request(id),
+            mounted(vec![crate::testing::shared_directory(dir.path())]),
+        )
+        .unwrap();
+    let paused = node.engine().pause(id, pause_request()).unwrap();
+    assert_eq!(paused.state(), NodeState::Paused);
+    let calls = calls_from(&node, "detach_fs");
+    assert_eq!(calls.first(), Some(&"detach_fs"));
+    assert!(
+        !calls.contains(&"attach_fs"),
+        "the paused VM ended: {calls:?}"
+    );
+    assert!(node.guest.script.lock().remounted_filesystems.is_empty());
+
+    node.engine().resume(id, mutation()).unwrap();
+    let calls = calls_from(&node, "restore");
+    assert!(calls.contains(&"attach_fs"), "{calls:?}");
+    assert_eq!(
+        node.guest.script.lock().remounted_filesystems,
+        vec![(id, "work".to_owned())]
+    );
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+}
+
+/// A restore of the run's own checkpoint has the guest mount each scratch disk from the
+/// restored VM's drive, with its fresh root, before its live mounts: a disk the capture dropped
+/// (fresh over its base) takes the parked path again; one it kept the agent answers as mounted.
+#[test]
+fn a_resume_mounts_each_scratch_disk_from_the_restored_drive() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
+    let node = FakeNode::with_mounts(TemplateHooks::default(), adapter.clone() as _);
+    let id = sandbox();
+    node.engine()
+        .create_with_options(node.boot_request(id), mounted(vec![scratch("cache")]))
+        .unwrap();
+    assert_eq!(
+        node.engine().pause(id, pause_request()).unwrap().state(),
+        NodeState::Paused
+    );
+    node.engine().resume(id, mutation()).unwrap();
+    assert_eq!(node.engine().get(id).unwrap().state(), NodeState::Running);
+    assert_eq!(
+        node.guest.script.lock().blocks,
+        vec![(id, "cache".to_owned()), (id, "cache".to_owned())],
+        "mounted at the boot, and again after the restore"
+    );
+}

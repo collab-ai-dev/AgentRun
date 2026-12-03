@@ -251,7 +251,10 @@ fn a_blocking_read_from_a_blocking_lane_of_a_runtime_is_served() {
         let mut buf = [0u8; 10];
         broker.read_blocking(&object, 60_000, &mut buf, ReadKind::Guest)
     });
-    assert!(matches!(error, Err(ReadError::OnRuntimeThread { .. })), "{error:?}");
+    assert!(
+        matches!(error, Err(ReadError::OnRuntimeThread { .. })),
+        "{error:?}"
+    );
 }
 
 #[test]

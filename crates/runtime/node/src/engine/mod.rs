@@ -811,15 +811,34 @@ impl<D: Driver + 'static> Core<D> {
         backend_id: BackendId,
         generation: ExecutionGeneration,
     ) -> Option<GuestTarget> {
-        Some(GuestTarget {
-            sandbox_id: entry.sandbox_id,
-            tenancy: entry.record.tenancy,
-            execution_id: entry.record.execution_id?,
+        Some(self.run_target(
+            entry.sandbox_id,
+            entry.record.tenancy,
+            entry.record.execution_id?,
+            backend_id,
+            generation,
+        ))
+    }
+
+    /// The guest of the run `execution` of `sandbox` at `generation` in the VMM `backend_id`,
+    /// before a row names the run.
+    pub(crate) fn run_target(
+        &self,
+        sandbox: SandboxId,
+        tenancy: agentrun_identity::Tenancy,
+        execution: agentrun_identity::ExecutionId,
+        backend_id: BackendId,
+        generation: ExecutionGeneration,
+    ) -> GuestTarget {
+        GuestTarget {
+            sandbox_id: sandbox,
+            tenancy,
+            execution_id: execution,
             generation,
             backend_id,
             vsock: RunDir::new(&self.settings.system_dir, backend_id).vsock_socket(),
             gateway: self.network.gateway(),
-        })
+        }
     }
 
     /// Plans a start of `guest_mib` that takes no network slot and admits its top candidate

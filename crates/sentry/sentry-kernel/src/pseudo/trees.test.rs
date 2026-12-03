@@ -416,6 +416,7 @@ fn mounts_and_mountinfo_show_the_view() {
         id: crate::fs::view::new_mount_id(),
         parent: 0,
         path: Arc::from(&b"/proc"[..]),
+        root_path: std::sync::Arc::from(&b"/"[..]),
         source: crate::fs::view::Source::Tree {
             tree: Tree::Proc,
             inner: Arc::from(&b"/"[..]),

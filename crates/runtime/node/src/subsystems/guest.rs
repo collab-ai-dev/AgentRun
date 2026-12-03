@@ -343,6 +343,35 @@ pub trait GuestAgent: Send + Sync {
         })
     }
 
+    /// Has the guest unmount its live filesystems strictly before a checkpoint detaches their
+    /// devices (a busy one refuses, naming its holders), under `key`, before `deadline`.
+    fn unmount_filesystems(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _filesystems: &[agentrun_mounts::plane::GuestFilesystem],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link unmounts no live filesystem".to_owned(),
+        })
+    }
+
+    /// Has the guest mount its live filesystems again once their devices are attached again
+    /// (after a checkpoint, or at a restore whose checkpoint holds none), waiting for each
+    /// device, under `key`, before `deadline`.
+    fn remount_filesystems(
+        &self,
+        _target: &GuestTarget,
+        _key: &str,
+        _filesystems: &[agentrun_mounts::plane::GuestFilesystem],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        Err(GuestError::Unanswered {
+            reason: "the agent link mounts no live filesystem".to_owned(),
+        })
+    }
+
     /// Has the guest mount a scratch disk from its device, before `deadline`.
     fn mount_block(
         &self,

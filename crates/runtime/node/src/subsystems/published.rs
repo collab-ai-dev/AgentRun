@@ -440,6 +440,18 @@ impl PublishedReader {
             });
         }
 
+        // The checkpoint's toolkits, which the start takes at their indexes.
+        let toolkits = root
+            .toolkits
+            .as_ref()
+            .map(|text| serde_json::from_str::<crate::entry::toolkits::ToolkitStart>(text.as_str()))
+            .transpose()
+            .map_err(|error| {
+                unavailable(format!(
+                    "the toolkits of the root of {} do not read: {error}",
+                    asked.artifact
+                ))
+            })?;
         let size = match asked.size {
             Some(size) => size,
             None => Size::new(1, 1).map_err(|error| EngineError::invalid(error.to_string()))?,
@@ -480,6 +492,7 @@ impl PublishedReader {
                     disks: Vec::new(),
                 }),
                 holes,
+                toolkits,
             },
             disks,
         ))

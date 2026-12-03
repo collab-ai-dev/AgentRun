@@ -425,6 +425,26 @@ fn direct(
         Dir::Write => POLLOUT,
     };
     let nonblocking = nonblocking(f);
+    // A socket's wait ends at its receive or send timeout (`EAGAIN`).
+    let timeout = if kind == FileKind::Socket {
+        crate::net::tokens::socket_of(f).and_then(|s| match dir {
+            Dir::Read => s.rcvtimeo(),
+            Dir::Write => s.sndtimeo(),
+        })
+    } else {
+        None
+    };
+    let deadline = match timeout {
+        None => None,
+        Some(crate::net::Timeout::Now) => Some(Deadline {
+            at_ns: 0,
+            slack: false,
+        }),
+        Some(crate::net::Timeout::After(ns)) => Some(Deadline {
+            at_ns: crate::platform::monotonic_ns(&**ctx.kernel.host()).saturating_add(ns),
+            slack: false,
+        }),
+    };
     let base = offset.unwrap_or(0);
     let mut first = standing(ctx);
     let mut done = 0u64;
@@ -464,7 +484,7 @@ fn direct(
                 if done > 0 && dir == Dir::Read {
                     break;
                 }
-                match wait_fd(ctx, fd, poll_for, None) {
+                match wait_fd(ctx, fd, poll_for, deadline) {
                     Ok(()) => {}
                     Err(w) => return if done > 0 { Ok(done) } else { Err(w) },
                 }

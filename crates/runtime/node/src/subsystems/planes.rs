@@ -402,6 +402,33 @@ pub trait MountPlane: Send + Sync {
     ) {
     }
 
+    /// The live filesystems a checkpoint of `sandbox` detaches around its capture and attaches
+    /// again after it: each device and where the guest mounts it, in name order. None on a
+    /// backend whose guests mount nothing.
+    fn checkpoint_filesystems(
+        &self,
+        _sandbox: SandboxId,
+    ) -> Vec<agentrun_mounts::checkpoint::LiveFilesystem> {
+        Vec::new()
+    }
+
+    /// Holds the live filesystems a capture detached, for the run that goes on from it to
+    /// attach again.
+    fn hold_detached(
+        &self,
+        _sandbox: SandboxId,
+        _filesystems: Vec<agentrun_mounts::checkpoint::LiveFilesystem>,
+    ) {
+    }
+
+    /// Takes what [`MountPlane::hold_detached`] held.
+    fn take_detached(
+        &self,
+        _sandbox: SandboxId,
+    ) -> Vec<agentrun_mounts::checkpoint::LiveFilesystem> {
+        Vec::new()
+    }
+
     /// Takes what [`MountPlane::hold_remounts`] held.
     fn take_remounts(
         &self,

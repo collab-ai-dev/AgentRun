@@ -532,6 +532,8 @@ impl FakeDriver {
                 fate: agentrun_vmm_driver::DiskFate::SealedInPlace,
             }],
             description: description.clone(),
+            given_back: Vec::new(),
+            drops_scratch: false,
         };
         (capture, description)
     }
@@ -782,6 +784,27 @@ impl Driver for FakeDriver {
             status: ExitStatus::KILLED,
             already_exited: false,
         })
+    }
+
+    fn attach_fs(
+        &self,
+        _op: OperationId,
+        vm: &FakeVm,
+        _fs: &agentrun_vmm_ir::FsAttachment,
+        _socket: agentrun_vmm_driver::BorrowedEndpoint<'_>,
+    ) -> agentrun_vmm_driver::Result<()> {
+        self.call("attach_fs");
+        self.live(vm, "attach_fs")
+    }
+
+    fn detach_fs(
+        &self,
+        _op: OperationId,
+        vm: &FakeVm,
+        _tag: &str,
+    ) -> agentrun_vmm_driver::Result<()> {
+        self.call("detach_fs");
+        self.live(vm, "detach_fs")
     }
 
     fn snapshot(
@@ -1105,6 +1128,12 @@ pub struct Script {
     pub unmounted_blocks: Vec<(SandboxId, String)>,
     /// Every live filesystem a guest mounted: the sandbox and the tag.
     pub filesystems: Vec<(SandboxId, String)>,
+    /// Every live filesystem a guest unmounted strictly before a checkpoint, and every one it
+    /// mounted again after its device was attached again: the sandbox and the tag.
+    pub unmounted_filesystems: Vec<(SandboxId, String)>,
+    pub remounted_filesystems: Vec<(SandboxId, String)>,
+    /// Guests whose live filesystems a process holds: their strict unmount refuses.
+    pub filesystems_busy: Vec<SandboxId>,
     /// Every mount again after a capture the guest ran on from: the sandbox, its live mounts
     /// and its scratch disks.
     pub mounted_again: Vec<(SandboxId, usize, usize)>,
@@ -1339,6 +1368,43 @@ impl GuestAgent for FakeGuest {
         let mut script = self.script.lock();
         for fs in filesystems {
             script.filesystems.push((target.sandbox_id, fs.tag.clone()));
+        }
+        Ok(())
+    }
+
+    fn unmount_filesystems(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        filesystems: &[agentrun_mounts::plane::GuestFilesystem],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        let mut script = self.script.lock();
+        if script.filesystems_busy.contains(&target.sandbox_id) {
+            return Err(GuestError::Unanswered {
+                reason: "busy: held by pid 9".to_owned(),
+            });
+        }
+        for fs in filesystems {
+            script
+                .unmounted_filesystems
+                .push((target.sandbox_id, fs.tag.clone()));
+        }
+        Ok(())
+    }
+
+    fn remount_filesystems(
+        &self,
+        target: &GuestTarget,
+        _key: &str,
+        filesystems: &[agentrun_mounts::plane::GuestFilesystem],
+        _deadline: Instant,
+    ) -> Result<(), GuestError> {
+        let mut script = self.script.lock();
+        for fs in filesystems {
+            script
+                .remounted_filesystems
+                .push((target.sandbox_id, fs.tag.clone()));
         }
         Ok(())
     }
@@ -2697,6 +2763,7 @@ impl FakeNode {
             manifest_file: None,
             served: None,
             holes: Vec::new(),
+            toolkits: record.toolkits,
         }
     }
 
@@ -2958,6 +3025,91 @@ pub fn live_mounts(dir: &Path, max: u32) -> Arc<crate::subsystems::PlaneMounts> 
         agentrun_mounts::PlaneSettings::new(host("scratch-deltas"), 1 << 40),
     );
     Arc::new(crate::subsystems::PlaneMounts::new(Arc::new(plane)))
+}
+
+/// An exporter that serves every directory session at one socket.
+#[derive(Debug)]
+pub struct OneSocket(pub HostPath);
+
+impl agentrun_mounts::Provider for OneSocket {
+    fn acquire(
+        &self,
+        _request: &agentrun_mounts::provider::AcquireRequest<'_>,
+    ) -> Result<agentrun_mounts::Endpoint, BoxError> {
+        Ok(agentrun_mounts::Endpoint::Socket {
+            path: self.0.clone(),
+        })
+    }
+
+    fn disposition(
+        &self,
+        _session: &agentrun_mounts::SessionRecord,
+    ) -> Result<agentrun_mounts::provider::AcquireDisposition, BoxError> {
+        Ok(agentrun_mounts::provider::AcquireDisposition::Applied(
+            agentrun_mounts::Endpoint::Socket {
+                path: self.0.clone(),
+            },
+        ))
+    }
+
+    fn probe(
+        &self,
+        _session: &agentrun_mounts::SessionRecord,
+    ) -> Result<agentrun_mounts::provider::Health, BoxError> {
+        Ok(agentrun_mounts::provider::Health::Healthy)
+    }
+
+    fn reacquire(
+        &self,
+        request: &agentrun_mounts::provider::AcquireRequest<'_>,
+    ) -> Result<agentrun_mounts::Endpoint, BoxError> {
+        self.acquire(request)
+    }
+
+    fn release(&self, _session: &agentrun_mounts::SessionRecord) -> Result<(), BoxError> {
+        Ok(())
+    }
+}
+
+/// A mount plane of a backend that hotplugs vhost-user-fs (Cloud Hypervisor's matrix), whose
+/// exporter serves every directory at `<dir>/fs.sock` (a file, which the node observes).
+pub fn filesystem_mounts(dir: &Path) -> Arc<crate::subsystems::PlaneMounts> {
+    let host = |name: &str| HostPath::from_path(&dir.join(name)).unwrap();
+    fs::write(dir.join("fs.sock"), b"").unwrap();
+    let plane = agentrun_mounts::MountPlane::new(
+        Arc::new(agentrun_mounts::MemoryLedger::new()),
+        agentrun_mounts::Providers::new(Arc::new(agentrun_mounts::ScratchBases::new(
+            host("scratch-bases"),
+            Arc::new(NoFormat),
+        )))
+        .with_exporter(Arc::new(OneSocket(host("fs.sock")))),
+        agentrun_mounts::credential::Credentials::new(None),
+        Arc::new(agentrun_mounts::scratch::SparseDeltas),
+        CapabilityMatrix::cloud_hypervisor(),
+        agentrun_mounts::PlaneSettings::new(host("scratch-deltas"), 1 << 40),
+    );
+    plane.reconcile(&|_| false).unwrap();
+    Arc::new(crate::subsystems::PlaneMounts::new(Arc::new(plane)))
+}
+
+/// A live filesystem `work` at `/workspace`: the host directory `<dir>/shared`.
+pub fn shared_directory(dir: &Path) -> agentrun_mounts::Declaration {
+    let shared = dir.join("shared");
+    fs::create_dir_all(&shared).unwrap();
+    agentrun_mounts::Declaration::new(agentrun_mounts::DeclarationFields {
+        name: agentrun_mounts::MountName::parse("work").unwrap(),
+        guest_path: agentrun_domain::GuestPath::parse("/workspace").unwrap(),
+        source: agentrun_mounts::Source::HostDirectory(
+            agentrun_mounts::declaration::HostDirectory {
+                path: HostPath::from_path(&shared).unwrap(),
+                access: agentrun_domain::MountAccess::Exclusive,
+            },
+        ),
+        snapshot_policy: agentrun_mounts::declaration::SnapshotPolicy::Excluded,
+        device_profile: None,
+        cache: None,
+    })
+    .unwrap()
 }
 
 /// A live mount `name` at `path` of the volume `volume` of provider `s3`.

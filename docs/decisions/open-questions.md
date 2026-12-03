@@ -1368,7 +1368,13 @@ derivation's rules say. The base's data is sought once per base file (keyed by i
 checkpoint manifest (`discarded`), but step 3's hand-back of given-back spans over base data to the base would have the table map the base
 under a lower layer that owns those pages, which no ownership map expresses and the table, a function of the maps, cannot derive: the
 hand-back needs either a writer mark that reads through to the base or a table that is not the maps' function. Until that is decided
-the plan does not take given-back ranges. A chain over a remote part stays unplanned on this build: its merge's pages are read from the
+the plan does not take given-back ranges. *(Since, reading taken: the plan classifies each page by its owner below the writer, so a
+page given back "over base data" is one no lower layer owns and the base holds data at; one a lower layer owns with data is given
+back over a layer, and one that already reads as zero below stays as it is. The hand-back of step 3 is then the writer not marking
+those pages: the table, still a function of the maps, maps the base there, and no lower layer is mapped under. The plan takes the
+Firecracker driver's given-back ranges (the capture's `given_back`, the manifest's `discarded`), marks each over data owned zero,
+and, above the cap, leaves the smallest spans made only of pages given back over base data unmarked first, at most count − cap of
+them, before any merge.)* A chain over a remote part stays unplanned on this build: its merge's pages are read from the
 part's device, which only the remote process serves (Linux).
 
 ### Where a running guest's memory fold waits
@@ -1720,6 +1726,58 @@ A capture writes into the staging directory `.<checkpoint>.tmp`; a sealed delta 
 checkpoint directory. **Reading taken**: the hold of a staging directory is its final name; the Firecracker driver named the delta for
 the operation, which the node never found.
 
+### The memory form of each capture
+
+[node/memory/README.md](../node/memory/README.md#memory-forms-of-a-checkpoint) makes every capture but a startup build's
+Layered, a booted guest's over the empty base, while the node asked every capture for an image, which Firecracker allows only at a
+booted guest's first capture, so a second snapshot, a capture after a resume and a fork of a resumed guest all failed. **Reading
+taken**: a booted guest's first capture is an image (the VMM writes the pages written since boot into a sparse file of the guest's
+size: the same bytes as a layer over the empty base, at no copy); every later capture is a layer. A restore of an image stands a
+memory writer on it (the image linked into the run's chain directory as `memory.base`, a writer of its size over it), and a guest
+that runs on after a capture stands a new writer on what that capture held (its image, or the sealed layer laid out as the hold
+keeps the chain). The node asks for a layer exactly where the run stands a writer. A node over Cloud Hypervisor, which writes full
+images, stands none. The simulated backend now refuses an image where Firecracker does.
+
+### The base command line a node file leaves out
+
+[guest/boot-contract.md](../guest/boot-contract.md) gives a default base command line; the node used an empty one, so every guest
+printed its boot on a serial console. **Reading taken**: the default is the page's line without the `root=` the driver renders
+(`agentrun_root` names the root here).
+
+### Disk queues on Cloud Hypervisor
+
+[vmm/cloud-hypervisor.md](../vmm/cloud-hypervisor.md) gives a writable disk `disk_queues` (4) queues; the pinned VMM refuses
+`vm.boot` of a disk with more queues than boot vCPUs ("Queue count (4) must not exceed boot vCPUs (1)"), so every guest of fewer
+than 4 vCPUs failed to boot with an empty log. **Reading taken**: as on Firecracker, one queue per boot vCPU up to `disk_queues`.
+
+### A create whose node failed it after its report
+
+A create a node took (`creating`) leaves the scheduler's charge once the node's state report shows it; when the node then failed
+the create for a host fault, the scheduler's requeue found no charge and the API answered `500 internal`. **Reading taken**: such a
+create enters its tenant's queue again with the grant of its failed attempt (the next grant raises its generation), and is retried
+or answered `capacity_unavailable` as any host fault is.
+
+### An egress worker of a removed node
+
+A worker's unit restarts always; once its node's system directory is gone the unit failed every 200 ms forever (`226/NAMESPACE`:
+its bound paths are gone). **Reading taken**: the unit restarts on every exit but three it can never recover from: its executable
+gone (`203`), its sandbox's paths gone (`226`), and a worker that finds its version's settings file gone (`78`, which it answers
+before anything else).
+
+### The vCPU cgroup proof's VM
+
+[lifecycle/resize.md](../lifecycle/resize.md) defines the vCPU cgroup proof but no page says what the VM boots. **Reading taken**: at
+control-process start, before the node serves, a VM of 2 vCPUs and 128 MiB in a resizable process whose `vcpus` child is capped at
+one, booted on `vmm.firecracker.kernel` with no drive and `console=off panic=0` (its kernel stops at its missing root and its vCPU
+threads stay); the proof passes when both `fc_vcpu` threads, and no other thread named for the VMM, are in the child. The memory
+hotplug proofs stay unrun: a sandbox whose memory grows or shrinks is refused.
+
+### `SetOnlineMemory` in the Linux agent
+
+**Meanwhile**: the agent waits until the plugged memory is online (`System RAM (virtio_mem)` ranges of `/proc/iomem`) and answers;
+it does not yet commit the ranges to its reclaim, raise `/dev/shm` or write `memory.max` of `user` again. `SetOnlineVcpus` is as
+written.
+
 ## Found while running the sentry on the switcher
 
 ### Opens of `/proc/<pid>/fd/N`
@@ -1818,6 +1876,71 @@ A confined sentry runs as the child of its own PID namespace, so the process ID 
 owners must name (`F_SETOWN_EX` refused `ESRCH`, and no `SIGIO` reached the watcher). **Reading taken**: the host reads the process ID
 again after confinement.
 
+### The credentials of a stream part that carried no identity
+
+[sentry/network-and-ipc.md](../sentry/network-and-ipc.md#sender-identity) named the sender of an unread part before a part the
+guest shows with PID 0. A read that exactly filled its buffers keeps its sender for the rest of its part, but the guest cannot
+tell whether the part had a rest: the next part, written while the reader had no `SO_PASSCRED`, came with no identity.
+**Reading taken**: a part the guest shows with PID 0 is nobody's, whatever the unread sender; a part with the guest's PID is the
+unread part's sender, else the peer's. A bound socket's listener is keyed by its socket file, looked up through the held
+directory (the walk follows no magic link), so connections made through a path pair their halves as a socket pair does.
+
+### Writes of `ip_local_port_range`
+
+gVisor's stress and port-exhaustion cases narrow `/proc/sys/net/ipv4/ip_local_port_range`. The `/proc/sys` rules make `net/*` the
+guest's, read-only to a tenant (an open for writing `EACCES`). **Reading taken**: it stays read-only: the guest's network
+namespace is the agent's and the guest's services' too, and a tenant changes none of its settings. The 37 cases are listed
+known failures with that reason.
+
+### Change sources
+
+[sentry/architecture.md](../sentry/architecture.md#change-notification) names change sources and their watches; nothing had built
+them. **Reading taken**: the host name, the domain name and every other sysctl are three sources of the sentry, a view's mounts a
+fourth of each view (raised by each change of its table). A `/proc/sys` file, `mounts` and `mountinfo` keep a watch from their
+open; `poll` answers a change once (`POLLIN | POLLPRI | POLLERR | POLLRDNORM`) and else the file's own events, and an `epoll`
+watches the watch's eventfd and answers the change once, `EPOLLERR` always among it. An `epoll` interest asking the file's own
+readable events gets them only with a change.
+
+### `mountinfo` roots and parents
+
+**Reading taken**: a bind shows its root as the bound directory's path below its filesystem's root (a bind of a bind adds its
+own path); the root of a namespace shows parent 1, an ID no mount has (mount IDs are even, the cgroup2 lines odd above 1), as a
+namespace root over a hidden mount shows it, so a program that looks for the kernel's first root filesystem does not find it.
+
+### Detached trees as targets
+
+[sentry/files-and-paths.md](../sentry/files-and-paths.md#the-descriptor-mount-api) refused a move into a detached tree; Linux
+6.18 takes a detached tree onto a place of another one. **Reading taken**: a detached tree a descriptor holds moves onto a place
+of another detached tree of the same view (`ELOOP` into itself); an attached mount still does not. A descriptor whose mount a
+detaching unmount took out answers `EINVAL` as a place. `open_tree` of a regular file holds that file (an `O_PATH` open of it),
+and `/proc/self/fd/N` of a regular file names its view place for the mount calls.
+
+### Fresh `proc` and `sysfs` in a child user namespace
+
+The reveal rule of the mount rules was not built. **Reading taken**: in a view a child user namespace owns, a fresh `proc` or
+`sysfs` (by `mount` or `fsmount`) needs a mount of the tree's root that shows it whole: its locked read-only flag (or a
+read-only superblock) needs a read-only new mount, and no locked mount below it may cover anything but the empty `/proc/fs`; the
+new mount keeps that mount's locked read-only flag. Else `EPERM`.
+
+### The dump flag of a script and the memory's user namespace
+
+**Reading taken**: only the program that runs and its ELF interpreter decide the dump flag; an execute-only script whose
+interpreter the caller may read stays dumpable. An image that some file of the exec makes undumpable belongs to the nearest user
+namespace (from the caller's) that maps that file's owner and group; an attach or a peek of an undumpable image needs
+`CAP_SYS_PTRACE` over that namespace. A fork keeps the dump flag and the namespace. An exec whose filesystem context a live thread
+of another process shares is unsafe, as the kernel's `LSM_UNSAFE_SHARE`.
+
+### `fs.nr_open`
+
+**Reading taken**: a written `fs.nr_open` bounds `RLIMIT_NOFILE` at `setrlimit`; a descriptor table takes numbers up to the soft
+limit, bounded only by the most `fs.nr_open` may become (2,147,483,584).
+
+### Argument copies
+
+**Reading taken**: the Linux platform writes the call table's descriptors at each thread's first enter and answers a handler's
+lookup from the copies of the thread's last system call exit of the same space; a fault, a signal, a kick, another enter, a
+drop (traced exit, slow signal delivery, exec) and a thread's reuse end them.
+
 ## Found while building exports, toolkit mounts and live mounts in a guest
 
 ### The export server's reader of an image
@@ -1855,7 +1978,12 @@ call extended. A take of warm stock holds the images before any stock moves, ope
 admission carries none) and has the guest mount the toolkits after its live mounts. **Meanwhile**: a restore on another node does not
 carry toolkit mounts or exports (its specification's are not admitted). *(Since: a restore of a specification (an archived resume, a move's
 target) takes its toolkit mounts, export path and exports at their indexes; a restore of a published snapshot through
-`NodeRestoreSnapshot*` still carries none, since those starts name no toolkit field on the wire.)*
+`NodeRestoreSnapshot*` still carries none, since those starts name no toolkit field on the wire.)* *(Since, reading taken: no wire
+field carries them, since the page has a create from a checkpoint take the checkpoint's toolkits and the API server holds none of
+them: the node's checkpoint record keeps the captured run's toolkit mounts, export path and exports, the publication writes them as
+the root's `toolkits`, and a restore that fetches the publication keeps them in the fetched closure's record. A create from a
+checkpoint whose start names none takes the checkpoint's, holds each image and serves the same indexes; a start that names its own
+(a restore of a specification) keeps them.)*
 
 ### An overlay over an NFS lower on the test host
 
@@ -1912,6 +2040,14 @@ again (their servers acquired again where the capture released them), reopens th
 mount them and the parked disks again, under keys of the operation so a later attempt is not answered from an earlier one.
 **Meanwhile**: a restore of a capture that dropped the disks lays out their checkpointed drives as before and sends no `mount_block`, so
 its guest keeps the parked paths until the disks are mounted again; the devices a capture's unmount named are held in memory alone.
+*(Since, reading taken: the seal of a capture that drops the disks (a pause that archives, moves or takes the disks alone, and every
+snapshot, since any may be a fork's source) holds no chain of a scratch drive and links the drive's shared base into the checkpoint
+as its image, so every restore of it lays a fresh writer over the base: the guest finds an empty disk with the declared root again.
+A restore of the run's own checkpoint (a resume, a cold boot of the disks alone) has the guest mount each scratch disk from the
+restored VM's drive with its fresh root before the live mounts, computed from the declarations and the restored layout, not from
+memory; a disk the capture kept the agent answers as mounted. **Still open**: a restore on another node (an archived resume, a
+move's target, a fork child) refuses a scratch disk at its admission, as a restore's start carries live mounts alone; a recovery
+that seals a capture again seals it as keeping the disks.)*
 
 ### Live filesystems in a boot and at a capture
 
@@ -1919,4 +2055,11 @@ its guest keeps the parked paths until the disks are mounted again; the devices 
 barrier has the agent mount each by its tag (`mount_filesystems`, `coldplug`, waiting up to 10 s for the device) before the scratch
 disks; any other start still refuses one before any side effect. **Meanwhile**: the checkpoint of a VM with live filesystems (detach each
 device, wait until the guest reports it absent, reattach after) is in `agentrun-mounts` but no engine path drives it, so a sandbox with
-a live filesystem is not captured (`not_capturable`, `live_fs_checkpoint`).
+a live filesystem is not captured (`not_capturable`, `live_fs_checkpoint`). *(Since, reading taken: a capture drives it after the live
+mounts' unmounts and before the scratch disks': the guest unmounts each filesystem strictly (`unmount_filesystems`), the driver
+detaches its device, whose detach returns once the VMM no longer lists it (which it drops once the guest gave it up), so the guest
+reports nothing more; a run that goes on (a snapshot, a refusal, a failed pause) has each device attached again, its socket lent
+from the exporter's path, and the guest mount it again (`mount_filesystems`, `restore_reconcile`). A restore of the run's own
+checkpoint attaches each device to the restored VM, which holds none, and has the guest mount it. `live_fs_checkpoint` now refuses
+only a DAX window or a backend without hotplug and vhost-user (Firecracker). **Still open**: a rollback of a detach that fails is
+logged, not quarantined; whether the exporter's daemon outlives a paused VM's disconnect is the exporter's.)*

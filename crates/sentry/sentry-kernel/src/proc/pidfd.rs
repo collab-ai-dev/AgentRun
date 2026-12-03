@@ -105,6 +105,24 @@ impl PidfdNotice {
     }
 }
 
+impl PidfdNotice {
+    /// The task's ID went while the task lives on (a thread that execs takes its leader's ID):
+    /// the pidfds made so far read as reaped, and a later pidfd starts a notice of its own.
+    #[track_caller]
+    pub fn renew(&self, host: &dyn Host) {
+        let old = {
+            let mut s = self.state.lock();
+            if s.stage < ENDED
+                && let Some(w) = &s.write
+            {
+                let _ = host.io_write(w.raw(), &[1], None);
+            }
+            std::mem::take(&mut *s)
+        };
+        drop(old);
+    }
+}
+
 /// A pidfd's object.
 #[derive(Debug)]
 pub struct PidFd {
@@ -146,6 +164,12 @@ pub fn make(ctx: &ThreadContext, target: PidfdTarget, nonblock: bool) -> SysResu
     let host = ctx.kernel.host();
     let source = match &target {
         PidfdTarget::Process(p) => p.proc.pidfd.source(host)?,
+        // A `PIDFD_THREAD` pidfd of the leader polls the process's pipe: it reads at the
+        // process's end, whenever the leader thread ends.
+        PidfdTarget::Thread(t, None) => match t.process() {
+            Some(p) => p.proc.pidfd.source(host)?,
+            None => t.proc.pidfd.source(host)?,
+        },
         PidfdTarget::Thread(t, _) => t.proc.pidfd.source(host)?,
     };
     let status = O_RDWR | if nonblock { O_NONBLOCK } else { 0 };

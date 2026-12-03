@@ -107,7 +107,11 @@ pub fn make(own: &dyn OwnIdentity, path: &[u8], entries: Option<&[Vec<u8>]>) -> 
                     let mut p = full.clone();
                     p.push(b'/');
                     p.extend_from_slice(n);
-                    file(&p)?;
+                    // An entry whose own mirror is a directory already stays one.
+                    match file(&p) {
+                        Err(e) if e == Errno::EISDIR => {}
+                        r => r?,
+                    }
                 }
                 Ok(())
             }
@@ -118,10 +122,16 @@ pub fn make(own: &dyn OwnIdentity, path: &[u8], entries: Option<&[Vec<u8>]>) -> 
 }
 
 fn open(full: &[u8], flags: i32) -> SysResult<i32> {
+    // `openat2` refuses `O_NONBLOCK` beside `O_PATH`.
+    let nonblock = if flags & libc::O_PATH != 0 {
+        0
+    } else {
+        libc::O_NONBLOCK
+    };
     let fd = sys::openat2(
         libc::AT_FDCWD,
         full,
-        (flags | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64,
+        (flags | libc::O_CLOEXEC | nonblock) as u64,
         0,
         RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
     )?;

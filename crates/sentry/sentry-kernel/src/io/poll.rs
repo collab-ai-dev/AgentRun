@@ -150,12 +150,19 @@ pub fn collect(ctx: &ThreadContext, probes: &[Probe], out: &mut Vec<i16>) -> Sys
         ctx.kernel.host().poll(&mut entries, Some(0))?;
         for (k, e) in entries.iter().enumerate() {
             let i = at[k];
-            let queue = probes[i]
-                .file
-                .as_ref()
-                .is_some_and(|f| f.kind == FileKind::MessageQueue);
+            let file = probes[i].file.as_ref();
+            let queue = file.is_some_and(|f| f.kind == FileKind::MessageQueue);
+            // A signalfd whose mirror is stale (its signal taken since) is not ready.
+            let stale = e.revents & POLLIN != 0
+                && file.is_some_and(|f| {
+                    f.kind == FileKind::SignalFd
+                        && crate::io::file::object_as::<crate::signals::SignalFd>(f)
+                            .is_some_and(|s| s.stale(&**ctx.kernel.host()))
+                });
             out[i] = if queue {
                 with_norm(e.revents) & probes[i].events
+            } else if stale {
+                e.revents & !(POLLIN | POLLRDNORM)
             } else {
                 e.revents
             };

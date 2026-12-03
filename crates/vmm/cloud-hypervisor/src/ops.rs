@@ -609,6 +609,8 @@ impl Inner {
             memory_bytes: description.memory_bytes(),
             disks,
             description,
+            given_back: Vec::new(),
+            drops_scratch: false,
         })
     }
 

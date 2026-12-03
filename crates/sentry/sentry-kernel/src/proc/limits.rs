@@ -93,7 +93,16 @@ pub fn setrlimit(ctx: &mut ThreadContext) -> SysResult<u64> {
         privileged,
         ctx.kernel.pseudo.sysctl_value(b"fs/nr_open"),
     )?;
+    watch_cpu_limit(ctx, &Arc::clone(&ctx.process), resource, new);
     Ok(0)
+}
+
+/// A finite `RLIMIT_CPU` puts the process on the CPU tick, which enforces it.
+fn watch_cpu_limit(ctx: &ThreadContext, process: &Arc<Process>, resource: u32, new: Rlimit) {
+    if resource == crate::task::rlimit::RLIMIT_CPU && new.soft != crate::task::rlimit::RLIM_INFINITY
+    {
+        crate::time::watch_cpu(&ctx.kernel, process);
+    }
 }
 
 /// `prlimit64`: the new limit is read first; the process by a process or a thread ID of the
@@ -140,13 +149,17 @@ pub fn prlimit64(ctx: &mut ThreadContext) -> SysResult<u64> {
         }
     }
     let old = match new {
-        Some(n) => set_limit(
-            &target,
-            resource,
-            n,
-            privileged,
-            ctx.kernel.pseudo.sysctl_value(b"fs/nr_open"),
-        )?,
+        Some(n) => {
+            let old = set_limit(
+                &target,
+                resource,
+                n,
+                privileged,
+                ctx.kernel.pseudo.sysctl_value(b"fs/nr_open"),
+            )?;
+            watch_cpu_limit(ctx, &target, resource, n);
+            old
+        }
         None => target.state.lock().rlimits.get(resource),
     };
     if old_addr != 0 {

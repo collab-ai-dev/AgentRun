@@ -453,6 +453,7 @@ impl Backend for KernelBackend {
             id: new_mount_id(),
             parent: 0,
             path: path.as_bytes().into(),
+            root_path: Arc::from(&b"/"[..]),
             source: Source::Real {
                 root: HostFd::new(fd, Arc::clone(host)),
                 file: None,

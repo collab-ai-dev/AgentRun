@@ -340,6 +340,58 @@ impl GuestAgent for LinkedGuest {
         }
     }
 
+    fn unmount_filesystems(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        filesystems: &[agentrun_mounts::plane::GuestFilesystem],
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        use agentrun_guest_wire::operations::UnmountFilesystemsRequest;
+        if filesystems.is_empty() {
+            return Ok(());
+        }
+        let request = UnmountFilesystemsRequest {
+            generation: target.generation.0,
+            mounts: virtio_fs_mounts(filesystems),
+        };
+        let key = mount_key(target, &format!("unmount-filesystems:{key}"));
+        let bound = deadline.saturating_duration_since(Instant::now());
+        match self.ask(
+            target,
+            &key,
+            AgentRequest::UnmountFilesystems(request),
+            bound,
+        )? {
+            AgentResponse::FilesystemsUnmounted(_) => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    fn remount_filesystems(
+        &self,
+        target: &GuestTarget,
+        key: &str,
+        filesystems: &[agentrun_mounts::plane::GuestFilesystem],
+        deadline: Instant,
+    ) -> Result<(), GuestError> {
+        use agentrun_guest_wire::operations::{FilesystemMountMode, MountFilesystemsRequest};
+        if filesystems.is_empty() {
+            return Ok(());
+        }
+        let request = MountFilesystemsRequest {
+            generation: target.generation.0,
+            mode: FilesystemMountMode::RestoreReconcile,
+            mounts: virtio_fs_mounts(filesystems),
+        };
+        let key = mount_key(target, &format!("mount-filesystems-again:{key}"));
+        let bound = deadline.saturating_duration_since(Instant::now());
+        match self.ask(target, &key, AgentRequest::MountFilesystems(request), bound)? {
+            AgentResponse::FilesystemsMounted(_) => Ok(()),
+            other => Err(unexpected(&other)),
+        }
+    }
+
     fn unmount_live(
         &self,
         target: &GuestTarget,
@@ -908,6 +960,20 @@ impl GuestAgent for LinkedGuest {
             other => Err(unexpected(&other)),
         }
     }
+}
+
+/// The guest's view of live filesystems: each tag at its mount point.
+fn virtio_fs_mounts(
+    filesystems: &[agentrun_mounts::plane::GuestFilesystem],
+) -> Vec<agentrun_guest_wire::operations::VirtioFsMount> {
+    filesystems
+        .iter()
+        .map(|fs| agentrun_guest_wire::operations::VirtioFsMount {
+            tag: fs.tag.clone(),
+            mount_point: fs.guest_path.as_str().to_owned(),
+            read_only: fs.read_only,
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -534,17 +534,24 @@ fn lifecycle_capture_again() -> Outcome {
         mark(&client, &id, "one").await?;
         let first = snapshot(&client, &id).await?;
         mark(&client, &id, "two").await?;
-        snapshot(&client, &id).await.map_err(|e| format!("the second snapshot: {e}"))?;
+        snapshot(&client, &id)
+            .await
+            .map_err(|e| format!("the second snapshot: {e}"))?;
         marked(&client, &id, "two", "after the second snapshot").await?;
         let paused = pause(&client, &id, json!({})).await?;
-        ensure!(paused == "paused", "the pause after two snapshots answers `{paused}`");
+        ensure!(
+            paused == "paused",
+            "the pause after two snapshots answers `{paused}`"
+        );
         client
             .resume_sandbox(&id, &model::<ResumeRequest>(json!({}))?)
             .await
             .ctx("resume")?;
         marked(&client, &id, "two", "after the resume").await?;
         mark(&client, &id, "three").await?;
-        snapshot(&client, &id).await.map_err(|e| format!("the snapshot after the resume: {e}"))?;
+        snapshot(&client, &id)
+            .await
+            .map_err(|e| format!("the snapshot after the resume: {e}"))?;
         let paused = pause(&client, &id, json!({})).await?;
         ensure!(paused == "paused", "the second pause answers `{paused}`");
         client
@@ -1217,7 +1224,18 @@ fn burst_simulated() -> Outcome {
     let client = node.client()?;
     node.block_on(async {
         let request = crate::steps::boot_request()?;
-        let answers = futures_join((0..50).map(|_| client.create_sandbox(&request))).await;
+        // `AGENTRUN_ACCEPTANCE_BURST` sizes the burst below 50 to find where a host stops
+        // serving it; the scenario as named is 50.
+        let count = std::env::var("AGENTRUN_ACCEPTANCE_BURST")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(50u32);
+        let started = std::time::Instant::now();
+        let answers = futures_join((0..count).map(|_| client.create_sandbox(&request))).await;
+        eprintln!(
+            "a burst of {count} creates answered in {} ms",
+            started.elapsed().as_millis()
+        );
         let mut ids = Vec::new();
         for answer in answers {
             match answer {

@@ -634,14 +634,15 @@ impl HostNet for LinuxHost {
     /// in that directory, since the walk follows no magic link; any other path as it is.
     fn net_unix_key(&self, path: &[u8]) -> SysResult<(u64, u64)> {
         let flags = (libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64;
-        let held = path
-            .strip_prefix(b"/proc/self/fd/")
-            .and_then(|rest| {
-                let slash = rest.iter().position(|&b| b == b'/')?;
-                let dir = std::str::from_utf8(&rest[..slash]).ok()?.parse::<i32>().ok()?;
-                let name = &rest[slash + 1..];
-                (!name.is_empty() && !name.contains(&b'/')).then_some((dir, name))
-            });
+        let held = path.strip_prefix(b"/proc/self/fd/").and_then(|rest| {
+            let slash = rest.iter().position(|&b| b == b'/')?;
+            let dir = std::str::from_utf8(&rest[..slash])
+                .ok()?
+                .parse::<i32>()
+                .ok()?;
+            let name = &rest[slash + 1..];
+            (!name.is_empty() && !name.contains(&b'/')).then_some((dir, name))
+        });
         let fd = match held {
             Some((dir, name)) => sys::openat2(dir, name, flags, 0, RESOLVE_NO_MAGICLINKS)?,
             None => sys::openat2(-100, path, flags, 0, RESOLVE_NO_MAGICLINKS)?,

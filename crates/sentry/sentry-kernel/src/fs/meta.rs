@@ -121,7 +121,8 @@ fn stat_any(
             let f = by_fd(ctx, dirfd)?;
             let stat = stat_file(ctx, &f)?;
             let mount_root = match (&f.path, mount_of(ctx, f.mount, f.path.as_deref())) {
-                (Some(p), Some(m)) => &m.path == p && !m.is_file(),
+                // A mount of one file has the file as its root.
+                (Some(p), Some(m)) => &m.path == p,
                 _ => false,
             };
             Ok(Found {
@@ -134,7 +135,7 @@ fn stat_any(
             Ok(Found {
                 stat: path::stat_target(ctx, t, follow)?,
                 mount: t.mount.id,
-                mount_root: t.at_mount_root() && t.path.as_slice() == &*t.mount.path,
+                mount_root: t.path.as_slice() == &*t.mount.path,
             })
         }),
     }

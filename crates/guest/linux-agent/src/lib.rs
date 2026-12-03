@@ -8,12 +8,14 @@
 pub mod android;
 pub mod application;
 pub mod cgroup;
+pub mod cpus;
 pub mod env_exec;
 pub mod env_file;
 pub mod error;
 pub mod freeze;
 pub mod guard;
 pub mod log;
+pub mod memory;
 pub mod metadata;
 pub mod metrics;
 pub mod mounts;

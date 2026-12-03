@@ -138,6 +138,7 @@ pub(crate) fn checkpoint_record(
         generation: record.execution_generation.0,
         disk_chain,
         memory_chain: None,
+        toolkits: crate::entry::toolkits::captured_toolkits(entry),
     }
 }
 

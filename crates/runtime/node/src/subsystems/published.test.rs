@@ -215,6 +215,48 @@ fn a_root_that_binds_another_artifact_or_manifest_is_refused() {
     assert!(reader.checkpoint(&wrong).is_err());
 }
 
+/// A root that carries the checkpoint's toolkits hands them to the start, which takes the
+/// checkpoint's toolkit mounts, export path and exports; a root without them hands none, and
+/// toolkits that do not read as a start's refuse the root.
+#[test]
+fn a_root_s_toolkits_are_the_checkpoint_s() {
+    let artifact = ArtifactId::new_v7(false, tenant());
+    let files: &[(&str, &[u8])] = &[("manifest.json", b"{}")];
+    let (root, stored) = root_of(artifact, files, &[], None);
+    let (_, reader) = reader_of(stored);
+    let (checkpoint, _) = reader.checkpoint(&asked(artifact, &root)).unwrap();
+    assert_eq!(checkpoint.toolkits, None);
+
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let text = format!(
+        concat!(
+            r#"{{"mounts":[{{"toolkit":"tk-tools","digest":"{d}","size_bytes":10,"#,
+            r#""path":"/opt/tools","mode":"ro","index":0}}],"export_path":"/exports","#,
+            r#""exports":[{{"toolkit":"tk-data","name":"data","digest":"{d}","size_bytes":7,"index":1}}]}}"#
+        ),
+        d = digest
+    );
+    let (mut root, _) = root_of(artifact, files, &[], None);
+    root.toolkits = Some(agentrun_artifact_format::RawJson::parse(&text).unwrap());
+    let (_, reader) = reader_of(root.encode(&[]).unwrap());
+    let (checkpoint, _) = reader.checkpoint(&asked(artifact, &root)).unwrap();
+    let toolkits = checkpoint.toolkits.unwrap();
+    assert_eq!(toolkits.mounts.len(), 1);
+    assert_eq!(toolkits.mounts[0].toolkit, "tk-tools");
+    assert_eq!(toolkits.export_path.as_deref(), Some("/exports"));
+    assert_eq!(toolkits.exports.len(), 1);
+    assert_eq!(toolkits.exports[0].index, 1);
+
+    let (mut root, _) = root_of(artifact, files, &[], None);
+    root.toolkits = Some(agentrun_artifact_format::RawJson::parse(r#"{"mounts":7}"#).unwrap());
+    let (_, reader) = reader_of(root.encode(&[]).unwrap());
+    let error = reader.checkpoint(&asked(artifact, &root)).unwrap_err();
+    assert_eq!(
+        error.status_code(),
+        agentrun_error::StatusCode::Internal(agentrun_error::InternalCode::ArtifactUnavailable)
+    );
+}
+
 #[test]
 fn a_root_that_names_another_disk_chain_than_the_descriptor_is_refused() {
     let artifact = ArtifactId::new_v7(false, tenant());

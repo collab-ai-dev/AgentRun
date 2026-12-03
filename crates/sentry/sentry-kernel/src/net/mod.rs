@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub use netns::NetNamespace;
-pub use socket::{Identity, Socket, UnixHalf};
+pub use socket::{Identity, Socket, Timeout, UnixHalf};
 
 use crate::fs::fd::OpenFile;
 use crate::kernel::Kernel;

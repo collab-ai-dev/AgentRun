@@ -69,6 +69,8 @@ pub struct RemoteCheckpoint {
     pub served: Option<ServedClosure>,
     /// The closure's files a served chain stands for, each laid out as a hole of its size.
     pub holes: Vec<(String, u64)>,
+    /// The checkpoint's toolkit mounts, export path and exports, as its root carries them.
+    pub toolkits: Option<crate::entry::toolkits::ToolkitStart>,
 }
 
 /// A file of a closure whose bytes the start holds.
@@ -489,6 +491,7 @@ impl<D: Driver + 'static> Engine<D> {
             generation: 0,
             disk_chain: None,
             memory_chain: None,
+            toolkits: remote.toolkits.clone(),
         };
         let sealing = record_checkpoint(core, *artifact_id, SNAPSHOT_KIND, &record, &operation)?;
         kp::kp_rr1(&operation);

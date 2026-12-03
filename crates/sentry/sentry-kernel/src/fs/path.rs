@@ -182,6 +182,10 @@ pub fn dir_base(file: &OpenFile) -> SysResult<Base> {
     if !matches!(file.kind, FileKind::Directory | FileKind::PseudoDir) {
         return Err(Errno::ENOTDIR);
     }
+    // A directory of a process that was reaped names nothing below it.
+    if crate::io::file::sentry_of(file).is_some_and(|o| o.gone()) {
+        return Err(Errno::ESRCH);
+    }
     let path = file.view_path().ok_or(Errno::ENOTDIR)?;
     Ok(Base {
         path,
@@ -436,6 +440,9 @@ pub struct Scope {
     pub resolve: u64,
     /// The move counters' sum at the call's start.
     pub moves: u64,
+    /// The view's generation at the call's start: a mount change since makes a scoped `..`
+    /// answer `EAGAIN` too. 0 checks none.
+    pub mounts: u64,
 }
 
 impl Scope {
@@ -489,6 +496,14 @@ pub fn walk_scoped(
             continue;
         }
         if name == b".." {
+            // Under a scope, a rename or a mount change since the call's start may have moved
+            // `..` above the floor: `EAGAIN`, at the floor too, as the kernel checks.
+            if scope.scoped()
+                && (ctx.kernel.fs.moves() != scope.moves
+                    || (scope.mounts != 0 && view.generation() != scope.mounts))
+            {
+                return Err(Errno::EAGAIN);
+            }
             if !searched.last().copied().unwrap_or(false) {
                 let (kind, t) = probe(ctx, view, &cur)?;
                 if kind != Kind::Dir {
@@ -504,9 +519,6 @@ pub fn walk_scoped(
             }
             if r & RESOLVE_NO_XDEV != 0 && view.is_mount_root(&cur) {
                 return Err(Errno::EXDEV);
-            }
-            if scope.scoped() && ctx.kernel.fs.moves() != scope.moves {
-                return Err(Errno::EAGAIN);
             }
             let up = parent_path(&cur).to_vec();
             cur = up;

@@ -421,6 +421,7 @@ impl<D: Driver + 'static> Engine<D> {
             core,
             &current,
             target.as_ref(),
+            &held.live.vm,
             &operation,
             true,
         );

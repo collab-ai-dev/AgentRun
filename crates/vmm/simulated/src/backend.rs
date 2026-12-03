@@ -22,9 +22,8 @@ use agentrun_vmm_driver::vmm_log::warn_tail;
 use agentrun_vmm_driver::{
     Capture, CaptureForm, CaptureRequest, CapturedDisk, Checkpointed, CreateRequest, Driver,
     DriverError, Ended, ExitStatus, ExitWatch, FileIdentity, HandleBack, MemoryForm, MemorySource,
-    ProbeLine,
-    ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, SnapshotDescription, StartRequest,
-    Vm, VmShape, VmUsage,
+    ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, SnapshotDescription,
+    StartRequest, Vm, VmShape, VmUsage,
 };
 use agentrun_vmm_ir::{
     Adoption, CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerKey, OwnerManifest,
@@ -488,6 +487,8 @@ impl SimBackend {
                 })
                 .collect(),
             description,
+            given_back: Vec::new(),
+            drops_scratch: false,
         })
     }
 
@@ -728,10 +729,11 @@ impl Driver for SimBackend {
                     }
                 }
                 MemorySource::Layers { base, layers, .. } => MemoryState::Layered {
-                    base: HostPath::from_path(base).map_err(|error| {
-                        DriverError::unsupported("restore", error.to_string())
-                    })?,
-                    top: layers.first().and_then(|path| HostPath::from_path(path).ok()),
+                    base: HostPath::from_path(base)
+                        .map_err(|error| DriverError::unsupported("restore", error.to_string()))?,
+                    top: layers
+                        .first()
+                        .and_then(|path| HostPath::from_path(path).ok()),
                     devices: Vec::new(),
                 },
                 _ => MemoryState::BOOTED,

@@ -4,6 +4,8 @@
 //! agentrun-sim --workload scheduling --seed 7 --load-secs 600 --nodes 64 --replicas 5
 //! agentrun-sim --workload all --seeds 1..20 --json
 //! agentrun-sim --workload mobility-workload --seed 7 --sandboxes 64
+//! agentrun-sim --workload cell-workload --seeds 0..50 --rounds 24
+//! agentrun-sim --workload archived-resume,fork-across-nodes --seed 3
 //! ```
 //!
 //! The run is deterministic: the same flags print the same digest. The exit status is 0 when
@@ -15,6 +17,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use agentrun_allocator as _;
+use agentrun_cp_sim::cell::{CELL_ROUNDS, CELL_SCENARIOS, CELL_WORKLOAD};
 use agentrun_cp_sim::mobility::{MOBILITY_SANDBOXES, MOBILITY_WORKLOAD};
 use agentrun_cp_sim::{Report, SimConfig, Simulation, Workload};
 use anyhow::{Context, Result, bail};
@@ -29,12 +32,18 @@ use clap::Parser;
 )]
 struct Flags {
     /// The workload: deadline-workload, node-workload, quota-dst, store-workload, scheduling,
-    /// warm-workload, mobility-workload, or all.
+    /// warm-workload, mobility-workload, cell-workload (every cell scenario), one cell scenario
+    /// (archived-resume, fork-across-nodes, snapshot-rollback, template-distribution,
+    /// warm-frozen, copies-present, create-miss-sync, policy-update, template-publication), or
+    /// all.
     #[arg(long, default_value = "all")]
     workload: String,
     /// Sandboxes the mobility workload lives (32 where none is named).
     #[arg(long)]
     sandboxes: Option<usize>,
+    /// Rounds each cell scenario takes (16 where none is named).
+    #[arg(long)]
+    rounds: Option<usize>,
     /// The seed of one run.
     #[arg(long, default_value_t = 1)]
     seed: u64,
@@ -88,25 +97,31 @@ fn seeds(flags: &Flags) -> Result<Vec<u64>> {
 enum Choice {
     Simulated(Workload),
     Mobility,
+    Cell(&'static str),
 }
 
 fn workloads(flags: &Flags) -> Result<Vec<Choice>> {
     if flags.workload == "all" {
         let mut all: Vec<Choice> = Workload::ALL.into_iter().map(Choice::Simulated).collect();
         all.push(Choice::Mobility);
+        all.extend(CELL_SCENARIOS.into_iter().map(Choice::Cell));
         return Ok(all);
     }
-    flags
-        .workload
-        .split(',')
-        .map(|name| match name.trim() {
-            MOBILITY_WORKLOAD => Ok(Choice::Mobility),
-            name => name
-                .parse::<Workload>()
-                .map(Choice::Simulated)
-                .map_err(anyhow::Error::from),
-        })
-        .collect()
+    let mut chosen = Vec::new();
+    for name in flags.workload.split(',').map(str::trim) {
+        match name {
+            MOBILITY_WORKLOAD => chosen.push(Choice::Mobility),
+            CELL_WORKLOAD => chosen.extend(CELL_SCENARIOS.into_iter().map(Choice::Cell)),
+            name => match CELL_SCENARIOS
+                .into_iter()
+                .find(|scenario| *scenario == name)
+            {
+                Some(scenario) => chosen.push(Choice::Cell(scenario)),
+                None => chosen.push(Choice::Simulated(name.parse::<Workload>()?)),
+            },
+        }
+    }
+    Ok(chosen)
 }
 
 /// Runs the mobility workload under `seed` and prints its report: whether it passed.
@@ -114,6 +129,22 @@ fn run_mobility(flags: &Flags, seed: u64) -> Result<bool> {
     let sandboxes = flags.sandboxes.unwrap_or(MOBILITY_SANDBOXES);
     let report = agentrun_cp_sim::mobility::run(seed, sandboxes)
         .with_context(|| format!("run {MOBILITY_WORKLOAD} with seed {seed}"))?;
+    if flags.json {
+        println!(
+            "{}",
+            serde_json::to_string(&report).context("encode the report")?
+        );
+    } else {
+        print!("{report}");
+    }
+    Ok(report.passed())
+}
+
+/// Runs the cell scenario `scenario` under `seed` and prints its report: whether it passed.
+fn run_cell(flags: &Flags, scenario: &str, seed: u64) -> Result<bool> {
+    let rounds = flags.rounds.unwrap_or(CELL_ROUNDS);
+    let report = agentrun_cp_sim::cell::run(scenario, seed, rounds)
+        .with_context(|| format!("run {scenario} with seed {seed}"))?;
     if flags.json {
         println!(
             "{}",
@@ -168,6 +199,12 @@ fn main() -> ExitCode {
                 Choice::Mobility => {
                     for seed in seeds(&flags)? {
                         passed &= run_mobility(&flags, seed)?;
+                    }
+                    continue;
+                }
+                Choice::Cell(scenario) => {
+                    for seed in seeds(&flags)? {
+                        passed &= run_cell(&flags, scenario, seed)?;
                     }
                     continue;
                 }

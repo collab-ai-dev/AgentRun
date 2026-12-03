@@ -443,6 +443,15 @@ pub(crate) fn restore_own<D: Driver + 'static>(
                 )?);
             }
         };
+        // The booted guest mounts each scratch disk, fresh over its base.
+        let target = core.run_target(
+            sandbox,
+            row.record.tenancy,
+            restore.execution,
+            booted.live.backend_id,
+            booted.live.generation,
+        );
+        crate::entry::capture_mounts::mount_restored_scratch(core, &target, &booted.live.vm);
         return commit_running(
             core,
             row,
@@ -488,6 +497,26 @@ pub(crate) fn commit_restored<D: Driver + 'static>(
     execution: ExecutionId,
     live: LiveVm<D::Vm>,
 ) -> Result<Arc<SandboxEntry>> {
+    // The live filesystems its capture detached: the restored VM holds none of their devices,
+    // so each is attached and the guest mounts it again.
+    let target = core.run_target(
+        row.sandbox_id,
+        row.record.tenancy,
+        execution,
+        live.backend_id,
+        live.generation,
+    );
+    if let Err(error) = crate::entry::capture_mounts::attach_filesystems(
+        core,
+        &target,
+        &live.vm,
+        &operation.operation_id,
+    ) {
+        tracing::error!(sandbox = %row.sandbox_id, %error, "a restored guest's live filesystems were not attached");
+    }
+    // Then each scratch disk, from the restored VM's drive: fresh over its base where the
+    // capture dropped it.
+    crate::entry::capture_mounts::mount_restored_scratch(core, &target, &live.vm);
     commit_running(core, row, operation, execution, live, None)
 }
 

@@ -523,7 +523,10 @@ fn fs_shared_outside(ctx: &ThreadContext) -> bool {
 
 /// The user namespace a new image's memory belongs to: `ns`, walked up while some file the
 /// exec could not read has an owner or group the namespace does not map.
-fn memory_userns(ns: &crate::task::userns::NsRef, owners: &[(u32, u32)]) -> crate::task::userns::NsRef {
+fn memory_userns(
+    ns: &crate::task::userns::NsRef,
+    owners: &[(u32, u32)],
+) -> crate::task::userns::NsRef {
     use crate::task::userns::{from_kernel_gid, from_kernel_uid};
     let mut ns = ns.clone();
     while ns.is_some()

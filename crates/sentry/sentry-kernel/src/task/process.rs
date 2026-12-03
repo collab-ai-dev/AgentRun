@@ -61,6 +61,9 @@ pub struct ProcessState {
     pub claimed: bool,
     pub reaped: bool,
     pub leader_ended: bool,
+    /// The first thread's end waits for a tracer in another process than the parent: the parent
+    /// hears of the end once the tracer's wait reaps it or the tracer ends.
+    pub held_for_tracer: bool,
     /// The signal the parent gets at the end (`SIGCHLD`).
     pub exit_signal: u32,
     pub pdeath_signal: u32,
@@ -115,6 +118,7 @@ impl ProcessState {
             claimed: false,
             reaped: false,
             leader_ended: false,
+            held_for_tracer: false,
             exit_signal: signals::SIGCHLD,
             pdeath_signal: 0,
             comm: [0; 16],

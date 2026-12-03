@@ -114,6 +114,9 @@ pub struct Mount {
     pub parent: u64,
     /// Its place in the view: absolute, with no trailing `/` but the root's.
     pub path: Arc<[u8]>,
+    /// The path of its root in its filesystem, as `mountinfo` shows it: `/` for a mount of a
+    /// filesystem, the bound directory's for a bind.
+    pub root_path: Arc<[u8]>,
     pub source: Source,
     /// The `MS_` flags and the internal marks.
     pub flags: u32,
@@ -142,6 +145,7 @@ impl Mount {
             id: 0,
             parent: 0,
             path: path.into(),
+            root_path: Arc::from(&b"/"[..]),
             source,
             flags,
             locked: 0,
@@ -541,6 +545,8 @@ pub struct View {
     top: Box<TopLinks>,
     table: RwLock<MountTable>,
     generation: AtomicU64,
+    /// The change source of the view's mounts, which `mounts` and `mountinfo` watch.
+    changes: Arc<crate::change::ChangeSource>,
     /// What the view keeps while it lives: a copy's place among the live copies.
     kept: std::sync::OnceLock<Box<dyn std::any::Any + Send + Sync>>,
 }
@@ -579,6 +585,7 @@ impl View {
             top: Box::default(),
             table: RwLock::new(table),
             generation: AtomicU64::new(GENERATION.fetch_add(1, Ordering::Relaxed)),
+            changes: Arc::default(),
             kept: std::sync::OnceLock::new(),
         }
     }
@@ -836,6 +843,12 @@ impl View {
             GENERATION.fetch_add(1, Ordering::Relaxed),
             Ordering::Release,
         );
+        self.changes.changed();
+    }
+
+    /// The change source of the view's mounts.
+    pub fn changes(&self) -> &Arc<crate::change::ChangeSource> {
+        &self.changes
     }
 
     /// Opens a directory of the view for a working directory: the root's descriptor itself at a

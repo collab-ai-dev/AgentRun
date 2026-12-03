@@ -175,7 +175,8 @@ impl DiskCheckpoint {
         fs::set_permissions(&path, permissions).map_err(io)
     }
 
-    /// The capture the seal takes: each writable disk sealed where it is, no memory.
+    /// The capture the seal takes: each writable disk sealed where it is, no memory; the
+    /// scratch disks dropped, since its resume is a boot.
     pub(crate) fn capture(&self, dir: &Path) -> Capture {
         Capture {
             form: CaptureForm::Ends,
@@ -185,6 +186,8 @@ impl DiskCheckpoint {
             memory_bytes: 0,
             disks: Vec::new(),
             description: self.description.clone(),
+            given_back: Vec::new(),
+            drops_scratch: true,
         }
     }
 }

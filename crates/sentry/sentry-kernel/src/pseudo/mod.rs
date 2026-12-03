@@ -55,6 +55,10 @@ pub struct KernelPart {
     max_map_count: AtomicU64,
     /// The key limits and the user namespaces' limit.
     pub values: sysctl::Values,
+    /// The change sources of the host name, the domain name and every other sysctl.
+    pub host_name: Arc<crate::change::ChangeSource>,
+    pub domain_name: Arc<crate::change::ChangeSource>,
+    pub sysctls: Arc<crate::change::ChangeSource>,
 }
 
 impl KernelPart {
@@ -69,6 +73,9 @@ impl KernelPart {
             mount_max: AtomicU64::new(100_000),
             max_map_count: AtomicU64::new(65_530),
             values: sysctl::Values::default(),
+            host_name: Arc::default(),
+            domain_name: Arc::default(),
+            sysctls: Arc::default(),
         })
     }
 

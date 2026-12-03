@@ -74,6 +74,8 @@ pub struct PlaneMounts {
     /// The scratch disks a capture's unmount parked, which the guest mounts again where it runs
     /// on: held in memory alone, as the guest's own record of them is.
     remounts: Mutex<AHashMap<SandboxId, Vec<agentrun_guest_wire::operations::MountBlockRequest>>>,
+    /// The live filesystems a capture detached, which the run that goes on attaches again.
+    detached: Mutex<AHashMap<SandboxId, Vec<agentrun_mounts::checkpoint::LiveFilesystem>>>,
 }
 
 impl std::fmt::Debug for PlaneMounts {
@@ -91,6 +93,7 @@ impl PlaneMounts {
             plane,
             mounted: Mutex::new(AHashMap::new()),
             remounts: Mutex::new(AHashMap::new()),
+            detached: Mutex::new(AHashMap::new()),
         }
     }
 
@@ -177,15 +180,16 @@ impl MountPlane for PlaneMounts {
         let Some(mounted) = self.mounted(&sandbox) else {
             return Ok(());
         };
-        // A checkpoint detaches each live filesystem's device and attaches it again after,
-        // which this node does not drive yet: such a sandbox is not captured.
+        // A checkpoint detaches each live filesystem's device and attaches it again after:
+        // refused for a DAX window, and on a backend without hotplug and vhost-user.
         if self.plane.matrix().backend != Backend::Simulated
-            && let Some(filesystem) = mounted.set.filesystems().next()
+            && let Err(error) = agentrun_mounts::checkpoint::check_live_fs_checkpoint(
+                &mounted.set,
+                self.plane.matrix(),
+                GuestOs::Linux,
+            )
         {
-            return Err(format!(
-                "live_fs_checkpoint: the live filesystem `{}` is not detached around a checkpoint here",
-                filesystem.name()
-            ));
+            return Err(format!("live_fs_checkpoint: {error}"));
         }
         match self
             .plane
@@ -222,6 +226,7 @@ impl MountPlane for PlaneMounts {
 
     fn release(&self, sandbox: SandboxId) -> Result<(), BoxError> {
         self.remounts.lock().remove(&sandbox);
+        self.detached.lock().remove(&sandbox);
         if self.mounted.lock().remove(&sandbox).is_none() {
             return Ok(());
         }
@@ -331,6 +336,46 @@ impl MountPlane for PlaneMounts {
         sandbox: SandboxId,
     ) -> Vec<agentrun_guest_wire::operations::MountBlockRequest> {
         self.remounts.lock().remove(&sandbox).unwrap_or_default()
+    }
+
+    fn checkpoint_filesystems(
+        &self,
+        sandbox: SandboxId,
+    ) -> Vec<agentrun_mounts::checkpoint::LiveFilesystem> {
+        if self.plane.matrix().backend == Backend::Simulated || self.mounted(&sandbox).is_none() {
+            return Vec::new();
+        }
+        let mut rows = match self.plane.ledger().attachments_of(&sandbox) {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(%sandbox, %error, "a sandbox's attachments were not read");
+                return Vec::new();
+            }
+        };
+        rows.sort_by(|a, b| a.declaration.name().cmp(b.declaration.name()));
+        rows.iter()
+            .filter(|row| row.phase.may_hold_device())
+            .filter_map(agentrun_mounts::checkpoint::LiveFilesystem::of)
+            .collect()
+    }
+
+    fn hold_detached(
+        &self,
+        sandbox: SandboxId,
+        filesystems: Vec<agentrun_mounts::checkpoint::LiveFilesystem>,
+    ) {
+        if filesystems.is_empty() {
+            self.detached.lock().remove(&sandbox);
+        } else {
+            self.detached.lock().insert(sandbox, filesystems);
+        }
+    }
+
+    fn take_detached(
+        &self,
+        sandbox: SandboxId,
+    ) -> Vec<agentrun_mounts::checkpoint::LiveFilesystem> {
+        self.detached.lock().remove(&sandbox).unwrap_or_default()
     }
 
     fn capture_unmounts(&self, sandbox: SandboxId, drops_scratch: bool) -> CaptureUnmounts {

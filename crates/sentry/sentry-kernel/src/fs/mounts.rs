@@ -37,6 +37,7 @@ pub fn first_view(host: &Arc<dyn Host>) -> SysResult<View> {
             id: 0,
             parent: 0,
             path: path.into(),
+            root_path: std::sync::Arc::from(&b"/"[..]),
             source: Source::Tree {
                 tree,
                 inner: b"/".as_slice().into(),
@@ -65,6 +66,7 @@ pub fn first_view(host: &Arc<dyn Host>) -> SysResult<View> {
             id: 0,
             parent: 0,
             path: path::lexical(b"/", &b.path).into(),
+            root_path: std::sync::Arc::from(&b"/"[..]),
             source: Source::Real {
                 root: HostFd::new(b.root, Arc::clone(host)),
                 file: b.file.map(Into::into),
@@ -155,10 +157,24 @@ pub(super) fn bind_of(
             }
         }
     };
+    // The bind's root in its filesystem: the source mount's root path and the source's path
+    // below the source mount.
+    let root_path: Arc<[u8]> = match super::view::below(&m.path, &source.path) {
+        Some(rest) if !rest.is_empty() => {
+            let mut p = m.root_path.to_vec();
+            if p.last() != Some(&b'/') {
+                p.push(b'/');
+            }
+            p.extend_from_slice(rest);
+            p.into()
+        }
+        _ => Arc::clone(&m.root_path),
+    };
     Ok(Mount {
         id: new_mount_id(),
         parent: 0,
         path: place.into(),
+        root_path,
         source: src,
         flags,
         locked: m.locked,
@@ -233,6 +249,7 @@ fn mask(ctx: &mut ThreadContext, view: &View, path: &[u8]) -> SysResult<()> {
         id: new_mount_id(),
         parent: 0,
         path: walked.path.as_slice().into(),
+        root_path: std::sync::Arc::from(&b"/"[..]),
         source: Source::Tree {
             tree,
             inner: inner.into(),

@@ -458,21 +458,49 @@ fn reconfigure(ctx: &ThreadContext, c: &FsContextFile) -> SysResult<()> {
     Ok(())
 }
 
-/// The `O_PATH` file that holds a detached tree whose root is `root` at `place`.
-fn tree_file(view: &Arc<View>, root: &Mount, place: &[u8]) -> FileRef {
+/// The `O_PATH` file that holds a detached tree whose root is `root` at `place`: a tree of one
+/// file holds that file (an `O_PATH` open of it), any other its root directory.
+fn tree_file(ctx: &ThreadContext, view: &Arc<View>, root: &Mount, place: &[u8]) -> FileRef {
     let pin = Pin::tree(view, place);
-    let kind = if root.tree().is_some() {
-        FileKind::PseudoDir
-    } else {
-        FileKind::Directory
+    let host = ctx.kernel.host();
+    let one_file = match &root.source {
+        super::view::Source::Real {
+            root: dir,
+            file: Some(name),
+        } => host
+            .open_at(dir.raw(), name, O_PATH | O_NOFOLLOW | O_CLOEXEC, 0, 0)
+            .ok()
+            .map(|(fd, id)| {
+                (
+                    FileKind::of_type(id.kind),
+                    HostFd::new(fd, Arc::clone(host)),
+                    id,
+                )
+            }),
+        _ => None,
+    };
+    let (kind, real, id, status) = match one_file {
+        Some((kind, fd, id)) => (kind, Some(fd), id, O_PATH),
+        None if root.tree().is_some() => (
+            FileKind::PseudoDir,
+            None,
+            FileId::default(),
+            O_PATH | O_DIRECTORY,
+        ),
+        None => (
+            FileKind::Directory,
+            root.root().cloned(),
+            FileId::default(),
+            O_PATH | O_DIRECTORY,
+        ),
     };
     let file = OpenFile::new(OpenFileInit {
         kind,
-        status: O_PATH | O_DIRECTORY,
-        real: root.root().cloned(),
+        status,
+        real,
         path: Some(place.into()),
         mount: root.id,
-        id: FileId::default(),
+        id,
         object: None,
     });
     let _ = file.detached.set((place.into(), pin));
@@ -489,7 +517,7 @@ fn hold_tree(
     let root = mounts.first().cloned().ok_or(Errno::EINVAL)?;
     let place: Vec<u8> = root.path.to_vec();
     view.change(|all| all.extend(mounts.into_iter().map(Arc::new)));
-    let file = tree_file(view, &root, &place);
+    let file = tree_file(ctx, view, &root, &place);
     drop(root);
     fd::install(ctx, file, 0, cloexec).map(|n| n as u64)
 }
@@ -602,8 +630,16 @@ pub fn sys_fsmount(ctx: &mut ThreadContext) -> SysResult<u64> {
             m.made = made.fs.clone();
             m
         }
-        FsType::Proc => tree_mount(Tree::Proc, mnt_flags),
-        FsType::Sysfs => tree_mount(Tree::Sys, mnt_flags),
+        FsType::Proc | FsType::Sysfs => {
+            let tree = if c.ty == FsType::Proc {
+                Tree::Proc
+            } else {
+                Tree::Sys
+            };
+            let mut m = tree_mount(tree, mnt_flags);
+            m.locked |= mount::reveal_rule(&view, tree, mnt_flags)?;
+            m
+        }
         FsType::Mqueue => tree_mount(Tree::Mqueue, mnt_flags),
         FsType::Devpts => {
             let (n, devpts) = made.devpts.clone().ok_or(Errno::EINVAL)?;
@@ -654,7 +690,11 @@ fn place_at(
         let followed = path::followed(&view, Arc::clone(&at));
         let pin = pin.filter(|_| Arc::ptr_eq(&followed, &at));
         let at = followed;
-        let place = walk_at(ctx, super::types::AT_FDCWD, &at, false, true)?;
+        // A mount a detaching unmount took out is in no tree: `EINVAL`.
+        let place = match walk_at(ctx, super::types::AT_FDCWD, &at, false, true) {
+            Err(e) if e == Errno::ENOENT && is_detached(&at) => return Err(Errno::EINVAL),
+            r => r?,
+        };
         return Ok((place, pin));
     }
     let place = walk_at(ctx, dirfd, &p, follow, true)?;
@@ -697,6 +737,21 @@ pub fn sys_open_tree(ctx: &mut ThreadContext) -> SysResult<u64> {
     let view = Arc::clone(&path::state(ctx).view);
     if !admin_over(ctx, view.owner()) {
         return Err(Errno::EPERM);
+    }
+    // A clone of a namespace's file is a tree of one namespace mount, taken at any age.
+    if path_addr != 0 && dirfd == super::types::AT_FDCWD {
+        let p = path::read_path(ctx, path_addr)?;
+        if !p.is_empty()
+            && flags & AT_SYMLINK_NOFOLLOW == 0
+            && let Some((text, file)) = mount::namespace_source(ctx, &p)?
+        {
+            let id = new_mount_id();
+            let mut m = mount::namespace_mount(&detached_place(id), &text, file);
+            m.id = id;
+            m.parent = 0;
+            check_bound(ctx, &view, 1, true)?;
+            return hold_tree(ctx, &view, vec![m], cloexec);
+        }
     }
     let (src, pin) = place_at(
         ctx,
@@ -772,8 +827,12 @@ pub fn sys_move_mount(ctx: &mut ThreadContext) -> SysResult<u64> {
         flags & MOVE_MOUNT_T_EMPTY_PATH != 0,
         flags & MOVE_MOUNT_T_SYMLINKS != 0,
     )?;
-    // A pinned source or target, and no move into a detached tree.
-    if (is_detached(src.path()) && pin.is_none()) || is_detached(dst.path()) || dst_pin.is_some() {
+    // A pinned source or target; a detached tree moves onto a place of another detached tree
+    // of the view (an attached mount does not).
+    if (is_detached(src.path()) && pin.is_none())
+        || dst_pin.is_some()
+        || (is_detached(dst.path()) && pin.is_none())
+    {
         return Err(Errno::EINVAL);
     }
     let sm = Arc::clone(src.mount());
@@ -820,7 +879,19 @@ fn attach(
     if src.stat.is_dir() != dst.stat.is_dir() {
         return Err(Errno::EINVAL);
     }
-    let count = view.subtree(root.id).len();
+    if below(src.path(), dst.path()).is_some() {
+        return Err(Errno::ELOOP);
+    }
+    let subtree = view.subtree(root.id);
+    // A tree that holds a mount of the caller's own mount namespace, or an older one.
+    if subtree.iter().any(|m| {
+        m.holds
+            .as_ref()
+            .is_some_and(|f| mount::holds_own_view(f, view))
+    }) {
+        return Err(Errno::ELOOP);
+    }
+    let count = subtree.len();
     check_bound(ctx, view, count, false)?;
     move_tree(view, &root, src.path(), dst.path(), dst.mount().id);
     Ok(())

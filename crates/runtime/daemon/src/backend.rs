@@ -639,7 +639,10 @@ impl Backend for FirecrackerDriver {
             );
         };
         let Some(kernel) = configuration.vmm.firecracker.kernel.as_deref() else {
-            decided(false, "no proof ran: vmm.firecracker.kernel names no kernel");
+            decided(
+                false,
+                "no proof ran: vmm.firecracker.kernel names no kernel",
+            );
             self.set_vcpu_cgroup_proved(false);
             return;
         };

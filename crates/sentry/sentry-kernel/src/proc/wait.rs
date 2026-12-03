@@ -106,6 +106,11 @@ fn look(ctx: &ThreadContext, sel: Select, options: u32) -> Option<SysResult<Opti
             if cs.zombie.is_some() && cs.claimed {
                 continue;
             }
+            // A zombie a tracer in another process holds waits for that tracer.
+            if cs.zombie.is_some() && cs.held_for_tracer {
+                any = true;
+                continue;
+            }
             // A zombie is nothing to wait for without `WEXITED`: it will neither stop nor
             // continue.
             if cs.zombie.is_some() && options & WEXITED == 0 {

@@ -194,6 +194,11 @@ pub fn set_uts_name(kernel: &Kernel, thread: &Thread, host: bool, value: Vec<u8>
         Some(ns) => set(&mut ns.names.lock()),
         None => set(&mut kernel.pseudo.names.lock()),
     }
+    if host {
+        kernel.pseudo.host_name.changed();
+    } else {
+        kernel.pseudo.domain_name.changed();
+    }
 }
 
 /// A thread's PID namespace for its children: the one `unshare(CLONE_NEWPID)` or a `setns` set,

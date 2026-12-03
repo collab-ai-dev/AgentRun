@@ -378,11 +378,12 @@ fn scoped_open(
     mode: u32,
     resolve: u64,
 ) -> SysResult<Opened> {
+    let state = fs_state(ctx);
     let scope = Scope {
         resolve,
         moves: ctx.kernel.fs.moves(),
+        mounts: state.view.generation(),
     };
-    let state = fs_state(ctx);
     let scoped = resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT) != 0;
     let root = path::floor(&state).to_vec();
     let base = if !path.starts_with(b"/") || scoped {

@@ -430,7 +430,7 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     // disks.
     let drops_scratch = run.archive.is_some() || run.handoff.is_some() || run.filesystem_only();
     if let Err(error) =
-        crate::entry::capture_mounts::unmount(core, &target, &operation, drops_scratch)
+        crate::entry::capture_mounts::unmount(core, &target, &live.vm, &operation, drops_scratch)
     {
         return Err(runs_on(core, &pausing, &checkpointing, live, error)?);
     }
@@ -500,6 +500,7 @@ pub(crate) fn run_pause<D: Driver + 'static>(
             kp::kp_p3(&operation);
             let mut capture = checkpointed.capture;
             capture.dir = run.directory.clone();
+            capture.drops_scratch = drops_scratch;
             Captured {
                 capture,
                 directory: run.directory.clone(),
@@ -651,7 +652,6 @@ pub(crate) fn runs_on<D: Driver + 'static>(
 ) -> Result<EngineError> {
     let sandbox = pausing.sandbox_id;
     let target = core.target(pausing, live.backend_id, live.generation);
-    core.live.file(sandbox, live);
     let _ = core.network.open_egress(sandbox);
     // The run goes on after its network closed: another admission, another mark, forwarding
     // its live mounts' servers, which the guest mounts again with what else it unmounted.
@@ -659,9 +659,11 @@ pub(crate) fn runs_on<D: Driver + 'static>(
         core,
         pausing,
         target.as_ref(),
+        &live.vm,
         &operation.operation_id,
         true,
     );
+    core.live.file(sandbox, live);
     let mut running = pausing.to_draft();
     running.state = NodeState::Running;
     running.updated_at_ms = core.now_ms();
