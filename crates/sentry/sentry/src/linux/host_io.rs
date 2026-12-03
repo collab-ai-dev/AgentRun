@@ -90,7 +90,7 @@ impl HostIo for LinuxHost {
         unsafe {
             call(
                 libc::SYS_ioctl,
-                args(&[fd as u64, libc::FIONREAD as u64, &mut n as *mut i32 as u64]),
+                args(&[fd as u64, sys::FIONREAD, &mut n as *mut i32 as u64]),
             )
         }?;
         Ok(n)

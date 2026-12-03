@@ -185,11 +185,8 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
     // 6. The console and the binds.
     if let Some(console) = o.console_fd {
         let _ = plain(libc::SYS_setsid, [0; 6]);
-        plain(
-            libc::SYS_ioctl,
-            args(&[console as u64, libc::TIOCSCTTY as u64, 0]),
-        )
-        .map_err(fail("TIOCSCTTY"))?;
+        plain(libc::SYS_ioctl, args(&[console as u64, sys::TIOCSCTTY, 0]))
+            .map_err(fail("TIOCSCTTY"))?;
     }
     let binds = collect_binds(o)?;
     if binds.is_empty() {
@@ -735,15 +732,15 @@ fn raise_limits() {
     let nr_open = sys::read_file(-100, b"/proc/sys/fs/nr_open", 64)
         .ok()
         .and_then(|t| String::from_utf8_lossy(&t).trim().parse::<u64>().ok());
-    if let Ok((_, hard)) = confine::get_rlimit(libc::RLIMIT_NOFILE as u32) {
+    if let Ok((_, hard)) = confine::get_rlimit(sys::RLIMIT_NOFILE) {
         let want = nr_open.map_or(hard, |n| n.max(hard));
-        if confine::set_rlimit(libc::RLIMIT_NOFILE as u32, want, want).is_err() {
-            let _ = confine::set_rlimit(libc::RLIMIT_NOFILE as u32, hard, hard);
+        if confine::set_rlimit(sys::RLIMIT_NOFILE, want, want).is_err() {
+            let _ = confine::set_rlimit(sys::RLIMIT_NOFILE, hard, hard);
         }
     }
-    for r in [libc::RLIMIT_FSIZE, libc::RLIMIT_SIGPENDING] {
-        if let Ok((_, hard)) = confine::get_rlimit(r as u32) {
-            let _ = confine::set_rlimit(r as u32, hard, hard);
+    for r in [sys::RLIMIT_FSIZE, sys::RLIMIT_SIGPENDING] {
+        if let Ok((_, hard)) = confine::get_rlimit(r) {
+            let _ = confine::set_rlimit(r, hard, hard);
         }
     }
 }

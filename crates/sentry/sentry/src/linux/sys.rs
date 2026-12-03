@@ -70,6 +70,16 @@ pub const RESOLVE_NO_SYMLINKS: u64 = 0x04;
 pub const RESOLVE_BENEATH: u64 = 0x08;
 pub const RESOLVE_IN_ROOT: u64 = 0x10;
 
+// The kernel's numbers of the limits and terminal requests the raw calls pass, typed for them:
+// the C libraries give them other types (an unsigned `int` in glibc, an `int` in musl).
+pub const RLIMIT_FSIZE: u32 = 1;
+pub const RLIMIT_CORE: u32 = 4;
+pub const RLIMIT_NOFILE: u32 = 7;
+pub const RLIMIT_SIGPENDING: u32 = 11;
+pub const RLIMIT_NICE: u32 = 13;
+pub const TIOCSCTTY: u64 = 0x540e;
+pub const FIONREAD: u64 = 0x541b;
+
 /// `openat2(dir, path, how)`.
 #[allow(unsafe_code)]
 pub fn openat2(dir: i32, path: &[u8], flags: u64, mode: u64, resolve: u64) -> SysResult<i32> {
@@ -256,3 +266,7 @@ pub fn getrandom(buf: &mut [u8]) -> SysResult<usize> {
 pub fn gettid() -> i32 {
     plain(libc::SYS_gettid, [0; 6]).map_or(0, |t| t as i32)
 }
+
+#[cfg(test)]
+#[path = "sys.test.rs"]
+mod tests;

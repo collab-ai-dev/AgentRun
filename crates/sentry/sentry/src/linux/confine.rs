@@ -379,7 +379,7 @@ pub fn identity(p: &IdentityPlan, userns: Option<i32>) -> Result<(), Error> {
     if super::start::threads() != 1 {
         return Err(start("the identity changes with one thread"));
     }
-    set_rlimit(libc::RLIMIT_NICE as u32, plan::NICE_LIMIT, plan::NICE_LIMIT)
+    set_rlimit(sys::RLIMIT_NICE, plan::NICE_LIMIT, plan::NICE_LIMIT)
         .map_err(fail("RLIMIT_NICE"))?;
     if let Some(fd) = userns {
         plain(
@@ -407,7 +407,7 @@ pub fn identity(p: &IdentityPlan, userns: Option<i32>) -> Result<(), Error> {
         return Err(start("a capability is left after the change of identity"));
     }
     if p.dumpable {
-        set_rlimit(libc::RLIMIT_CORE as u32, 0, 0).map_err(fail("RLIMIT_CORE"))?;
+        set_rlimit(sys::RLIMIT_CORE, 0, 0).map_err(fail("RLIMIT_CORE"))?;
         sys::prctl(libc::PR_SET_DUMPABLE, 1, 0).map_err(fail("PR_SET_DUMPABLE"))?;
     }
     sys::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0).map_err(fail("PR_SET_NO_NEW_PRIVS"))?;
