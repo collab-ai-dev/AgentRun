@@ -197,3 +197,74 @@ fn a_memory_image_names_zstd_level_1_unless_it_names_another() {
         assert!(serde_json::from_str::<Compression>(bad).is_err(), "{bad}");
     }
 }
+
+fn lineage(
+    checkpoint: &Checkpoint,
+    store: &PublicationStore,
+    len: u64,
+    compression: Compression,
+) -> Result<EncodedMemory> {
+    let regions = [Region { guest_base: 0, len }];
+    encode_lineage(
+        store,
+        &LineageInput {
+            seed: SeedInput {
+                image: &checkpoint.base,
+                state: &checkpoint.dir.join("vmstate.bin"),
+                regions: &regions,
+                vmm: VmmIdentity {
+                    backend: "firecracker".to_owned(),
+                    snapshot_format: "firecracker-14".to_owned(),
+                    cpu_template: "T2S".to_owned(),
+                },
+                compression,
+                subject: checkpoint.artifact,
+                producer: "agentrun-test 1",
+            },
+            dir: &checkpoint.hold,
+            head: "d1.cow",
+        },
+        &Stop::new(),
+    )
+}
+
+#[test]
+fn a_lineage_reads_back_as_its_layers_over_their_base() {
+    for compression in [Compression::MEMORY_DEFAULT, Compression::None] {
+        let root = tempfile::tempdir().unwrap();
+        let checkpoint = Checkpoint::new(root.path());
+        let store = PublicationStore::open(&root.path().join("published")).unwrap();
+        let disk = crate::testkit::DISK;
+        let memory = lineage(&checkpoint, &store, disk, compression).unwrap();
+        let document = memory.document.document();
+        // One generation, owning every page: what each page reads as through the layers.
+        assert_eq!(document.generations.len(), 1);
+        assert_eq!(document.generations[0].owned_pages, disk / PAGE);
+        assert_eq!(
+            read_memory(document, &from_store(&store)),
+            checkpoint.disk_bytes()
+        );
+        assert!(memory.objects.iter().all(|o| store.holds(&o.name, o.size)));
+        // Encoded again, it names the same chain.
+        let again = lineage(&checkpoint, &store, disk, compression).unwrap();
+        assert_eq!(again.identity(), memory.identity());
+    }
+}
+
+#[test]
+fn a_lineage_whose_regions_disagree_with_its_size_is_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let error = lineage(
+        &checkpoint,
+        &store,
+        crate::testkit::DISK / 2,
+        Compression::Lz4,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, crate::PublicationError::Refused { .. }),
+        "{error:?}"
+    );
+}

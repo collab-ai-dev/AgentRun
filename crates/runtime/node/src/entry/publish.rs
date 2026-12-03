@@ -534,6 +534,106 @@ fn memory_plan<D: Driver + 'static>(
     }))
 }
 
+/// The memory's encode plan of a checkpoint whose memory its hold keeps as layers over a base:
+/// the lineage encoded here into the publication store as one generation, which the publication
+/// takes as a sealed chain standing for the base file. None leaves the memory a blob of the
+/// closure.
+fn lineage_plan<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &crate::engine::CheckpointRecord,
+    artifact: ArtifactId,
+) -> Result<
+    Option<(
+        agentrun_publication::MemoryPlan,
+        agentrun_identity::ChainIdentity,
+    )>,
+> {
+    let directory = std::path::Path::new(&checkpoint.directory);
+    let layout = match core.driver.memory_layers_layout(directory) {
+        Ok(Some(layout)) => layout,
+        Ok(None) => return Ok(None),
+        Err(error) => {
+            tracing::warn!(checkpoint = %checkpoint.directory, %error, "a checkpoint's memory is published as a blob");
+            return Ok(None);
+        }
+    };
+    let Some(held) = core.assembly.held_memory(directory) else {
+        return Ok(None);
+    };
+    let (Some(newest), Some(file)) = (
+        held.layers.first(),
+        held.base
+            .strip_prefix(directory)
+            .ok()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned),
+    ) else {
+        return Ok(None);
+    };
+    // The publication leaves out the closure file the chain stands for: the base, a file of
+    // the checkpoint's.
+    if !std::fs::metadata(&held.base).is_ok_and(|meta| meta.is_file()) {
+        return Ok(None);
+    }
+    let (Some(dir), Some(head)) = (
+        newest.parent(),
+        newest.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return Ok(None);
+    };
+    let regions: Vec<agentrun_artifact_format::Region> = layout
+        .regions
+        .iter()
+        .map(|(guest_base, len)| agentrun_artifact_format::Region {
+            guest_base: *guest_base,
+            len: *len,
+        })
+        .collect();
+    let state = directory.join(&layout.state);
+    let producer = format!("agentrun-node {}", env!("CARGO_PKG_VERSION"));
+    let store = crate::entry::maintenance::publication_store(&core.settings)?;
+    let encoded = agentrun_publication::memory::encode_lineage(
+        &store,
+        &agentrun_publication::memory::LineageInput {
+            seed: agentrun_publication::memory::SeedInput {
+                image: &held.base,
+                state: &state,
+                regions: &regions,
+                vmm: agentrun_artifact_format::VmmIdentity {
+                    backend: layout.backend,
+                    snapshot_format: layout.snapshot_format,
+                    cpu_template: checkpoint.cpu_template.clone(),
+                },
+                compression: core.settings.memory_object_compression,
+                subject: artifact,
+                producer: &producer,
+            },
+            dir,
+            head,
+        },
+        &agentrun_publication::Stop::new(),
+    );
+    let encoded = match encoded {
+        Ok(encoded) => encoded,
+        Err(error) if agentrun_error::ErrorExt::is_retryable(&error) => {
+            return Err(EngineError::ArtifactUnavailable {
+                what: format!("the memory encode of {artifact}: {error}"),
+                location: snafu::location!(),
+            });
+        }
+        Err(error) => {
+            tracing::warn!(checkpoint = %checkpoint.directory, %error, "a checkpoint's memory layers are published as a blob");
+            return Ok(None);
+        }
+    };
+    let chain = encoded.identity();
+    tracing::info!(%artifact, %chain, "a checkpoint's memory layers are encoded as one generation");
+    Ok(Some((
+        agentrun_publication::MemoryPlan::Sealed { file, chain },
+        chain,
+    )))
+}
+
 impl<D: Driver + 'static> Engine<D> {
     /// Ensures the publication of a checkpoint the node holds: the first ensure writes the job's
     /// row, every later one finds it. Never refused for want of a turn: the schedule turns the
@@ -556,6 +656,28 @@ impl<D: Driver + 'static> Engine<D> {
         }
         if order.encode.memory.is_none() {
             order.encode.memory = memory_plan(core, &checkpoint)?;
+        }
+        if order.encode.memory.is_none() {
+            // A layered checkpoint's memory is encoded here, once per artifact; a second caller
+            // waits and finds the job the first wrote.
+            let flight = core.encodes.enter(order.artifact_id);
+            let running = flight.lock();
+            let found = read_job(core, &order.artifact_id);
+            let lineage = match found {
+                Ok(Some(_)) | Err(_) => Ok(None),
+                Ok(None) => lineage_plan(core, &checkpoint, order.artifact_id),
+            };
+            drop(running);
+            core.encodes.leave(order.artifact_id, &flight);
+            if let Some(job) = found? {
+                return Ok(job.status());
+            }
+            if let Some((plan, chain)) = lineage? {
+                if let Some(artifact) = order.encode.artifact.as_mut() {
+                    artifact.memory_chain = Some(chain);
+                }
+                order.encode.memory = Some(plan);
+            }
         }
         let job = Job {
             artifact_id: order.artifact_id,

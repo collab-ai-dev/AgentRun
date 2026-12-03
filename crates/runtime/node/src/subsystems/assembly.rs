@@ -252,6 +252,12 @@ pub trait StartAssembly: Send + Sync {
         None
     }
 
+    /// The memory layers the hold of the checkpoint at `checkpoint` keeps over the base the
+    /// checkpoint keeps, the layers newest first; none where its memory is no layers.
+    fn held_memory(&self, _checkpoint: &std::path::Path) -> Option<LayeredMemory> {
+        None
+    }
+
     /// How the next capture of the run of `sandbox` at `generation` writes the guest's memory:
     /// a layer where the run stands a memory writer on memory it maps (a restore's, or the
     /// image an earlier capture wrote), else an image of every page the guest wrote.

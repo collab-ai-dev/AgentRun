@@ -1921,6 +1921,25 @@ impl StartAssembly for LocalAssembly {
         self.layered.lock().remove(&(sandbox, generation.0))
     }
 
+    fn held_memory(&self, checkpoint: &Path) -> Option<LayeredMemory> {
+        let name = hold_name(checkpoint).ok()?;
+        let hold = Hold::open(&self.root, &name).ok()?;
+        let head = memory_head(&name);
+        let chain = hold.chain(&head).ok()?;
+        let base = checkpoint.join(MEMORY_BASE);
+        fs::symlink_metadata(&base).ok()?;
+        let runs = hold.dir().join(runs_name(&head));
+        Some(LayeredMemory {
+            base,
+            layers: chain
+                .sealed()
+                .iter()
+                .map(|sealed| hold.dir().join(&sealed.name))
+                .collect(),
+            runs: fs::symlink_metadata(&runs).is_ok().then_some(runs),
+        })
+    }
+
     fn memory_form(&self, sandbox: SandboxId, generation: ExecutionGeneration) -> MemoryForm {
         if fs::symlink_metadata(self.run_dir(sandbox, generation).join(MEMORY_WRITER)).is_ok() {
             MemoryForm::Layered

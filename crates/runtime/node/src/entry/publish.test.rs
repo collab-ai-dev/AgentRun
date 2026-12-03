@@ -422,3 +422,51 @@ fn a_checkpoint_the_backend_says_nothing_of_keeps_its_memory_a_blob() {
     assert!(!steps.is_empty());
     assert!(steps.iter().all(|step| memory_plan(step).is_none()));
 }
+
+#[test]
+fn a_checkpoint_of_memory_layers_is_encoded_here_as_one_generation_over_its_lineage() {
+    let node = FakeNode::layered();
+    let engine = node.engine();
+    let id = crate::testing::sandbox();
+    engine.create(node.boot_request(id)).unwrap();
+    let request = || SnapshotRequest {
+        mutation: mutation(),
+        hook_timeout_ms: None,
+    };
+    engine.snapshot(id, request()).unwrap();
+    let artifact = engine.snapshot(id, request()).unwrap().artifact_id;
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let plan = steps.iter().find_map(memory_plan).expect("a memory plan");
+    let sealed = &plan["sealed"];
+    assert_eq!(sealed["file"], crate::subsystems::MEMORY_BASE, "{plan}");
+    // The chain stands in the node's publication store, one generation owning every page, and
+    // the artifact row the order carries names it.
+    let chain = agentrun_identity::ChainIdentity::parse(sealed["chain"].as_str().unwrap()).unwrap();
+    let store = crate::entry::maintenance::publication_store(&node.settings).unwrap();
+    let encoded = agentrun_publication::memory::sealed_chain(&store, chain, artifact).unwrap();
+    let document = encoded.document.document();
+    assert_eq!(document.generations.len(), 1);
+    assert_eq!(document.generations[0].owned_pages, document.total_pages());
+    let named = steps
+        .iter()
+        .find_map(memory_chain)
+        .expect("the row names a chain");
+    assert_eq!(named.as_str(), Some(chain.to_string().as_str()));
+}
+
+/// The memory chain an artifact row of a step names, wherever the step's JSON holds it.
+fn memory_chain(value: &serde_json::Value) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get("memory_chain")
+            .filter(|chain| !chain.is_null())
+            .cloned()
+            .or_else(|| map.values().find_map(memory_chain)),
+        serde_json::Value::Array(items) => items.iter().find_map(memory_chain),
+        _ => None,
+    }
+}

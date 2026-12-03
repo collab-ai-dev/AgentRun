@@ -286,11 +286,32 @@ impl CheckpointManifest {
 pub fn memory_image_of(
     manifest: &CheckpointManifest,
 ) -> Option<agentrun_vmm_driver::MemoryImageLayout> {
-    let in_dir = |name: &str| !name.is_empty() && !name.contains('/');
-    if manifest.memory_form != MemoryForm::Image
-        || !in_dir(&manifest.memory_path)
-        || !in_dir(&manifest.state_path)
-    {
+    if manifest.memory_form != MemoryForm::Image || !in_dir(&manifest.memory_path) {
+        return None;
+    }
+    layout_of(manifest)
+}
+
+/// The layout of a checkpoint's memory where the checkpoint keeps it as layers over a base: the
+/// regions back to back as an image of the manifest's size would hold them, `image` the base as
+/// the manifest names it. None for an image or a diff, or a description no layout covers.
+pub fn memory_layers_of(
+    manifest: &CheckpointManifest,
+) -> Option<agentrun_vmm_driver::MemoryImageLayout> {
+    if manifest.memory_form != MemoryForm::Layered {
+        return None;
+    }
+    layout_of(manifest)
+}
+
+fn in_dir(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/')
+}
+
+/// The regions of the manifest's description back to back over its memory size, its state
+/// file in the checkpoint's directory.
+fn layout_of(manifest: &CheckpointManifest) -> Option<agentrun_vmm_driver::MemoryImageLayout> {
+    if !in_dir(&manifest.state_path) {
         return None;
     }
     let description = manifest.description().ok()?;

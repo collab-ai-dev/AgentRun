@@ -149,3 +149,27 @@ fn only_a_checkpoint_holding_every_page_in_its_own_file_has_a_memory_image() {
     outside.memory_path = "/elsewhere/memory".into();
     assert!(memory_image_of(&outside).is_none());
 }
+
+#[test]
+fn a_checkpoint_of_layers_has_the_layout_of_its_base() {
+    let description = VmDescription::new(linux_spec("/d").unwrap()).unwrap();
+    let layout = crate::memory_layout::MemoryLayout::of(&description).unwrap();
+    let mut layered = manifest(&description);
+    layered.memory_form = MemoryForm::Layered;
+    layered.memory_size = layout.image_bytes;
+    layered.memory_path = "/node/vms/a/memory.base".into();
+    let image = memory_layers_of(&layered).unwrap();
+    assert_eq!(image.image, "/node/vms/a/memory.base");
+    assert_eq!(image.state, STATE_FILE);
+    assert_eq!(
+        image.regions.iter().map(|(_, len)| len).sum::<u64>(),
+        layout.image_bytes
+    );
+    // It is no image; an image and a diff have no layers.
+    assert!(memory_image_of(&layered).is_none());
+    let mut whole = layered.clone();
+    whole.memory_form = MemoryForm::Image;
+    whole.memory_path = MEMORY_FILE.into();
+    assert!(memory_layers_of(&whole).is_none());
+    assert!(memory_layers_of(&manifest(&description)).is_none());
+}

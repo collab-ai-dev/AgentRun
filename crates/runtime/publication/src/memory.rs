@@ -207,7 +207,15 @@ pub fn encode_seed(
         .fail();
     }
     let (staged, file) = store.create_staged("generation")?;
-    let outcome = encode_pages(store, input, &Pages::Image(&image), pages, &staged, file, stop);
+    let outcome = encode_pages(
+        store,
+        input,
+        &Pages::Image(&image),
+        pages,
+        &staged,
+        file,
+        stop,
+    );
     let _ = std::fs::remove_file(&staged);
     outcome
 }

@@ -221,7 +221,7 @@ fn chain_error(what: &'static str) -> impl FnOnce(agentrun_chains::ChainError) -
     move |source| ChainSnafu { what }.into_error(source)
 }
 
-fn publication(
+pub(crate) fn publication(
     what: &'static str,
 ) -> impl FnOnce(agentrun_publication::PublicationError) -> EngineError {
     move |error| EngineError::Subsystem {
@@ -262,16 +262,22 @@ pub(crate) fn compaction_due(depth: usize, max_layer_depth: u16) -> bool {
     depth + COMPACTION_RESERVE >= depth_ceiling(max_layer_depth)
 }
 
+/// The publication store the node's encodes write: `published/` under the artifact root.
+pub(crate) fn publication_store(
+    settings: &crate::settings::EngineSettings,
+) -> Result<PublicationStore> {
+    let root = settings
+        .artifact_root
+        .clone()
+        .unwrap_or_else(|| settings.data_dir.join("artifacts"));
+    PublicationStore::open(&root.join(PUBLISHED_DIR))
+        .map_err(publication("open the publication store"))
+}
+
 impl<D: Driver + 'static> Engine<D> {
-    /// The publication store the node's exports write: `published/` under the artifact root.
+    /// The publication store the node's exports write.
     fn publication_store(&self) -> Result<PublicationStore> {
-        let settings = &self.core.settings;
-        let root = settings
-            .artifact_root
-            .clone()
-            .unwrap_or_else(|| settings.data_dir.join("artifacts"));
-        PublicationStore::open(&root.join(PUBLISHED_DIR))
-            .map_err(publication("open the publication store"))
+        publication_store(&self.core.settings)
     }
 
     fn encoder<'a>(

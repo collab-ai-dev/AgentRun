@@ -576,6 +576,15 @@ pub trait Driver: Send + Sync {
         Ok(None)
     }
 
+    /// The layout of a checkpoint's memory where the checkpoint keeps it as layers over a base:
+    /// the regions laid back to back as in an image and the VMM's state file, `image` naming the
+    /// base as the backend recorded it. None for any other checkpoint, or a backend that says
+    /// nothing.
+    fn memory_layers_layout(&self, dir: &Path) -> Result<Option<MemoryImageLayout>> {
+        let _ = dir;
+        Ok(None)
+    }
+
     /// Checks that this node can restore a checkpoint.
     fn validate_snapshot(&self, dir: &Path) -> Result<()> {
         let _ = dir;
