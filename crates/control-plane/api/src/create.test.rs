@@ -248,6 +248,15 @@ fn a_startup_restore_takes_the_class_most_nodes_restore_under_its_network() {
 }
 
 #[test]
+fn a_version_whose_checkpoint_is_its_source_s_carries_its_memory() {
+    let mut record = version(&[(class("fc", 1, "t2"), 1, 10, true)]);
+    record.startups[0].producer = internal::TemplateStartupProducer::Start;
+    assert!(!carries_source_memory(&record));
+    record.startups[0].producer = internal::TemplateStartupProducer::Source;
+    assert!(carries_source_memory(&record));
+}
+
+#[test]
 fn a_startup_build_runs_on_the_node_with_the_most_memory_of_a_class_the_version_may_take() {
     let record = version(&[(class("fc", 1, "t1"), 1, 1, true)]);
     let small = node("nodea", Some(("fc", 1)), &["t1"], 2048);

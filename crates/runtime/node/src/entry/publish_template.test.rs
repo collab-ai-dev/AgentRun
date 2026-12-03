@@ -236,6 +236,7 @@ fn order(node: &FakeNode, sandbox: SandboxId) -> TemplateOrder {
         compression: internal::ObjectCompression::Lz4,
         version: ArtifactId::new_v7(false, crate::testing::tenant()),
         source: source(node),
+        source_memory: false,
         deadline: Instant::now() + Duration::from_secs(60),
     }
 }
@@ -377,6 +378,50 @@ fn a_publication_of_another_version_or_origin_is_refused() {
         Err(EngineError::InvalidRequest { .. })
     ));
     assert!(!node.host.calls().contains(&"cut_root"));
+}
+
+#[test]
+fn a_publication_with_its_source_s_memory_refuses_a_scratch_disk_untouched() {
+    use agentrun_mounts::declaration::{ScratchFs, ScratchSpec, SnapshotPolicy};
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = crate::testing::live_mounts(dir.path(), 4);
+    adapter.plane().reconcile(&|_| false).unwrap();
+    let node = FakeNode::with_mounts(
+        crate::subsystems::TemplateHooks::default(),
+        adapter.clone() as _,
+    );
+    let id = crate::testing::sandbox();
+    let scratch = agentrun_mounts::Declaration::new(agentrun_mounts::DeclarationFields {
+        name: agentrun_mounts::MountName::parse("cache").unwrap(),
+        guest_path: agentrun_domain::GuestPath::parse("/cache").unwrap(),
+        source: agentrun_mounts::Source::Ephemeral(ScratchSpec {
+            size_bytes: 1 << 30,
+            fs: ScratchFs::Ext4,
+            owner: None,
+            mode: None,
+        }),
+        snapshot_policy: SnapshotPolicy::Excluded,
+        device_profile: None,
+        cache: None,
+    })
+    .unwrap();
+    node.engine()
+        .create_with_options(
+            node.boot_request(id),
+            crate::testing::mounted(vec![scratch]),
+        )
+        .unwrap();
+    let tools = Tools::new(&node.dir.path().join("origin"), change());
+    let order = TemplateOrder {
+        source_memory: true,
+        ..order(&node, id)
+    };
+    assert!(matches!(
+        node.engine().publish_template(&order, &tools),
+        Err(EngineError::Unsupported { .. })
+    ));
+    assert!(!node.host.calls().contains(&"cut_root"));
+    assert!(node.guest.script.lock().freezes.is_empty());
 }
 
 #[test]

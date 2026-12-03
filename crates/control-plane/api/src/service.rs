@@ -1050,11 +1050,12 @@ impl ApiService {
         request: &public::ResumeRequest,
         resume: &internal::NodeResumeRequest,
     ) -> Result<Reply<public::Sandbox>> {
-        if request.restart_application == Some(true) {
-            return Err(unsupported(
-                "an archived resume restores its application as it was captured",
-            ));
-        }
+        // A restore that replaces the application waits for its readiness too.
+        let deadline = if request.restart_application == Some(true) {
+            nodes::RESUME_RESTARTING
+        } else {
+            nodes::VM_WORK
+        };
         let artifact: internal::InternalArtifactRecord = self
             .store
             .find(&format!(
@@ -1132,7 +1133,7 @@ impl ApiService {
                 });
             self.anchor_write(sandbox, &command).await?;
             let restore = internal::NodeRestoreRequest {
-                restart_application: None,
+                restart_application: request.restart_application,
                 request_id: request_uuid(),
                 operation_id: uuid_of(attempt),
                 operation_digest: resume.operation_digest.clone(),
@@ -1169,7 +1170,7 @@ impl ApiService {
                     Method::POST,
                     &path,
                     Some(encode("restore", &restore)?),
-                    nodes::VM_WORK,
+                    deadline,
                 )
                 .await;
             match answered {
@@ -1880,11 +1881,14 @@ impl ApiService {
         if published && request.grants.as_ref().is_some_and(|g| !g.is_empty()) {
             return Err(invalid("a published template takes no grants".to_owned()));
         }
-        if request.memory == Some(public::publish_template_request::Memory::Source) {
-            return Err(unsupported(
-                "a publication that captures its source's memory is not offered yet",
-            ));
-        }
+        // `memory: source`: the source itself, captured with its disks, is the version's one
+        // startup checkpoint; else the node boots the version and captures that.
+        let snapshot_of =
+            if request.memory == Some(public::publish_template_request::Memory::Source) {
+                internal::StartupSnapshotOf::Source
+            } else {
+                internal::StartupSnapshotOf::Version
+            };
         let (operation, mutation) = mutation(
             caller.tenant,
             &sandbox,
@@ -1946,7 +1950,7 @@ impl ApiService {
             startup: Some(internal::NodePublishStartup {
                 snapshot_artifact_id: checkpoint.to_string(),
                 version_artifact_id: version.to_string(),
-                snapshot_of: internal::StartupSnapshotOf::Version,
+                snapshot_of,
                 start: start.clone(),
                 memory_compression: request
                     .memory_compression
@@ -1965,7 +1969,7 @@ impl ApiService {
             start,
             startup: Some(internal::PublishedStartupPlan {
                 snapshot_artifact_id: checkpoint.to_string(),
-                snapshot_of: internal::StartupSnapshotOf::Version,
+                snapshot_of,
                 vcpus: record.resources.vcpus,
                 mem_mib: record.resources.mem_mib,
                 network: internal::GuestNetworkShape {

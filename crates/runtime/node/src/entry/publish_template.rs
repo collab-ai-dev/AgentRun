@@ -181,6 +181,8 @@ pub struct TemplateOrder {
     pub version: ArtifactId,
     /// The version the sandbox booted: its documents and what its reference names.
     pub source: RegisteredRoot,
+    /// The version's startup checkpoint is a capture of the sandbox itself, with its memory.
+    pub source_memory: bool,
     /// When the publication gives up.
     pub deadline: Instant,
 }
@@ -358,6 +360,20 @@ impl<D: Driver + 'static> Engine<D> {
         if entry.record.toolkits.is_some() || entry.record.exports.is_some() {
             return Err(EngineError::invalid(
                 "a sandbox with a toolkit mount or an export path publishes no template",
+            ));
+        }
+        // A checkpoint with the source's memory carries its disks: a scratch disk would hand
+        // the publisher's files to every reader of the version.
+        if order.source_memory
+            && crate::entry::slots::mounts_of(&entry).is_some_and(|mounts| {
+                mounts
+                    .mounts
+                    .iter()
+                    .any(|mount| mount.kind() == agentrun_mounts::SourceKind::Ephemeral)
+            })
+        {
+            return Err(unsupported(
+                "a publication with its source's memory of a sandbox with a scratch disk",
             ));
         }
         let source = source_root(&core.settings.data_dir, &order.source)?;

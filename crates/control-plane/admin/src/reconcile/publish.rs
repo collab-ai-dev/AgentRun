@@ -17,8 +17,8 @@
 use agentrun_internal_api::models::{
     ArtifactProgress, ArtifactProgressState, Disposition, InternalErrorCode, InternalOperationView,
     NodeClass, NodeOperationDisposition, NodeOperationPhase, NodeTemplatePublished, OperationPhase,
-    OperationStatus, StoreTemplateRegistration, TemplatePublishPlan, TemplateStartup,
-    TemplateStartupProducer,
+    OperationStatus, StartupSnapshotOf, StoreTemplateRegistration, TemplatePublishPlan,
+    TemplateStartup, TemplateStartupProducer,
 };
 
 use crate::context::{Context, Ports};
@@ -107,7 +107,10 @@ pub fn registration(
             class,
             tools_drive_digest: published.tools_drive_digest.clone(),
             built_at: built_at_ms,
-            producer: TemplateStartupProducer::Start,
+            producer: match startup.snapshot_of {
+                StartupSnapshotOf::Source => TemplateStartupProducer::Source,
+                StartupSnapshotOf::Version => TemplateStartupProducer::Start,
+            },
         }),
         mount_slots: None,
         tools_release: plan

@@ -859,6 +859,11 @@ impl CreateBoundary {
                     .registered()
                     .map_err(|e| invalid(format!("template: {e}")))?;
                 let record = self.catalog.template(caller.tenant, &pin).await?;
+                if carries_source_memory(&record) {
+                    return Err(unsupported(
+                        "a version whose checkpoint carries its source's memory does not boot",
+                    ));
+                }
                 let artifact = ArtifactId::parse(&record.artifact_id).map_err(|e| {
                     ApiError::refused(PublicCode::Internal, format!("a template's artifact: {e}"))
                 })?;
@@ -916,11 +921,7 @@ impl CreateBoundary {
             None => agentrun_domain::RegisteredPin::Latest(template.clone()),
         };
         let record = self.catalog.template(caller.tenant, &pin).await?;
-        if record
-            .startups
-            .iter()
-            .any(|s| s.producer == internal::TemplateStartupProducer::Source)
-        {
+        if carries_source_memory(&record) {
             return Err(unsupported(
                 "a version whose checkpoint carries its source's memory takes no other",
             ));
@@ -1433,6 +1434,15 @@ fn ready_startup(
         .iter()
         .find(|a| a.artifact_id == startup.artifact_id)
         .and_then(convert::ready_descriptor)
+}
+
+/// Whether a startup checkpoint of `record` carries its source's memory: the version then takes
+/// no other checkpoint, no boot and no warm stock.
+pub fn carries_source_memory(record: &internal::StoreTemplateRecord) -> bool {
+    record
+        .startups
+        .iter()
+        .any(|s| s.producer == internal::TemplateStartupProducer::Source)
 }
 
 /// Whether `record` holds a ready startup checkpoint.

@@ -166,6 +166,20 @@ fn the_registration_binds_the_published_images_and_the_startup_checkpoint() {
     assert_eq!((startup.vcpus, startup.mem_mib), (2, 2048));
     assert_eq!(startup.class.cpu_template, "intel-v1");
     assert_eq!(startup.producer, TemplateStartupProducer::Start);
+    // A checkpoint of the source carries its memory: the version takes no other.
+    let mut of_source = plan();
+    if let Some(startup) = of_source.startup.as_mut() {
+        startup.snapshot_of = StartupSnapshotOf::Source;
+    }
+    let r = registration(
+        "tenant01",
+        &of_source,
+        &published(),
+        NodeClass::default(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(r.startup.unwrap().producer, TemplateStartupProducer::Source);
     let mut no_startup = plan();
     no_startup.startup = None;
     assert!(registration("t", &no_startup, &published(), NodeClass::default(), 0).is_none());

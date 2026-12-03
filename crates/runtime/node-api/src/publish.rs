@@ -11,7 +11,9 @@
 //! 3. Where the order asks for a startup checkpoint of the version, a build sandbox of the
 //!    template's owner boots the version (the node pulls it from the origin as any registered
 //!    start does, holding it and decoding its new images), and is captured as the checkpoint the
-//!    order names, then ended. No freeze: the build sandbox ends at its capture.
+//!    order names, then ended. No freeze: the build sandbox ends at its capture. Where the order
+//!    asks for a checkpoint of its source (`snapshot_of: source`), the sandbox itself is captured
+//!    instead, its memory and its disks in one pause, and runs on; no build sandbox boots.
 //! 4. The outcome is journaled as the source sandbox's `template_publish` operation.
 //!
 //! A node that restarts forgets a publication in flight: its operation has no disposition, and
@@ -264,11 +266,7 @@ fn publish<D: Driver + 'static>(
             "a publication names its version and its startup checkpoint",
         ));
     };
-    if startup.snapshot_of == internal::StartupSnapshotOf::Source {
-        return Err(NodeApiError::unsupported(
-            "a publication that captures its source's memory",
-        ));
-    }
+    let source_memory = startup.snapshot_of == internal::StartupSnapshotOf::Source;
     let version = ArtifactId::parse(&startup.version_artifact_id)
         .map_err(|error| NodeApiError::invalid(format!("the version's artifact: {error}")))?;
     let checkpoint = ArtifactId::parse(&startup.snapshot_artifact_id)
@@ -298,9 +296,23 @@ fn publish<D: Driver + 'static>(
         compression: request.object_compression,
         version,
         source,
+        source_memory,
         deadline,
     };
     let mut published = engine.publish_template(&order, tools)?;
+    if source_memory {
+        // The version's one startup checkpoint: the source, captured with its disks.
+        engine.snapshot_named(
+            sandbox,
+            SnapshotRequest {
+                mutation: derived(mutation.operation_id, "publish-capture"),
+                hook_timeout_ms: None,
+            },
+            checkpoint,
+        )?;
+        published.startup = Some(crate::cell::sealed_descriptor(engine, owner, &checkpoint)?);
+        return Ok(published);
+    }
     // The version as the cell will name it: the source's reference with the published root.
     let mut reference = request.source.clone();
     reference.artifact_id = version.to_string();

@@ -2467,6 +2467,17 @@ stand, `vm.resume`. **Reading taken**: a template publication's frozen cut runs 
 publication whose root chain stands on a served device stays refused, for the reason "A root served from a device has no chain
 document to encode over" gives. The persistent root-disk checkpoint keeps its own refusal until its owner lifts it.
 
+### What `memory: source` captures, and when
+
+[artifacts/template-images.md](../artifacts/template-images.md#layers-from-a-sandbox) captures the source "with its disk in one pause"
+for a publication with `memory: source`, and the layer encoder refuses an ext4 cut that was not frozen. **Reading taken**: the version's
+images still come from the frozen cut. The publication then captures the source itself as the version's one startup checkpoint: its
+memory and its disks in one pause, an online snapshot after which the guest runs on. No build sandbox boots. The checkpoint holds the
+source's own disks (its version's lowers and its sealed upper), never the new version's images. A source with a scratch disk is
+refused before the guest is touched. The registration records the checkpoint as produced by its source. A `boot` of such a version is
+refused `unsupported_combination`, as its prepare already was. The cell knows no scratch disk of a sandbox, so that refusal comes from
+the node. Warm boot stock is refused only where its build goes through a create's boot.
+
 ## Found while building the encode of a layered checkpoint's memory
 
 ### A lineage over a published base is encoded as a seed
