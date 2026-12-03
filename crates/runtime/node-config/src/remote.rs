@@ -175,6 +175,9 @@ pub struct RemoteBlockSettings {
     pub max_pending_cuts: u32,
     /// Bytes of cuts pending at once.
     pub max_pending_cut_bytes: u64,
+    /// The period of the maintenance loop: the export of due cuts, the compaction of chains
+    /// near their ceiling and the publication of chain heads, in seconds.
+    pub maintenance_interval_secs: u64,
     /// Shared image devices.
     pub lower_device: LowerDeviceSettings,
     /// A served disk's device.
@@ -198,6 +201,7 @@ impl Default for RemoteBlockSettings {
             lower_dax: Choice::Auto,
             max_pending_cuts: 4,
             max_pending_cut_bytes: 8 * 1_024 * MIB,
+            maintenance_interval_secs: 15,
             lower_device: LowerDeviceSettings::default(),
             device: BlockDeviceSettings::default(),
             range_provider: RangeProviderSettings::default(),
@@ -334,6 +338,11 @@ impl RemoteBlockSettings {
             4 * KIB,
         );
         check.at_least("remote_block.max_pending_cuts", self.max_pending_cuts, 1);
+        check.at_least(
+            "remote_block.maintenance_interval_secs",
+            self.maintenance_interval_secs,
+            1,
+        );
         check.at_least(
             "remote_block.lower_device.max_devices",
             self.lower_device.max_devices,

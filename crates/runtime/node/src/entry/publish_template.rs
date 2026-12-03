@@ -804,45 +804,45 @@ pub(crate) fn frozen_switch<D: Driver + 'static>(
     }
     // What the cut left: its outcome, and whether the vCPUs run (none paused them, or they
     // resumed).
-    let (cut, runs) = core
-        .live
-        .with(&sandbox, |live| {
-            if let Err(source) = core.driver.suspend(operation, &live.vm) {
-                let runs = source.disposition() == Disposition::NotApplied;
-                let error = EngineError::Driver {
-                    operation: "pause the vCPUs",
-                    source,
-                    location: snafu::location!(),
-                };
-                return (Err(error), runs);
-            }
-            kp::kp_tp2(&operation);
-            let cut = core.driver.cut_root(operation, &live.vm).map_err(|source| {
-                EngineError::Driver {
-                    operation: "cut the root",
-                    source,
-                    location: snafu::location!(),
-                }
-            });
-            kp::kp_tp3(&operation);
-            match core.driver.unsuspend(operation, &live.vm) {
-                Ok(()) => (cut, true),
-                Err(source) => {
+    let (cut, runs) =
+        core.live
+            .with(&sandbox, |live| {
+                if let Err(source) = core.driver.suspend(operation, &live.vm) {
+                    let runs = source.disposition() == Disposition::NotApplied;
                     let error = EngineError::Driver {
-                        operation: "resume the vCPUs",
+                        operation: "pause the vCPUs",
                         source,
                         location: snafu::location!(),
                     };
-                    (cut.and(Err(error)), false)
+                    return (Err(error), runs);
                 }
-            }
-        })
-        .unwrap_or_else(|| {
-            let error = EngineError::recovering(format!(
-                "sandbox {sandbox}: the node does not hold its VM"
-            ));
-            (Err(error), true)
-        });
+                kp::kp_tp2(&operation);
+                let cut = core.driver.cut_root(operation, &live.vm).map_err(|source| {
+                    EngineError::Driver {
+                        operation: "cut the root",
+                        source,
+                        location: snafu::location!(),
+                    }
+                });
+                kp::kp_tp3(&operation);
+                match core.driver.unsuspend(operation, &live.vm) {
+                    Ok(()) => (cut, true),
+                    Err(source) => {
+                        let error = EngineError::Driver {
+                            operation: "resume the vCPUs",
+                            source,
+                            location: snafu::location!(),
+                        };
+                        (cut.and(Err(error)), false)
+                    }
+                }
+            })
+            .unwrap_or_else(|| {
+                let error = EngineError::recovering(format!(
+                    "sandbox {sandbox}: the node does not hold its VM"
+                ));
+                (Err(error), true)
+            });
     thaw(core, target, operation);
     FrozenSwitch { cut, runs }
 }
@@ -854,10 +854,9 @@ pub(crate) fn index_cut<D: Driver + 'static>(
     sandbox: SandboxId,
     operation: OperationId,
 ) {
-    if let Some(Err(error)) = core
-        .live
-        .with(&sandbox, |live| core.driver.index_disks(operation, &live.vm))
-    {
+    if let Some(Err(error)) = core.live.with(&sandbox, |live| {
+        core.driver.index_disks(operation, &live.vm)
+    }) {
         tracing::debug!(%sandbox, %error, "the cut's chain is not indexed; the next capture indexes it");
     }
 }

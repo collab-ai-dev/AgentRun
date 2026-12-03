@@ -548,6 +548,7 @@ impl NodeConfiguration {
             template: &self.template,
             migration: &self.migration,
             replica: &self.replica,
+            remote_block: &self.remote_block,
         }
     }
 
@@ -632,6 +633,8 @@ pub struct ControlSection<'a> {
     pub migration: &'a MigrationSettings,
     /// `[replica]`.
     pub replica: &'a ReplicaSettings,
+    /// `[remote_block]`: the bounds of a persistent root's cuts and the maintenance period.
+    pub remote_block: &'a RemoteBlockSettings,
 }
 
 /// The remote process's view of the node file.

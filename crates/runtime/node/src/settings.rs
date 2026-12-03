@@ -349,7 +349,8 @@ impl EngineSettings {
             }
             agentrun_node_config::Compression::None => agentrun_publication::Compression::None,
         };
-        settings.memory_object_compression = compression(control.snapshot.memory_object_compression);
+        settings.memory_object_compression =
+            compression(control.snapshot.memory_object_compression);
         settings.rootfs = crate::entry::RootfsSettings::from_config(
             control.remote_block,
             compression(control.snapshot.disk_object_compression),

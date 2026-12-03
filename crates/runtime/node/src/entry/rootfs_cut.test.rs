@@ -73,7 +73,10 @@ fn a_capture_freezes_cuts_holds_and_reserves_the_next_revision() {
     let second = node.engine().checkpoint_rootfs(id, mutation()).unwrap();
     assert_eq!(second.installs_revision, 2);
     let calls = node.host.calls().len();
-    assert_eq!(node.engine().checkpoint_rootfs(id, first).unwrap(), accepted);
+    assert_eq!(
+        node.engine().checkpoint_rootfs(id, first).unwrap(),
+        accepted
+    );
     assert_eq!(node.host.calls().len(), calls, "a replay cuts nothing");
 
     // Its disposition: sealed and applied, the export owed.
@@ -111,11 +114,20 @@ fn the_backlog_of_unfinished_captures_is_bounded() {
     let id = node.create();
     node.engine().checkpoint_rootfs(id, mutation()).unwrap();
     node.engine().checkpoint_rootfs(id, mutation()).unwrap();
-    let cuts = node.host.calls().iter().filter(|c| **c == "cut_root").count();
+    let cuts = node
+        .host
+        .calls()
+        .iter()
+        .filter(|c| **c == "cut_root")
+        .count();
     let error = node.engine().checkpoint_rootfs(id, mutation()).unwrap_err();
     assert!(is_capacity(&error), "{error:?}");
     assert_eq!(
-        node.host.calls().iter().filter(|c| **c == "cut_root").count(),
+        node.host
+            .calls()
+            .iter()
+            .filter(|c| **c == "cut_root")
+            .count(),
         cuts,
         "the guest is not touched"
     );

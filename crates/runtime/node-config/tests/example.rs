@@ -251,6 +251,7 @@ serve_held_images = false
 lower_dax = "auto"
 max_pending_cuts = 4
 max_pending_cut_bytes = 8589934592
+maintenance_interval_secs = 15
 
 [remote_block.lower_device]
 max_devices = 256

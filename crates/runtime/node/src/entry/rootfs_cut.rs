@@ -196,14 +196,6 @@ pub(crate) struct RootfsCapture {
     pub reason: Option<String>,
 }
 
-impl RootfsCapture {
-    /// The execution captured.
-    pub(crate) fn execution(&self) -> Result<ExecutionId> {
-        ExecutionId::parse(&self.execution_id)
-            .map_err(|_| EngineError::invalid("a cut row names no execution"))
-    }
-}
-
 /// A row of a root-disk checkpoint, decoded.
 #[derive(Clone, Debug)]
 pub(crate) struct RootfsRow {
@@ -702,7 +694,11 @@ impl<D: Driver + 'static> Engine<D> {
             if let Err(error) = release_hold(core, row.operation) {
                 tracing::warn!(operation = %row.operation, %error, "a partial hold stays; the lifecycle sweep removes it");
             }
-            abandon(core, &mut row, "the capture was interrupted before it was accepted");
+            abandon(
+                core,
+                &mut row,
+                "the capture was interrupted before it was accepted",
+            );
             tracing::info!(%sandbox, operation = %row.operation, "a root-disk checkpoint not accepted is abandoned");
         }
     }
