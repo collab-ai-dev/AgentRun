@@ -62,6 +62,10 @@ pub struct FakeNode {
     journal: Mutex<HashMap<agentrun_identity::Uuid, (String, Value)>>,
     /// Every live policy update the node was sent.
     pub policy_updates: Mutex<Vec<internal::NodeUpdateNetworkPolicyRequest>>,
+    /// Every toolkit build the node was sent.
+    pub toolkit_builds: Mutex<Vec<internal::NodeToolkitBuildRequest>>,
+    /// Every export the node was sent.
+    pub exports: Mutex<Vec<internal::NodeExportRequest>>,
 }
 
 impl FakeNode {
@@ -76,6 +80,8 @@ impl FakeNode {
             records: Mutex::new(HashMap::new()),
             journal: Mutex::new(HashMap::new()),
             policy_updates: Mutex::new(Vec::new()),
+            toolkit_builds: Mutex::new(Vec::new()),
+            exports: Mutex::new(Vec::new()),
         })
     }
 
@@ -206,6 +212,11 @@ impl FakeNode {
                 "/internal/v1/sandboxes/{segment}/network-policy",
                 axum::routing::put(node_policy_update),
             )
+            .route(
+                "/internal/v1/sandboxes/{segment}/exports",
+                post(node_export),
+            )
+            .route("/internal/v1/toolkits:build", post(node_toolkit_build))
             .with_state(Arc::clone(self))
     }
 
@@ -309,6 +320,90 @@ async fn node_query(
 }
 
 /// A live policy update: the binding moves to the next revision, applied.
+fn valid<T: serde::de::DeserializeOwned>(schema: &str, body: &Bytes) -> T {
+    let value: Value = serde_json::from_slice(body).unwrap();
+    assert!(
+        matches!(
+            agentrun_internal_api::validate::validate(schema, &value),
+            Some(Ok(()))
+        ),
+        "{value:#}"
+    );
+    serde_json::from_value(value).unwrap()
+}
+
+async fn node_toolkit_build(
+    State(node): State<Arc<FakeNode>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !node.authorized(&headers) {
+        return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let request: internal::NodeToolkitBuildRequest = valid("NodeToolkitBuildRequest", &body);
+    let status = internal::NodeToolkitBuild::new(
+        request.operation_id,
+        internal::NodeToolkitBuildState::Building,
+    );
+    node.toolkit_builds.lock().push(request);
+    (StatusCode::ACCEPTED, axum::Json(status)).into_response()
+}
+
+async fn node_export(
+    State(node): State<Arc<FakeNode>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if !node.authorized(&headers) {
+        return refusal(StatusCode::UNAUTHORIZED, "unauthenticated");
+    }
+    let request: internal::NodeExportRequest = valid("NodeExportRequest", &body);
+    if !node.records.lock().contains_key(&id) {
+        return refusal(StatusCode::NOT_FOUND, "not_found");
+    }
+    let mut exports = node.exports.lock();
+    exports.push(request);
+    let answer = internal::NodeSandboxExports {
+        export_path: Some("/opt/exports".to_owned()),
+        exports: exports
+            .iter()
+            .enumerate()
+            .map(|(index, e)| internal::NodeExport {
+                toolkit: e.toolkit.clone(),
+                name: e.name.clone(),
+                digest: e.digest.clone(),
+                size_bytes: e.size_bytes,
+                index: u32::try_from(index).unwrap(),
+            })
+            .collect(),
+    };
+    (StatusCode::OK, axum::Json(answer)).into_response()
+}
+
+/// A store call with the admin worker's token; answers the body.
+pub async fn store_admin(store: &Router, method: Method, path: &str, body: Value) -> Value {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(
+            header::AUTHORIZATION,
+            "Bearer admin-worker-token-0123456789",
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    let response = store.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    assert!(
+        status.is_success(),
+        "{status}: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    serde_json::from_slice(&bytes).unwrap()
+}
+
 async fn node_policy_update(
     State(node): State<Arc<FakeNode>>,
     headers: HeaderMap,

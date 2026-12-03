@@ -123,3 +123,45 @@ fn a_list_cursor_round_trips_and_refuses_another() {
     assert_eq!(ListCursor::decode(&cursor.encode()).unwrap(), cursor);
     assert!(ListCursor::decode("!!").is_err());
 }
+
+#[test]
+fn a_toolkit_request_s_identity_holds_no_key_and_no_query() {
+    let request: public::ToolkitRequest = serde_json::from_value(serde_json::json!({
+        "source": {
+            "url": "s3://bucket/kits/a.tar?versionId=7#x",
+            "endpoint": "https://minio.example.com:9000/?token=t",
+            "region": "eu-1",
+            "access_key_id": "AKID",
+            "secret_access_key": "secret",
+            "session_token": "session"
+        },
+        "format": "tar"
+    }))
+    .unwrap();
+    let kept = keyless(&request);
+    assert_eq!(kept.source.url, "s3://bucket/kits/a.tar");
+    assert_eq!(
+        kept.source.endpoint.as_deref(),
+        Some("https://minio.example.com:9000/")
+    );
+    assert_eq!(kept.source.region.as_deref(), Some("eu-1"));
+    let text = serde_json::to_string(&kept).unwrap();
+    for gone in ["AKID", "secret", "session", "versionId", "token"] {
+        assert!(!text.contains(gone), "{gone} in {text}");
+    }
+}
+
+#[test]
+fn a_source_s_host_is_its_authority_without_user_or_port() {
+    assert_eq!(
+        source_host("https://u:p@Tools.Example.com:8443/a?b").as_deref(),
+        Some("tools.example.com")
+    );
+    assert_eq!(source_host("s3://bucket/key").as_deref(), Some("bucket"));
+    assert_eq!(
+        source_host("http://[2001:db8::1]:80/x").as_deref(),
+        Some("2001:db8::1")
+    );
+    assert_eq!(source_host("no-scheme/x"), None);
+    assert_eq!(source_host("https:///x"), None);
+}

@@ -1222,3 +1222,162 @@ async fn a_startup_build_is_the_owner_s_and_names_a_version_it_may_read() {
     .await;
     assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{}", wrong.body);
 }
+
+#[tokio::test]
+async fn a_toolkit_build_keeps_no_key_and_its_toolkit_mounts_and_exports() {
+    let cell = Cell::new().await;
+    let source = |secret: &str| {
+        json!({
+            "source": {
+                "url": "https://Tools.Example.com/kit.tar?sig=abc",
+                "access_key_id": "AKID",
+                "secret_access_key": secret
+            },
+            "format": "tar",
+            "description": "linters"
+        })
+    };
+    let build = |body: serde_json::Value, k: &'static str| {
+        let cell = &cell;
+        async move {
+            cell.call_with(
+                Method::POST,
+                "/v1/toolkits",
+                Some(TENANT_TOKEN),
+                Some(body),
+                &key(k),
+            )
+            .await
+        }
+    };
+    // No host is allowed yet.
+    let refused = build(source("s3cr3t"), "tk-0").await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    store_admin(
+        &cell.store,
+        Method::PUT,
+        "/internal/v1/toolkits/hosts",
+        json!({"hosts": ["tools.example.com"]}),
+    )
+    .await;
+    let accepted = build(source("s3cr3t"), "tk-1").await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    assert_eq!(accepted.body["toolkit"]["state"], "building");
+    let toolkit = accepted.body["toolkit"]["toolkit_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let operation = accepted.body["operation"]["operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        accepted.header("location"),
+        Some(format!("/v1/operations/{operation}").as_str())
+    );
+    let sent: Vec<_> = cell
+        .nodes
+        .iter()
+        .flat_map(|node| node.toolkit_builds.lock().clone())
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].toolkit, toolkit);
+    assert_eq!(sent[0].source.secret_access_key.as_deref(), Some("s3cr3t"));
+    assert_eq!(
+        sent[0].source.url,
+        "https://Tools.Example.com/kit.tar?sig=abc"
+    );
+    assert_eq!(sent[0].allowed_hosts, ["tools.example.com"]);
+    // The key is not part of the request's identity: another key replays the build, sent again.
+    let again = build(source("another"), "tk-1").await;
+    assert_eq!(again.status, StatusCode::ACCEPTED, "{}", again.body);
+    assert_eq!(again.header("idempotency-replayed"), Some("true"));
+    assert_eq!(again.body["toolkit"]["toolkit_id"], toolkit.as_str());
+
+    // A create mounting a toolkit still building is a retryable conflict.
+    let create = |body: serde_json::Value| {
+        let cell = &cell;
+        async move {
+            cell.call(
+                Method::POST,
+                "/v1/sandboxes",
+                Some(TENANT_TOKEN),
+                Some(body),
+            )
+            .await
+        }
+    };
+    let mounted = json!({
+        "source": {"kind": "boot", "template": "base"},
+        "toolkits": [{"toolkit": toolkit, "path": "/opt/linters"}],
+        "exports": "/opt/exports"
+    });
+    let building = create(mounted.clone()).await;
+    assert_eq!(building.status, StatusCode::CONFLICT, "{}", building.body);
+    assert_eq!(building.body["retryable"], true);
+    store_admin(
+        &cell.store,
+        Method::POST,
+        &format!("/internal/v1/toolkits/{toolkit}:ready"),
+        json!({
+            "operation_id": operation,
+            "digest": format!("sha256:{}", "b".repeat(64)),
+            "size_bytes": 4096,
+            "origin": "toolkits/b"
+        }),
+    )
+    .await;
+    let nested = json!({
+        "source": {"kind": "boot", "template": "base"},
+        "toolkits": [{"toolkit": toolkit, "path": "/opt/exports/linters"}],
+        "exports": "/opt/exports"
+    });
+    let refused = create(nested).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.body);
+    let twice = json!({
+        "source": {"kind": "boot", "template": "base"},
+        "toolkits": [{"toolkit": toolkit, "path": "/opt/a"}, {"toolkit": toolkit, "path": "/opt/b"}]
+    });
+    assert_eq!(create(twice).await.status, StatusCode::BAD_REQUEST);
+    let created = create(mounted).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let request = cell.placer.requests.lock().last().unwrap().clone();
+    let workload: serde_json::Value = serde_json::from_slice(&request.workload).unwrap();
+    let start = &workload["start"];
+    assert_eq!(start["export_path"], "/opt/exports");
+    assert_eq!(start["toolkit_mounts"][0]["toolkit"], toolkit.as_str());
+    assert_eq!(start["toolkit_mounts"][0]["index"], 0);
+    assert_eq!(start["toolkit_mounts"][0]["mode"], "ro");
+    assert_eq!(start["toolkit_mounts"][0]["size_bytes"], 4096);
+
+    // An export reaches the owner with the toolkit's image.
+    let id = created.body["sandbox_id"].as_str().unwrap().to_owned();
+    let exported = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}/exports"),
+            Some(TENANT_TOKEN),
+            Some(json!({"toolkit": toolkit, "as": "linters"})),
+            &key("ex-1"),
+        )
+        .await;
+    assert_eq!(exported.status, StatusCode::OK, "{}", exported.body);
+    assert_eq!(exported.body["exports"][0]["name"], "linters");
+    let sent: Vec<_> = cell
+        .nodes
+        .iter()
+        .flat_map(|node| node.exports.lock().clone())
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].size_bytes, 4096);
+    let foreign = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/sandboxes/{id}/exports"),
+            Some(TENANT_TOKEN),
+            Some(json!({"toolkit": "art1-t0b1c2d3-0190000000008000800000000000000a", "as": "x"})),
+            &key("ex-2"),
+        )
+        .await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+}

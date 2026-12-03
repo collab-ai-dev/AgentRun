@@ -2304,6 +2304,26 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
   `snapshot_not_restorable`. The class count is of the table's nodes, not of live placeable ones of the policy's virtualization
   kind, and placement then takes a node of the class (CPU template and restore format family).
 
+### The cell's side of toolkits and exports
+
+- **The build's node.** Nodes state no capability for toolkit builds (a node builds where it keeps an artifact root and runs from
+  an absolute path). **Reading taken**: the API server sends the build to the node of its table that sells the most memory; a node
+  that cannot build answers `unsupported` and the operation fails at the worker's grace. The plan names the node, so a replay sends
+  the build to the node the first request picked, if it is still admitted.
+- **The key and the replay.** The request's identity holds no source key (`access_key_id`, `secret_access_key`,
+  `session_token`) and no query or fragment of the URL or the endpoint; the key goes only into the build sent to the node. The
+  worker cannot send the build again (no record keeps the key), so a send that fails is answered to the caller, whose retry under
+  the same key sends it again; the node answers the build its operation started. The build's deadline is the operation's
+  acceptance plus 300 s, so a replay names the same one.
+- **Defaults.** `extract` is `true` where the request does not name it (an archive is unpacked; a `file` ignores it); `owner` is
+  `0:0`; the host check compares the URL's (and the endpoint's) host, without user or port, to the allow list, case aside. A host
+  not on the list is `invalid_request`.
+- **A create's checks.** The path check covers the toolkit mounts, the export path and the live mounts; the version's mount
+  slots are checked by the node only. A create from a snapshot that names toolkit mounts or an export path is
+  `unsupported_combination`; a startup restore takes them (the checkpoint carries none). A take of warm stock carries them.
+- **Exports.** The API server resolves the toolkit (ready, the caller's) and relays the export to the owner; the key is checked
+  as a digest only: the node answers the same toolkit and name with the exports as they are, so a replay needs no journal.
+
 ## Found while building the guest agent's hooks, reclaim, supervision and diagnostics
 
 ### Where hooks and supervision live

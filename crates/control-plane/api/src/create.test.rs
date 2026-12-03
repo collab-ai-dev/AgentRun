@@ -280,3 +280,78 @@ fn a_startup_build_runs_on_the_node_with_the_most_memory_of_a_class_the_version_
         PublicCode::InvalidRequest
     );
 }
+
+fn catalog(states: &[(&str, &str, internal::StoreToolkitState)]) -> internal::StoreToolkitCatalog {
+    internal::StoreToolkitCatalog {
+        toolkits: states
+            .iter()
+            .map(|(id, tenant, state)| internal::StoreToolkit {
+                id: (*id).to_owned(),
+                tenant_id: (*tenant).to_owned(),
+                state: *state,
+                digest: Some(format!("sha256:{}", "c".repeat(64))),
+                size_bytes: Some(8192),
+                ..internal::StoreToolkit::default()
+            })
+            .collect(),
+        hosts: Vec::new(),
+    }
+}
+
+fn mount(toolkit: &str, path: &str) -> public::ToolkitMountRequest {
+    public::ToolkitMountRequest {
+        toolkit: toolkit.to_owned(),
+        path: path.to_owned(),
+        mode: None,
+    }
+}
+
+#[test]
+fn a_create_s_toolkit_mounts_are_the_caller_s_ready_toolkits_in_order() {
+    let tenant = TenantId::parse("t0a1b2c3").unwrap();
+    let toolkits = catalog(&[
+        ("ka", "t0a1b2c3", internal::StoreToolkitState::Ready),
+        ("kb", "t0a1b2c3", internal::StoreToolkitState::Ready),
+        ("kc", "t0a1b2c3", internal::StoreToolkitState::Building),
+        ("kd", "t0a1b2c3", internal::StoreToolkitState::Failed),
+        ("ke", "t0b1c2d3", internal::StoreToolkitState::Ready),
+    ]);
+    let mut rw = mount("kb", "/opt/b");
+    rw.mode = Some(public::ToolkitMountMode::Rw);
+    let mounts = toolkit_mounts(tenant, &[mount("ka", "/opt/a"), rw], Some(&toolkits)).unwrap();
+    assert_eq!(
+        mounts.iter().map(|m| (m.index, m.mode)).collect::<Vec<_>>(),
+        [
+            (0, internal::NodeToolkitMountMode::Ro),
+            (1, internal::NodeToolkitMountMode::Rw)
+        ]
+    );
+    assert_eq!(mounts[0].size_bytes, 8192);
+    let answer = |id: &str| {
+        toolkit_mounts(tenant, &[mount(id, "/opt/x")], Some(&toolkits))
+            .unwrap_err()
+            .public_answer(OperationKind::Create)
+    };
+    let building = answer("kc");
+    assert_eq!(building.code, PublicCode::LifecycleConflict);
+    assert!(building.retryable, "another replica may read it ready");
+    let failed = answer("kd");
+    assert_eq!(failed.code, PublicCode::LifecycleConflict);
+    assert!(!failed.retryable);
+    assert_eq!(answer("ke").code, PublicCode::NotFound);
+    assert_eq!(answer("kz").code, PublicCode::NotFound);
+    let twice = toolkit_mounts(
+        tenant,
+        &[mount("ka", "/opt/a"), mount("ka", "/opt/b")],
+        Some(&toolkits),
+    )
+    .unwrap_err();
+    assert_eq!(
+        twice.public_answer(OperationKind::Create).code,
+        PublicCode::InvalidRequest
+    );
+    let nine: Vec<_> = (0..=TOOLKIT_MOUNTS_MAX)
+        .map(|i| mount("ka", &format!("/opt/{i}")))
+        .collect();
+    assert!(toolkit_mounts(tenant, &nine, Some(&toolkits)).is_err());
+}

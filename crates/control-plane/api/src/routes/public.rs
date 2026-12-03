@@ -40,13 +40,6 @@ fn record(reply: crate::service::Reply<public::Sandbox>) -> Result<Answer> {
     Ok(Answer::json(reply.status, &reply.body)?.replayed(reply.replayed))
 }
 
-fn not_offered(what: &str) -> ApiError {
-    ApiError::refused(
-        PublicCode::UnsupportedCombination,
-        format!("{what} is not offered by this cell"),
-    )
-}
-
 /// The public router.
 pub fn public_router() -> Router<State> {
     Router::new()
@@ -616,11 +609,15 @@ async fn create_export(
         &headers,
         |_| RateGroup::Mutate,
         OTHER,
-        async |_caller| {
-            let _ = sandbox_id(&id)?;
-            idempotency_key(&headers)?;
-            let _: public::ExportRequest = decode_public(&body)?;
-            Err(not_offered("an export"))
+        async |caller| {
+            let sandbox = sandbox_id(&id)?;
+            let key = idempotency_key(&headers)?;
+            let request: public::ExportRequest = decode_public(&body)?;
+            Answer::ok(
+                &s.service
+                    .create_export(&caller, sandbox, request, &key)
+                    .await?,
+            )
         },
     )
     .await
@@ -1162,10 +1159,14 @@ async fn create_toolkit(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -
         &headers,
         |_| RateGroup::Mutate,
         OTHER,
-        async |_caller| {
-            idempotency_key(&headers)?;
-            let _: public::ToolkitRequest = decode_public(&body)?;
-            Err(not_offered("a toolkit build"))
+        async |caller| {
+            let key = idempotency_key(&headers)?;
+            let request: public::ToolkitRequest = decode_public(&body)?;
+            let reply = s.service.create_toolkit(&caller, request, &key).await?;
+            let location = format!("/v1/operations/{}", reply.body.operation.operation_id);
+            Ok(Answer::json(reply.status, &reply.body)?
+                .replayed(reply.replayed)
+                .located(location))
         },
     )
     .await

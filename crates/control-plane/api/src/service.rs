@@ -2104,6 +2104,244 @@ impl ApiService {
     }
 }
 
+/// The largest toolkit image a build may make.
+pub const TOOLKIT_IMAGE_MAX_BYTES: u64 = 20 << 20;
+
+/// How long a toolkit build may run from its operation's acceptance.
+pub const TOOLKIT_BUILD_DEADLINE_MS: i64 = 300_000;
+
+/// A toolkit request as its digest and records see it: no key of its source, and no query or
+/// fragment of its URL or endpoint.
+pub fn keyless(request: &public::ToolkitRequest) -> public::ToolkitRequest {
+    let bare = |url: &str| url.split(['?', '#']).next().unwrap_or_default().to_owned();
+    let mut kept = request.clone();
+    kept.source.url = bare(&request.source.url);
+    kept.source.endpoint = request.source.endpoint.as_deref().map(bare);
+    kept.source.access_key_id = None;
+    kept.source.secret_access_key = None;
+    kept.source.session_token = None;
+    kept
+}
+
+/// The host of a source URL (`scheme://[user@]host[:port]/...`), lowercase.
+pub fn source_host(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => v6.split_once(']')?.0,
+        None => host_port.split(':').next()?,
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+impl ApiService {
+    /// `POST /v1/toolkits`: takes the source's key out of the request first, checks the
+    /// source's hosts against the cell's allow list, records the build operation with the
+    /// toolkit staged under it on the roomiest node of the table, sends the node the build with
+    /// the key, and answers `202` with the toolkit and its operation. A replay sends the build
+    /// again (the node answers the one its operation started).
+    pub async fn create_toolkit(
+        &self,
+        caller: &TenantCaller,
+        mut request: public::ToolkitRequest,
+        key: &IdempotencyKey,
+    ) -> Result<Reply<public::ToolkitAccepted>> {
+        let secret = internal::NodeToolkitSource {
+            url: request.source.url.clone(),
+            endpoint: request.source.endpoint.clone(),
+            region: request.source.region.clone(),
+            access_key_id: request.source.access_key_id.take(),
+            secret_access_key: request.source.secret_access_key.take(),
+            session_token: request.source.session_token.take(),
+        };
+        let kept = keyless(&request);
+        let invalid = |m: String| ApiError::refused(PublicCode::InvalidRequest, m);
+        let catalog = crate::resources::toolkit_catalog(&self.store).await?;
+        for (what, url) in std::iter::once(("url", Some(&secret.url)))
+            .chain(std::iter::once(("endpoint", secret.endpoint.as_ref())))
+        {
+            let Some(url) = url else { continue };
+            let host = source_host(url)
+                .ok_or_else(|| invalid(format!("the source's {what} names no host")))?;
+            if !catalog.hosts.iter().any(|h| h.eq_ignore_ascii_case(&host)) {
+                return Err(invalid(format!(
+                    "the source's host {host} is not on the cell's allow list"
+                )));
+            }
+        }
+        let operation = OperationId::mutation(caller.tenant, "toolkits", key.as_str());
+        let digest = digest_of(DigestRoute::ToolkitsCreate, &kept)?;
+        let artifact = agentrun_identity::ArtifactId::of_operation(
+            false,
+            caller.tenant,
+            operation,
+            agentrun_identity::ArtifactPurpose::Toolkit,
+        );
+        let owner = match &request.owner {
+            Some(owner) => same_shape("toolkit owner", owner)?,
+            None => internal::NodeToolkitOwner { uid: 0, gid: 0 },
+        };
+        let pushed = request.pushed.unwrap_or(false);
+        let view = self.nodes.view();
+        let node = view
+            .nodes()
+            .max_by_key(|n| (n.memory_bytes, std::cmp::Reverse(n.node_id.to_string())))
+            .cloned()
+            .ok_or_else(|| {
+                ApiError::refused(
+                    PublicCode::CapacityUnavailable,
+                    "no node of this cell builds toolkits",
+                )
+            })?;
+        let now = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
+        let (view_op, created) = self
+            .store
+            .create_operation(&internal::OperationCreateRequest {
+                operation_id: uuid_of(operation),
+                tenant_id: caller.tenant.to_string(),
+                idempotency_key: key.as_str().to_owned(),
+                request_digest: digest,
+                sandbox_id: None,
+                kind: internal::OperationKind::ToolkitBuild,
+                requested_completion: internal::RequestedCompletion::ArtifactReady,
+                coordinator_plan: Some(internal::CoordinatorPlan {
+                    source_node: None,
+                    target_node: Some(internal::NodeInstanceKey {
+                        node_id: node.node_id.to_string(),
+                        instance_uid: node.instance,
+                    }),
+                    fork_source_request: None,
+                    accepted_at: u64::try_from(now).unwrap_or(0),
+                    fork_network_authority: None,
+                    template_prepare_request: None,
+                    template_publish: None,
+                    migration_on_timeout: None,
+                }),
+                artifact_stage: Some(internal::ArtifactStageRequest {
+                    artifact_id: artifact.to_string(),
+                    tenant_id: caller.tenant.to_string(),
+                    created_by: caller.tenant.to_string(),
+                    kind: internal::ArtifactKind::Toolkit,
+                    parent_id: None,
+                    operation_id: uuid_of(operation),
+                    toolkit: Some(internal::ToolkitStage {
+                        description: request.description.clone(),
+                        owner: owner.clone(),
+                        pushed,
+                    }),
+                }),
+                children: Vec::new(),
+                deadline: None,
+            })
+            .await?;
+        // The build goes to the node the operation names, which a replay may not have picked.
+        let planned = view_op
+            .coordinator_plan
+            .as_ref()
+            .and_then(|p| p.target_node.as_ref())
+            .and_then(|t| view.incarnation(&t.node_id, &t.instance_uid).cloned());
+        if let Some(node) = planned {
+            let build = internal::NodeToolkitBuildRequest {
+                operation_id: uuid_of(operation),
+                toolkit: artifact.to_string(),
+                tenant_id: caller.tenant.to_string(),
+                source: secret,
+                format: same_shape("toolkit format", &request.format)?,
+                extract: request.extract.unwrap_or(true),
+                owner: owner.clone(),
+                max_image_bytes: TOOLKIT_IMAGE_MAX_BYTES,
+                deadline_ms: u64::try_from(
+                    view_op.created_at.saturating_add(TOOLKIT_BUILD_DEADLINE_MS),
+                )
+                .unwrap_or(0),
+                allowed_hosts: catalog.hosts.clone(),
+            };
+            let body = encode("toolkit build", &build)?;
+            self.client
+                .verb::<internal::NodeToolkitBuild>(
+                    &node,
+                    Method::POST,
+                    "/internal/v1/toolkits:build",
+                    Some(body),
+                    nodes::FAST,
+                )
+                .await?;
+        }
+        let stored = crate::resources::toolkit_catalog(&self.store)
+            .await
+            .ok()
+            .and_then(|c| {
+                c.toolkits
+                    .into_iter()
+                    .find(|t| t.id == artifact.to_string())
+            });
+        let toolkit = stored
+            .as_ref()
+            .and_then(crate::resources::toolkit)
+            .unwrap_or_else(|| public::Toolkit {
+                toolkit_id: artifact.to_string(),
+                state: public::ToolkitState::Building,
+                digest: None,
+                size_bytes: None,
+                pushed,
+                description: request.description.clone(),
+                created_at_ms: u64::try_from(view_op.created_at).unwrap_or(0),
+            });
+        Ok(Reply {
+            status: StatusCode::ACCEPTED,
+            body: public::ToolkitAccepted {
+                toolkit,
+                operation: convert::operation(&view_op)?,
+            },
+            replayed: !created,
+        })
+    }
+
+    /// `POST /v1/sandboxes/{id}/exports`: adds the caller's ready toolkit under the sandbox's
+    /// export path as `as`, on its owner; answers the export path and every export.
+    pub async fn create_export(
+        &self,
+        caller: &TenantCaller,
+        sandbox: SandboxId,
+        request: public::ExportRequest,
+        key: &IdempotencyKey,
+    ) -> Result<public::SandboxExports> {
+        let _ = key;
+        digest_of(DigestRoute::SandboxesExports, &request)?;
+        let catalog = crate::resources::toolkit_catalog(&self.store).await?;
+        let (_, digest, size_bytes) =
+            crate::resources::usable_toolkit(&catalog, caller.tenant, &request.toolkit)?;
+        let body = encode(
+            "export",
+            &internal::NodeExportRequest {
+                tenant_id: caller.tenant.to_string(),
+                toolkit: request.toolkit.clone(),
+                name: request.r#as.clone(),
+                digest: digest.to_owned(),
+                size_bytes,
+            },
+        )?;
+        let path = format!(
+            "/internal/v1/sandboxes/{sandbox}/exports?tenant_id={}",
+            caller.tenant
+        );
+        let (_, answer) = self
+            .on_owner::<internal::NodeSandboxExports>(
+                caller,
+                sandbox,
+                OwnerCall {
+                    method: Method::POST,
+                    path: &path,
+                    deadline: nodes::VM_WORK,
+                },
+                |_| Ok(Some(body.clone())),
+            )
+            .await?;
+        same_shape("exports", &answer.body)
+    }
+}
+
 #[cfg(test)]
 #[path = "service.test.rs"]
 mod tests;

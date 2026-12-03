@@ -577,6 +577,7 @@ impl CreateBoundary {
         }
         held.sort_by_key(|held| (held.key != keys.running, std::cmp::Reverse(held.ready)));
         let deadline = tokio::time::Instant::now() + (wait / 4).min(TAKE_WAIT_MAX);
+        let (toolkit_mounts, export_path) = super::toolkits_of(&start.start);
         let view = self.nodes.view();
         for held in held.into_iter().take(TAKE_ASKS) {
             let node = view.get(&held.node.node_id)?.clone();
@@ -610,8 +611,8 @@ impl CreateBoundary {
                 memory_guard: None,
                 mounts: None,
                 live_fs: None,
-                toolkit_mounts: None,
-                export_path: None,
+                toolkit_mounts: toolkit_mounts.clone(),
+                export_path: export_path.clone(),
             };
             let Ok(body) = crate::store::encode("warm take", &take) else {
                 return None;

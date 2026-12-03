@@ -104,6 +104,98 @@ fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Res
     Ok(())
 }
 
+/// The most toolkit mounts one create names.
+pub const TOOLKIT_MOUNTS_MAX: usize = 8;
+
+/// The toolkit mounts of `asked`, resolved in `catalog` among `tenant`'s toolkits: no toolkit
+/// twice, mount *i* at index *i*.
+pub fn toolkit_mounts(
+    tenant: TenantId,
+    asked: &[public::ToolkitMountRequest],
+    catalog: Option<&internal::StoreToolkitCatalog>,
+) -> Result<Vec<internal::NodeToolkitMount>> {
+    if asked.len() > TOOLKIT_MOUNTS_MAX {
+        return Err(invalid(format!(
+            "a create mounts at most {TOOLKIT_MOUNTS_MAX} toolkits"
+        )));
+    }
+    let mut mounts = Vec::with_capacity(asked.len());
+    for (index, mount) in asked.iter().enumerate() {
+        if asked[..index].iter().any(|m| m.toolkit == mount.toolkit) {
+            return Err(invalid(format!(
+                "the toolkit {} is mounted twice",
+                mount.toolkit
+            )));
+        }
+        let catalog = catalog.ok_or_else(|| {
+            ApiError::refused(PublicCode::Internal, "no toolkit catalog was read")
+        })?;
+        let (_, digest, size_bytes) =
+            crate::resources::usable_toolkit(catalog, tenant, &mount.toolkit)?;
+        mounts.push(internal::NodeToolkitMount {
+            toolkit: mount.toolkit.clone(),
+            digest: digest.to_owned(),
+            size_bytes,
+            path: mount.path.clone(),
+            mode: match mount.mode {
+                Some(mode) => same_shape("toolkit mount mode", &mode)?,
+                None => internal::NodeToolkitMountMode::Ro,
+            },
+            index: u32::try_from(index).unwrap_or(u32::MAX),
+        });
+    }
+    Ok(mounts)
+}
+
+/// The path check of a create's guest paths: its toolkit mounts, its export path and its live
+/// mounts; none reserved, no two equal or nested.
+fn check_start_paths(
+    mounts: &[internal::NodeToolkitMount],
+    request: &public::CreateSandboxRequest,
+) -> Result<()> {
+    let live: Vec<internal::NodeMountDeclaration> = request
+        .mounts
+        .as_ref()
+        .map(|m| same_shape("mounts", m))
+        .transpose()?
+        .unwrap_or_default();
+    let texts = mounts
+        .iter()
+        .map(|m| m.path.as_str())
+        .chain(request.exports.as_deref())
+        .chain(live.iter().map(|m| m.guest_path.as_str()));
+    let mut paths = Vec::new();
+    for text in texts {
+        paths.push(
+            agentrun_domain::GuestPath::parse(text)
+                .map_err(|e| invalid(format!("the guest path {text:?}: {e}")))?,
+        );
+    }
+    agentrun_domain::check_guest_paths(&paths).map_err(|e| invalid(e.to_string()))
+}
+
+/// The toolkit mounts and export path a start carries.
+pub fn toolkits_of(
+    start: &internal::NodeStart,
+) -> (Option<Vec<internal::NodeToolkitMount>>, Option<String>) {
+    match start {
+        internal::NodeStart::NodeBootConfigured(s) => {
+            (s.toolkit_mounts.clone(), s.export_path.clone())
+        }
+        internal::NodeStart::NodeBootRegistered(s) => {
+            (s.toolkit_mounts.clone(), s.export_path.clone())
+        }
+        internal::NodeStart::NodeRestoreStartupLocal(s) => {
+            (s.toolkit_mounts.clone(), s.export_path.clone())
+        }
+        internal::NodeStart::NodeRestoreStartupRegistered(s) => {
+            (s.toolkit_mounts.clone(), s.export_path.clone())
+        }
+        internal::NodeStart::NodeRestoreSnapshotConfigured(_)
+        | internal::NodeStart::NodeRestoreSnapshotRegistered(_) => (None, None),
+    }
+}
+
 /// The largest encoded start a node takes.
 pub const WORKLOAD_MAX_BYTES: usize = 64 << 10;
 
@@ -261,6 +353,8 @@ impl CreateBoundary {
         }
         let mut start = self.start(caller, &request).await?;
         bind_mounts(&mut start, &request)?;
+        self.bind_toolkits(caller.tenant, &mut start, &request)
+            .await?;
         if let Some(spec) = &mode.warm {
             warm::set_warm(&mut start.start, spec.clone())?;
         }
@@ -402,7 +496,7 @@ impl CreateBoundary {
         Err(refusal(&why.reason).with_sandbox_ids(attempts))
     }
 
-    /// The fields this cell does not serve: toolkit mounts and exports.
+    /// The bounds of a create's mounts.
     fn refuse_unserved(&self, request: &public::CreateSandboxRequest) -> Result<()> {
         if request
             .mounts
@@ -413,10 +507,62 @@ impl CreateBoundary {
                 "a create declares at most {MOUNTS_MAX} mounts"
             )));
         }
-        if request.toolkits.as_ref().is_some_and(|t| !t.is_empty()) || request.exports.is_some() {
-            return Err(unsupported(
-                "toolkit mounts and exports are not offered by this cell",
-            ));
+        if request
+            .toolkits
+            .as_ref()
+            .is_some_and(|t| t.len() > TOOLKIT_MOUNTS_MAX)
+        {
+            return Err(invalid(format!(
+                "a create mounts at most {TOOLKIT_MOUNTS_MAX} toolkits"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Binds a create's toolkit mounts and export path to its start: each toolkit the caller's
+    /// and ready, mount *i* at index *i*.
+    async fn bind_toolkits(
+        &self,
+        tenant: TenantId,
+        start: &mut Start,
+        request: &public::CreateSandboxRequest,
+    ) -> Result<()> {
+        let asked = request.toolkits.as_deref().unwrap_or_default();
+        if asked.is_empty() && request.exports.is_none() {
+            return Ok(());
+        }
+        let catalog = if asked.is_empty() {
+            None
+        } else {
+            Some(crate::resources::toolkit_catalog(self.catalog.store()).await?)
+        };
+        let mounts = toolkit_mounts(tenant, asked, catalog.as_ref())?;
+        check_start_paths(&mounts, request)?;
+        let mounts = (!mounts.is_empty()).then_some(mounts);
+        let export_path = request.exports.clone();
+        match &mut start.start {
+            internal::NodeStart::NodeBootConfigured(s) => {
+                s.toolkit_mounts = mounts;
+                s.export_path = export_path;
+            }
+            internal::NodeStart::NodeBootRegistered(s) => {
+                s.toolkit_mounts = mounts;
+                s.export_path = export_path;
+            }
+            internal::NodeStart::NodeRestoreStartupLocal(s) => {
+                s.toolkit_mounts = mounts;
+                s.export_path = export_path;
+            }
+            internal::NodeStart::NodeRestoreStartupRegistered(s) => {
+                s.toolkit_mounts = mounts;
+                s.export_path = export_path;
+            }
+            internal::NodeStart::NodeRestoreSnapshotConfigured(_)
+            | internal::NodeStart::NodeRestoreSnapshotRegistered(_) => {
+                return Err(unsupported(
+                    "a create from a snapshot takes the snapshot's toolkit mounts and export path",
+                ));
+            }
         }
         Ok(())
     }

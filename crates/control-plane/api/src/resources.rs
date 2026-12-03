@@ -210,6 +210,52 @@ pub fn toolkit(stored: &internal::StoreToolkit) -> Option<public::Toolkit> {
     })
 }
 
+/// Every toolkit of the cell that is not deleted, and the hosts a build may fetch from.
+pub async fn toolkit_catalog(store: &StoreClient) -> Result<internal::StoreToolkitCatalog> {
+    let (_, catalog) = store
+        .call(Method::GET, "/internal/v1/toolkits", None)
+        .await?;
+    Ok(catalog)
+}
+
+/// The caller's toolkit `id` as a start or an export takes it: ready, with its image. A
+/// toolkit still building is a retryable conflict (another replica may read it ready); a
+/// failed one is a conflict; another tenant's, or none, is not found.
+pub fn usable_toolkit<'a>(
+    catalog: &'a internal::StoreToolkitCatalog,
+    tenant: TenantId,
+    id: &str,
+) -> Result<(&'a internal::StoreToolkit, &'a str, u64)> {
+    let found = catalog
+        .toolkits
+        .iter()
+        .find(|t| t.id == id && t.tenant_id == tenant.as_str())
+        .ok_or_else(|| not_found("toolkit"))?;
+    match found.state {
+        internal::StoreToolkitState::Ready => {}
+        internal::StoreToolkitState::Building => {
+            return Err(ApiError::refused_when(
+                PublicCode::LifecycleConflict,
+                agentrun_error::Condition::TransientState,
+                format!("the toolkit {id} is still building"),
+            ));
+        }
+        internal::StoreToolkitState::Failed | internal::StoreToolkitState::Deleted => {
+            return Err(ApiError::refused(
+                PublicCode::LifecycleConflict,
+                format!("the toolkit {id} is not ready"),
+            ));
+        }
+    }
+    match (&found.digest, found.size_bytes) {
+        (Some(digest), Some(size)) => Ok((found, digest, size)),
+        _ => Err(ApiError::refused(
+            PublicCode::Internal,
+            format!("the ready toolkit {id} names no image"),
+        )),
+    }
+}
+
 /// The public template version of a stored one.
 pub fn template_version(record: &internal::StoreTemplateRecord) -> Result<public::TemplateVersion> {
     Ok(public::TemplateVersion {
@@ -617,11 +663,7 @@ impl Resources {
     // ---- toolkits
 
     async fn catalog(&self) -> Result<internal::StoreToolkitCatalog> {
-        let (_, catalog) = self
-            .store
-            .call(Method::GET, "/internal/v1/toolkits", None)
-            .await?;
-        Ok(catalog)
+        toolkit_catalog(&self.store).await
     }
 
     /// `GET /v1/toolkits` and `GET .../{toolkit_id}`.
