@@ -24,7 +24,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use agentrun_error::Disposition;
-use agentrun_identity::{ObjectDigest, OperationId};
+use agentrun_identity::{BackendId, ObjectDigest, OperationId};
 use agentrun_vmm_driver::cpu_template::{
     CpuTemplate, CpuTemplateCatalog, CpuTemplateSet, derived_set, qualify,
 };
@@ -57,7 +57,8 @@ use crate::error::FirecrackerError;
 use crate::layers::MemoryLayer;
 use crate::manifest::CheckpointManifest;
 use crate::plan::{
-    self, BootInputs, DriveOptions, LoadMemory, RESTORE_MEMORY, RESTORE_STATE, RestoreInputs,
+    self, BootInputs, DriveOptions, LoadMemory, RESTORE_MEMORY, RESTORE_MEMORY_DEVICE,
+    RESTORE_STATE, RestoreInputs,
 };
 use crate::process::{LaunchRequest, Launched, VmmHost, VmmProcess};
 use crate::rounds::{LentSet, Rounds, read_journal};
@@ -90,6 +91,9 @@ pub struct FirecrackerDriver {
     slow: SlowSteps,
     /// The proofs the node gave: the start's capabilities, then what its start-up proofs found.
     proofs: RwLock<HostProofs>,
+    /// The processes starts took before laying out their disks, until their `create` or
+    /// `restore` claims them or they are given back.
+    taken: Mutex<HashMap<BackendId, Launched>>,
 }
 
 /// The driver's background work: the CPU shares claims are owed and the read advice of restore
@@ -202,6 +206,7 @@ impl FirecrackerDriver {
             unanswered: AtomicU32::new(0),
             slow: SlowSteps::new(),
             proofs: RwLock::new(config.features.proofs),
+            taken: Mutex::new(HashMap::new()),
             background: Arc::new(Background {
                 host: Arc::clone(&host),
                 control: config.timeouts.control,
@@ -232,6 +237,61 @@ impl FirecrackerDriver {
     pub fn set_vcpu_cgroup_proved(&self, proved: bool) {
         if let Ok(mut proofs) = self.proofs.write() {
             proofs.vcpu_cgroup = proved;
+        }
+    }
+
+    /// Records what the start-up memory device proof found: a restore whose memory is a served
+    /// device starts only where it proved.
+    pub fn set_memory_device_proved(&self, proved: bool) {
+        if let Ok(mut proofs) = self.proofs.write() {
+            proofs.memory_device = proved;
+        }
+    }
+
+    /// Records what the start-up memory hotplug proofs found: a VM whose memory grows starts
+    /// only where a step plugged, and one whose memory shrinks only where it unplugged too.
+    pub fn set_memory_hotplug_proved(&self, grow: bool, shrink: bool) {
+        if let Ok(mut proofs) = self.proofs.write() {
+            proofs.memory_grow = grow;
+            proofs.memory_shrink = grow && shrink;
+        }
+    }
+
+    /// The process a start runs its VM in: the one it took before its disks were laid out,
+    /// else one launched now with its TAP queues and its writers' chain directory.
+    fn start_process(
+        &self,
+        start: &StartRequest<'_>,
+        description: &VmDescription,
+    ) -> std::result::Result<Launched, DriverError> {
+        match start.process {
+            Some(backend_id) => self.taken.lock().remove(&backend_id).ok_or_else(|| {
+                DriverError::failed(
+                    "start",
+                    Disposition::NotApplied,
+                    format!("the start's process {backend_id} was not taken"),
+                )
+            }),
+            None => self.host.launch(LaunchRequest {
+                shape: agentrun_vmm_ir::JailShape::of(description),
+                tap_queues: network_fds(start),
+                chain_dir: chain_dir(description),
+                deadline: start.deadline,
+            }),
+        }
+    }
+
+    /// Ends a process no VM started in: its run directory, leaf and chain directory go.
+    fn end_unused(&self, unit: Launched) {
+        let _ = unit.process.kill();
+        let _ = unit.process.exit().wait(self.config.timeouts.kill_exit);
+        let _ = unit.run_dir.remove();
+        self.host.retire(unit.leaf, true);
+        if let Some(dir) = &unit.chain_dir
+            && let Err(error) = fs::remove_dir_all(dir)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!(dir = %dir.display(), %error, "a given-back VMM's chain directory was not removed");
         }
     }
 
@@ -730,13 +790,7 @@ impl FirecrackerDriver {
                 )
             }
         };
-        let taps = network_fds(start);
-        let launched = self.host.launch(LaunchRequest {
-            shape: agentrun_vmm_ir::JailShape::of(&description),
-            tap_queues: taps,
-            chain_dir: chain_dir(&description),
-            deadline: start.deadline,
-        })?;
+        let launched = self.start_process(start, &description)?;
         let inner = self
             .claim(
                 launched,
@@ -894,12 +948,7 @@ impl FirecrackerDriver {
             && self.config.burst_restores_at > 0
             && self.unanswered.load(Ordering::Relaxed) >= self.config.burst_restores_at)
             .then_some(ReadAdvice::Random);
-        let launched = self.host.launch(LaunchRequest {
-            shape: agentrun_vmm_ir::JailShape::of(&description),
-            tap_queues: network_fds(start),
-            chain_dir: chain_dir(&description),
-            deadline: start.deadline,
-        })?;
+        let launched = self.start_process(start, &description)?;
         let inner = self
             .claim(
                 launched,
@@ -933,7 +982,22 @@ impl FirecrackerDriver {
                         FirecrackerError::host("share the restore's memory base", error)
                     })?;
                 }
-                LoadPath::Absolute(_) => {}
+                // A memory device is opened through a node of it in the run directory, owned by
+                // user 0 and readable by the VMMs' group: the VMM's account opens no node of
+                // `/dev`.
+                LoadPath::Absolute(path) => {
+                    let node = inner.run_dir.path().join(RESTORE_MEMORY_DEVICE);
+                    make_device_node(path, &node).map_err(|error| {
+                        FirecrackerError::host("make the memory device's node", error)
+                    })?;
+                    self.host.share(&node).map_err(|error| {
+                        FirecrackerError::host("share the memory device's node", error)
+                    })?;
+                    fs::set_permissions(&node, std::os::unix::fs::PermissionsExt::from_mode(0o440))
+                        .map_err(|error| {
+                            FirecrackerError::host("share the memory device's node", error)
+                        })?;
+                }
             }
             Ok::<_, FirecrackerError>(())
         })();
@@ -943,6 +1007,9 @@ impl FirecrackerDriver {
         let memory = LoadMemory::File {
             path: match &load_path {
                 LoadPath::Link(_) => RESTORE_MEMORY.to_string(),
+                LoadPath::Absolute(path) if is_block_device(path) => {
+                    RESTORE_MEMORY_DEVICE.to_string()
+                }
                 LoadPath::Absolute(path) => path.to_string_lossy().into_owned(),
             },
             runs: match &load_path {
@@ -1074,6 +1141,39 @@ enum LoadPath {
     Link(PathBuf),
     /// A file the VMM opens where it is.
     Absolute(PathBuf),
+}
+
+/// Makes `node` a block device node of the device `device` names (the same device number),
+/// owned by the caller and readable by no one else until it is shared.
+pub fn make_device_node(device: &Path, node: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let number = fs::metadata(device)?.rdev();
+    match fs::remove_file(node) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    mknod_block(node, number)
+}
+
+#[cfg(target_os = "linux")]
+fn mknod_block(node: &Path, number: u64) -> io::Result<()> {
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        node,
+        rustix::fs::FileType::BlockDevice,
+        rustix::fs::Mode::from_raw_mode(0o400),
+        number,
+    )
+    .map_err(io::Error::from)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mknod_block(_node: &Path, _number: u64) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a block device node is made on Linux only",
+    ))
 }
 
 fn is_block_device(path: &Path) -> bool {
@@ -1783,6 +1883,38 @@ impl Driver for FirecrackerDriver {
     fn reclaim_pool_leftovers(&self) -> Result<usize> {
         let found = self.discover()?;
         self.host.reclaim(&found.pool_leftovers)
+    }
+
+    fn take_process(
+        &self,
+        op: OperationId,
+        shape: agentrun_vmm_ir::JailShape,
+        taps: &[BorrowedFd<'_>],
+        deadline: Instant,
+    ) -> Result<Option<BackendId>> {
+        let _ = op;
+        let launched = self.host.launch(LaunchRequest {
+            shape,
+            tap_queues: taps.to_vec(),
+            chain_dir: None,
+            deadline,
+        })?;
+        // A host that keeps no chain directory of a process's own has nothing to lay out in.
+        if launched.chain_dir.is_none() {
+            self.end_unused(launched);
+            return Ok(None);
+        }
+        let backend_id = launched.backend_id;
+        self.taken.lock().insert(backend_id, launched);
+        Ok(Some(backend_id))
+    }
+
+    fn give_back_process(&self, op: OperationId, backend_id: BackendId) {
+        let _ = op;
+        let unit = self.taken.lock().remove(&backend_id);
+        if let Some(unit) = unit {
+            self.end_unused(unit);
+        }
     }
 
     fn start_pool_refill(&self) -> Result<()> {

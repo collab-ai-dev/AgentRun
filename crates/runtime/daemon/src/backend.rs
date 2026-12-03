@@ -628,35 +628,152 @@ impl Backend for FirecrackerDriver {
     }
 
     fn run_start_proofs(&self, configuration: &NodeConfiguration) {
-        let decided = |enabled: bool, found: &str| {
+        let decided = |capability: HostCapability, choice: &str, enabled: bool, found: &str| {
             tracing::info!(
                 process = "control",
-                capability = HostCapability::FirecrackerVcpuResize.as_str(),
-                choice = "auto",
+                capability = capability.as_str(),
+                choice,
                 enabled,
                 found,
                 "capability decided"
             );
         };
         let Some(kernel) = configuration.vmm.firecracker.kernel.as_deref() else {
-            decided(
-                false,
-                "no proof ran: vmm.firecracker.kernel names no kernel",
-            );
+            let why = "no proof ran: vmm.firecracker.kernel names no kernel";
+            decided(HostCapability::FirecrackerVcpuResize, "auto", false, why);
+            decided(HostCapability::FirecrackerMemoryDevice, "auto", false, why);
             self.set_vcpu_cgroup_proved(false);
+            self.set_memory_device_proved(false);
             return;
         };
         match self.prove_vcpu_cgroup(kernel) {
             Ok(found) => {
-                decided(true, &found);
+                decided(HostCapability::FirecrackerVcpuResize, "auto", true, &found);
                 self.set_vcpu_cgroup_proved(true);
             }
             Err(why) => {
-                decided(false, &why);
+                decided(HostCapability::FirecrackerVcpuResize, "auto", false, &why);
                 self.set_vcpu_cgroup_proved(false);
             }
         }
+        let choice = configuration.vmm.firecracker.memory_device;
+        let (proved, found) = match choice {
+            Choice::Off => (false, "turned off by vmm.firecracker.memory_device".to_owned()),
+            Choice::Auto | Choice::On => memory_device_proof(self, kernel, configuration),
+        };
+        let shown = match choice {
+            Choice::Auto => "auto",
+            Choice::On => "on",
+            Choice::Off => "off",
+        };
+        decided(HostCapability::FirecrackerMemoryDevice, shown, proved, &found);
+        self.set_memory_device_proved(proved);
+        let (grow, shrink, found) = match configuration.vmm.tools_drive.as_deref() {
+            Some(tools) => memory_hotplug_proof(self, kernel, tools, configuration),
+            None => (
+                false,
+                false,
+                "no proof ran: vmm.tools_drive names no tools drive".to_owned(),
+            ),
+        };
+        decided(HostCapability::FirecrackerMemoryHotplug, "auto", grow, &found);
+        decided(HostCapability::FirecrackerMemoryUnplug, "auto", grow && shrink, &found);
+        self.set_memory_hotplug_proved(grow, shrink);
     }
+}
+
+/// The memory device proof's answer, kept per binary and kernel in the system directory: a
+/// kept answer for the same files is taken as found, any other runs the proof and is kept.
+fn memory_device_proof(
+    driver: &FirecrackerDriver,
+    kernel: &std::path::Path,
+    configuration: &NodeConfiguration,
+) -> (bool, String) {
+    use agentrun_vmm_firecracker::proofs;
+    let config = driver.config();
+    let dir = configuration.node.system_dir.join("proofs");
+    let file = dir.join("memory-device.json");
+    let key = match proofs::proof_key(&config.binary, kernel) {
+        Ok(key) => key,
+        Err(error) => return (false, format!("the binary or kernel is unreadable: {error}")),
+    };
+    if let Some(kept) = proofs::kept_answer(&file, &key) {
+        return (kept.proved, format!("kept: {}", kept.found));
+    }
+    let (proved, found) = match proofs::memory_device(
+        &config.binary,
+        kernel,
+        &dir.join("memory-device"),
+        &config.runtime,
+    ) {
+        Ok(found) => (true, found),
+        Err(why) => (false, why),
+    };
+    let _ = std::fs::remove_dir_all(dir.join("memory-device"));
+    let kept = proofs::KeptProof {
+        key,
+        proved,
+        found: found.clone(),
+    };
+    if let Err(error) = proofs::keep_answer(&file, &kept) {
+        tracing::warn!(%error, "the memory device proof's answer is not kept");
+    }
+    (proved, found)
+}
+
+/// The memory hotplug proofs' answer, kept per binary, kernel and tools drive in the system
+/// directory as the memory device proof's is: whether a step plugged, whether it unplugged, and
+/// what was found.
+fn memory_hotplug_proof(
+    driver: &FirecrackerDriver,
+    kernel: &std::path::Path,
+    tools: &std::path::Path,
+    configuration: &NodeConfiguration,
+) -> (bool, bool, String) {
+    use agentrun_vmm_firecracker::proofs;
+    let config = driver.config();
+    let dir = configuration.node.system_dir.join("proofs");
+    let file = dir.join("memory-hotplug.json");
+    let key = match (
+        proofs::proof_key(&config.binary, kernel),
+        proofs::proof_key(tools, tools),
+    ) {
+        (Ok(key), Ok(tools)) => format!("{key}{tools}"),
+        (Err(error), _) | (_, Err(error)) => {
+            return (
+                false,
+                false,
+                format!("the binary, kernel or tools drive is unreadable: {error}"),
+            );
+        }
+    };
+    // A kept answer records the unplug as `found`'s first word: `shrink` or `grow`.
+    if let Some(kept) = proofs::kept_answer(&file, &key) {
+        let shrink = kept.proved && kept.found.starts_with("shrink:");
+        let found = kept
+            .found
+            .split_once(": ")
+            .map_or(kept.found.as_str(), |(_, found)| found);
+        return (kept.proved, shrink, format!("kept: {found}"));
+    }
+    let answer = proofs::memory_hotplug(
+        &config.binary,
+        kernel,
+        tools,
+        &dir.join("memory-hotplug"),
+        &config.runtime,
+    );
+    let _ = std::fs::remove_dir_all(dir.join("memory-hotplug"));
+    let word = if answer.shrink { "shrink" } else { "grow" };
+    let kept = proofs::KeptProof {
+        key,
+        proved: answer.grow,
+        found: format!("{word}: {}", answer.found),
+    };
+    if let Err(error) = proofs::keep_answer(&file, &kept) {
+        tracing::warn!(%error, "the memory hotplug proofs' answer is not kept");
+    }
+    (answer.grow, answer.shrink, answer.found)
 }
 
 /// The Cloud Hypervisor driver's settings of the node file and the host.

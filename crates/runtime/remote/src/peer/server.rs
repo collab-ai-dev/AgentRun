@@ -330,11 +330,19 @@ impl PeerServer {
             .judge(caller, &ends.consumer_node_instance, unix_secs())
         {
             Verdict::Admit => Caller::Admitted(caller.to_string()),
-            Verdict::Busy => Caller::Answer(
-                ReadStatus::Busy,
-                "the caller is not a current member".into(),
-                true,
-            ),
+            Verdict::Busy => {
+                // The answer's kinds carry no reason the consumer logs: the provider says why.
+                tracing::warn!(
+                    consumer = %caller,
+                    consumer_instance = %ends.consumer_node_instance,
+                    "a peer read is answered busy: the caller is not a current member"
+                );
+                Caller::Answer(
+                    ReadStatus::Busy,
+                    "the caller is not a current member".into(),
+                    true,
+                )
+            }
             Verdict::Refuse => {
                 METRICS.peer_serve_unauthorized.inc();
                 Caller::Answer(

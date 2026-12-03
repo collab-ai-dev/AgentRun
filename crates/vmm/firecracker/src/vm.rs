@@ -53,6 +53,32 @@ pub struct HeldCapture {
     pub memory_offset: u64,
 }
 
+impl HeldCapture {
+    /// This capture as it stands at `dir`: the directory it was written in, or the final name of
+    /// that directory where it was written staged (`.<name>.tmp` beside `<name>`), its memory
+    /// file's path moved with it; `None` where `dir` is another capture.
+    pub fn placed_at(&self, dir: &Path) -> Option<HeldCapture> {
+        if self.dir == dir {
+            return Some(self.clone());
+        }
+        let name = dir.file_name()?.to_str()?;
+        let staged = self.dir.file_name()?.to_str()?;
+        if self.dir.parent() != dir.parent() || staged != format!(".{name}.tmp") {
+            return None;
+        }
+        let memory = match self.memory.strip_prefix(&self.dir) {
+            Ok(rest) => dir.join(rest),
+            Err(_) => self.memory.clone(),
+        };
+        Some(HeldCapture {
+            dir: dir.to_path_buf(),
+            sealed: self.sealed.clone(),
+            memory,
+            memory_offset: self.memory_offset,
+        })
+    }
+}
+
 /// What the driver keeps of a VM, under the VM's own lock.
 #[derive(Debug)]
 pub(crate) struct VmState {
@@ -178,3 +204,7 @@ impl fmt::Debug for FirecrackerVm {
             .finish()
     }
 }
+
+#[cfg(test)]
+#[path = "vm.test.rs"]
+mod tests;

@@ -678,13 +678,38 @@ pub fn peer_endpoint(
     })
 }
 
-/// How often a managed node reads its cell's range members.
-pub const MEMBERS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+/// How often a managed node reads its cell's range members: a node posts to discovery every
+/// 2 s, so a peer that joined the cell is admitted by the providers within seconds.
+pub const MEMBERS_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Keeps the remote process's view of the cluster's range members: every minute a managed node
-/// asks its cell (`artifacts/ranges:discover`) for every page of members and writes them where
-/// the remote process reloads them (`remote.range-members.json`), so a peer of the cell reads
-/// what this node holds. A node with no peer endpoint yet asks nothing.
+/// How far ahead of their earliest expiry the same members are written again: half the 120 s
+/// the cell gives an entry, well within the 125 s a member entry may hold.
+pub const MEMBERS_REWRITE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether a complete read of `members` is written at `now_unix` (Unix seconds): the first, one
+/// whose members (endpoint and incarnation) differ from the last written, and one within
+/// [`MEMBERS_REWRITE`] of the last written entries' earliest expiry. Expiries are wall-clock
+/// times the provider compares with its own wall clock, so the rewrite is judged on it too: a
+/// clock that steps forward rewrites at once.
+pub fn members_due(
+    written: Option<(&[(String, String)], u64)>,
+    members: &[(String, String)],
+    now_unix: u64,
+) -> bool {
+    match written {
+        None => true,
+        Some((last, earliest_expiry)) => {
+            last != members
+                || now_unix.saturating_add(MEMBERS_REWRITE.as_secs()) >= earliest_expiry
+        }
+    }
+}
+
+/// Keeps the remote process's view of the cluster's range members: every 2 s a managed node
+/// asks its cell (`artifacts/ranges:discover`) for every page of members and, when they changed
+/// or each minute, writes them where the remote process reloads them
+/// (`remote.range-members.json`), so a peer of the cell reads what this node holds. A node with
+/// no peer endpoint yet asks nothing.
 pub async fn keep_members(
     client: CellClient,
     endpoint: agentrun_node_api::PeerEndpointSource,
@@ -693,6 +718,7 @@ pub async fn keep_members(
 ) {
     let mut tick = tokio::time::interval(MEMBERS_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut written: Option<(Vec<(String, String)>, u64)> = None;
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -740,9 +766,32 @@ pub async fn keep_members(
             }
         };
         if complete {
+            let mut keys: Vec<(String, String)> = entries
+                .iter()
+                .map(|entry| {
+                    (
+                        entry["endpoint"].as_str().unwrap_or_default().to_owned(),
+                        entry["node_instance"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+                .collect();
+            keys.sort();
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs());
+            let earliest = entries
+                .iter()
+                .filter_map(|entry| entry["expires_at"].as_u64())
+                .min()
+                .unwrap_or(u64::MAX);
+            let last = written.as_ref().map(|(k, expiry)| (k.as_slice(), *expiry));
+            if !members_due(last, &keys, now_unix) {
+                continue;
+            }
             let record = serde_json::json!({ "members": entries });
-            if let Err(error) = agentrun_remote::records::store(&members, &record) {
-                tracing::warn!(%error, "the range members were not written");
+            match agentrun_remote::records::store(&members, &record) {
+                Ok(()) => written = Some((keys, earliest)),
+                Err(error) => tracing::warn!(%error, "the range members were not written"),
             }
         }
     }

@@ -605,6 +605,13 @@ proofs that need no guest (data runs, discard, direct I/O) are functions of the 
 queue, pmem, the vCPU cgroup, rounds, pagemap, the memory device, hot-plug) need a guest kernel and root the node start does not yet
 hand the driver. **Meanwhile**: the node takes those capabilities from the host's capability decisions, and the driver's
 integration test against the binary boots a proof guest that exercises them.
+*(Since, reading taken: the control process runs three of them at start against the node's own kernel and tools drive. The memory
+device: a 128 MiB guest's diff snapshot is loaded by a second VMM with its memory file served from a read-only loop device, which must
+answer `Running`; the hot-plug: a guest of the tools drive (`memhp_default_state=online_movable`) is plugged one 128 MiB step and
+unplugged to nothing, each within its bound. Both run unjailed, as root, under `<system_dir>/proofs/`, and keep their answer in a
+record keyed by the binary's and kernel's paths, sizes and modification times, so a restart over the same files does not boot them
+again. `vmm.firecracker.memory_device` `off` skips the first; hot-unplug is proved only with hot-plug. **Still open**: whether a kept
+answer should also expire with the host's kernel.)*
 
 ### The sentry's mount calls: generic options of a tenant `tmpfs`
 
@@ -2140,3 +2147,38 @@ only a DAX window or a backend without hotplug and vhost-user (Firecracker). A d
 capture fails with that disposition and quarantines the sandbox with its VM held, as a capture in doubt does; the rollback lends each
 socket from the exporter's path as an attach does (it lent none before, so a rollback of a detached device always failed). **Still
 open**: whether the exporter's daemon outlives a paused VM's disconnect is the exporter's.)*
+
+## Found while running migrations and the VMM process pool on Firecracker
+
+### A jailed VMM and a memory device's node
+
+A restore whose memory is a started memory device names `/dev/ublkbN`, which the jailed VMM cannot open: its account holds no
+access to the host's device. **Reading taken**: the driver makes a block-device node of the same device number in the run directory
+(user 0, mode 0440, shared with the VMM's group, as every device node of the jail) and loads from it. **Still open**: whether the remote
+process should hand a per-VMM node instead.
+
+### How often a node reads its range members
+
+The cell hands each member entry 120 s and the provider admits no caller whose entry passed; a node that read its members each
+minute admitted a new peer (a move's target) only up to a minute after it joined, and a wall clock that stepped forward (a host that
+slept) expired every entry at once. **Reading taken**: a node reads its members every 2 s, writes them when an endpoint or incarnation
+changes, and writes the same members again once the wall clock comes within 60 s of the earliest written expiry. A provider that
+answers a caller `busy` because it is no member logs the caller, since the answer carries no reason on the wire.
+
+### When a start takes its VMM process
+
+A pooled VMM process is spawned with the jail of its shape (its NICs' TAP queues and whether its memory is resizable), so a start
+must know its TAPs before it takes a process. **Reading taken**: a start lends its network first, takes a process of its shape from
+the driver (`take_process`, which spawns one where no pooled process fits; a driver without a pool answers none), lays its run out
+into that process's directory with `vms/<sandbox>.g<generation>` as a link to it, and hands the process to `start`; a start that fails
+before the driver claims the process gives it back (`give_back_process`), which ends it. A release removes the link and the directory.
+Cloud Hypervisor keeps its own pool, which its `start` takes from after the layout, since it hands its VMM the layout's
+files by path and gives the chain to the process it takes; the simulated backend has no process to take. Both answer none.
+
+### Committing plugged memory to reclaim
+
+`SetOnlineMemory` waits for the plugged memory, then writes the workload's `memory.max` (and `memory.high` under the sentry) again
+from the new `MemTotal`, rebases the memory guard, and raises `/dev/shm` (never lowers it) where the command line did not size it.
+The plugged ranges are committed to reclaim only where a DAMON context runs (`kdamonds/0` `on`): the guest's ranges of `System RAM`,
+those within 1 GiB joined, written as the context's target regions and committed. **Still open**: the Linux agent starts no DAMON
+context, so `reclaim_ranges` is 0 on every guest today; which component starts it, with which scheme, is not written.

@@ -21,9 +21,13 @@
 //!   closure's `drive-<i>.img`, and the layers above it read through the chain reader and written
 //!   into one new delta over the image, sealed, indexed and linked into the closure's hold, so a
 //!   restore lays it out as it lays out a capture's chain.
-//! - **A launch's VMM** is named `vms/<backend id>`, a symlink to its run's chain directory, so
-//!   the release after its exit (and after a restart) finds what to remove. A start unwound
-//!   before any VM removes its directory at once; a checkpoint's removal releases its hold.
+//! - **A start that took its VMM process first** lays out in the process's own chain directory,
+//!   `vms/<backend id>` (its spawn made it, and its ruleset grants it), and names it
+//!   `vms/<sandbox>.g<generation>` by a link. The release after the VMM's exit (and after a
+//!   restart) removes both names.
+//! - **A launch's VMM** whose start took no process is named `vms/<backend id>`, a symlink to its
+//!   run's chain directory, so the release finds what to remove. A start unwound before any VM
+//!   removes its directory at once; a checkpoint's removal releases its hold.
 //!
 //! Nothing here decides when to cut or fold, or reads the node store.
 
@@ -755,26 +759,50 @@ impl LocalAssembly {
     }
 
     /// A fresh chain directory for a run: one a start that never ran left goes first.
+    /// The chain directory a run lays out in: the chain directory of `process`, the VMM process
+    /// its start took (made by its spawn), named `vms/<sandbox>.g<generation>` by a link; else a
+    /// directory of that name. A stale name of an earlier attempt goes first: a directory with
+    /// what it held, a link alone.
     fn fresh_run(
         &self,
         sandbox: SandboxId,
         generation: ExecutionGeneration,
+        process: Option<BackendId>,
     ) -> Result<VmDir, BoxError> {
         let path = self.run_dir(sandbox, generation);
-        if fs::symlink_metadata(&path).is_ok() {
-            VmDir::at(&path)
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                fs::remove_file(&path).map_err(io_error("remove a stale run name", &path))?;
+            }
+            Ok(_) => VmDir::at(&path)
                 .remove()
-                .map_err(chain_error("remove a stale chain directory"))?;
+                .map_err(chain_error("remove a stale chain directory"))?,
+            Err(_) => {}
         }
-        self.root
-            .vm(&run_dir_name(sandbox, generation))
-            .map_err(chain_error("create a chain directory"))
+        let Some(process) = process else {
+            return self
+                .root
+                .vm(&run_dir_name(sandbox, generation))
+                .map_err(chain_error("create a chain directory"));
+        };
+        let own = process.to_string();
+        let vm = self
+            .root
+            .vm(&own)
+            .map_err(chain_error("open a VMM process's chain directory"))?;
+        symlink(&own, &path).map_err(io_error("name a run's chain directory", &path))?;
+        Ok(vm)
     }
 
-    /// Removes the chain directory a start laid out, which no VMM uses.
-    fn discard_run(&self, path: &Path) {
-        if let Err(error) = VmDir::at(path).remove() {
-            tracing::warn!(dir = %path.display(), %error, "a chain directory was not removed");
+    /// Removes what a start laid out, which no VMM uses: its chain directory, and the run's name
+    /// where it is a link to a process's directory.
+    fn discard_run(&self, sandbox: SandboxId, generation: ExecutionGeneration, vm: &VmDir) {
+        let name = self.run_dir(sandbox, generation);
+        if fs::symlink_metadata(&name).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            let _ = fs::remove_file(&name);
+        }
+        if let Err(error) = VmDir::at(vm.path()).remove() {
+            tracing::warn!(dir = %vm.path().display(), %error, "a chain directory was not removed");
         }
     }
 
@@ -1635,9 +1663,24 @@ impl LocalAssembly {
         Ok(())
     }
 
-    /// Removes the chain directory `vms/<backend id>` names, and the name.
-    fn release_backend(&self, backend_id: BackendId) -> Result<(), BoxError> {
-        let named = self.root.vms().join(backend_id.to_string());
+    /// Removes the chain directory `vms/<backend id>` names, and the name; a process's own
+    /// directory goes with each run name of `sandbox` that links it.
+    fn release_backend(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
+        let own = backend_id.to_string();
+        let prefix = format!("{sandbox}.g");
+        if let Ok(entries) = fs::read_dir(self.root.vms()) {
+            for entry in entries.flatten() {
+                let linked = entry.file_name().to_str().is_some_and(|name| {
+                    name.starts_with(&prefix)
+                        && fs::read_link(entry.path()).is_ok_and(|target| target == Path::new(&own))
+                });
+                if linked {
+                    let path = entry.path();
+                    fs::remove_file(&path).map_err(io_error("remove a run's name", &path))?;
+                }
+            }
+        }
+        let named = self.root.vms().join(&own);
         let meta = match fs::symlink_metadata(&named) {
             Ok(meta) => meta,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1759,12 +1802,13 @@ impl StartAssembly for LocalAssembly {
         generation: ExecutionGeneration,
         template: &ResolvedTemplate,
         spec: VmSpec,
+        process: Option<BackendId>,
     ) -> Result<VmSpec, BoxError> {
         let record = self.template(&template.reference)?;
-        let vm = self.fresh_run(sandbox, generation)?;
+        let vm = self.fresh_run(sandbox, generation, process)?;
         let laid = self.lay_out_boot_in(&vm, &record, spec);
         if laid.is_err() {
-            self.discard_run(vm.path());
+            self.discard_run(sandbox, generation, &vm);
         }
         laid
     }
@@ -1775,15 +1819,16 @@ impl StartAssembly for LocalAssembly {
         generation: ExecutionGeneration,
         checkpoint: &Path,
         saved: &VmDescription,
+        process: Option<BackendId>,
     ) -> Result<LaidOutRestore, BoxError> {
-        let vm = self.fresh_run(sandbox, generation)?;
+        let vm = self.fresh_run(sandbox, generation, process)?;
         let laid = self.lay_out_restore_in(&vm, sandbox, generation, checkpoint, saved);
         if laid.is_err() {
             self.layered.lock().remove(&(sandbox, generation.0));
             if let Some(served) = &self.served {
                 served.close_run(sandbox, generation.0);
             }
-            self.discard_run(vm.path());
+            self.discard_run(sandbox, generation, &vm);
         }
         laid
     }
@@ -1794,8 +1839,9 @@ impl StartAssembly for LocalAssembly {
         generation: ExecutionGeneration,
         checkpoint: &Path,
         saved: &VmDescription,
+        process: Option<BackendId>,
     ) -> Result<VmSpec, BoxError> {
-        let vm = self.fresh_run(sandbox, generation)?;
+        let vm = self.fresh_run(sandbox, generation, process)?;
         let laid = self
             .lay_out_disks(&vm, checkpoint, saved, None)
             .and_then(|spec| {
@@ -1803,7 +1849,7 @@ impl StartAssembly for LocalAssembly {
                 Ok(spec)
             });
         if laid.is_err() {
-            self.discard_run(vm.path());
+            self.discard_run(sandbox, generation, &vm);
         }
         laid
     }
@@ -1825,11 +1871,11 @@ impl StartAssembly for LocalAssembly {
         })
     }
 
-    fn release(&self, _sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
+    fn release(&self, sandbox: SandboxId, backend_id: BackendId) -> Result<(), BoxError> {
         if let Some(served) = &self.served {
             served.release(backend_id);
         }
-        self.release_backend(backend_id)
+        self.release_backend(sandbox, backend_id)
     }
 
     fn launched(&self, sandbox: SandboxId, generation: ExecutionGeneration, backend_id: BackendId) {
@@ -1855,6 +1901,13 @@ impl StartAssembly for LocalAssembly {
             served.close_run(sandbox, generation.0);
         }
         let path = self.run_dir(sandbox, generation);
+        // A run laid out in its process's directory: the link goes, and what it names.
+        if let Ok(target) = fs::read_link(&path) {
+            fs::remove_file(&path).map_err(io_error("remove an unwound run's name", &path))?;
+            return VmDir::at(&self.root.vms().join(target))
+                .remove()
+                .map_err(chain_error("remove an unwound start's chain directory"));
+        }
         VmDir::at(&path)
             .remove()
             .map_err(chain_error("remove an unwound start's chain directory"))

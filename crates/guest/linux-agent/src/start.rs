@@ -159,6 +159,11 @@ mod linux {
             launcher,
             environment: parking_lot::Mutex::new(crate::application::Environment::new(epoch)),
             storage: crate::storage::Storage::new(),
+            resize: crate::memory::Resize::of_guest(
+                pid1,
+                boot.sentry.is_some(),
+                boot.dev_shm_mib.is_some(),
+            ),
             environment_file: crate::env_file::ENVIRONMENT_FILE.into(),
             application,
             seed: SeedTaker {

@@ -489,6 +489,8 @@ pub fn kill_point_of(call: &str, entry: bool) -> Option<&'static str> {
         ("create", false) => "CR3",
         ("checkpoint", true) => "P2",
         ("checkpoint", false) => "P3",
+        // A held capture (a running handoff's) passes the pause's return point too.
+        ("checkpoint_held", false) => "P3",
         ("snapshot", true) => "S1",
         ("snapshot", false) => "S2",
         ("kill", true) => "K1",

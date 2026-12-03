@@ -171,34 +171,39 @@ pub trait StartAssembly: Send + Sync {
 
     /// Lays out a boot of `template` for one run of `sandbox`: a writable root of its own over
     /// the template's base. `spec` is the template's VM at the run's shape; the answer is the VM
-    /// the driver boots.
+    /// the driver boots. Where the start took its VMM process first, `process` names it, and the
+    /// run's files go into that process's chain directory.
     fn lay_out_boot(
         &self,
         sandbox: SandboxId,
         generation: ExecutionGeneration,
         template: &ResolvedTemplate,
         spec: VmSpec,
+        process: Option<BackendId>,
     ) -> Result<VmSpec, BoxError>;
 
     /// Lays out a restore of the checkpoint in `checkpoint` (whose VM was `saved`) for one run
-    /// of `sandbox`.
+    /// of `sandbox`, into the chain directory of `process` where the start took one.
     fn lay_out_restore(
         &self,
         sandbox: SandboxId,
         generation: ExecutionGeneration,
         checkpoint: &Path,
         saved: &VmDescription,
+        process: Option<BackendId>,
     ) -> Result<LaidOutRestore, BoxError>;
 
     /// Lays out a cold boot of the checkpoint of the disks alone in `checkpoint` for one run of
     /// `sandbox`: `saved` is the checkpoint's VM at the boot's size, and the answer the VM the
-    /// driver boots, each writable disk a new writer over its sealed chain.
+    /// driver boots, each writable disk a new writer over its sealed chain; into the chain
+    /// directory of `process` where the start took one.
     fn lay_out_cold_boot(
         &self,
         _sandbox: SandboxId,
         _generation: ExecutionGeneration,
         _checkpoint: &Path,
         _saved: &VmDescription,
+        _process: Option<BackendId>,
     ) -> Result<VmSpec, BoxError> {
         Err(BoxError::new(crate::error::EngineError::Unsupported {
             what: "a boot over a checkpoint's disks on a node that lays out no chain".to_owned(),

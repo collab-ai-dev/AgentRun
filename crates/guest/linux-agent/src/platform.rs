@@ -58,6 +58,8 @@ pub struct LinuxGuest {
     pub application: Arc<crate::application::Application<crate::application::LinuxAppHost>>,
     /// The storage mounts the node asked for.
     pub storage: crate::storage::Storage,
+    /// What a memory resize writes once the plugged memory is online.
+    pub resize: crate::memory::Resize,
 }
 
 impl std::fmt::Debug for LinuxGuest {
@@ -340,6 +342,11 @@ impl GuestPlatform for LinuxGuest {
                 crate::memory::WAIT_BOUND,
             )
             .wait(&request)
+            .and_then(|mut answer| {
+                let applied = self.resize.apply(&self.guard)?;
+                answer.reclaim_ranges = applied.reclaim_ranges;
+                Ok(answer)
+            })
             .map(AgentResponse::OnlineMemorySet),
             request => Err(agentrun_agent_core::unsupported(format!(
                 "this guest does not run `{}` yet",

@@ -100,6 +100,7 @@ impl StartAssembly for SimAssembly {
         generation: ExecutionGeneration,
         _template: &ResolvedTemplate,
         spec: VmSpec,
+        _process: Option<BackendId>,
     ) -> Result<VmSpec, BoxError> {
         self.runs.lock().insert(sandbox, (generation.0, false));
         Ok(spec)
@@ -111,6 +112,7 @@ impl StartAssembly for SimAssembly {
         generation: ExecutionGeneration,
         checkpoint: &Path,
         saved: &VmDescription,
+        _process: Option<BackendId>,
     ) -> Result<LaidOutRestore, BoxError> {
         self.runs.lock().insert(sandbox, (generation.0, true));
         Ok(LaidOutRestore {

@@ -90,13 +90,31 @@ pub fn remove_leftovers() {
     }
 }
 
-/// A free localhost port.
+/// The ports [`free_port`] hands out: below every platform's ephemeral range (Linux's starts at
+/// 32,768, macOS's at 49,152), so no outgoing connection's source port takes one between its
+/// pick and the bind of the process it is written for.
+const PICKED_PORTS: std::ops::Range<u16> = 20_000..32_000;
+
+/// The next port [`free_port`] tries, an offset into [`PICKED_PORTS`]; it only advances, so
+/// two scenarios on two threads are never handed one port.
+static NEXT_PORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// A free localhost port: one no other pick of this process was handed, and that binds now.
 pub fn free_port() -> Result<u16, String> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
-    listener
-        .local_addr()
-        .map(|address| address.port())
-        .map_err(|e| e.to_string())
+    use std::sync::atomic::Ordering;
+    let span = u32::from(PICKED_PORTS.end - PICKED_PORTS.start);
+    // Each harness process starts at a place of its own, so two harnesses on one host rarely
+    // walk the same ports.
+    let start = (std::process::id().wrapping_mul(7_919)) % span;
+    let _ = NEXT_PORT.compare_exchange(u32::MAX, start, Ordering::Relaxed, Ordering::Relaxed);
+    for _ in 0..span {
+        let offset = NEXT_PORT.fetch_add(1, Ordering::Relaxed) % span;
+        let port = PICKED_PORTS.start + u16::try_from(offset).map_err(|e| e.to_string())?;
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    Err(format!("no free localhost port in {PICKED_PORTS:?}"))
 }
 
 /// Writes a secret file (mode 0600).

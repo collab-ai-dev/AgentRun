@@ -179,6 +179,7 @@ fn scratch_disks_join_the_vm_through_the_driver_and_leave_with_the_sandbox() {
                     network: NetworkAttachment::None,
                     devices: Vec::new(),
                     deadline: Instant::now() + Duration::from_secs(30),
+                    process: None,
                 },
                 kernel: None,
                 boot_args: "console=off",

@@ -7,7 +7,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -304,6 +304,16 @@ impl NodeHost {
         let backend_id = self.mint()?;
         let run_dir = RunDir::new(&self.config.system_dir, backend_id);
         let leaf = self.config.cgroups.leaf(backend_id);
+        // A process made for no start's own chain directory gets `vms/<backend id>` of the
+        // delta root, made here: a start that takes it lays its disks out there.
+        let own_chain_dir = match chain_dir {
+            Some(_) => None,
+            None => self
+                .config
+                .delta_vms
+                .as_ref()
+                .map(|dir| dir.join(backend_id.to_string())),
+        };
         let undo = |process: Option<&dyn VmmProcess>| {
             if let Some(process) = process {
                 let _ = process.kill();
@@ -311,10 +321,26 @@ impl NodeHost {
             }
             let _ = run_dir.remove();
             remove_leaf(&leaf);
+            if let Some(dir) = &own_chain_dir {
+                remove_chain_dir(dir);
+            }
         };
         run_dir
             .create(None)
             .map_err(|error| not_applied("make the run directory", error))?;
+        if let Some(dir) = &own_chain_dir {
+            let made = fs::DirBuilder::new()
+                .mode(0o755)
+                .create(dir)
+                .or_else(|error| match error.kind() {
+                    io::ErrorKind::AlreadyExists if dir.is_dir() => Ok(()),
+                    _ => Err(error),
+                });
+            if let Err(error) = made {
+                undo(None);
+                return Err(not_applied("make the chain directory", error));
+            }
+        }
         if let Err(error) = make_leaf(&leaf, shape.resizable) {
             undo(None);
             return Err(not_applied("make the cgroup leaf", error));
@@ -341,15 +367,10 @@ impl NodeHost {
         }
         let mut ruleset = self.config.ruleset.clone();
         ruleset.run_dir = run_dir.path().to_path_buf();
-        // The VM's chain directory where the start names one, else the one a pooled process
-        // would be given under its ID.
+        // The VM's chain directory where the start names one, else the process's own.
         ruleset.delta_dir = match chain_dir {
             Some(dir) => Some(dir.to_path_buf()),
-            None => self
-                .config
-                .delta_vms
-                .as_ref()
-                .map(|dir| dir.join(backend_id.to_string())),
+            None => own_chain_dir.clone(),
         };
         let abi = negotiate(self.config.landlock_abi)?;
         let spawned = (|| {
@@ -420,6 +441,7 @@ impl NodeHost {
             account,
             pooled: false,
             oom_score_adj: 0,
+            chain_dir: own_chain_dir,
         })
     }
 
@@ -525,6 +547,20 @@ fn end_units(units: Vec<Launched>) {
         unit.process.exit().wait(Duration::from_secs(2));
         let _ = unit.run_dir.remove();
         remove_leaf(&unit.leaf);
+        if let Some(dir) = &unit.chain_dir {
+            remove_chain_dir(dir);
+        }
+    }
+}
+
+/// Removes a process's own chain directory and what a start laid out in it.
+fn remove_chain_dir(dir: &Path) {
+    match fs::remove_dir_all(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            tracing::warn!(dir = %dir.display(), %error, "a VMM's chain directory was not removed");
+        }
     }
 }
 
@@ -727,6 +763,9 @@ impl VmmHost for NodeHost {
                 DriverError::io("reclaim_pool_leftovers", Disposition::Indeterminate, error)
             })?;
             self.retire(self.config.cgroups.leaf(leftover.backend_id), true);
+            if let Some(dir) = &self.config.delta_vms {
+                remove_chain_dir(&dir.join(leftover.backend_id.to_string()));
+            }
             ended += 1;
         }
         Ok(ended)

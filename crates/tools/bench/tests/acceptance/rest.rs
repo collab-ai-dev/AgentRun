@@ -452,8 +452,26 @@ fn busy_node(cell: &Cell) -> Option<usize> {
     cell.nodes.iter().position(|node| node.live_vmms() > 0)
 }
 
-/// The node of the cell whose engine holds `id`'s row and has not ended it, by index.
+/// The node of the cell whose engine holds `id`'s row and has not ended it, by index. Over a
+/// real backend, whose engines run in the nodes' own processes, the node whose control API
+/// answers the sandbox's record in a state other than `ended`.
 fn owner_node(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Option<usize> {
+    if crate::real::is_real() {
+        let text = id.to_string();
+        let path = format!(
+            "/internal/v1/sandboxes/{text}?tenant_id={}",
+            text.split('-').nth(1).unwrap_or_default()
+        );
+        return cell.nodes.iter().position(|node| {
+            let token = format!("{}-control-token-0123456789", node.setup.name);
+            crate::raw::call(node.api, "GET", &path, &token, &[], None).is_ok_and(|answer| {
+                answer.status == 200
+                    && answer.body["state"]
+                        .as_str()
+                        .is_some_and(|state| state != "ended")
+            })
+        });
+    }
     cell.nodes.iter().position(|node| {
         node.control().is_ok_and(|control| {
             control

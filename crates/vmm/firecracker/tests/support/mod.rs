@@ -700,6 +700,7 @@ impl VmmHost for FakeHost {
             account: None,
             pooled: false,
             oom_score_adj: 0,
+            chain_dir: None,
         })
     }
 

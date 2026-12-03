@@ -940,12 +940,13 @@ impl FirecrackerDriver {
                 "no capture holds the VM",
             ));
         };
-        if held.dir != capture.dir {
+        // The node places a staged capture under its final name before it runs the VM again.
+        let Some(held) = held.placed_at(&capture.dir) else {
             return Err(DriverError::unsupported(
                 operation,
                 "the capture is not the one that holds the VM",
             ));
-        }
+        };
         self.give_back_journal(inner, &mut state, operation)?;
         let description = state.manifest.spec.clone();
         let image = image_bytes(&description);

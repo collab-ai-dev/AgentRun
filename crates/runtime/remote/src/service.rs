@@ -542,15 +542,46 @@ impl RemoteService {
         };
         let request: PeerImport = match decode("peer import", &json.json) {
             Ok(request) => request,
-            Err(error) => return Reply::Answer(refused(&error)),
+            Err(error) => {
+                tracing::warn!(%error, "a peer import is refused: its order does not decode");
+                return Reply::Answer(refused(&error));
+            }
         };
         if let Some(reason) = request.refusal(unix_millis()) {
+            tracing::warn!(
+                attempt = %request.attempt,
+                artifact = %request.artifact,
+                reason = %reason,
+                "a peer import is refused before a worker takes it"
+            );
             return Reply::Answer(refuse(reason, false));
         }
         Reply::Background(Box::pin(async move {
+            let (attempt, artifact) = (request.attempt, request.artifact);
+            let peer = request.source.instance.clone();
             match imports.import(request).await {
-                Ok(imported) => answer::Answer::PeerImported(record(&imported)),
-                Err(error) => refused(&error),
+                Ok(imported) => {
+                    tracing::info!(
+                        %attempt,
+                        %artifact,
+                        %peer,
+                        objects = imported.objects,
+                        bytes = imported.bytes,
+                        fetched_bytes = imported.fetched_bytes,
+                        "a closure was imported from a peer"
+                    );
+                    answer::Answer::PeerImported(record(&imported))
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %attempt,
+                        %artifact,
+                        %peer,
+                        %error,
+                        "a closure import from a peer failed"
+                    );
+                    refused(&error)
+                }
             }
         }))
     }

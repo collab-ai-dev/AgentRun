@@ -376,10 +376,9 @@ pub(crate) fn lend_network<D: Driver + 'static>(
     operation: &OperationId,
     sandbox: SandboxId,
     generation: u64,
-    description: &agentrun_vmm_ir::VmDescription,
+    spec: &agentrun_vmm_ir::VmSpec,
 ) -> Result<Option<crate::subsystems::LentNetwork>> {
-    let queues: usize = description
-        .spec()
+    let queues: usize = spec
         .nics
         .iter()
         .map(|nic| usize::from(nic.queue_pairs))
@@ -541,6 +540,69 @@ pub(crate) fn reconcile_admissions<D: Driver + 'static>(core: &Core<D>) -> usize
         }
     }
     told
+}
+
+
+/// The VMM process a start took before it laid out its disks ([`Driver::take_process`]): its ID
+/// names the chain directory the disks are laid out in, and the start's `create` or `restore`
+/// claims it. Dropped, it is given back: a process no VM started in ends with its directories,
+/// and one a start claimed is no longer the driver's to give back.
+pub(crate) struct TakenProcess<'a, D: Driver> {
+    driver: &'a D,
+    operation: OperationId,
+    backend_id: Option<agentrun_identity::BackendId>,
+}
+
+impl<'a, D: Driver> TakenProcess<'a, D> {
+    /// Takes a process of the shape `spec` needs, with the TAP queues of `network`; a driver
+    /// with no process to take answers none, and the start spawns at its call.
+    pub(crate) fn take(
+        driver: &'a D,
+        operation: OperationId,
+        spec: &agentrun_vmm_ir::VmSpec,
+        network: &agentrun_vmm_driver::NetworkAttachment<'_>,
+        deadline: std::time::Instant,
+    ) -> Result<Self> {
+        let shape = agentrun_vmm_ir::JailShape::new(
+            if spec.nics.is_empty() {
+                agentrun_vmm_ir::JailNetwork::Isolated
+            } else {
+                agentrun_vmm_ir::JailNetwork::Jailed
+            },
+            spec.boot.resizable(),
+        );
+        let taps: Vec<std::os::fd::BorrowedFd<'_>> = match network {
+            agentrun_vmm_driver::NetworkAttachment::None => Vec::new(),
+            agentrun_vmm_driver::NetworkAttachment::JailTaps { queues, .. } => {
+                queues.iter().filter_map(|queue| queue.fd()).collect()
+            }
+        };
+        let backend_id = driver
+            .take_process(operation, shape, &taps, deadline)
+            .map_err(|source| EngineError::Driver {
+                operation: "take a VMM process",
+                source,
+                location: snafu::location!(),
+            })?;
+        Ok(TakenProcess {
+            driver,
+            operation,
+            backend_id,
+        })
+    }
+
+    /// The process's ID, where one was taken.
+    pub(crate) fn id(&self) -> Option<agentrun_identity::BackendId> {
+        self.backend_id
+    }
+}
+
+impl<D: Driver> Drop for TakenProcess<'_, D> {
+    fn drop(&mut self) {
+        if let Some(backend_id) = self.backend_id.take() {
+            self.driver.give_back_process(self.operation, backend_id);
+        }
+    }
 }
 
 #[cfg(test)]

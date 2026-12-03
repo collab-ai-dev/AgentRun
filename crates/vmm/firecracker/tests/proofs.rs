@@ -278,3 +278,33 @@ fn the_direct_io_proof_asks_for_a_read_only_sync_drive() {
         .is_err()
     );
 }
+
+/// A restore's memory device node names the same device as the node it was made from. Linux
+/// only, and as root: making a block device node needs `CAP_MKNOD`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_memory_device_node_names_the_same_device() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    if !rustix::process::geteuid().is_root() {
+        eprintln!("skipped: making a device node needs root");
+        return;
+    }
+    let Some(device) = std::fs::read_dir("/sys/class/block")
+        .unwrap()
+        .flatten()
+        .map(|entry| Path::new("/dev").join(entry.file_name()))
+        .find(|path| path.exists())
+    else {
+        eprintln!("skipped: no block device");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let node = dir.path().join("restore.memory-device");
+    agentrun_vmm_firecracker::make_device_node(&device, &node).unwrap();
+    // A second make replaces the first.
+    agentrun_vmm_firecracker::make_device_node(&device, &node).unwrap();
+    let made = std::fs::metadata(&node).unwrap();
+    assert!(made.file_type().is_block_device());
+    assert_eq!(made.rdev(), std::fs::metadata(&device).unwrap().rdev());
+    assert_eq!(made.mode() & 0o777, 0o400);
+}

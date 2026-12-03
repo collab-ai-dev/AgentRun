@@ -526,9 +526,41 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
     spec.cpu_template = core.cpu_templates.pinned;
     let saved = VmDescription::new(spec)
         .map_err(|error| not_started(EngineError::invalid(error.to_string())))?;
+    // A NIC takes its slot's TAP queue and the hub, lent for the start; the start takes its VMM
+    // process with them, then lays its disks out in that process's chain directory.
+    let lent = crate::entry::admit::lend_network(
+        core,
+        &boot.operation,
+        sandbox,
+        generation.0,
+        saved.spec(),
+    )
+    .map_err(not_started)?;
+    let network = match lent
+        .as_ref()
+        .map(|lent| lent.attachment(core.identity.process_epoch()))
+    {
+        None => NetworkAttachment::None,
+        Some(Ok(network)) => network,
+        Some(Err(error)) => {
+            return Err(not_started(EngineError::Driver {
+                operation: "lend the network",
+                source: error,
+                location: snafu::location!(),
+            }));
+        }
+    };
+    let process = crate::entry::admit::TakenProcess::take(
+        &core.driver,
+        boot.operation,
+        saved.spec(),
+        &network,
+        boot.deadline,
+    )
+    .map_err(not_started)?;
     let laid = core
         .assembly
-        .lay_out_cold_boot(sandbox, generation, boot.directory, &saved)
+        .lay_out_cold_boot(sandbox, generation, boot.directory, &saved, process.id())
         .map_err(|error| {
             not_started(Core::<D>::subsystem(
                 "start assembly",
@@ -548,29 +580,6 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
         .identity
         .sign_claim(sandbox, Some(sandbox.tenant()), generation.0)
         .map_err(unwind)?;
-    // A NIC takes its slot's TAP queue and the hub, lent for the start.
-    let lent = crate::entry::admit::lend_network(
-        core,
-        &boot.operation,
-        sandbox,
-        generation.0,
-        &description,
-    )
-    .map_err(unwind)?;
-    let network = match lent
-        .as_ref()
-        .map(|lent| lent.attachment(core.identity.process_epoch()))
-    {
-        None => NetworkAttachment::None,
-        Some(Ok(network)) => network,
-        Some(Err(error)) => {
-            return Err(unwind(EngineError::Driver {
-                operation: "lend the network",
-                source: error,
-                location: snafu::location!(),
-            }));
-        }
-    };
     let created = core.driver.create(
         boot.operation,
         DriverCreate {
@@ -582,6 +591,7 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
                 network,
                 devices: Vec::new(),
                 deadline: boot.deadline,
+                process: process.id(),
             },
             kernel: template.kernel.as_ref(),
             boot_args: &template.boot_args,

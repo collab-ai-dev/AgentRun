@@ -50,6 +50,8 @@ pub struct GuardShared {
     pub rescues: AtomicU64,
     /// Whether the limit is raised now.
     pub rescued: AtomicBool,
+    /// A new base limit and memory a resize wrote, which the guard takes at its next look.
+    pub resized: parking_lot::Mutex<Option<(u64, u64)>>,
 }
 
 impl Default for GuardShared {
@@ -59,6 +61,7 @@ impl Default for GuardShared {
             early_kills: AtomicU64::new(0),
             rescues: AtomicU64::new(0),
             rescued: AtomicBool::new(false),
+            resized: parking_lot::Mutex::new(None),
         }
     }
 }
@@ -143,6 +146,12 @@ impl Guard {
         }
         self.limit = raised;
         Some(raised)
+    }
+
+    /// Takes the base a resize wrote for a guest of `mem_total` bytes: the limit is the base
+    /// again, the rescue's step and cap those of the new memory.
+    pub fn rebase(&mut self, base: u64, mem_total: u64) {
+        *self = Guard::new(base, mem_total, self.sentry);
     }
 
     /// Whether `limit` is a rescue's raise.
@@ -383,6 +392,9 @@ mod linux {
             let Some(reading) = read_look(&files, &mut events, &mut stat) else {
                 continue;
             };
+            if let Some((base, mem_total)) = shared.resized.lock().take() {
+                guard.rebase(base, mem_total);
+            }
             let early_kill = shared.early_kill.load(Ordering::Acquire);
             match guard.look(&reading, origin.elapsed(), early_kill) {
                 Decision::Wait => {}

@@ -20,8 +20,8 @@ use agentrun_domain::{BootShape, SandboxLimits, Size};
 use agentrun_error::Disposition;
 use agentrun_identity::{BackendId, ObjectDigest, OperationId};
 use agentrun_vmm_ir::{
-    CapabilityMatrix, FsAttachment, GuestRuntime, HostPath, OwnerClaim, RestoreFormatKey,
-    RestoreMode, VmDescription,
+    CapabilityMatrix, FsAttachment, GuestRuntime, HostPath, JailShape, OwnerClaim,
+    RestoreFormatKey, RestoreMode, VmDescription,
 };
 
 use crate::cpu_template::{CpuTemplateCatalog, CpuTemplateSet};
@@ -90,6 +90,9 @@ pub struct StartRequest<'a> {
     pub devices: Vec<BorrowedEndpoint<'a>>,
     /// The attempt's deadline.
     pub deadline: Instant,
+    /// The process the start took before its disks were laid out
+    /// ([`Driver::take_process`]); none spawns one now.
+    pub process: Option<BackendId>,
 }
 
 /// A cold boot.
@@ -691,6 +694,29 @@ pub trait Driver: Send + Sync {
     /// Starts the background refill of the process pool.
     fn start_pool_refill(&self) -> Result<()> {
         unsupported("start_pool_refill")
+    }
+
+    /// Takes a VMM process for a start before its disks are laid out: a stocked process of
+    /// `shape` where the pool holds one and the start lends no TAP queue, else one spawned now
+    /// with `taps`. Its ID names its chain directory `vms/<backend id>` of the delta root, which
+    /// its spawn made and its ruleset grants; the start lays its disks out there and names the
+    /// process in [`StartRequest::process`]. A backend with no process to take answers none,
+    /// and its start spawns at its `create` or `restore`.
+    fn take_process(
+        &self,
+        op: OperationId,
+        shape: JailShape,
+        taps: &[BorrowedFd<'_>],
+        deadline: Instant,
+    ) -> Result<Option<BackendId>> {
+        let _ = (op, shape, taps, deadline);
+        Ok(None)
+    }
+
+    /// Gives back a process a start took and started no VM in: it ends, and its directories
+    /// go.
+    fn give_back_process(&self, op: OperationId, backend_id: BackendId) {
+        let _ = (op, backend_id);
     }
 }
 

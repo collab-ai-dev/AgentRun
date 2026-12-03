@@ -49,6 +49,8 @@ pub const FIRECRACKER_ROOT_SUFFIX: &str = " root=/dev/vda ro";
 pub const RESTORE_STATE: &str = "restore.vmstate";
 /// The memory image a restore links into the run directory.
 pub const RESTORE_MEMORY: &str = "restore.memory";
+/// The node of a restore's memory device in the run directory.
+pub const RESTORE_MEMORY_DEVICE: &str = "restore.memory-device";
 
 /// The link name of drive `index` in the run directory.
 pub fn drive_link(index: usize) -> String {

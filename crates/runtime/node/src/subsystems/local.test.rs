@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use agentrun_chains::names::{base_name, image_name, index_name, sealed_name, writer_name};
 use agentrun_chains::writer::is_sealed;
@@ -88,6 +88,7 @@ impl Fixture {
                 ExecutionGeneration(generation),
                 &template,
                 template.spec.clone(),
+                None,
             )
             .unwrap()
     }
@@ -205,7 +206,7 @@ fn a_pause_seals_into_a_hold_and_a_restore_lays_a_new_writer_over_it() {
     let saved = VmDescription::new(spec.clone()).unwrap();
     let laid = fixture
         .assembly
-        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved)
+        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved, None)
         .unwrap();
     let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
     let writer = root_writer(&laid.spec);
@@ -261,7 +262,7 @@ fn a_snapshot_cuts_the_running_disk_and_a_rollback_restores_the_cut() {
     let saved = VmDescription::new(spec).unwrap();
     let laid = fixture
         .assembly
-        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved)
+        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved, None)
         .unwrap();
     let rolled = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
     assert_eq!(root_writer(&laid.spec), rolled.join(writer_name(drive)));
@@ -296,6 +297,7 @@ fn a_hold_stays_within_its_depth_over_many_pauses() {
                 ExecutionGeneration(generation),
                 &capture.dir,
                 &saved,
+                None,
             )
             .unwrap()
             .spec;
@@ -311,7 +313,7 @@ fn a_restore_of_a_checkpoint_with_no_hold_is_refused_and_leaves_nothing() {
     let saved = VmDescription::new(spec).unwrap();
     let error = fixture
         .assembly
-        .lay_out_restore(sandbox, ExecutionGeneration(2), &dir, &saved)
+        .lay_out_restore(sandbox, ExecutionGeneration(2), &dir, &saved, None)
         .unwrap_err();
     assert!(error.to_string().contains("not held here"), "{error}");
     assert!(
@@ -336,7 +338,7 @@ fn a_flat_closure_is_linked_into_the_run_and_a_writer_laid_over_it() {
     let saved = VmDescription::new(spec).unwrap();
     let laid = fixture
         .assembly
-        .lay_out_restore(sandbox, ExecutionGeneration(2), &dir, &saved)
+        .lay_out_restore(sandbox, ExecutionGeneration(2), &dir, &saved, None)
         .unwrap();
     let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
     assert_eq!(root_writer(&laid.spec), run.join(writer_name(drive)));
@@ -620,6 +622,7 @@ fn a_layered_guest_paused_and_restored_past_the_depth_limit_keeps_a_chain_it_can
                 ExecutionGeneration(generation),
                 &capture.dir,
                 &saved,
+                None,
             )
             .unwrap()
             .spec;
@@ -728,6 +731,7 @@ fn a_restore_of_fold_at_layers_folds_them_while_the_guest_runs_and_the_next_capt
                 ExecutionGeneration(generation),
                 &capture.dir,
                 &saved,
+                None,
             )
             .unwrap()
             .spec;
@@ -1007,7 +1011,7 @@ fn a_restore_of_an_image_stands_a_memory_writer_on_the_image_and_takes_layers_af
     let saved = VmDescription::new(spec.clone()).unwrap();
     let laid = fixture
         .assembly
-        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved)
+        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved, None)
         .unwrap();
     let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
     let layered = fixture
@@ -1130,7 +1134,7 @@ fn a_node_whose_backend_takes_no_layers_restores_an_image_as_the_image() {
     let saved = VmDescription::new(spec).unwrap();
     fixture
         .assembly
-        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved)
+        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &saved, None)
         .unwrap();
     assert!(
         fixture
@@ -1255,7 +1259,7 @@ fn a_checkpoint_that_drops_its_scratch_disks_restores_each_fresh_over_its_base()
     let position = spec.data_disks.len() - 1;
     let spec = fixture
         .assembly
-        .lay_out_boot(sandbox, ExecutionGeneration(1), &template, spec)
+        .lay_out_boot(sandbox, ExecutionGeneration(1), &template, spec, None)
         .unwrap();
     let description = VmDescription::new(spec.clone()).unwrap();
     let drive = description
@@ -1288,7 +1292,7 @@ fn a_checkpoint_that_drops_its_scratch_disks_restores_each_fresh_over_its_base()
 
     let laid = fixture
         .assembly
-        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &description)
+        .lay_out_restore(sandbox, ExecutionGeneration(2), &capture.dir, &description, None)
         .unwrap();
     let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(2));
     let writer = laid.spec.data_disks[position].path.as_path().to_path_buf();
@@ -1303,5 +1307,65 @@ fn a_checkpoint_that_drops_its_scratch_disks_restores_each_fresh_over_its_base()
     assert!(
         page.iter().all(|byte| *byte == 7),
         "the base, not what the guest wrote"
+    );
+}
+
+/// A start that took its VMM process first lays its run out in that process's chain directory,
+/// `vms/<backend id>`, named `vms/<sandbox>.g<generation>` by a link; the release after the VMM's
+/// exit removes both names, and an unwound start's layout goes with its link.
+#[test]
+fn a_start_that_took_its_process_lays_out_into_the_process_directory() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let template = fixture.assembly.resolve_template(TEMPLATE).unwrap();
+    let vms = fixture.dir.path().join("data").join("deltas").join("vms");
+    let process = backend(7);
+    let own = vms.join(process.to_string());
+    // The spawn made the process's directory.
+    fs::create_dir_all(&own).unwrap();
+    let spec = fixture
+        .assembly
+        .lay_out_boot(
+            sandbox,
+            ExecutionGeneration(1),
+            &template,
+            template.spec.clone(),
+            Some(process),
+        )
+        .unwrap();
+    let writer = root_writer(&spec);
+    assert_eq!(writer.parent().unwrap(), own, "{}", writer.display());
+    assert!(writer.exists());
+    let link = fixture.assembly.run_dir(sandbox, ExecutionGeneration(1));
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new(&process.to_string()));
+    // The launch names nothing more; the release removes the directory and its link.
+    fixture
+        .assembly
+        .launched(sandbox, ExecutionGeneration(1), process);
+    assert!(fs::symlink_metadata(&own).unwrap().is_dir());
+    fixture.assembly.release(sandbox, process).unwrap();
+    assert!(fs::symlink_metadata(&own).is_err());
+    assert!(fs::symlink_metadata(&link).is_err());
+
+    // A start unwound before its VM removes its layout and its link.
+    let other = backend(8);
+    fs::create_dir_all(vms.join(other.to_string())).unwrap();
+    fixture
+        .assembly
+        .lay_out_boot(
+            sandbox,
+            ExecutionGeneration(2),
+            &template,
+            template.spec.clone(),
+            Some(other),
+        )
+        .unwrap();
+    fixture
+        .assembly
+        .unwind(sandbox, ExecutionGeneration(2))
+        .unwrap();
+    assert!(fs::symlink_metadata(vms.join(other.to_string())).is_err());
+    assert!(
+        fs::symlink_metadata(fixture.assembly.run_dir(sandbox, ExecutionGeneration(2))).is_err()
     );
 }

@@ -216,6 +216,7 @@ fn start<'a>(
         network,
         devices: Vec::new(),
         deadline: Instant::now() + Duration::from_secs(10),
+        process: None,
     }
 }
 

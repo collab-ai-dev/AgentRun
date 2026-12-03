@@ -115,9 +115,47 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             location: snafu::location!(),
         }));
     }
+    // A NIC takes its slot's TAP queue and the hub, lent for the start; the start takes its VMM
+    // process with them, then lays its disks out in that process's chain directory.
+    let lent = crate::entry::admit::lend_network(
+        core,
+        &input.operation,
+        input.sandbox,
+        input.generation.0,
+        saved.spec(),
+    )
+    .map_err(not_started)?;
+    let network = match lent
+        .as_ref()
+        .map(|lent| lent.attachment(core.identity.process_epoch()))
+    {
+        None => NetworkAttachment::None,
+        Some(Ok(network)) => network,
+        Some(Err(error)) => {
+            return Err(not_started(EngineError::Driver {
+                operation: "lend the network",
+                source: error,
+                location: snafu::location!(),
+            }));
+        }
+    };
+    let process = crate::entry::admit::TakenProcess::take(
+        &core.driver,
+        input.operation,
+        saved.spec(),
+        &network,
+        input.deadline,
+    )
+    .map_err(not_started)?;
     let laid = core
         .assembly
-        .lay_out_restore(input.sandbox, input.generation, input.checkpoint, &saved)
+        .lay_out_restore(
+            input.sandbox,
+            input.generation,
+            input.checkpoint,
+            &saved,
+            process.id(),
+        )
         .map_err(|error| {
             not_started(Core::<D>::subsystem(
                 "start assembly",
@@ -140,29 +178,6 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         RestoreFailure::NotStarted(error)
     };
     let seed = seed(core).map_err(unwind)?;
-    // A NIC takes its slot's TAP queue and the hub, lent for the start.
-    let lent = crate::entry::admit::lend_network(
-        core,
-        &input.operation,
-        input.sandbox,
-        input.generation.0,
-        &description,
-    )
-    .map_err(unwind)?;
-    let network = match lent
-        .as_ref()
-        .map(|lent| lent.attachment(core.identity.process_epoch()))
-    {
-        None => NetworkAttachment::None,
-        Some(Ok(network)) => network,
-        Some(Err(error)) => {
-            return Err(unwind(EngineError::Driver {
-                operation: "lend the network",
-                source: error,
-                location: snafu::location!(),
-            }));
-        }
-    };
     let layered = core.assembly.memory_layers(input.sandbox, input.generation);
     // A served closure's memory is the remote process's memory device, which the VMM maps.
     let device = match core.assembly.memory_device(input.sandbox, input.generation) {
@@ -213,6 +228,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
                 network,
                 devices: Vec::new(),
                 deadline: input.deadline,
+                process: process.id(),
             },
             checkpoint: input.checkpoint,
             memory,

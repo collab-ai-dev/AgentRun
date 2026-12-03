@@ -69,6 +69,9 @@ pub struct Launched {
     pub pooled: bool,
     /// The OOM score the process runs with now.
     pub oom_score_adj: i32,
+    /// The chain directory its spawn made, `vms/<backend id>` of the delta root, which its
+    /// ruleset grants; none where the start named its own.
+    pub chain_dir: Option<std::path::PathBuf>,
 }
 
 impl fmt::Debug for Launched {

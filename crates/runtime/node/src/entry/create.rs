@@ -33,7 +33,9 @@ use crate::engine::{
     Access, AttemptGuard, CheckpointRecord, Core, Engine, Entered, LiveVm, RestorePlace,
     RootfsSection, StartGuard, TimingSection, decode, section,
 };
-use crate::entry::admit::{close_admission, lend_network, network_section, open_admission};
+use crate::entry::admit::{
+    TakenProcess, close_admission, lend_network, network_section, open_admission,
+};
 use crate::entry::warm::WarmSpec;
 use crate::entry::{
     CreateOutcome, CreateRequest, StartOptions, StartSource, ended_draft, running_deadline,
@@ -718,32 +720,9 @@ impl<D: Driver + 'static> Engine<D> {
         spec.data_disks.extend(mounted.data_disks.iter().cloned());
         spec.filesystems.extend(mounted.filesystems.iter().cloned());
 
-        let laid = match core
-            .assembly
-            .lay_out_boot(sandbox, generation, &template, spec)
-            .map_err(|error| Core::<D>::subsystem("start assembly", "lay out a boot", error))
-            .and_then(|spec| {
-                VmDescription::new(spec).map_err(|error| EngineError::invalid(error.to_string()))
-            }) {
-            Ok(description) => description,
-            Err(error) => {
-                self.unwind_unborn(&admitted)?;
-                return Err(error);
-            }
-        };
-        mounted.blocks = scratch_mounts(&laid, template_disks, &mounted.scratch, generation.0);
-        let claim = match core
-            .identity
-            .sign_claim(sandbox, Some(sandbox.tenant()), generation.0)
-        {
-            Ok(claim) => claim,
-            Err(error) => {
-                self.unwind_unborn(&admitted)?;
-                return Err(error);
-            }
-        };
-        // A NIC takes its slot's TAP queue and the hub, lent for the start.
-        let lent = match lend_network(core, &operation, sandbox, generation.0, &laid) {
+        // A NIC takes its slot's TAP queue and the hub, lent for the start; the start takes its
+        // VMM process with them, then lays its disks out in that process's chain directory.
+        let lent = match lend_network(core, &operation, sandbox, generation.0, &spec) {
             Ok(lent) => lent,
             Err(error) => {
                 self.unwind_unborn(&admitted)?;
@@ -765,6 +744,43 @@ impl<D: Driver + 'static> Engine<D> {
                 });
             }
         };
+        let process = match TakenProcess::take(
+            &core.driver,
+            operation,
+            &spec,
+            &network,
+            attempt.deadline(),
+        ) {
+            Ok(process) => process,
+            Err(error) => {
+                self.unwind_unborn(&admitted)?;
+                return Err(error);
+            }
+        };
+        let laid = match core
+            .assembly
+            .lay_out_boot(sandbox, generation, &template, spec, process.id())
+            .map_err(|error| Core::<D>::subsystem("start assembly", "lay out a boot", error))
+            .and_then(|spec| {
+                VmDescription::new(spec).map_err(|error| EngineError::invalid(error.to_string()))
+            }) {
+            Ok(description) => description,
+            Err(error) => {
+                self.unwind_unborn(&admitted)?;
+                return Err(error);
+            }
+        };
+        mounted.blocks = scratch_mounts(&laid, template_disks, &mounted.scratch, generation.0);
+        let claim = match core
+            .identity
+            .sign_claim(sandbox, Some(sandbox.tenant()), generation.0)
+        {
+            Ok(claim) => claim,
+            Err(error) => {
+                self.unwind_unborn(&admitted)?;
+                return Err(error);
+            }
+        };
         let vmm_at = Instant::now();
         let created = core.driver.create(
             operation,
@@ -777,6 +793,7 @@ impl<D: Driver + 'static> Engine<D> {
                     network,
                     devices: Vec::new(),
                     deadline: attempt.deadline(),
+                    process: process.id(),
                 },
                 kernel: template.kernel.as_ref(),
                 boot_args: &template.boot_args,

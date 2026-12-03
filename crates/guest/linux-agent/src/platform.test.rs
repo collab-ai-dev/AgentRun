@@ -61,6 +61,14 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
         environment_file: dir.join("environment.env"),
         application,
         storage: crate::storage::Storage::new(),
+        resize: crate::memory::Resize {
+            meminfo: dir.join("meminfo"),
+            iomem: dir.join("iomem"),
+            workload: None,
+            shm: None,
+            damon: dir.join("damon"),
+            sentry: false,
+        },
     }
 }
 

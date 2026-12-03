@@ -2093,6 +2093,7 @@ impl StartAssembly for FakeAssembly {
         _generation: ExecutionGeneration,
         _template: &ResolvedTemplate,
         spec: VmSpec,
+        _process: Option<BackendId>,
     ) -> Result<VmSpec, BoxError> {
         Ok(spec)
     }
@@ -2103,6 +2104,7 @@ impl StartAssembly for FakeAssembly {
         _generation: ExecutionGeneration,
         checkpoint: &Path,
         saved: &VmDescription,
+        _process: Option<BackendId>,
     ) -> Result<LaidOutRestore, BoxError> {
         Ok(LaidOutRestore {
             spec: saved.spec().clone(),

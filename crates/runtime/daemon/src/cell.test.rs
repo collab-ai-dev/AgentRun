@@ -11,6 +11,8 @@ use axum::Json;
 use axum::routing::post;
 use parking_lot::Mutex;
 
+use crate::cell::{MEMBERS_EVERY, MEMBERS_REWRITE, members_due};
+
 use super::{AttemptNames, CellArchives, CellClient};
 
 fn attempt() -> ArchiveAttempt {
@@ -470,4 +472,30 @@ fn the_peer_endpoint_is_read_from_its_record_at_the_advertised_host() {
     .unwrap();
     let bound = super::peer_endpoint(&record, "").unwrap();
     assert_eq!(bound.direct_addresses, vec!["192.168.0.9:7000".to_owned()]);
+}
+
+#[test]
+fn the_members_are_read_every_two_seconds_and_written_when_they_change() {
+    assert_eq!(MEMBERS_EVERY, std::time::Duration::from_secs(2));
+    // Unix seconds; the cell gives each entry 120 s.
+    let now = 1_000_000;
+    let expiry = now + 120;
+    let one = vec![("e1".to_owned(), "n1".to_owned())];
+    let two = vec![
+        ("e1".to_owned(), "n1".to_owned()),
+        ("e2".to_owned(), "n2".to_owned()),
+    ];
+    // Nothing written yet: the first complete read is written.
+    assert!(members_due(None, &one, now));
+    // The same members soon after: nothing to write.
+    assert!(!members_due(Some((one.as_slice(), expiry)), &one, now + 2));
+    // A member joined: written at once.
+    assert!(members_due(Some((one.as_slice(), expiry)), &two, now + 2));
+    // The same members, their entries near their expiry: written again.
+    let ahead = MEMBERS_REWRITE.as_secs();
+    assert!(!members_due(Some((one.as_slice(), expiry)), &one, expiry - ahead - 1));
+    assert!(members_due(Some((one.as_slice(), expiry)), &one, expiry - ahead));
+    // The wall clock stepped past the written entries (a host that slept): written at once,
+    // not a minute of monotonic time later.
+    assert!(members_due(Some((one.as_slice(), expiry)), &one, now + 600));
 }
