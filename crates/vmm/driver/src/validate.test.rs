@@ -197,5 +197,19 @@ fn a_restore_takes_only_what_its_backend_maps() {
     assert!(check_restore(&image, RestoreMode::Copy, &fc, &HostProofs::default()).is_err());
     check_restore(&image, RestoreMode::OnDemand, &ch, &HostProofs::default()).unwrap();
     check_restore(&image, RestoreMode::Mmap, &sim, &HostProofs::default()).unwrap();
-    assert!(check_restore(&layers, RestoreMode::Mmap, &sim, &HostProofs::default()).is_err());
+    // The simulated backend restores layered captures as Firecracker does.
+    check_restore(&layers, RestoreMode::Mmap, &sim, &HostProofs::default()).unwrap();
+    let no_private_map = CapabilityMatrix {
+        restore_private_map: false,
+        ..CapabilityMatrix::simulated()
+    };
+    assert!(
+        check_restore(
+            &layers,
+            RestoreMode::Mmap,
+            &no_private_map,
+            &HostProofs::default()
+        )
+        .is_err()
+    );
 }
