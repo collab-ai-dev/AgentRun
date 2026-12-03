@@ -534,6 +534,54 @@ fn memory_plan<D: Driver + 'static>(
     }))
 }
 
+/// The disk's encode plan of a checkpoint whose hold keeps a drive's chain over the base the
+/// checkpoint keeps (`drive-<i>.img`): the chain encoded as the base's layer and one layer per
+/// sealed delta, holding only the ranges written, which the publication takes as the chain
+/// standing for the base file. The first drive whose disk states an ext4 filesystem through
+/// its chain is planned; none leaves every drive file a blob of the closure.
+fn disk_plan<D: Driver + 'static>(
+    core: &Core<D>,
+    checkpoint: &crate::engine::CheckpointRecord,
+    row: &ArtifactRow,
+) -> Option<agentrun_publication::DiskPlan> {
+    let held: crate::subsystems::HeldChains =
+        serde_json::from_value(checkpoint.disk_chain.clone()?).ok()?;
+    let holds = agentrun_chains::DataDirectory::open(&core.settings.data_dir)
+        .and_then(|data| data.delta_root())
+        .ok()?
+        .holds()
+        .join(&held.hold);
+    let directory = std::path::Path::new(&checkpoint.directory);
+    let mut drives = held.drives.clone();
+    drives.sort_by_key(|drive| drive.drive);
+    drives.into_iter().find_map(|drive| {
+        let file = agentrun_chains::names::image_name(drive.drive);
+        let size = row.entry(&file)?.size;
+        let base = directory.join(&file);
+        let chain = agentrun_chains::DiskChain::from_head(&holds, &drive.head).ok()?;
+        let deltas: Vec<std::path::PathBuf> = chain
+            .sealed()
+            .iter()
+            .map(|sealed| holds.join(&sealed.name))
+            .collect();
+        if deltas.is_empty() || chain.size() != size {
+            return None;
+        }
+        if let Err(error) = agentrun_publication::disk::chain_ext4_profile(&base, &deltas) {
+            tracing::debug!(checkpoint = %checkpoint.directory, drive = drive.drive, %error, "a drive is published as a blob");
+            return None;
+        }
+        Some(agentrun_publication::DiskPlan::Local(
+            agentrun_publication::LocalDisk {
+                file,
+                base: agentrun_publication::DiskBase::Image(base),
+                deltas,
+                compression: core.settings.rootfs.compression,
+            },
+        ))
+    })
+}
+
 /// The memory's encode plan of a checkpoint whose memory its hold keeps as layers over a base:
 /// the lineage encoded here into the publication store as one generation, which the publication
 /// takes as a sealed chain standing for the base file. None leaves the memory a blob of the
@@ -708,6 +756,11 @@ impl<D: Driver + 'static> Engine<D> {
         let mut order = order;
         if order.encode.artifact.is_none() {
             order.encode.artifact = Some(closure_row(core, &checkpoint)?);
+        }
+        if order.encode.disk.is_none()
+            && let Some(row) = order.encode.artifact.as_ref()
+        {
+            order.encode.disk = disk_plan(core, &checkpoint, row);
         }
         if order.encode.memory.is_none() {
             order.encode.memory = memory_plan(core, &checkpoint)?;

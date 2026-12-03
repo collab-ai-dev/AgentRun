@@ -879,6 +879,31 @@ pub fn ext4_profile(path: &Path) -> Result<FilesystemProfile> {
     if file.read_exact_at(&mut sb, 1024).is_err() {
         return refused(format!("{} holds no superblock", path.display()));
     }
+    ext4_of(&sb, path)
+}
+
+/// The ext4 profile of the disk the sealed `deltas` (newest first) make over the raw `image`:
+/// its superblock read through the chain, so a filesystem the guest made over a base of holes
+/// is the disk's. Without deltas, the image's own.
+pub fn chain_ext4_profile(image: &Path, deltas: &[PathBuf]) -> Result<FilesystemProfile> {
+    let Some(head) = deltas.first() else {
+        return ext4_profile(image);
+    };
+    let (Some(dir), Some(name)) = (head.parent(), head.file_name()) else {
+        return refused("a delta path with no directory or name");
+    };
+    let chain = DiskChain::from_head(dir, &name.to_string_lossy()).context(ChainSnafu)?;
+    let reader = agentrun_chains::chain::ChainReader::open(&chain, image).context(ChainSnafu)?;
+    let mut block = vec![0u8; 4096];
+    reader.read(0, &mut block).context(ChainSnafu)?;
+    ext4_of(&block[1024..2048], head)
+}
+
+/// The ext4 profile a superblock `sb` (its first 1024 bytes) states; `path` names the disk.
+fn ext4_of(sb: &[u8], path: &Path) -> Result<FilesystemProfile> {
+    if sb.len() < 1024 {
+        return refused(format!("{} holds no superblock", path.display()));
+    }
     let u32_at = |at: usize| u32::from_le_bytes([sb[at], sb[at + 1], sb[at + 2], sb[at + 3]]);
     if u16::from_le_bytes([sb[0x38], sb[0x39]]) != 0xEF53 {
         return refused(format!(
@@ -959,7 +984,8 @@ impl DiskEncoder<'_> {
                     Some(layer) => content_of(layer)?,
                     None => return refused("a chain with no layer"),
                 };
-                self.standalone(layers, ext4_profile(image)?, RootRole::Disk, subject)
+                let profile = chain_ext4_profile(image, deltas)?;
+                self.standalone(layers, profile, RootRole::Disk, subject)
             }
         }
     }

@@ -133,14 +133,15 @@ pub fn host_boot(run_dir: &Path, configured: Option<&str>) -> Result<StoreIdenti
 fn keep_incarnation(run_dir: &Path, path: &Path) -> Result<InstanceId> {
     let drawn = InstanceId::from_uuid(Uuid::now_v7());
     let staged = run_dir.join(format!(".incarnation.{drawn}.tmp"));
-    let kept = std::fs::write(&staged, drawn.to_string())
-        .and_then(|()| match std::fs::hard_link(&staged, path) {
+    let kept = std::fs::write(&staged, drawn.to_string()).and_then(|()| {
+        match std::fs::hard_link(&staged, path) {
             Ok(()) => Ok(None),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 std::fs::read_to_string(path).map(Some)
             }
             Err(error) => Err(error),
-        });
+        }
+    });
     let _ = std::fs::remove_file(&staged);
     match kept.map_err(|error| DaemonError::io("keep the incarnation in", path, error))? {
         None => Ok(drawn),
@@ -1039,10 +1040,8 @@ impl<B: Backend> ControlProcess<B> {
         parts.remote = Arc::new(remote.clone());
         // A start of a published checkpoint the node does not hold reads its root through the
         // remote process; one only peers hold, from what its hold imported into the store.
-        let published = Arc::new(
-            PublishedReader::new(Arc::new(remote.clone()))
-                .with_store(published_store),
-        );
+        let published =
+            Arc::new(PublishedReader::new(Arc::new(remote.clone())).with_store(published_store));
         parts.publication = Arc::new(RemotePublication::new(remote).with_rounds(rounds));
         if let Some(archives) = archives {
             parts.archives = archives;

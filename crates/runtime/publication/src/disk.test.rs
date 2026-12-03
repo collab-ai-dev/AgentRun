@@ -335,3 +335,56 @@ fn a_delta_the_guest_wrote_nothing_to_is_no_layer() {
         checkpoint.disk_bytes()
     );
 }
+
+#[test]
+fn a_local_disk_s_filesystem_is_read_through_its_chain() {
+    use agentrun_cow::PositionalIo;
+    use agentrun_cow::delta::{DeltaHeader, FlushPolicy, ParentKind, PartKind, PayloadCache};
+    use std::os::unix::fs::FileExt;
+
+    // Over an ext4 base the chain states the base's filesystem.
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    assert_eq!(
+        chain_ext4_profile(&checkpoint.base, &checkpoint.deltas).unwrap(),
+        ext4_profile(&checkpoint.base).unwrap()
+    );
+
+    // Over a base of holes, the filesystem the guest made in a delta is the disk's.
+    let hold = root.path().join("holes");
+    fs::create_dir_all(&hold).unwrap();
+    let base = hold.join("holes.img");
+    fs::File::create(&base).unwrap().set_len(DISK).unwrap();
+    assert!(chain_ext4_profile(&base, &[]).is_err());
+    let header = DeltaHeader {
+        size: DISK,
+        sealed: false,
+        parent_kind: ParentKind::RawFile,
+        parent_name: "holes.img".to_owned(),
+        flush_policy: FlushPolicy::Order,
+        payload_cache: PayloadCache::PageCache,
+        level: 0,
+        part_kind: PartKind::Payload,
+        allocate_ahead: 0,
+        rebase: false,
+        remote: None,
+    };
+    let delta = hold.join("d0.cow");
+    let file = agentrun_cow::file::create_delta(&delta, &header).unwrap();
+    let layout = header.layout();
+    let mut block = vec![0u8; 4096];
+    block[1024 + 0x18] = 2;
+    block[1024 + 0x38..1024 + 0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
+    file.write_all_at(&block, layout.block_offset(0)).unwrap();
+    file.write_all_at(&[1], layout.map_offset()).unwrap();
+    let io = PositionalIo::new(file.try_clone().unwrap());
+    agentrun_cow::file::seal_file(&file, &io).unwrap();
+    assert!(ext4_profile(&base).is_err());
+    assert!(matches!(
+        chain_ext4_profile(&base, std::slice::from_ref(&delta)).unwrap(),
+        FilesystemProfile::Ext4 {
+            block_size: 4096,
+            ..
+        }
+    ));
+}

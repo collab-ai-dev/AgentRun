@@ -70,7 +70,10 @@ fn starts_that_race_serve_the_one_incarnation_kept() {
                     })
                 })
                 .collect();
-            starts.into_iter().map(|start| start.join().unwrap()).collect()
+            starts
+                .into_iter()
+                .map(|start| start.join().unwrap())
+                .collect()
         });
         assert!(drawn.windows(2).all(|pair| pair[0] == pair[1]), "{drawn:?}");
         assert_eq!(host_boot(dir.path(), None).unwrap().instance, drawn[0]);

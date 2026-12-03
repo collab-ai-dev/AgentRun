@@ -151,7 +151,11 @@ impl PublishedResolver {
                 })
                 .transpose()
         };
-        let holders = held.holders.iter().filter_map(seed_peer).collect::<Vec<_>>();
+        let holders = held
+            .holders
+            .iter()
+            .filter_map(seed_peer)
+            .collect::<Vec<_>>();
         self.reader
             .checkpoint(&PublishedCheckpoint {
                 artifact,

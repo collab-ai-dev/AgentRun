@@ -335,6 +335,11 @@ cell (its holders are named by node and no target's hold imports from it) still 
 so a hold the cell sends again links what the first import installed. **Still open**: a target whose hold could not import (a
 peer unreachable within the stop) has nothing to restore from, and the cell then tries its next candidate, which holds nothing
 either unless it is the source; and the closure travels dense, so a sparse 1 GiB disk costs a 1 GiB transfer inside the stop.)*
+*(Since, reading taken: a published checkpoint's held drive chain is encoded as a local disk chain (the base `drive-<i>.img` as its
+first layer, one layer per sealed delta, only the written ranges), as a template publication encodes its disk, where the disk states
+an ext4 filesystem read through its chain (so a filesystem the guest made over a base of holes counts). **Still open**: a disk whose
+chain states no ext4 filesystem (a whole disk, or holes the guest never formatted) and every drive past the first stay blobs of the
+closure, holding the base alone; and memory the backend says nothing of (the simulated backend's) is a dense blob.)*
 
 *(Found on Firecracker, reading taken: a checkpoint names each overlay lower image where the node that captured it decoded it,
 `<its data directory>/decoded/<name>`, so a restore on another node opened a path of that node (outside its jail, and on a real

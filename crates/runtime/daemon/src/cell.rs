@@ -1043,8 +1043,7 @@ async fn register_loop<D: agentrun_vmm_driver::Driver + 'static>(
         // A registered node registers again when a call asks, or when the peer endpoint it
         // states moved (the remote process opened it after the registration, or opened
         // another): the cell names it to handoffs' targets.
-        if registration.is_registered() && !registration.peer_moved(api.peer_endpoint().as_ref())
-        {
+        if registration.is_registered() && !registration.peer_moved(api.peer_endpoint().as_ref()) {
             tokio::select! {
                 () = registration.required.notified() => continue,
                 () = tokio::time::sleep(PEER_RECHECK) => continue,

@@ -628,3 +628,80 @@ fn a_guest_resumed_from_a_checkpoint_takes_no_round() {
     settle(&node);
     assert!(node.publisher.state.lock().stop_encodes.is_empty());
 }
+
+/// The disk plan an encode step names, wherever the step's JSON holds it.
+fn disk_plan(value: &serde_json::Value) -> Option<serde_json::Value> {
+    match value {
+        serde_json::Value::Object(map) => map
+            .get("disk")
+            .filter(|plan| !plan.is_null())
+            .cloned()
+            .or_else(|| map.values().find_map(disk_plan)),
+        serde_json::Value::Array(items) => items.iter().find_map(disk_plan),
+        _ => None,
+    }
+}
+
+/// A local node whose template's disk stands on `base`.
+fn local_node_over(base: Option<&std::path::Path>) -> FakeNode {
+    let node = FakeNode::local();
+    let local = node.local.as_ref().unwrap();
+    let mut record = (*local.template(crate::testing::TEMPLATE).unwrap()).clone();
+    record.disk_base = base.map(std::path::Path::to_path_buf);
+    local.install_template(record).unwrap();
+    node
+}
+
+#[test]
+fn a_checkpoint_s_held_disk_chain_is_encoded_as_layers_over_its_base() {
+    // A sparse base of the disk's size holding an ext4 superblock (4 KiB blocks).
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.ext4");
+    let file = std::fs::File::create(&base).unwrap();
+    file.set_len(1_024 << 20).unwrap();
+    let mut superblock = [0u8; 1024];
+    superblock[0x18] = 2;
+    superblock[0x38..0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
+    std::os::unix::fs::FileExt::write_all_at(&file, &superblock, 1024).unwrap();
+    let node = local_node_over(Some(&base));
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    let plan = steps.iter().find_map(disk_plan).expect("a disk plan");
+    let local = &plan["local"];
+    let file = local["file"].as_str().unwrap();
+    assert!(
+        file.starts_with("drive-") && file.ends_with(".img"),
+        "{plan}"
+    );
+    let image = local["base"]["image"].as_str().unwrap();
+    assert!(image.ends_with(file), "{plan}");
+    let deltas = local["deltas"].as_array().unwrap();
+    assert!(!deltas.is_empty(), "{plan}");
+    // The deltas are the hold's chain, newest first, as the encoder walks it.
+    let head = std::path::Path::new(deltas[0].as_str().unwrap());
+    let chain = agentrun_chains::DiskChain::from_head(
+        head.parent().unwrap(),
+        &head.file_name().unwrap().to_string_lossy(),
+    )
+    .unwrap();
+    assert_eq!(chain.sealed().len(), deltas.len());
+}
+
+#[test]
+fn a_disk_over_holes_with_no_filesystem_stays_a_blob() {
+    let node = local_node_over(None);
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let steps = node.publisher.state.lock().steps.clone();
+    assert!(!steps.is_empty());
+    assert!(steps.iter().all(|step| disk_plan(step).is_none()));
+}

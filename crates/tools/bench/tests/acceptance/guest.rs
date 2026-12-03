@@ -26,11 +26,11 @@ use agentrun_agent_core::{
 use agentrun_agent_state::{AgentBounds, SeedPlan};
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, ApplicationPhase, ApplicationStatus, BootMarks,
-    EnvironmentApplyMode, EnvironmentSnapshot, FileStatRequest, FileStatResponse, HookOutcome,
-    ExecHookAction, Hook, HookAction, HookFailure, HookMode, HookPoint, MemoryMetricScope,
+    EnvironmentApplyMode, EnvironmentSnapshot, ExecHookAction, FileStatRequest, FileStatResponse,
+    Hook, HookAction, HookFailure, HookMode, HookOutcome, HookPoint, MemoryMetricScope,
     MetricsResponse, OutputStream, ReclaimGuestResponse, ReclaimResult, ReclaimStepOutcome,
-    RootfsState, RootfsTransport, SetHooksRequest, SetOnlineMemoryResponse,
-    SetOnlineVcpusResponse, StartApplicationRequest,
+    RootfsState, RootfsTransport, SetHooksRequest, SetOnlineMemoryResponse, SetOnlineVcpusResponse,
+    StartApplicationRequest,
 };
 use agentrun_guest_wire::{AgentError, AgentErrorCode};
 use agentrun_identity::BackendId;
