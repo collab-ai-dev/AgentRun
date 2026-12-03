@@ -155,6 +155,40 @@ async fn a_composed_process_serves_a_memory_backing_through_its_device_plane() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_backing_reads_whole_the_objects_a_peer_import_installed_for_the_node() {
+    // A handoff's target restores over the objects its hold imported, which the node installs
+    // beside the imports root, outside the publication store: no origin holds them.
+    let dir = tempfile::tempdir().unwrap();
+    let settings = settings(dir.path());
+    let composition = composition(dir.path(), false);
+    let chain = memory_chain(32);
+    chain.write_to(&dir.path().join("data").join("published").join("objects"));
+    std::fs::create_dir_all(dir.path().join("dev")).unwrap();
+    let plane = FilePlane {
+        dir: dir.path().join("dev"),
+        ..FilePlane::default()
+    };
+    let served = Arc::clone(&plane.served);
+    let composed = compose(&settings, composition, Some(plane)).await.unwrap();
+    let mut spec = memory_spec(&settings.unit.system_dir, 1, "inc-1");
+    spec.manifest = chain.text.clone();
+    composed
+        .parts
+        .service
+        .backings
+        .open_memory(&serde_json::to_vec(&spec).unwrap())
+        .await
+        .unwrap();
+    let served = served.lock().first().cloned().unwrap();
+    let mut image = vec![0u8; chain.image.len()];
+    served.read_at(0, &mut image).unwrap();
+    assert_eq!(
+        image, chain.image,
+        "the device serves the installed chain's pages"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn without_a_plane_or_an_origin_a_backing_open_is_refused_and_nothing_is_stored() {
     let dir = tempfile::tempdir().unwrap();
     let mut settings = settings(dir.path());

@@ -310,6 +310,10 @@ pub struct LocalDisk {
     /// How the layers are stored.
     #[serde(default)]
     pub compression: Compression,
+    /// Each delta's layer is named by its content, not assigned a name: a peer serves only
+    /// objects named by their digest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub content_names: bool,
 }
 
 /// The deltas a cut sealed.

@@ -158,3 +158,13 @@ manifest by the form the capture asked, as Firecracker answers from its own: one
 address 0, the state file beside it, the backend named `simulated` and the restore format its layout tag. Its memory file
 holds a placeholder page and holes past it, so a published simulated checkpoint carries one data page of memory. A
 checkpoint written before the form was recorded states no layout, and its memory stays a blob.
+
+### How a handoff's disk layers reach a peer
+
+[artifacts/formats.md](../artifacts/formats.md) gives a layer of a guest's sealed delta an assigned name, and a peer serves
+an object only by its digest, so a peers-only handoff whose disk is published as a chain cannot import its delta layers.
+The target then reads them from an origin that never had them. **Reading taken**: a published checkpoint's held drive
+chain names each delta's layer by its content. The encode hashes the written data it already reads back, and the store
+indexes the content-named layer apart from an assigned one of the same delta. Templates and cuts keep assigned names.
+A backing on the target reads whole the objects its hold installed beside the imports root (`<data>/published/objects`),
+as the import itself does, besides the hydration and publication stores.

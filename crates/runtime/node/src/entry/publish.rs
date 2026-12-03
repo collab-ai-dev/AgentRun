@@ -577,6 +577,9 @@ fn disk_plan<D: Driver + 'static>(
                 base: agentrun_publication::DiskBase::Image(base),
                 deltas,
                 compression: core.settings.rootfs.compression,
+                // A handoff's target imports the closure from a peer, which serves an object
+                // only by its digest.
+                content_names: true,
             },
         ))
     })

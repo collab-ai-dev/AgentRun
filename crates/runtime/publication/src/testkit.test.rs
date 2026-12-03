@@ -252,6 +252,7 @@ impl Checkpoint {
             base: DiskBase::Image(self.base.clone()),
             deltas: self.deltas.clone(),
             compression,
+            content_names: false,
         })
     }
 

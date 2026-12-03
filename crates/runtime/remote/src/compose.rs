@@ -259,6 +259,8 @@ pub async fn compose<P: DevicePlane + 'static>(
     let peer_client = Arc::clone(&client);
     let object_dirs =
         import_object_dirs(&composition.hydration_dirs, &store.objects(), &imports_root);
+    // A backing reads whole the objects a peer import installed for the node, as an import does.
+    let complete = object_dirs.clone();
     let imports = PeerImports::new(
         client,
         imports_root,
@@ -315,14 +317,10 @@ pub async fn compose<P: DevicePlane + 'static>(
 
     let serves_devices = plane.is_some();
     let driver: Arc<dyn BackingDriver> = match plane {
-        Some(plane) => {
-            let mut complete = composition.hydration_dirs.clone();
-            complete.push(store.objects());
-            Arc::new(
-                DeviceDriver::new(plane, fill_sources, complete, settings.driver, runtime)
-                    .with_peers(Arc::clone(&peer_client)),
-            )
-        }
+        Some(plane) => Arc::new(
+            DeviceDriver::new(plane, fill_sources, complete, settings.driver, runtime)
+                .with_peers(Arc::clone(&peer_client)),
+        ),
         None => Arc::new(NoDriver),
     };
     let backings = Backings::new(

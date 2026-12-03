@@ -60,6 +60,45 @@ fn a_chain_of_deltas_over_an_image_reads_back_as_the_nodes_chain() {
 }
 
 #[test]
+fn deltas_a_peer_serves_are_named_by_their_content_and_indexed_apart() {
+    let root = tempfile::tempdir().unwrap();
+    let checkpoint = Checkpoint::new(root.path());
+    let store = PublicationStore::open(&root.path().join("published")).unwrap();
+    let stop = Stop::new();
+    let assigned = encoder(&store, Compression::Lz4, &stop)
+        .local(LocalBase::Image(&checkpoint.base), &checkpoint.deltas)
+        .unwrap();
+    let named = encoder(&store, Compression::Lz4, &stop)
+        .local_named(LocalBase::Image(&checkpoint.base), &checkpoint.deltas, true)
+        .unwrap();
+    let document = named.document.document();
+    assert_eq!(document.lowers.len(), 3);
+    // Every layer is named by the digest of its object, so the store holds it under that name.
+    for layer in &document.lowers {
+        let digest = layer.name.content().expect("a content name");
+        let bytes = fs::read(store.object_path(&layer.name)).unwrap();
+        assert_eq!(ObjectDigest::of_bytes(&bytes), digest);
+    }
+    assert_eq!(
+        read_disk(document, &from_store(&store)),
+        checkpoint.disk_bytes()
+    );
+    // The assigned layers encoded before are not what the content-named chain reuses, and the
+    // other way round.
+    assert!(matches!(
+        assigned.document.document().lowers[1].name,
+        ObjectName::Assigned(_)
+    ));
+    let again = encoder(&store, Compression::Lz4, &stop)
+        .local(LocalBase::Image(&checkpoint.base), &checkpoint.deltas)
+        .unwrap();
+    assert_eq!(
+        again.document.document().lowers,
+        assigned.document.document().lowers
+    );
+}
+
+#[test]
 fn a_delta_encoded_once_is_reused_under_its_name() {
     let root = tempfile::tempdir().unwrap();
     let checkpoint = Checkpoint::new(root.path());

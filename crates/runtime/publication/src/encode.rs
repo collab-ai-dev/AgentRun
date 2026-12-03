@@ -301,9 +301,17 @@ pub fn encode(
             Some(match &local.base {
                 DiskBase::Chain(path) => {
                     let base = read_document(path)?;
-                    encoder.local(LocalBase::Chain(&base), &local.deltas)?
+                    encoder.local_named(
+                        LocalBase::Chain(&base),
+                        &local.deltas,
+                        local.content_names,
+                    )?
                 }
-                DiskBase::Image(path) => encoder.local(LocalBase::Image(path), &local.deltas)?,
+                DiskBase::Image(path) => encoder.local_named(
+                    LocalBase::Image(path),
+                    &local.deltas,
+                    local.content_names,
+                )?,
             })
         }
         Some(DiskPlan::Cut(cut)) => {

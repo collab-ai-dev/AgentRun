@@ -673,6 +673,8 @@ fn a_checkpoint_s_held_disk_chain_is_encoded_as_layers_over_its_base() {
     let steps = node.publisher.state.lock().steps.clone();
     let plan = steps.iter().find_map(disk_plan).expect("a disk plan");
     let local = &plan["local"];
+    // A handoff's target imports the layers from a peer, which serves them by digest.
+    assert_eq!(local["content_names"], true, "{plan}");
     let file = local["file"].as_str().unwrap();
     assert!(
         file.starts_with("drive-") && file.ends_with(".img"),

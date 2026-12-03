@@ -13,7 +13,7 @@ milestone: M8
 In the R3 mobility scenarios, a handoff's closure import moves the sandbox's 1 GiB sparse disk as
 if it were dense: every byte crosses the peer transport and is written on the target. The import
 takes about 17 s, against a 20 s budget for the stop, so the running and paused migrations miss
-their bounds. Agent `regress` worked on it; the analysis below says what changed and what remains.
+their bounds. Agent `regress` fixed it on the simulated backend; the analysis below says what changed and what remains.
 
 ## Environment
 
@@ -51,52 +51,67 @@ within their bounds.
 
 ## Analysis
 
-Observed (agent `regress`, simulated backend, scenarios run alone):
+Observed (agent `regress`, simulated backend):
 
-- The closure of a simulated sandbox is four blobs: `memory.sim` (2 GiB, a placeholder over holes),
-  `drive-1.img` (1 GiB, the checkpoint's link of the disk's base, all holes in the simulated
-  template), the VM state and the manifest. Every blob is hashed whole by the encode and moved
-  whole by the import (`bytes=3221226883 fetched_bytes=3221230030` above), and the drive file
-  carried the base alone: the guest's writes, which the hold keeps as sealed deltas, did not travel.
-- `r3.migration.paused` failed first for another reason: the target refused the restore of a
-  `held` descriptor (`a checkpoint only peers hold: this node imports no closure from a peer`), and
-  a node's first registration went out before its remote process opened the peer endpoint. Both
-  are fixed (see below); the paused migration then passes in about 39 s of its 40 s bound.
-- `r3.migration.running`, `r3.evacuation` and `v18.unknown-transfer-commit` still fail on the
-  dense transfer: the running handoff's import passes its 20 s deadline
-  (`the import's deadline passed`) and the commit expires. All three failed the same way in the
-  68-pass baseline run, so they are not regressions of the recent commits.
+- The closure of a simulated sandbox was four blobs: `memory.sim` (2 GiB, a placeholder over
+  holes), `drive-1.img` (1 GiB, all holes in the simulated template), the VM state and the
+  manifest. The encode hashed every blob whole and the import moved every blob whole
+  (`bytes=3221226883` above). The drive file carried only the base, so the guest's writes did not
+  travel.
+- Causes:
+  - The simulated backend stated no memory layout, so its memory was published as a blob.
+  - The harness template's disk had no filesystem, so it stayed a blob.
+  - A node whose remote process presents no memory device refused any closure whose memory is a
+    chain.
+  - A held drive chain was never planned as layers.
 
-Changes made (not yet committed):
+Changes (agent `regress`):
 
-- `crates/runtime/node/src/entry/publish.rs` (`disk_plan`): a checkpoint's held drive chain is
-  published as `DiskPlan::Local` over `drive-<i>.img`, so only written ranges become layers.
-  `crates/runtime/publication/src/disk.rs` (`chain_ext4_profile`) reads the disk's ext4 superblock
-  through the chain, so a filesystem the guest made over holes counts.
-- Held restores and the peer endpoint: `crates/runtime/node-api/src/resolve.rs`,
-  `crates/runtime/node/src/subsystems/published.rs`, `crates/runtime/node/src/entry/remote.rs`,
-  `crates/runtime/daemon/src/cell.rs`.
+- `crates/runtime/node/src/entry/publish.rs` (`disk_plan`) and
+  `crates/runtime/publication/src/disk.rs` (`chain_ext4_profile`): a held drive whose chain states
+  ext4 is published as a local chain over `drive-<i>.img`, holding only the written ranges.
+- `crates/vmm/simulated`: the checkpoint records its memory form, and the backend answers
+  `memory_image`, `memory_layers_layout` and `memory_diff_layout` as Firecracker does.
+- `crates/runtime/node/src/entry/remote.rs`:
+  - A node that serves no memory device has the remote process flatten a chained memory into its
+    file before the restore.
+  - A disk layer fetched from the origin is keyed by the copy the root grants.
+- Harness: the template disk base is a sparse 1 GiB file holding an ext4 superblock.
 
-What still travels dense (inferred from the code):
+Result on the simulated backend:
 
-- A disk whose chain states no ext4 filesystem (the simulated template's never-formatted holes
-  disk) stays a blob, as does every drive past the first planned one.
-- Memory a backend says nothing of (`Driver::memory_image` and the layers layouts answer none on
-  the simulated backend) is a blob; Firecracker and Cloud Hypervisor encode it.
+- The running migration's peer import moved `objects=7 bytes=137689` and the scenario took 11 s.
+- `r3.migration.running`, `r3.migration.paused`, `r3.evacuation`, `r3.host-loss` and
+  `v18.unknown-transfer-commit` pass.
+- The full harness run is 71 passed / 9 failed / 33 ignored (it was 68/12/33).
 
-## Proposed next steps
+Result on Firecracker (Lima VM, nested KVM, aarch64, 512 MiB guests):
 
-1. Let the simulated backend state a memory layout that a node with no remote memory device can
-   restore, or move blobs sparsely over the peer transport (a range answered as a hole: a peer
-   wire change in `specs/proto/peer.proto` first).
-2. Publish a disk with no filesystem as a whole-disk chain rather than a blob holding its base.
-3. Then rerun `r3.migration.running`, `r3.evacuation` and `v18.unknown-transfer-commit`.
+- Two more fixes were needed:
+  - A peers-only handoff could not import a disk chain's delta layers, because the encode gave
+    them assigned names and a peer serves an object only by its digest. The node's disk plan now
+    asks for content names (`LocalDisk::content_names`).
+  - A backing on the target did not read the objects its hold installed in
+    `<data>/published/objects` (`crates/runtime/remote/src/compose.rs`). It fell back to an
+    origin that never had them.
+- Imports now move about 13 MB (with the guest's disk writes) or 1.3 MB.
+- R3 scoreboard: `r3.migration.running`, `r3.migration.interrupted-source`, `r3.evacuation` and
+  `r3.host-loss` pass; `r3.cloud-hypervisor-pvm` is ignored.
+- `r3.migration.paused` fails for another reason: the target's pause of a guest restored over a
+  memory device asks for an image (issue 0023).
+
+Still dense (from the code):
+
+- A disk whose chain states no ext4 filesystem stays a blob, as does every drive past the first
+  planned one.
 
 ## Acceptance criteria
 
-- [ ] The import of a 1 GiB disk with little data moves bytes proportional to its data.
-- [ ] `r3.migration.running`, `r3.migration.paused` and `r3.evacuation` pass on the simulated
-      backend and on Firecracker.
+- [x] The import of a 1 GiB disk with little data moves bytes proportional to its data
+      (simulated backend: 137,689 bytes).
+- [x] `r3.migration.running`, `r3.migration.paused` and `r3.evacuation` pass on the simulated
+      backend.
+- [ ] The same on Firecracker: running and evacuation pass; paused waits on issue 0023.
 
 ## References
 

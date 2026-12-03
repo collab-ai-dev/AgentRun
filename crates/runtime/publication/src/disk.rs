@@ -5,7 +5,7 @@
 //! data block a mapping into the layer's data, each owned zero a `zeroed` mapping; nothing is
 //! compared. Before a layer is named, it is read back against its input: each data run is
 //! hashed, each owned zero checked by its mapping alone. A sealed delta's layer has an assigned
-//! name; an image's is named by its content. Each layer encoded from an immutable file is kept in
+//! name, or its content's where a peer serves it by digest; an image's is named by its content. Each layer encoded from an immutable file is kept in
 //! an index under the file's descriptor key, so a later publication reuses it.
 
 use std::fs::File;
@@ -744,20 +744,31 @@ pub fn delta_layer(
     tenant: TenantId,
     stop: &Stop,
 ) -> Result<EncodedLayer> {
-    let index = index_path(store, compression, &file_key(path)?);
+    named_delta_layer(store, path, compression, Naming::Assigned(tenant), stop)
+}
+
+/// The layer of the sealed delta at `path` under `naming`, each naming indexed apart.
+fn named_delta_layer(
+    store: &PublicationStore,
+    path: &Path,
+    compression: Compression,
+    naming: Naming,
+    stop: &Stop,
+) -> Result<EncodedLayer> {
+    let key = match naming {
+        Naming::Assigned(_) => file_key(path)?,
+        Naming::Content => format!("{}.content", file_key(path)?),
+    };
+    let index = index_path(store, compression, &key);
     if let Some(layer) = indexed(store, &index) {
         METRICS.layers_reused_total.inc();
         return Ok(layer);
     }
     let delta = OpenedDelta::open(path)?;
     let size = delta.header.size;
-    let layer = write_layer(
-        store,
-        size,
-        compression,
-        Naming::Assigned(tenant),
-        &mut |sink| delta.feed(stop, sink),
-    )?;
+    let layer = write_layer(store, size, compression, naming, &mut |sink| {
+        delta.feed(stop, sink)
+    })?;
     remember(&index, &layer)?;
     Ok(layer)
 }
@@ -960,6 +971,22 @@ impl DiskEncoder<'_> {
     /// The chain of the sealed `deltas` (newest first, each in the directory of the first) over
     /// `base`.
     pub fn local(&self, base: LocalBase<'_>, deltas: &[PathBuf]) -> Result<EncodedDisk> {
+        self.local_named(base, deltas, false)
+    }
+
+    /// [`DiskEncoder::local`] that names each delta's layer by its content where
+    /// `content_names` asks, as a layer a peer serves by digest must be.
+    pub fn local_named(
+        &self,
+        base: LocalBase<'_>,
+        deltas: &[PathBuf],
+        content_names: bool,
+    ) -> Result<EncodedDisk> {
+        let naming = if content_names {
+            Naming::Content
+        } else {
+            Naming::Assigned(self.tenant)
+        };
         let size = check_chain(deltas, &base)?;
         let mut layers = Vec::with_capacity(deltas.len() + 1);
         if let LocalBase::Image(image) = base {
@@ -971,7 +998,7 @@ impl DiskEncoder<'_> {
         }
         for delta in deltas.iter().rev() {
             self.stop.check()?;
-            let layer = delta_layer(self.store, delta, self.compression, self.tenant, self.stop)?;
+            let layer = named_delta_layer(self.store, delta, self.compression, naming, self.stop)?;
             // A delta the guest wrote nothing to changes no block: it is no layer.
             if layer.index_entries > 0 {
                 layers.push(layer);
