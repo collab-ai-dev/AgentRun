@@ -80,6 +80,54 @@ pub enum Error {
         location: Location,
     },
 
+    #[snafu(display("{what} is no ELF64 x86_64 file the dump reads: {why}"))]
+    Elf {
+        what: String,
+        why: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the symbol file's build ID {found} is not the sentry's {expected}"))]
+    SymbolsBuildId {
+        found: String,
+        expected: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the dump cannot read {path}"))]
+    DumpRead {
+        path: String,
+        #[snafu(source)]
+        error: std::io::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("the dump cannot be written"))]
+    DumpWrite {
+        #[snafu(source)]
+        error: std::io::Error,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("process {pid} maps no image of its executable {exe}"))]
+    NoImage {
+        pid: i32,
+        exe: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
+    #[snafu(display("unsupported: {what}"))]
+    Unsupported {
+        what: &'static str,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("the control connection failed"))]
     Io {
         #[snafu(source)]
@@ -95,7 +143,13 @@ impl ErrorExt for Error {
             Error::Closed { .. } | Error::Io { .. } => {
                 StatusCode::Internal(InternalCode::GuestNotReady)
             }
-            Error::TooManyDescriptors { .. } => StatusCode::Internal(InternalCode::InvalidRequest),
+            Error::TooManyDescriptors { .. }
+            | Error::Elf { .. }
+            | Error::SymbolsBuildId { .. }
+            | Error::DumpRead { .. }
+            | Error::DumpWrite { .. }
+            | Error::NoImage { .. } => StatusCode::Internal(InternalCode::InvalidRequest),
+            Error::Unsupported { .. } => StatusCode::Internal(InternalCode::Unsupported),
             _ => StatusCode::Internal(InternalCode::WireMismatch),
         }
     }

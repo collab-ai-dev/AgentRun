@@ -9,6 +9,7 @@ dependencies = [
  "agentrun-agent-state",
  "agentrun-error",
  "agentrun-guest-wire",
+ "agentrun-sentry-control",
  "base64 0.22.1",
  "bytes",
  "parking_lot",
@@ -1416,6 +1417,7 @@ dependencies = [
  "agentrun-error",
  "rustix",
  "snafu",
+ "tempfile",
 ]
 
 [[package]]

@@ -32,12 +32,32 @@ pub fn main_with(args: &[std::ffi::OsString]) -> i32 {
             print!("{}", cli::USAGE);
             0
         }
-        Ok(cli::Command::Dump(_)) => {
-            // The dump tool (its `/proc` reader, unwinder and demangler) is not built.
-            eprintln!("agentrun-sentry: unsupported: the dump tool is not built");
+        Ok(cli::Command::Dump(d)) => dump(&d),
+        Ok(command) => run(command),
+    }
+}
+
+/// Runs the dump tool on the sentry `d.pid` names; a dump that fails prints one line and ends
+/// with status 1.
+fn dump(d: &cli::DumpArgs) -> i32 {
+    use std::os::unix::ffi::OsStrExt;
+    let path = |b: &Vec<u8>| std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b));
+    let options = agentrun_sentry_control::dump::DumpOptions {
+        pid: d.pid,
+        control: d.control.as_ref().map(path),
+        symbols: d.symbols.as_ref().map(path),
+    };
+    let result = agentrun_sentry_control::dump::run(
+        &options,
+        &mut std::io::stdout().lock(),
+        &mut std::io::stderr().lock(),
+    );
+    match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("agentrun-sentry: {e}");
             1
         }
-        Ok(command) => run(command),
     }
 }
 

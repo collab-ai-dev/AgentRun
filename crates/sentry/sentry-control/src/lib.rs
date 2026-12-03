@@ -8,7 +8,10 @@
 //! - [`Request`], [`Reply`] and [`Event`], each with its kinds and payloads; [`Incoming`] tells
 //!   a reply from an event;
 //! - Unix only: [`ControlClient`], which says hello, sends requests with their descriptors and
-//!   waits for each reply.
+//!   waits for each reply;
+//! - the dump tool ([`dump`]) and what it reads with: an ELF reader ([`elf`]), an `.eh_frame`
+//!   unwinder ([`unwind`]), the stack scan for return addresses ([`scan`]) and a demangler of
+//!   Rust symbol names ([`demangle`]). The sentry's panic record walks its own stack with them.
 //!
 //! Every decoder refuses a malformed frame with a typed [`Error`] and never panics.
 
@@ -16,12 +19,19 @@
 
 #[cfg(unix)]
 mod client;
+pub mod demangle;
+pub mod dump;
+pub mod elf;
 mod error;
 mod event;
 pub mod frame;
 mod incoming;
 mod reply;
 mod request;
+pub mod scan;
+#[cfg(test)]
+mod testelf;
+pub mod unwind;
 pub mod wire;
 
 #[cfg(unix)]

@@ -2217,3 +2217,30 @@ was added. **Readings taken** on the sentry side:
 - A memfd counts as a regular file: the guest's file is regular, on tmpfs.
 - The sink's `write` is published with the same answer kind as the four file calls (kind 10).
 - `Space::answered()` reads the page's answered count; no statistic consumes it yet.
+
+## Found while building the sentry's dump tool
+
+### The dump's lock list and the sentry's own locks
+
+The dump lists a thread under a lock where its chain holds the standard library's contended lock, keyed by the `futex` word the
+thread waits on ([sentry/confinement.md](../sentry/confinement.md#dumps), step 5). The sentry's own locks are `parking_lot`'s (the
+workspace's code rules forbid `std::sync::Mutex`), whose waits park on a word of the waiting thread, not of the lock: such a wait
+shows its frames but joins no lock line. **Reading taken**: the list follows the page (the standard library's lock only); naming a
+`parking_lot` lock would need its address, which the frames do not carry. **Still open**: whether the sentry's hot locks should be
+listed by another key (for example, the first frame past `parking_lot`'s slow path).
+
+### Smaller readings of the dump and the panic record
+
+- The `locks waited for` header is printed even when no thread waits; a frame outside the image is its bare address (`0x...`); a
+  thread whose `stat` no longer reads (it ended while the dump read) is passed over; a build ID that is absent prints empty.
+- CIEs of the augmentations `zR`, `zPLR` and `zPR` (with `S`) are read: the toolchain's unwinding build gives every function with a
+  landing pad a personality and an LSDA, so a reader of `zR` alone would miss most of the sentry.
+- The panic record's frames walk by `.eh_frame` from the hook's own registers over a copy of at most 64 KiB of the thread's stack
+  (the C library's bounds of a thread other than the first), at most 40 frames, and fall back to the scanned return addresses
+  where the walk finds fewer than 3; a frame past the image's code ends the list.
+- The image's base, of the `start` record's `base`, a `fault`'s `offset` and the panic record's frames, is the image's first
+  mapping (file offset 0), as the dump's header names it, rather than the start of the text; the `start` record carries the build
+  ID read from the sentry's own note segment.
+- The fault handler's `fault frames` record is not written yet: it runs on the alternate stack in a signal handler, where the C
+  library's stack-bounds call (which allocates and may lock) is not safe; the bounds would have to be recorded at each thread's
+  start.

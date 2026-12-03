@@ -14,8 +14,10 @@ fn help_ends_with_0_and_a_refused_argument_with_1() {
 }
 
 #[test]
-fn the_dump_tool_is_refused_in_this_build() {
-    assert_eq!(main_with(&words(&["--dump", "1"])), 1);
+fn a_dump_that_cannot_read_its_process_ends_with_1() {
+    // No process has the ID -1: on Linux its `/proc` files do not read, and another host
+    // refuses the dump.
+    assert_eq!(main_with(&words(&["--dump", "-1"])), 1);
 }
 
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]

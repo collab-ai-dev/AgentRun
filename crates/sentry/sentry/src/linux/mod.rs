@@ -10,6 +10,7 @@ pub mod channel;
 pub mod confine;
 pub mod copies;
 pub mod cpu;
+pub mod frames;
 pub mod host;
 pub mod host_io;
 pub mod mirror;

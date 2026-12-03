@@ -38,7 +38,8 @@ use crate::watchdog::{DEFAULT_BOUND, Watchdog};
 static LOG: OnceLock<Arc<Log>> = OnceLock::new();
 /// The sentry's own process ID, read once for the fault handler.
 static PID: OnceLock<i32> = OnceLock::new();
-/// The start of the sentry's text, for a fault's offset.
+/// The image's base (its first mapping), for a fault's offset; the start of the text where the
+/// image's headers do not read.
 static BASE: OnceLock<u64> = OnceLock::new();
 
 /// The log, for the fault handler.
@@ -49,6 +50,11 @@ pub fn log() -> Option<&'static Arc<Log>> {
 /// The image's base, for a fault's offset.
 pub fn base() -> u64 {
     BASE.get().copied().unwrap_or(0)
+}
+
+/// The sentry's own process ID, once the start has read it (0 before).
+pub fn pid() -> i32 {
+    PID.get().copied().unwrap_or(0)
 }
 
 /// The sentry's threads now.
@@ -84,6 +90,9 @@ pub fn run(o: &Options) -> i32 {
     // 2. The log, the umask, the signals, the process ID.
     let log = Arc::new(make_log(o.log_fd));
     let _ = LOG.set(Arc::clone(&log));
+    if let Some(image) = super::frames::image() {
+        let _ = BASE.set(image.base);
+    }
     install_panic_hook();
     match start_sentry(o, &log, vdso) {
         Ok(code) => code,
@@ -112,10 +121,11 @@ fn make_log(log_fd: Option<i32>) -> Log {
     Log::new(json, Box::new(StderrOut), wall_clock)
 }
 
-/// The panic hook: a `panic` record, then `_exit(134)`.
+/// The panic hook: a `panic` record with the thread's return addresses, then `_exit(134)`.
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         let message = info.to_string();
+        let frames = super::frames::panic_frames();
         if let Some(log) = LOG.get() {
             log.write(
                 Level::Error,
@@ -124,7 +134,7 @@ fn install_panic_hook() {
                 &[
                     ("message", Value::Str(&message)),
                     ("tid", Value::Int(i64::from(sys::gettid()))),
-                    ("frames", Value::Str("")),
+                    ("frames", Value::Str(&frames)),
                 ],
             );
         }
@@ -407,8 +417,11 @@ fn start_sentry(o: &Options, log: &Arc<Log>, vdso: Option<(u64, u64)>) -> Result
         &[
             ("version", Value::Str(env!("CARGO_PKG_VERSION"))),
             ("revision", Value::Uint(u64::from(revision))),
-            ("build_id", Value::Str("")),
-            ("base", Value::Uint(text.map_or(0, |t| t.0))),
+            (
+                "build_id",
+                Value::Str(super::frames::image().map_or("", |i| i.build_id.as_str())),
+            ),
+            ("base", Value::Uint(base())),
             ("mode", Value::Str(mode)),
             ("descriptor_room", Value::Uint(u64::from(room))),
         ],
