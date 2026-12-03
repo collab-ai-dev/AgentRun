@@ -2244,3 +2244,84 @@ listed by another key (for example, the first frame past `parking_lot`'s slow pa
 - The fault handler's `fault frames` record is not written yet: it runs on the alternate stack in a signal handler, where the C
   library's stack-bounds call (which allocates and may lock) is not safe; the bounds would have to be recorded at each thread's
   start.
+
+## Found while building the startup checkpoint build on the node
+
+### What a startup build's disposition carries
+
+`templates:prepare-startup` answers `202` and the worker reads the build's outcome from `operations/{id}/disposition`, which has no
+field of its own for a startup build. **Reading taken**: the node answers the sealed checkpoint as `fork_source_sealed` (the capture
+is a fork source with no children): the build sandbox, its execution, `continuation: continued`, and the staged artifact's descriptor;
+the worker's reading of a seal takes `fork_source_sealed` or `pause_sealed` alike. The capture and the build sandbox's end journal
+operations derived from the build's, so a node that restarts has no disposition for the build, as the page says. The node keeps at
+most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), and answers an ended build from memory for an hour.
+
+### The parts of a startup build the node does not run yet
+
+- **Images as pmem.** A registered template's pull builds its VM with the images as read-only drives; the build boots it the same
+  way. Mapping the decoded images (or the devices that serve them) as pmem for the build, the hydration fill before a build over a
+  VMM that maps no served device, `build_fill_stall_secs`, and the refusal of `hydrate: false` there are not written. `hydrate` is
+  accepted and changes nothing yet.
+- **The backend's shed.** Where `template.startup_reclaim.steps` names steps, the page has the backend shed the guest's free pages
+  after the agent's steps (Firecracker's free page hinting run, Cloud Hypervisor's wait for its anonymous memory to hold). The driver
+  has no such call; the build runs the agent's steps and the stop only.
+- **The recorder.** The build captures its memory as an Image the VMM writes; the node does not encode it into a chain or serve it
+  as a memory device at build time (the publication encodes it later), so the condition of the record step does not hold and no
+  recorder runs: the chain has no recorded order.
+- **The role `build`.** Rows carry no role. A build sandbox's lifecycle is a kill at the build's budget plus 300 s, which bounds a
+  sandbox a restart forgot; the inventory does not end build sandboxes before the node serves.
+- **The request's class and memory compression.** The node does not check that it is of the class the request names (the API server
+  picked it by class); the publication encodes the memory with the node's `snapshot.memory_object_compression`.
+
+## Found while building the guest agent's hooks, reclaim, supervision and diagnostics
+
+### Where hooks and supervision live
+
+**Reading taken**: [crates.md](../architecture/crates.md) names `Hook` and `Supervisor` in `agentrun-agent-core`, so both run in
+the core and the macOS agent has them too. A platform gives the hook's process the sandbox environment and says when the checks of
+supervision are held (the Linux agent: while its freezer holds the guest). The node hands the hooks over (`SetHooks`) on a boot
+before the application and on a cold boot from its boot record; a start whose hooks do not parse fails registration.
+
+### A hook's key within a restore
+
+**Reading taken**: the core remembers a `run_hook` answer under its key like every remembered request, and a new restore (a seed
+that writes a machine ID) forgets the answered `run_hook` keys. A hello retried within the same restore keeps them, so a retry
+takes the answer, while the same key after a restore runs the hook again
+([guest/linux-agent.md](../guest/linux-agent.md#hooks)).
+
+### Readings of `ReclaimGuest`
+
+- `drop_caches` writes `3`; `compact_memory` writes `1`; each step that blocks runs on a thread of its own and answers `timed_out`
+  past its budget.
+- `fstrim` sweeps the writable, trimmable `/dev` filesystems once per device, excluding scratch drives, as one line of bytes from a
+  cursor, in ranges of 128 MiB (the VMM's discard cap). Outside a named round the least extent is 1 MiB.
+- `stop_reclaim` turns off DAMON context 0 where one exists, else the `damon_reclaim` module where it is enabled, and answers
+  `unsupported` where neither is there; a kdamond still running at the budget answers `failed`. It records the hold and the floor
+  (the file pages at the stop).
+- **Still open**: the agent starts no DAMON context and no reclaim pacer of its own (the start's reclaim step), so nothing
+  consumes the recorded hold and floor except the seed's release of the hold.
+
+### Supervision beside the template's application
+
+The supervision of named executions has liveness (TCP or HTTP), restarts with a 10 s pause doubling to 300 s and reset by a run of
+600 s, and a SIGKILL 10 s after the SIGTERM of a liveness end. Its checks are held while the guest is frozen and from a
+`before_checkpoint` run until the next `after_restore` run or 600 s past the run's wait. **Still open**: the template's application
+keeps its own restart and has no liveness.
+
+### Readings of the diagnostics recorder
+
+- Memory the kernel cannot reclaim is the workload cgroup's `anon + shmem + kernel` of `memory.stat` against `memory.max`, or the
+  guest's `AnonPages + Shmem` against `MemTotal` where the agent made no workload cgroup. CPU busy is permille of all CPUs' time
+  since the look before. A look samples whatever the watermark says when a kill is new, the memory guard acted or the workload's
+  `memory.events` changed.
+- A look below the watermark reads no process, for its cost; so a process's CPU in a sample is since the sample before, or since
+  the process started where no sample saw it.
+- An answer that drains the sentries keeps 128 KiB for samples (512 KiB less the drain's 384 KiB); one that does not keeps 508 KiB.
+  `kernel_tasks` is not sampled.
+- The answer's offer also names where each sentry's log was read to; one sequence of offers serves both, and a restore forgets the
+  samples and offers but keeps the log cursors.
+- **Still open**: the reader of the OCI runtime's index lives in `agentrun-agent-core`, not in `agentrun-sentry-control`, where
+  [crates.md](../architecture/crates.md) names `SentryIndex`; `agentrun-sentry-oci` keeps its own writer and lister. One reader in
+  `agentrun-sentry-control` would serve both.
+- **Still open**: the agent starts no sentry of its own, so `sentries` lists only the OCI runtime's sentries, and a request of the
+  lease paces no watchdog.
