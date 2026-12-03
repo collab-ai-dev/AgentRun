@@ -23,7 +23,7 @@ use crate::error::{FencedSnafu, PublicationError, Result, StoppedSnafu, TaskSnaf
 use crate::journal::StepJournal;
 use crate::metrics::METRICS;
 use crate::record::{PublicationOutcome, PublicationStep, StepKind, StepRecord};
-use crate::send::{SendContext, SendFailed, send};
+use crate::send::{SendContext, SendFailed, hold_for_peers, send};
 use crate::stop::Stop;
 use crate::store::PublicationStore;
 use crate::target::{CopyRegistry, PublicationOrigin};
@@ -207,6 +207,20 @@ impl<O: PublicationOrigin, R: CopyRegistry> Publisher<O, R> {
                 match joined.and_then(|r| r) {
                     Ok(encoded) => PublicationOutcome::Encoded {
                         content: encoded.content(),
+                    },
+                    Err(error) => failed(&error, BTreeMap::new()),
+                }
+            }
+            PublicationStep::Send(order) if order.peers_only => {
+                let this = self.clone();
+                let joined = tokio::task::spawn_blocking(move || {
+                    hold_for_peers(&this.inner.store, &this.inner.journal, &order)
+                })
+                .await
+                .context(TaskSnafu);
+                match joined.and_then(|r| r) {
+                    Ok(root) => PublicationOutcome::Held {
+                        root: root.to_string(),
                     },
                     Err(error) => failed(&error, BTreeMap::new()),
                 }

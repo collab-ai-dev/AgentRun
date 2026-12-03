@@ -322,6 +322,12 @@ a complete local origin"; no page names those places. **Meanwhile**: the publica
 `published/roots/<digest>`, with `published/<artifact>.root` naming it, and the artifact's release takes both; the provider reads roots
 there, and documents from the publication store's objects (a chain document is a content-named object) and then the hydration store. A
 root a restore fetched and a handoff import's root and documents are not served, since no page names where they are kept or released.
+*(Since, reading taken: a handoff's publication went to the origin before its commit, against "a handoff publishes to no origin", so
+every handoff waited for an upload of its whole closure inside the guest's stop. Its `send` is now peers-only: the closure stays laid
+out, the root (its copies minted once and kept in the step's plan, so a step sent again answers the same root) is kept under
+`published/roots/<digest>` for the range provider, nothing is stored in the origin, and the job ends published with that root and no
+location or copies, so the commit binds no copy and names no durable location. **Still open**: the root of such a handoff binds copies
+no origin holds; a later archive of the moved sandbox publishes its own closure, but nothing reads those copies.)*
 
 ### A registered template's pull names no root and no copies
 

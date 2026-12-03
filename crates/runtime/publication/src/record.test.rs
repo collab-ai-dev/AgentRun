@@ -85,6 +85,7 @@ fn a_send_order_and_a_publish_request_decode() {
         artifact_id: a,
         manifest_digest: digest,
         uploads: BTreeMap::from([("objects/x".to_owned(), "up-1".to_owned())]),
+        peers_only: false,
     });
     let request = v1::Publish {
         fence: 7,

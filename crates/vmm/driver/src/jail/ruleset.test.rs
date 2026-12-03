@@ -71,3 +71,24 @@ fn an_older_abi_drops_the_rights_it_does_not_know() {
         assert_eq!(rule.access & access::IOCTL_DEV, 0);
     }
 }
+
+#[test]
+fn the_device_nodes_of_the_run_directory_take_their_ioctls_and_none_is_made() {
+    // The node makes a node of each block device the VMM opens (a memory device among them) in
+    // the run directory; the VMM asks its size there (`BLKGETSIZE64`) but makes none itself.
+    let plan = RulesetPlan::new(6, &inputs());
+    let node = Path::new("/var/lib/agentrun/vms/fc-0000000000000001-1/restore.memory-device");
+    let granted = plan.granted(node);
+    assert_ne!(granted & access::IOCTL_DEV, 0);
+    assert_ne!(granted & access::READ_FILE, 0);
+    for made in ["", "vmm", "capture"] {
+        let dir = Path::new("/var/lib/agentrun/vms/fc-0000000000000001-1").join(made);
+        assert_eq!(
+            plan.granted(&dir) & (access::MAKE_BLOCK | access::MAKE_CHAR),
+            0
+        );
+    }
+    // The delta directory holds no device: it takes no ioctl.
+    let delta = Path::new("/data0/deltas/vms/fc-0000000000000001-1/x");
+    assert_eq!(plan.granted(delta) & access::IOCTL_DEV, 0);
+}

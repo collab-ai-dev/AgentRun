@@ -551,6 +551,9 @@ pub struct ArchiveAttempt {
     pub location: Option<String>,
     /// The copies the root binds.
     pub copies: Vec<agentrun_publication::SentCopy>,
+    /// A handoff's canonical root, kept for the node's peers (its publication went to no
+    /// origin).
+    pub held_root: Option<String>,
     /// The manifest's digest.
     pub manifest_digest: Option<agentrun_identity::ContentDigest>,
     /// The handoff the archive commits, where it commits one: its commit is

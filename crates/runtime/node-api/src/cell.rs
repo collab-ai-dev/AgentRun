@@ -385,6 +385,20 @@ impl<D: Driver + 'static> NodeApi<D> {
     }
 }
 
+/// The canonical root a handoff's peers read: the one its publication kept for them, else (a
+/// publication an earlier process sent) the one its durable location
+/// `origin://<origin>/roots/sha256:<hex>.<copy>` names.
+pub(crate) fn handoff_root(attempt: &ArchiveAttempt) -> Option<String> {
+    attempt.held_root.clone().or_else(|| {
+        attempt
+            .location
+            .as_deref()
+            .and_then(|location| location.split_once("/roots/"))
+            .and_then(|(_, key)| key.split_once('.'))
+            .map(|(name, _)| name.to_owned())
+    })
+}
+
 impl<D: Driver + 'static> NodeApi<D> {
     /// `archives:handoff` of a handoff's `attempt`: the archive's commit, the plan carried
     /// unchanged, the closure held by this node, and the stop as the source measured it.
@@ -405,13 +419,7 @@ impl<D: Driver + 'static> NodeApi<D> {
             node_id: identity.node_id().to_string(),
             instance_uid: identity.instance().uuid(),
         };
-        // The root's name: `origin://<origin>/roots/sha256:<hex>.<copy>` names it.
-        let root = attempt
-            .location
-            .as_deref()
-            .and_then(|location| location.split_once("/roots/"))
-            .and_then(|(_, key)| key.split_once('.'))
-            .map(|(name, _)| name.to_owned())
+        let root = handoff_root(attempt)
             .ok_or_else(|| NodeApiError::invalid("the handoff's publication names no root"))?;
         let source_ms = (handoff.running && handoff.stopped_at_ms > 0).then(|| {
             u64::try_from(
@@ -452,6 +460,7 @@ impl<D: Driver + 'static> NodeApi<D> {
             commit_not_after_ms: 0,
             location: round.location.clone(),
             copies: round.copies.clone(),
+            held_root: None,
             manifest_digest: round.manifest_digest,
             handoff: None,
         };

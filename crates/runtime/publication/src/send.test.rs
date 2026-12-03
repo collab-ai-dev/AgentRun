@@ -57,6 +57,7 @@ impl Bed {
             artifact_id: self.checkpoint.artifact,
             manifest_digest: self.encoded.manifest_digest,
             uploads: BTreeMap::new(),
+            peers_only: false,
         }
     }
 
@@ -323,4 +324,42 @@ fn a_root_body_above_four_mib_ends_the_publication() {
     };
     let error = build_root(&bed.store, &bed.encoded, &plan).unwrap_err();
     assert_eq!(error.class(), FailureClass::Terminal, "{error}");
+}
+
+#[test]
+fn a_handoff_keeps_its_root_for_the_peers_and_stores_nothing_in_the_origin() {
+    let bed = bed(|_| {});
+    let order = SendOrder {
+        peers_only: true,
+        ..bed.order()
+    };
+    let root = hold_for_peers(&bed.store, &bed.journal, &order).unwrap();
+    // Nothing reached the origin: no object, no root.
+    fn files(dir: &std::path::Path) -> usize {
+        fs::read_dir(dir).map_or(0, |entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    if entry.path().is_dir() {
+                        files(&entry.path())
+                    } else {
+                        1
+                    }
+                })
+                .sum()
+        })
+    }
+    assert_eq!(files(&bed.origin_dir), 0, "the origin holds something");
+    // The root is kept where the range provider reads roots, and names every object.
+    assert_eq!(bed.store.kept_root(&bed.checkpoint.artifact), Some(root));
+    let kept = fs::read(bed.store.roots().join(root.to_string())).unwrap();
+    assert_eq!(root_name(&kept), root);
+    let decoded = PublicationRoot::decode(&kept).unwrap();
+    let decoded = decoded.root();
+    assert_eq!(decoded.manifest_digest(), bed.encoded.manifest_digest);
+    for object in bed.encoded.objects() {
+        assert!(decoded.copy_of(&object.name).is_some(), "{}", object.name);
+    }
+    // Held again (a step sent again), the same root.
+    assert_eq!(hold_for_peers(&bed.store, &bed.journal, &order).unwrap(), root);
 }

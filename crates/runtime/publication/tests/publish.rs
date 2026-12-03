@@ -103,6 +103,7 @@ async fn publish(bed: &Bed, step: PublicationStep) -> (StepRecord, StepRecord) {
         artifact_id: artifact,
         manifest_digest: content.manifest_digest,
         uploads: BTreeMap::new(),
+        peers_only: false,
     });
     let sent = bed.publisher.publish(2, send).await.unwrap();
     (encoded, sent)

@@ -88,6 +88,29 @@ pub fn held_dirs(
     (objects, documents, vec![store.roots()])
 }
 
+/// Where the node installs the objects of a closure imported from a peer, beside the imports
+/// root: `<data>/published/objects`.
+pub const INSTALLED_OBJECTS: [&str; 2] = ["published", "objects"];
+
+/// The directories a peer import links complete objects from before it fetches any: the
+/// hydration store, the publication store and where the node installs what it imported, so a
+/// hold sent again for a closure the node holds fetches nothing.
+pub fn import_object_dirs(
+    hydration_dirs: &[PathBuf],
+    store_objects: &Path,
+    imports_root: &Path,
+) -> Vec<PathBuf> {
+    let mut dirs = hydration_dirs.to_vec();
+    dirs.push(store_objects.to_path_buf());
+    if let Some(data) = imports_root.parent() {
+        let installed = INSTALLED_OBJECTS.iter().fold(data.to_path_buf(), |dir, part| dir.join(part));
+        if !dirs.contains(&installed) {
+            dirs.push(installed);
+        }
+    }
+    dirs
+}
+
 /// Loads the range identity at `path`, or mints it where no file exists: 32 random bytes, mode
 /// 0600, created without replacing, so two processes that race to mint it both load the one
 /// that won.
@@ -232,10 +255,11 @@ pub async fn compose<P: DevicePlane + 'static>(
             |dir| dir.join(IMPORTS_DIR),
         );
     let peer_client = Arc::clone(&client);
+    let object_dirs = import_object_dirs(&composition.hydration_dirs, &store.objects(), &imports_root);
     let imports = PeerImports::new(
         client,
         imports_root,
-        composition.hydration_dirs.clone(),
+        object_dirs,
         engine.scheduler().clone(),
     );
     let (objects, documents, roots) = held_dirs(&composition.hydration_dirs, &store);

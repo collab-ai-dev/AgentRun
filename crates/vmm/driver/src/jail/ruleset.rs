@@ -94,7 +94,8 @@ pub struct RulesetInputs {
     /// Devices opened: `/dev/kvm`; `/dev/urandom` (Cloud Hypervisor); `/dev/userfaultfd` where
     /// the node pages guests.
     pub devices: Vec<PathBuf>,
-    /// The VM's run directory: read and write, files made only in `vmm/` and `capture/`.
+    /// The VM's run directory: read and write, the `ioctl`s of the device nodes the node makes in
+    /// it, files made only in `vmm/` and `capture/`.
     pub run_dir: PathBuf,
     /// The VM's delta directory: read and write its own files.
     pub delta_dir: Option<PathBuf>,
@@ -146,7 +147,10 @@ impl RulesetPlan {
             add(device, READ_FILE | WRITE_FILE | IOCTL_DEV, false);
         }
         let run_dir_rights = READ_FILE | WRITE_FILE | READ_DIR | TRUNCATE;
-        add(&inputs.run_dir, run_dir_rights, true);
+        // The node makes a node of each block device the VMM opens (an immutable root base, a
+        // shared lower, a memory device) in the run directory, where the VMM asks its size and
+        // identity by `ioctl`; the VMM itself makes no device node anywhere.
+        add(&inputs.run_dir, run_dir_rights | IOCTL_DEV, true);
         for made in ["vmm", "capture"] {
             add(
                 &inputs.run_dir.join(made),

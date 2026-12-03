@@ -197,6 +197,7 @@ fn send_of(
         artifact_id: checkpoint.artifact,
         manifest_digest: content.manifest_digest,
         uploads,
+        peers_only: false,
     })
 }
 

@@ -7,7 +7,7 @@ use agentrun_origin::{FilesystemConfig, OriginConfig};
 use agentrun_ublk::{BlockBacking, DeviceShape};
 use parking_lot::Mutex;
 
-use super::{Composition, compose, load_or_mint_identity};
+use super::{Composition, compose, import_object_dirs, load_or_mint_identity};
 use crate::channel::PeerCheck;
 use crate::driver::{DevicePlane, PlaneDevice};
 use crate::error::Result;
@@ -397,4 +397,33 @@ async fn the_provider_serves_the_roots_the_publication_store_keeps() {
         .await
         .unwrap();
     assert_eq!(served.as_ref(), bytes.as_slice());
+}
+
+#[test]
+fn an_import_links_what_the_node_holds_already_and_fetches_only_the_rest() {
+    // A hold sent again (a commit retried) must not fetch a closure the node imported or
+    // published before: the import links from the hydration store, the publication store, and
+    // where the node installs what it imported.
+    let hydrated = vec![PathBuf::from("/data0/hydrated"), PathBuf::from("/data1/hydrated")];
+    let dirs = import_object_dirs(
+        &hydrated,
+        Path::new("/data0/artifacts/published/objects"),
+        Path::new("/data0/peer-imports"),
+    );
+    assert_eq!(
+        dirs,
+        vec![
+            PathBuf::from("/data0/hydrated"),
+            PathBuf::from("/data1/hydrated"),
+            PathBuf::from("/data0/artifacts/published/objects"),
+            PathBuf::from("/data0/published/objects"),
+        ]
+    );
+    // Where the store is where the node installs, it is named once.
+    let dirs = import_object_dirs(
+        &hydrated[..1],
+        Path::new("/data0/published/objects"),
+        Path::new("/data0/peer-imports"),
+    );
+    assert_eq!(dirs.len(), 2);
 }

@@ -329,8 +329,11 @@ impl NodeHost {
             .create(None)
             .map_err(|error| not_applied("make the run directory", error))?;
         if let Some(dir) = &own_chain_dir {
+            // `vms/` of the delta root is made with it: a node's first spawn (a start-up proof)
+            // comes before any VM's chain.
             let made = fs::DirBuilder::new()
                 .mode(0o755)
+                .recursive(true)
                 .create(dir)
                 .or_else(|error| match error.kind() {
                     io::ErrorKind::AlreadyExists if dir.is_dir() => Ok(()),
@@ -554,7 +557,7 @@ fn end_units(units: Vec<Launched>) {
 }
 
 /// Removes a process's own chain directory and what a start laid out in it.
-fn remove_chain_dir(dir: &Path) {
+pub(crate) fn remove_chain_dir(dir: &Path) {
     match fs::remove_dir_all(dir) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}

@@ -11,6 +11,10 @@
 //!    outcome's `open` map for the next attempt to resume.
 //! 4. The root, the commit, is stored last: a reader that finds it finds every object it names.
 //!    The store keeps it where the node's range provider finds roots, for the node's peers.
+//!
+//! A handoff's send ([`hold_for_peers`]) stores nothing in the origin: the closure stays laid
+//! out in the publication store, and the root, its copies minted and kept in the plan, is kept
+//! for the peers alone.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -160,6 +164,70 @@ pub async fn send<O: PublicationOrigin, R: CopyRegistry>(
         sent_bytes,
         present_bytes,
     })
+}
+
+/// The `send` step of a handoff: no byte goes to the origin. The closure the encode laid out
+/// stays in the publication store, and the canonical root (each object's copy minted once and
+/// kept in the plan, so a step sent again answers the same root) is kept where the node's range
+/// provider reads roots. Answers the root's name.
+pub fn hold_for_peers(
+    store: &PublicationStore,
+    journal: &StepJournal,
+    order: &SendOrder,
+) -> Result<agentrun_identity::ObjectDigest> {
+    let artifact = order.artifact_id;
+    let Some(encoded) = EncodedPublication::read(store, &artifact)? else {
+        return GoneSnafu {
+            what: format!("the laid-out publication of {artifact}"),
+        }
+        .fail();
+    };
+    if encoded.manifest_digest != order.manifest_digest {
+        return RefusedSnafu {
+            reason: format!(
+                "the laid-out manifest is {}, not the {} encode answered",
+                encoded.manifest_digest, order.manifest_digest
+            ),
+        }
+        .fail();
+    }
+    let objects = encoded.objects();
+    if let Some(missing) = objects.iter().find(|o| !store.holds(&o.name, o.size)) {
+        return GoneSnafu {
+            what: format!("{} in the publication store", missing.name),
+        }
+        .fail();
+    }
+    let names: BTreeSet<ObjectName> = objects.iter().map(|o| o.name).collect();
+    let plan = match journal.read_plan(&artifact)? {
+        Some(kept)
+            if kept.manifest_digest == order.manifest_digest
+                && kept.copies.iter().map(|c| c.name).collect::<BTreeSet<_>>() == names =>
+        {
+            kept
+        }
+        _ => {
+            let mut copies: Vec<SentCopy> = objects
+                .iter()
+                .map(|object| SentCopy {
+                    name: object.name,
+                    copy: CopyId::new_v7(),
+                    size: object.size,
+                    new: true,
+                })
+                .collect();
+            copies.sort_by_key(|a| a.name);
+            let plan = SendPlan {
+                manifest_digest: order.manifest_digest,
+                root_copy: CopyId::new_v7(),
+                copies,
+            };
+            journal.write_plan(&artifact, &plan, true)?;
+            plan
+        }
+    };
+    let root = build_root(store, &encoded, &plan)?;
+    store.keep_root(&artifact, &root)
 }
 
 /// The send's plan: the kept one where it publishes this manifest, its reused copies asked

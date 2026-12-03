@@ -32,6 +32,7 @@ fn send_step(checkpoint: &Checkpoint, record: &StepRecord) -> PublicationStep {
         artifact_id: checkpoint.artifact,
         manifest_digest: content.manifest_digest,
         uploads: BTreeMap::new(),
+        peers_only: false,
     })
 }
 

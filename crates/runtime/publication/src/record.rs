@@ -465,6 +465,10 @@ pub struct SendOrder {
     /// The uploads an earlier attempt left open, by key.
     #[serde(default)]
     pub uploads: BTreeMap<String, String>,
+    /// A handoff's: the closure stays laid out for the node's peers and its canonical root is
+    /// kept where the range provider reads roots; nothing is stored in the origin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub peers_only: bool,
 }
 
 /// What a step found.
@@ -486,6 +490,12 @@ pub enum PublicationOutcome {
         sent_bytes: u64,
         /// Bytes found already present.
         present_bytes: u64,
+    },
+    /// A handoff's closure is laid out for the node's peers and its canonical root kept;
+    /// nothing went to the origin.
+    Held {
+        /// The canonical root's name.
+        root: String,
     },
     /// The inputs left the node: a fact, not a retry.
     Gone,

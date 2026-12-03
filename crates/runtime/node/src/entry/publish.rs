@@ -19,7 +19,7 @@ use agentrun_node_store::{BodyCodec, NodeTxn, PublicationIntentRow, WriterUse};
 use agentrun_publication::retry::{Jitter, RetryPolicy};
 use agentrun_publication::{
     ArtifactRow, EncodeOrder, EncodedContent, FailureClass, LayoutEntry, PublicationOutcome,
-    PublicationStep, SendOrder, SentCopy, StepKind,
+    PublicationStep, SendOrder, SentCopy, StepClass, StepKind,
 };
 use agentrun_vmm_driver::Driver;
 use ahash::AHashSet;
@@ -178,6 +178,8 @@ pub struct PublicationStatus {
     pub location: Option<String>,
     /// Every copy the root binds, once sent.
     pub copies: Vec<SentCopy>,
+    /// A handoff's canonical root, kept for the node's peers: its publication went to no origin.
+    pub held_root: Option<String>,
     /// When the job ended.
     pub ended_at_ms: Option<i64>,
 }
@@ -207,6 +209,8 @@ struct JobRecord {
     location: Option<String>,
     #[serde(default)]
     copies: Vec<SentCopy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held_root: Option<String>,
     #[serde(default)]
     reason: Option<String>,
     /// When the job was blocked: a job blocked before this process started is due at once.
@@ -258,6 +262,7 @@ impl Job {
             content: record.encoded.clone(),
             location: record.location.clone(),
             copies: record.copies.clone(),
+            held_root: record.held_root.clone(),
             ended_at_ms: self.ended_at_ms,
         }
     }
@@ -570,6 +575,7 @@ impl<D: Driver + 'static> Engine<D> {
                 uploads: BTreeMap::new(),
                 location: None,
                 copies: Vec::new(),
+                held_root: None,
                 reason: None,
                 blocked_at_ms: None,
             },
@@ -805,6 +811,9 @@ impl<D: Driver + 'static> Engine<D> {
                     artifact_id: artifact,
                     manifest_digest: content.manifest_digest,
                     uploads: job.record.uploads.clone(),
+                    // A handoff moves no byte through the origin.
+                    peers_only: job.record.kind == PublicationKind::Archive
+                        && job.record.encode.class == StepClass::Handoff,
                 })
             }
         };
@@ -897,6 +906,17 @@ impl<D: Driver + 'static> Engine<D> {
                 let record = &mut moved.record;
                 record.location = Some(location);
                 record.copies = objects;
+                record.uploads.clear();
+                record.attempt = 0;
+                record.next_at_ms = 0;
+                record.reason = None;
+            }
+            Next::Outcome(PublicationOutcome::Held { root }) if moved.phase == JobPhase::Sending => {
+                moved.phase = JobPhase::Published;
+                let record = &mut moved.record;
+                record.location = None;
+                record.copies.clear();
+                record.held_root = Some(root);
                 record.uploads.clear();
                 record.attempt = 0;
                 record.next_at_ms = 0;

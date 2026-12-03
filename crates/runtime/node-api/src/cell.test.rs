@@ -2,7 +2,9 @@ use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId, Uuid};
 use agentrun_internal_api::models as internal;
 use agentrun_node::subsystems::{ArchiveAnswer, ArchiveAttempt};
 
-use super::{abandon_answer, archive_abandon, archive_fail, commit_answer, restore_spec};
+use super::{
+    abandon_answer, archive_abandon, archive_fail, commit_answer, handoff_root, restore_spec,
+};
 
 fn attempt(operation: Option<OperationId>) -> ArchiveAttempt {
     let tenant = TenantId::parse("t0a1b2c3").unwrap_or_else(|_| unreachable!());
@@ -16,6 +18,7 @@ fn attempt(operation: Option<OperationId>) -> ArchiveAttempt {
         commit_not_after_ms: 1_000,
         location: None,
         copies: Vec::new(),
+        held_root: None,
         manifest_digest: None,
         handoff: None,
     }
@@ -82,4 +85,22 @@ fn a_restore_specification_keeps_the_record_s_start_and_nothing_of_its_run() {
     assert_eq!(spec.template_ref, "t0a1b2c3/base:1");
     assert_eq!(spec.cpu_template, "t2");
     assert_eq!(spec.created_at, 5);
+}
+
+#[test]
+fn a_handoff_names_the_root_its_publication_kept_for_the_peers() {
+    let root = "sha256:807fc2c0680a9e3b1c9f0427a58aa9e86d00740f3bdf714b5c1f97c31cea3e27";
+    // Kept for the peers: no location, no copies.
+    let held = ArchiveAttempt {
+        held_root: Some(root.to_owned()),
+        ..attempt(None)
+    };
+    assert_eq!(handoff_root(&held).as_deref(), Some(root));
+    // Sent by an earlier process: the location names it.
+    let sent = ArchiveAttempt {
+        location: Some(format!("origin://o1/roots/{root}.01a23c5efb7b71bc920fc4460d8f3ac8")),
+        ..attempt(None)
+    };
+    assert_eq!(handoff_root(&sent).as_deref(), Some(root));
+    assert_eq!(handoff_root(&attempt(None)), None);
 }

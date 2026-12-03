@@ -27,6 +27,7 @@ fn attempt() -> ArchiveAttempt {
         commit_not_after_ms: 1_000,
         location: None,
         copies: Vec::new(),
+        held_root: None,
         manifest_digest: None,
         handoff: None,
     }

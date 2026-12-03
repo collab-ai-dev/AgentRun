@@ -140,6 +140,7 @@ impl Archive {
                 .as_ref()
                 .map(|status| status.copies.clone())
                 .unwrap_or_default(),
+            held_root: status.as_ref().and_then(|status| status.held_root.clone()),
             manifest_digest: status
                 .as_ref()
                 .and_then(|status| status.content.as_ref())
