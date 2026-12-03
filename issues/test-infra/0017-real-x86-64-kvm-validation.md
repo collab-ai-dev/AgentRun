@@ -1,0 +1,67 @@
+---
+id: 17
+title: "Validate on real x86_64 KVM hardware: sentry gate, x86 VMM patches, Windows/macOS guests, PVM, MSI-X, burst and density"
+type: test-infra
+labels: [type/test-infra, area/sentry, area/vmm, area/guest, area/kernel, platform/x86_64, priority/p1, needs/x86-kvm, needs/bare-metal]
+status: open
+opened: 2026-12-04
+milestone: none
+---
+
+## Summary
+
+Everything that needs x86_64 KVM or bare-metal performance has been run only in emulation, in a
+nested aarch64 VM, or not at all. The design's release gates for these parts cannot pass on the
+development Mac.
+
+## What is not validated
+
+| Area | Not validated | Design gate |
+|---|---|---|
+| Sentry | The full gate on real switcher hardware: gVisor's syscall suite, the cost exit, the fast path (S9), confinement (S8), OCI drills (S10) | `docs/sentry/gates.md`, `docs/sentry/README.md` |
+| VMM | The Firecracker and Cloud Hypervisor series (AgentRun's patches): never run on x86_64 KVM | `docs/vmm/firecracker.md`, `docs/vmm/cloud-hypervisor.md` |
+| Guests | Windows and macOS guests on Cloud Hypervisor (macOS on Apple hardware); `r4.windows-macos-android` | `docs/guest/windows.md`, `docs/guest/macos.md`, R4 |
+| PVM | `r3.cloud-hypervisor-pvm` and PVM qualification | `docs/vmm/pvm.md` |
+| Devices | PCI with MSI/MSI-X interrupts (disabled with `pci=nomsi` on the nested host; see issue 0001) | `docs/vmm/host-qualification.md` |
+| Scale | `r1.burst.1000` (1,000 creates of 2 vCPU / 4 GiB guests within the start bound) and density figures | `docs/implementation/benchmarks.md`, `docs/architecture/budgets.md` |
+
+## Current environment and why it falls short
+
+- Apple M3, macOS 26.5.2; Lima VM `agentrun` (`vz`, aarch64, nested virtualization). KVM exists
+  only for aarch64 guests, nested, with MSI delivery that stops guests.
+- The sentry's x86_64 parts run in an emulated (TCG) x86_64 guest with the switcher kernel: correct
+  enough for behavior, unusable for cost numbers (see issues 0009, 0015).
+- Scoreboards mark these scenarios `needs-linux` with the reason (for example `r1.burst.1000`:
+  "a timing and density figure of real KVM guests").
+
+## Required environment
+
+- An x86_64 bare-metal Linux host with KVM of the release's host class, the patched switcher
+  kernel, and the memory `r1.burst.1000` needs.
+- A PVM-capable host kernel for the PVM scenario.
+- Apple hardware with a Linux host for macOS guests.
+
+## Evidence
+
+Firecracker on the nested aarch64 host, R1: 30 pass, 1 fail, 2 needs-linux, 1 sim-only;
+`r1.burst.1000` and `r1.isolation` are `needs-linux`. R4's `r4.sentry`, `r4.oci`, `r4.desktops` and
+`r4.windows-macos-android` are `needs-linux` on the simulated backend.
+
+## Proposed next steps
+
+1. Provision one x86_64 bare-metal host; run `scripts/verify.py` in full there, then R1 to R4 on
+   Firecracker and Cloud Hypervisor.
+2. Run the sentry's gate in full on the switcher kernel and record its numbers on the gate page.
+3. Record each result in this issue and open bugs for failures.
+
+## Acceptance criteria
+
+- [ ] Every row of the table has a run on real hardware with its result linked here.
+- [ ] `r1.burst.1000` and the density numbers are measured and compared with the budgets.
+
+## References
+
+- `docs/implementation/acceptance.md`, `docs/implementation/milestones.md` (M8 to M10),
+  `docs/vmm/host-qualification.md`
+- `crates/tools/bench/tests/acceptance/`
+- Issues 0001, 0005, 0015, 0020
