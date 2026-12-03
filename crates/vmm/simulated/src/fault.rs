@@ -33,6 +33,15 @@ pub enum Fault {
     ResizeFails { after_cap_moved: bool },
     /// The VMM survives `SIGKILL`: a kill answers `still_running` and keeps the VM registered.
     KillSurvives,
+    /// A round fails. `not_applied`: the harvest was refused and nothing was taken.
+    /// `indeterminate`: the harvest's answer never came; the VM takes no later round, and the
+    /// next exchange of its dirty record settles it first. Any other: the harvest stood and the
+    /// copy failed; the set stays in the journal and the rounds end as failed.
+    RoundFails(Disposition),
+    /// A give back of the rounds is refused (`not_applied`): the journal is kept.
+    GiveBackFails,
+    /// A root cut is refused before the guest's disk is touched (`not_applied`).
+    CutFails,
 }
 
 impl Fault {
@@ -49,6 +58,9 @@ impl Fault {
             Fault::ResumeHeldFails => call == Call::ResumeHeld,
             Fault::ResizeFails { .. } => call == Call::Resize,
             Fault::KillSurvives => call == Call::Kill,
+            Fault::RoundFails(_) => call == Call::Round,
+            Fault::GiveBackFails => call == Call::GiveBack,
+            Fault::CutFails => call == Call::Cut,
         }
     }
 }
@@ -63,6 +75,9 @@ pub(crate) enum Call {
     ResumeHeld,
     Resize,
     Kill,
+    Round,
+    GiveBack,
+    Cut,
 }
 
 /// A fault and the VM it waits for (none: the next VM to make the call).

@@ -22,8 +22,8 @@ use agentrun_vmm_driver::vmm_log::warn_tail;
 use agentrun_vmm_driver::{
     Capture, CaptureForm, CaptureRequest, CapturedDisk, Checkpointed, CreateRequest, Driver,
     DriverError, Ended, ExitStatus, ExitWatch, FileIdentity, HandleBack, MemoryForm, MemorySource,
-    ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, SnapshotDescription,
-    StartRequest, Vm, VmShape, VmUsage,
+    ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, RootCut, Round,
+    RoundRequest, SnapshotDescription, StartRequest, Vm, VmShape, VmUsage,
 };
 use agentrun_vmm_ir::{
     Adoption, CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerKey, OwnerManifest,
@@ -34,6 +34,7 @@ use crate::checkpoint::{self, SimCheckpoint};
 use crate::fault::{Call, Fault};
 use crate::guest::{AgentBehavior, Server, SimulatedGuest};
 use crate::host::{Edge, SimHost, SimProcess, VmState};
+use crate::rounds;
 
 /// The writer of a guest's next memory layer, in its chain directory.
 pub const MEMORY_WRITER: &str = "memory.cow";
@@ -71,6 +72,9 @@ pub struct SimConfig {
     pub host_cpu_identity: Vec<u8>,
     /// How long a kill waits for the VMM's exit.
     pub kill_exit_bound: Duration,
+    /// Whether the VMs copy their written pages in rounds while they run, as a Firecracker or
+    /// Cloud Hypervisor node whose start-up probe proved the harvest does.
+    pub rounds: bool,
 }
 
 impl SimConfig {
@@ -82,6 +86,7 @@ impl SimConfig {
             backend_kind: BackendKind::Firecracker,
             host_cpu_identity: b"simulated".to_vec(),
             kill_exit_bound: KILL_EXIT_BOUND,
+            rounds: true,
         }
     }
 }
@@ -191,6 +196,7 @@ impl SimBackend {
         })?;
         let mut matrix = CapabilityMatrix::simulated();
         matrix.adoption = Adoption::OwnerClaim;
+        matrix.dirty_tracking = config.rounds;
         let epoch = ProcessEpoch::new_v7();
         let mut start = [0u8; 8];
         start.copy_from_slice(&epoch.as_bytes()[8..]);
@@ -408,6 +414,13 @@ impl SimBackend {
         let operation = form.operation();
         let before = self.expect_state(vm, operation, &[VmState::Running, VmState::Suspended])?;
         self.check_memory_form(vm, request, operation)?;
+        // Every capture but a handoff's held one gives the journal back first; a held one is
+        // the rest of the rounds.
+        if form != CaptureForm::Held {
+            self.give_back_journal(vm, operation)?;
+        } else {
+            self.settle(vm);
+        }
         let after = match form {
             CaptureForm::Resumes => before,
             CaptureForm::Ends | CaptureForm::Held => VmState::Held,
@@ -600,6 +613,143 @@ impl SimBackend {
                 "this node does not read the checkpoint's restore format",
             ))
         }
+    }
+
+    /// Settles a harvest whose answer never came: the simulated VMM answers the next exchange at
+    /// once, so the harvest ended and its set (journaled already) stands.
+    fn settle(&self, vm: &SimVm) {
+        vm.process.state.lock().rounds.unsettled = false;
+    }
+
+    /// Gives back every set of the journal, oldest first, after a settle; the count of rounds
+    /// taken starts again. A refusal keeps the journal.
+    fn give_back_journal(&self, vm: &SimVm, operation: &'static str) -> Result<()> {
+        self.settle(vm);
+        if vm.process.state.lock().rounds.journal.is_empty() {
+            return Ok(());
+        }
+        if self.host.take_fault(Call::GiveBack, Some(vm.backend_id)) == Some(Fault::GiveBackFails) {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                "the VMM refused a set given back",
+            ));
+        }
+        let mut state = vm.process.state.lock();
+        rounds::give_back(&mut state.rounds.journal)
+            .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
+        state.rounds.taken = 0;
+        Ok(())
+    }
+
+    /// One round: the set journaled first, then its pages copied into the round's directory.
+    fn round(&self, vm: &SimVm, request: &RoundRequest<'_>) -> Result<Round> {
+        let operation = "take_round";
+        if !self.takes_rounds(vm) {
+            return Err(DriverError::unsupported(
+                operation,
+                "the VM takes no rounds",
+            ));
+        }
+        self.expect_state(vm, operation, &[VmState::Running])?;
+        self.settle(vm);
+        let fault = self.host.take_fault(Call::Round, Some(vm.backend_id));
+        if fault == Some(Fault::RoundFails(Disposition::NotApplied)) {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                "the harvest was refused",
+            ));
+        }
+        let description = vm.process.description();
+        let (number, pages) = {
+            let state = vm.process.state.lock();
+            let number = state.rounds.taken.saturating_add(1);
+            let pages =
+                self.host
+                    .take_round_pages(vm.backend_id)
+                    .unwrap_or(if state.rounds.taken == 0 {
+                        rounds::first_round_pages(description.memory_bytes())
+                    } else {
+                        rounds::LATER_ROUND_PAGES
+                    });
+            (number, pages)
+        };
+        let journal_number = {
+            let state = vm.process.state.lock();
+            state
+                .rounds
+                .journal
+                .iter()
+                .filter_map(|path| path.file_stem()?.to_str()?.parse::<u32>().ok())
+                .max()
+                .map_or(1, |n| n.saturating_add(1))
+        };
+        let journaled = rounds::journal(vm.process.run_dir.path(), journal_number, pages)
+            .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
+        {
+            let mut state = vm.process.state.lock();
+            state.rounds.journal.push(journaled.clone());
+            state.rounds.taken = number;
+        }
+        match fault {
+            Some(Fault::RoundFails(Disposition::Indeterminate)) => {
+                let mut state = vm.process.state.lock();
+                state.rounds.unsettled = true;
+                state.rounds.failed = true;
+                return Err(DriverError::failed(
+                    operation,
+                    Disposition::Indeterminate,
+                    "the harvest's answer never came",
+                ));
+            }
+            Some(Fault::RoundFails(disposition)) => {
+                vm.process.state.lock().rounds.failed = true;
+                return Err(DriverError::failed(
+                    operation,
+                    disposition,
+                    "the round's copy failed; its set stays in the journal",
+                ));
+            }
+            _ => {}
+        }
+        if let Err(error) = rounds::write_round(request.dir, &journaled, description.memory_bytes())
+        {
+            // The set stays in the journal; the stop captures every page.
+            vm.process.state.lock().rounds.failed = true;
+            return Err(DriverError::io(operation, Disposition::NotApplied, error));
+        }
+        Ok(Round { number, pages })
+    }
+
+    /// Cuts the root's chain while the guest runs.
+    fn cut(&self, op: OperationId, vm: &SimVm) -> Result<RootCut> {
+        let operation = "cut_root";
+        self.expect_state(vm, operation, &[VmState::Running, VmState::Suspended])?;
+        let Some(drive) = rounds::root_drive(&vm.process.description()) else {
+            return Err(DriverError::unsupported(
+                operation,
+                "the root is not a local delta",
+            ));
+        };
+        if self.host.take_fault(Call::Cut, Some(vm.backend_id)) == Some(Fault::CutFails) {
+            return Err(DriverError::failed(
+                operation,
+                Disposition::NotApplied,
+                "the drive update was refused",
+            ));
+        }
+        let (sealed, writer) = rounds::cut(&drive, &op.to_string()).map_err(|error| {
+            DriverError::failed(operation, Disposition::NotApplied, error.to_string())
+        })?;
+        let path = |path: &Path| {
+            HostPath::from_path(path)
+                .map_err(|error| DriverError::unsupported(operation, error.to_string()))
+        };
+        Ok(RootCut {
+            sealed: path(&sealed)?,
+            writer: path(&writer)?,
+        })
     }
 
     fn update_manifest(&self, vm: &SimVm, change: impl FnOnce(&mut OwnerManifest)) -> Result<()> {
@@ -955,6 +1105,7 @@ impl Driver for SimBackend {
                         "the VM cannot take its pages back",
                     ));
                 }
+                self.give_back_journal(vm, "resume_held")?;
                 checkpoint::delete(&capture.dir).map_err(|error| {
                     DriverError::io("resume_held", Disposition::NotApplied, error)
                 })?;
@@ -973,6 +1124,26 @@ impl Driver for SimBackend {
         self.host
             .reach("end_keeping_disks", Edge::Entry, Some(vm.backend_id));
         self.kill(op, vm)
+    }
+
+    fn cut_root(&self, op: OperationId, vm: &SimVm) -> Result<RootCut> {
+        self.host
+            .reach("cut_root", Edge::Entry, Some(vm.backend_id));
+        let result = self.cut(op, vm);
+        self.outcome("cut_root", op, Some(vm.backend_id), result)
+    }
+
+    fn index_disks(&self, op: OperationId, vm: &SimVm) -> Result<()> {
+        let result = (|| {
+            self.expect_state(vm, "index_disks", &[VmState::Running, VmState::Suspended])?;
+            for drive in rounds::chain_drives(&vm.process.description()) {
+                agentrun_chains::ensure_parent_index(&drive).map_err(|error| {
+                    DriverError::failed("index_disks", Disposition::NotApplied, error.to_string())
+                })?;
+            }
+            Ok(())
+        })();
+        self.outcome("index_disks", op, Some(vm.backend_id), result)
     }
 
     fn checkpoint_manifest_file(&self) -> Option<&'static str> {
@@ -999,6 +1170,29 @@ impl Driver for SimBackend {
     fn validate_snapshot(&self, dir: &Path) -> Result<()> {
         let checkpoint = self.read_checkpoint(dir)?;
         self.check_format(&checkpoint)
+    }
+
+    fn rebind_snapshot_template(&self, op: OperationId, dir: &Path, template: &str) -> Result<()> {
+        let result = if template.is_empty() {
+            Err(DriverError::unsupported(
+                "rebind_snapshot_template",
+                "an empty template reference",
+            ))
+        } else {
+            match checkpoint::rebind(dir, template) {
+                Ok(Some(())) => Ok(()),
+                Ok(None) => Err(DriverError::unsupported(
+                    "rebind_snapshot_template",
+                    format!("{} holds no simulated checkpoint", dir.display()),
+                )),
+                Err(error) => Err(DriverError::io(
+                    "rebind_snapshot_template",
+                    Disposition::Indeterminate,
+                    error,
+                )),
+            }
+        };
+        self.outcome("rebind_snapshot_template", op, None, result)
     }
 
     fn delete_snapshot(&self, op: OperationId, dir: &Path) -> Result<()> {
@@ -1045,6 +1239,34 @@ impl Driver for SimBackend {
         self.outcome("resize", op, Some(vm.backend_id), result)
     }
 
+    fn takes_rounds(&self, vm: &SimVm) -> bool {
+        let state = vm.process.state.lock();
+        self.config.rounds
+            && state.vm != VmState::Exited
+            && !state.rounds.failed
+            && !state.rounds.unsettled
+    }
+
+    fn take_round(&self, op: OperationId, vm: &SimVm, request: RoundRequest<'_>) -> Result<Round> {
+        self.host
+            .reach("take_round", Edge::Entry, Some(vm.backend_id));
+        let result = self.round(vm, &request);
+        self.outcome("take_round", op, Some(vm.backend_id), result)
+    }
+
+    fn give_back_rounds(&self, op: OperationId, vm: &SimVm) -> Result<()> {
+        self.host
+            .reach("give_back_rounds", Edge::Entry, Some(vm.backend_id));
+        let result = self
+            .expect_state(
+                vm,
+                "give_back_rounds",
+                &[VmState::Running, VmState::Suspended, VmState::Held],
+            )
+            .and_then(|_| self.give_back_journal(vm, "give_back_rounds"));
+        self.outcome("give_back_rounds", op, Some(vm.backend_id), result)
+    }
+
     fn discover(&self) -> Result<Discovery> {
         let entries = scan_run_dirs(&self.config.system_dir.join(VMS_DIR), API_SOCKET)
             .map_err(|error| DriverError::io("discover", Disposition::NotApplied, error))?;
@@ -1072,6 +1294,10 @@ impl Driver for SimBackend {
                         reason: "the process is gone".into(),
                         location: snafu::location!(),
                     })?;
+                // The journal is the one on disk: a set a dead control process journaled stays.
+                let journal = rounds::read_journal(process.run_dir.path())
+                    .map_err(|error| DriverError::io("adopt", Disposition::NotApplied, error))?;
+                process.state.lock().rounds.journal = journal;
                 Ok(SimVm {
                     backend_id: found.backend_id,
                     process,

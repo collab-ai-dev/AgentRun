@@ -54,6 +54,19 @@ pub(crate) struct ProcState {
     pub manifest: OwnerManifest,
     /// A capture of the VM was written: an image of every page is refused from then on.
     pub captured: bool,
+    /// The VM's rounds.
+    pub rounds: SimRounds,
+}
+
+/// What a VM's rounds hold, as the real backends keep it: the rounds taken since the journal was
+/// last given back, the journal's sets on disk, a harvest whose answer never came, and whether
+/// the rounds ended as failed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SimRounds {
+    pub taken: u32,
+    pub journal: Vec<PathBuf>,
+    pub unsettled: bool,
+    pub failed: bool,
 }
 
 /// One simulated VMM process.
@@ -115,6 +128,8 @@ struct Inner {
     events: Mutex<Vec<SimEvent>>,
     breakpoints: Mutex<Vec<Breakpoint>>,
     workload: Mutex<Option<Arc<dyn GuestWorkload>>>,
+    /// The pages each next round copies, by VM (none: any VM), oldest first.
+    round_pages: Mutex<Vec<(Option<BackendId>, u64)>>,
 }
 
 /// Which edge of a driver call a [`Breakpoint`] stops.
@@ -270,6 +285,24 @@ impl SimHost {
         }
     }
 
+    /// Scripts the pages the next rounds copy, one value a round, for one VM or (none) any: the
+    /// guest's write rate as the rounds see it. A round with no scripted value copies the
+    /// default: an eighth of the guest's pages at its first round, 64 pages at each later one.
+    pub fn script_rounds(&self, vm: Option<BackendId>, pages: &[u64]) {
+        self.inner
+            .round_pages
+            .lock()
+            .extend(pages.iter().map(|pages| (vm, *pages)));
+    }
+
+    pub(crate) fn take_round_pages(&self, vm: BackendId) -> Option<u64> {
+        let mut scripted = self.inner.round_pages.lock();
+        let index = scripted
+            .iter()
+            .position(|(for_vm, _)| for_vm.is_none() || *for_vm == Some(vm))?;
+        Some(scripted.remove(index).1)
+    }
+
     /// Arms a fault for the next VM that makes its call.
     pub fn inject(&self, fault: Fault) {
         self.inner.faults.lock().push(Armed { fault, vm: None });
@@ -414,6 +447,7 @@ impl SimHost {
                 vm: VmState::Unconfigured,
                 manifest: manifest(pid, start_ticks),
                 captured: false,
+                rounds: SimRounds::default(),
             }),
             exit,
             servers: Mutex::new(servers),

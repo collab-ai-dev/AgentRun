@@ -96,6 +96,20 @@ pub fn read(dir: &Path) -> io::Result<Option<SimCheckpoint>> {
     Ok(Some(checkpoint))
 }
 
+/// Records another template reference in a checkpoint's manifest, by rename; none where the
+/// directory holds no simulated checkpoint.
+pub fn rebind(dir: &Path, template: &str) -> io::Result<Option<()>> {
+    let Some(mut checkpoint) = read(dir)? else {
+        return Ok(None);
+    };
+    checkpoint.template = template.to_string();
+    let json = serde_json::to_vec(&checkpoint).map_err(io::Error::other)?;
+    let temporary = dir.join(format!("{CHECKPOINT_FILE}.tmp"));
+    fs::File::create(&temporary)?.write_all(&json)?;
+    fs::rename(&temporary, dir.join(CHECKPOINT_FILE))?;
+    Ok(Some(()))
+}
+
 /// Removes a checkpoint's backend files.
 pub fn delete(dir: &Path) -> io::Result<()> {
     for name in [CHECKPOINT_FILE, MEMORY_FILE, STATE_FILE] {

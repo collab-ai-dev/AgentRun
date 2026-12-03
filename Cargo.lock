@@ -1668,6 +1668,8 @@ dependencies = [
 name = "agentrun-vmm-simulated"
 version = "0.1.0"
 dependencies = [
+ "agentrun-chains",
+ "agentrun-cow",
  "agentrun-domain",
  "agentrun-error",
  "agentrun-guest-wire",

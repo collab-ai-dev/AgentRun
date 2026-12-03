@@ -8,6 +8,8 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+agentrun-chains.workspace = true
+agentrun-cow.workspace = true
 agentrun-error.workspace = true
 agentrun-guest-wire.workspace = true
 agentrun-identity.workspace = true

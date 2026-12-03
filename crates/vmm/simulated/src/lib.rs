@@ -4,8 +4,10 @@
 //! Unlike an API mock, each VM owns a real Unix socket compatible with hybrid vsock and speaks
 //! the guest wire's handshake (a restore's seed included), so the layers above run their real
 //! paths against it. A capture writes small placeholder files; a restore rebuilds state rather
-//! than mapping an image. Its capabilities: no memory backends, no dirty tracking, vCPU and
-//! memory resize accepted and recorded, a jail's TAP queues accepted structurally, in process.
+//! than mapping an image. Its capabilities: no memory backends, rounds of written pages (a
+//! scripted count of pages, files of the guest's length and no bytes) and root cuts of a local
+//! chain as the real backends take them, vCPU and memory resize accepted and recorded, a jail's
+//! TAP queues accepted structurally, in process.
 //! Its performance is never authoritative.
 //!
 //! Every call follows the dispositions and state rules of the real backends, and [`Fault`]s make
@@ -20,6 +22,7 @@ mod checkpoint;
 mod fault;
 mod guest;
 mod host;
+mod rounds;
 
 pub use backend::{SIM_OWNER_MANIFEST_VERSION, SimBackend, SimConfig, SimVm};
 pub use checkpoint::{CHECKPOINT_FILE, MEMORY_FILE, STATE_FILE, SimCheckpoint};
@@ -28,3 +31,4 @@ pub use guest::{
     AGENT_PORT, AgentBehavior, FORWARD_PORT, GuestWorkload, SIMULATED_AGENT, SimulatedGuest,
 };
 pub use host::{Breakpoint, Edge, SimEvent, SimHost, VmState};
+pub use rounds::{JOURNAL_DIR, ROUND_MEMORY_FILE, ROUND_SET_FILE};

@@ -18,7 +18,7 @@ use agentrun_vmm_driver::discovery::{AdoptionExpectation, UnownedReason};
 use agentrun_vmm_driver::{
     CaptureForm, CaptureRequest, CreateRequest, DiskFate, Disposition, Driver, DriverError,
     ExitStatus, MemoryForm, MemorySource, NetworkAttachment, ResizeRequest, RestoreRequest,
-    StartRequest, Vm,
+    RoundRequest, StartRequest, Vm,
 };
 use agentrun_vmm_ir::test_support::{linux_spec, networked_spec, resizable_spec};
 use agentrun_vmm_ir::{
@@ -26,8 +26,8 @@ use agentrun_vmm_ir::{
     RestoreMode, VmDescription, VmSpec,
 };
 use agentrun_vmm_simulated::{
-    AGENT_PORT, CHECKPOINT_FILE, Edge, Fault, MEMORY_FILE, SimBackend, SimConfig, SimHost, SimVm,
-    VmState,
+    AGENT_PORT, CHECKPOINT_FILE, Edge, Fault, JOURNAL_DIR, MEMORY_FILE, ROUND_MEMORY_FILE,
+    ROUND_SET_FILE, SimBackend, SimConfig, SimHost, SimVm, VmState,
 };
 
 const GENERATION: u64 = 3;
@@ -938,13 +938,11 @@ fn optional_operations_keep_their_defaults() {
         &node.description(linux_spec("/srv/x").unwrap()),
     )
     .unwrap();
-    assert!(!node.backend.takes_rounds(&vm));
     assert!(node.backend.exit_fd(&vm).is_none());
     assert!(node.backend.tap_queues(&vm).unwrap().is_empty());
     assert_eq!(node.backend.vm_usage(&vm).unwrap().memory_bytes, 2048 << 20);
     for error in [
         node.backend.cut_root(op(), &vm).unwrap_err(),
-        node.backend.give_back_rounds(op(), &vm).unwrap_err(),
         node.backend.start_pool_refill().unwrap_err(),
         node.backend
             .snapshot_observed(op(), &vm, capture(&node.capture_dir("o")))
@@ -1079,5 +1077,296 @@ fn a_stopped_vmm_answers_nothing_until_it_continues() {
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     assert!(matches!(agent.recv(), Some(GuestFrame::HelloAck(_))));
+    node.backend.kill(op(), vm).unwrap();
+}
+
+fn round_in(dir: &Path) -> RoundRequest<'_> {
+    RoundRequest {
+        dir,
+        deadline: Instant::now() + Duration::from_secs(30),
+    }
+}
+
+fn journal(vm: &SimVm) -> usize {
+    std::fs::read_dir(vm.run_dir().join(JOURNAL_DIR))
+        .map(|listing| listing.count())
+        .unwrap_or(0)
+}
+
+#[test]
+fn rounds_copy_the_pages_written_while_the_guest_runs_and_go_back_on_request() {
+    let node = node();
+    let description = node.description(linux_spec("/srv/x").unwrap());
+    let vm = create(&node, &node.backend, &description).unwrap();
+    assert!(node.backend.takes_rounds(&vm));
+    assert!(node.backend.capabilities().dirty_tracking);
+    node.host.script_rounds(Some(vm.backend_id()), &[900, 40]);
+    let first = node
+        .backend
+        .take_round(op(), &vm, round_in(&node.capture_dir("r1")))
+        .unwrap();
+    assert_eq!((first.number, first.pages), (1, 900));
+    assert_eq!(
+        vm.state(),
+        VmState::Running,
+        "a round never stops the guest"
+    );
+    assert!(answers(&vm));
+    let dir = node.capture_dir("r1");
+    assert_eq!(
+        std::fs::metadata(dir.join(ROUND_MEMORY_FILE))
+            .unwrap()
+            .len(),
+        2048 << 20
+    );
+    assert!(dir.join(ROUND_SET_FILE).is_file());
+    let second = node
+        .backend
+        .take_round(op(), &vm, round_in(&node.capture_dir("r2")))
+        .unwrap();
+    assert_eq!((second.number, second.pages), (2, 40));
+    // With no script, a later round copies its default.
+    let third = node
+        .backend
+        .take_round(op(), &vm, round_in(&node.capture_dir("r3")))
+        .unwrap();
+    assert_eq!((third.number, third.pages), (3, 64));
+    assert_eq!(journal(&vm), 3);
+    node.backend.give_back_rounds(op(), &vm).unwrap();
+    assert_eq!(journal(&vm), 0);
+    // The count starts again; a first round with no script copies an eighth of the guest.
+    let again = node
+        .backend
+        .take_round(op(), &vm, round_in(&node.capture_dir("r4")))
+        .unwrap();
+    assert_eq!((again.number, again.pages), (1, (2048 << 20) / 4096 / 8));
+    // A capture the guest runs on after gives the journal back first.
+    node.backend
+        .snapshot(
+            op(),
+            &vm,
+            CaptureRequest {
+                memory: MemoryForm::Diff,
+                ..capture(&node.capture_dir("s"))
+            },
+        )
+        .unwrap();
+    assert_eq!(journal(&vm), 0);
+    let calls: Vec<&str> = node.host.events().iter().map(|e| e.call).collect();
+    assert!(calls.contains(&"take_round") && calls.contains(&"give_back_rounds"));
+    node.backend.kill(op(), vm).unwrap();
+}
+
+#[test]
+fn a_held_capture_is_the_rest_of_the_rounds_and_its_resume_gives_them_back() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    node.backend
+        .take_round(op(), &vm, round_in(&node.capture_dir("r1")))
+        .unwrap();
+    let held = node
+        .backend
+        .checkpoint_held(
+            op(),
+            &vm,
+            CaptureRequest {
+                memory: MemoryForm::Diff,
+                ..capture(&node.capture_dir("h"))
+            },
+        )
+        .unwrap();
+    assert_eq!(journal(&vm), 1, "a held capture keeps the journal");
+    assert!(
+        node.backend
+            .take_round(op(), &vm, round_in(&node.capture_dir("r2")))
+            .is_err(),
+        "a held VM takes no round"
+    );
+    node.backend.resume_held(op(), &vm, &held).unwrap();
+    assert_eq!(journal(&vm), 0);
+    assert_eq!(vm.state(), VmState::Running);
+    node.backend.kill(op(), vm).unwrap();
+}
+
+#[test]
+fn a_failed_round_ends_the_rounds_as_its_disposition_says() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    // A refused harvest took nothing; the rounds go on.
+    node.host
+        .inject_for(vm.backend_id(), Fault::RoundFails(Disposition::NotApplied));
+    let error = node
+        .backend
+        .take_round(op(), &vm, round_in(&node.capture_dir("a")))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(journal(&vm), 0);
+    assert!(node.backend.takes_rounds(&vm));
+    // A harvest whose answer never came: its set is journaled, no later round is taken, and a
+    // give back settles it first.
+    node.host.inject_for(
+        vm.backend_id(),
+        Fault::RoundFails(Disposition::Indeterminate),
+    );
+    let error = node
+        .backend
+        .take_round(op(), &vm, round_in(&node.capture_dir("b")))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::Indeterminate);
+    assert!(!node.backend.takes_rounds(&vm));
+    assert_eq!(journal(&vm), 1);
+    let error = node
+        .backend
+        .take_round(op(), &vm, round_in(&node.capture_dir("c")))
+        .unwrap_err();
+    assert!(error.to_string().contains("unsupported"), "{error}");
+    node.host.inject_for(vm.backend_id(), Fault::GiveBackFails);
+    assert_eq!(
+        node.backend
+            .give_back_rounds(op(), &vm)
+            .unwrap_err()
+            .disposition(),
+        Disposition::NotApplied
+    );
+    assert_eq!(journal(&vm), 1, "a refused give back keeps the journal");
+    node.backend.give_back_rounds(op(), &vm).unwrap();
+    assert_eq!(journal(&vm), 0);
+    assert!(
+        !node.backend.takes_rounds(&vm),
+        "rounds that failed stay failed"
+    );
+    node.backend.kill(op(), vm).unwrap();
+}
+
+#[test]
+fn a_backend_without_rounds_refuses_them_and_an_adoption_keeps_the_journal() {
+    let dir = tempfile::Builder::new().prefix("s").tempdir().unwrap();
+    let key = OwnerKey::from_bytes([5; 32]);
+    let mut off = config(dir.path(), &key);
+    off.rounds = false;
+    let host = SimHost::new();
+    let backend = SimBackend::new(off, host.clone()).unwrap();
+    assert!(!backend.capabilities().dirty_tracking);
+    let node = Node {
+        dir,
+        host,
+        backend,
+        key,
+    };
+    let description = node.description(linux_spec("/srv/x").unwrap());
+    let vm = create(&node, &node.backend, &description).unwrap();
+    assert!(!node.backend.takes_rounds(&vm));
+    let error = node
+        .backend
+        .take_round(op(), &vm, round_in(&node.capture_dir("a")))
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+
+    let rounds = node.restart();
+    let vm2 = create(&node, &rounds, &description).unwrap();
+    rounds
+        .take_round(op(), &vm2, round_in(&node.capture_dir("b")))
+        .unwrap();
+    let id = vm2.backend_id();
+    drop(vm2);
+    let restarted = node.restart();
+    let found = restarted.discover().unwrap();
+    let found = found.owned.iter().find(|vm| vm.backend_id == id).unwrap();
+    let expect = AdoptionExpectation {
+        sandbox_id: sandbox(),
+        tenant: Some(sandbox().tenant()),
+        generation: GENERATION,
+        io_engine: None,
+        track_dirty_pages: None,
+        vmm_uid: None,
+    };
+    let adopted = restarted.adopt(found, &expect).unwrap();
+    assert_eq!(journal(&adopted), 1);
+    restarted.give_back_rounds(op(), &adopted).unwrap();
+    assert_eq!(journal(&adopted), 0);
+    restarted.kill(op(), adopted).unwrap();
+    node.backend.kill(op(), vm).unwrap();
+}
+
+fn chain_spec(dir: &Path) -> VmSpec {
+    let base = dir.join("base.img");
+    std::fs::File::create(&base)
+        .unwrap()
+        .set_len(1 << 30)
+        .unwrap();
+    let drive = agentrun_chains::Drive::new(agentrun_chains::VmDir::at(dir), 0, &dir.join("d0"));
+    drive
+        .create(
+            agentrun_chains::BaseSource::File(&base),
+            1 << 30,
+            agentrun_chains::WriterOptions::default(),
+        )
+        .unwrap();
+    linux_spec(dir.to_str().unwrap()).unwrap()
+}
+
+#[test]
+fn a_root_cut_seals_the_writer_while_the_guest_runs() {
+    let node = node();
+    let chain = node.dir.path().join("deltas");
+    std::fs::create_dir_all(&chain).unwrap();
+    let description = node.description(chain_spec(&chain));
+    let vm = create(&node, &node.backend, &description).unwrap();
+    node.backend.index_disks(op(), &vm).unwrap();
+    let cut = node.backend.cut_root(op(), &vm).unwrap();
+    assert_eq!(vm.state(), VmState::Running);
+    assert!(agentrun_chains::writer::is_sealed(cut.sealed.as_path()).unwrap());
+    assert!(cut.writer.as_path().ends_with("drive-0.1.cow"));
+    let next = node.backend.cut_root(op(), &vm).unwrap();
+    assert!(next.writer.as_path().ends_with("drive-0.2.cow"));
+    node.backend.index_disks(op(), &vm).unwrap();
+    node.host.inject_for(vm.backend_id(), Fault::CutFails);
+    assert_eq!(
+        node.backend.cut_root(op(), &vm).unwrap_err().disposition(),
+        Disposition::NotApplied
+    );
+    let chain_now = agentrun_chains::DiskChain::from_head(
+        &chain,
+        next.sealed.as_path().file_name().unwrap().to_str().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(chain_now.sealed().len(), 2);
+    node.backend.kill(op(), vm).unwrap();
+}
+
+#[test]
+fn a_rebind_records_another_template_in_a_checkpoint() {
+    let node = node();
+    let vm = create(
+        &node,
+        &node.backend,
+        &node.description(linux_spec("/srv/x").unwrap()),
+    )
+    .unwrap();
+    let dir = node.capture_dir("p");
+    node.backend.snapshot(op(), &vm, capture(&dir)).unwrap();
+    node.backend
+        .rebind_snapshot_template(op(), &dir, "t0a1b2c3/next:2")
+        .unwrap();
+    let described = node.backend.describe_snapshot(&dir).unwrap().unwrap();
+    assert_eq!(described.template, "t0a1b2c3/next:2");
+    node.backend.validate_snapshot(&dir).unwrap();
+    for (dir, template) in [(dir.as_path(), ""), (node.dir.path(), "t0a1b2c3/x:1")] {
+        let error = node
+            .backend
+            .rebind_snapshot_template(op(), dir, template)
+            .unwrap_err();
+        assert_eq!(error.disposition(), Disposition::NotApplied);
+    }
     node.backend.kill(op(), vm).unwrap();
 }
