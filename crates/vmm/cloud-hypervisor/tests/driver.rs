@@ -560,6 +560,33 @@ fn pause_and_resume_answer_by_the_vms_state() {
 }
 
 #[test]
+fn a_frozen_cut_seals_the_root_between_a_suspend_and_an_unsuspend() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    node.driver.suspend(op(), &vm).unwrap();
+    let cut = node.driver.cut_root(op(), &vm).unwrap();
+    node.driver.unsuspend(op(), &vm).unwrap();
+    assert_eq!(
+        api.endpoints()[2..],
+        ["vm.pause", "vm.local-cow-update", "vm.resume"]
+    );
+    let update = body(&api, "vm.local-cow-update");
+    assert_eq!(update["switch"], true);
+    assert_eq!(
+        PathBuf::from(update["path"].as_str().unwrap()),
+        cut.writer.as_path()
+    );
+    assert!(is_sealed(cut.sealed.as_path()).unwrap());
+    assert!(!is_sealed(cut.writer.as_path()).unwrap());
+    assert_eq!(
+        fs::read_link(vm.run_dir().join("drive-1")).unwrap(),
+        cut.writer.as_path()
+    );
+    assert_eq!(vm.phase(), VmPhase::Running);
+}
+
+#[test]
 fn reconnect_io_pings_the_vmm() {
     let node = node();
     let vm = node.create(&node.linux()).unwrap();
@@ -638,13 +665,32 @@ fn a_snapshot_pauses_captures_cuts_and_resumes() {
             "vm.pause",
             "vm.snapshot",
             "vm.local-cow-update",
+            "vm.written-pages",
             "vm.resume"
         ]
     );
+    // A booted guest's image: a layer at offset 0 over a zero baseline, then the dirty log.
     assert_eq!(
         body(&api, "vm.snapshot"),
-        json!({"destination_url": format!("file://{}", dir.display())})
+        json!({
+            "destination_url": format!("file://{}", dir.display()),
+            "memory_layer_offset": 0,
+            "memory_zero_base": true,
+        })
     );
+    assert_eq!(api.calls("vm.snapshot")[0].fds.len(), 2);
+    assert_eq!(
+        body(&api, "vm.written-pages"),
+        json!({"source": "dirty_log"})
+    );
+    assert_eq!(
+        vm.manifest().written_pages,
+        Some(agentrun_vmm_ir::WrittenPages::DirtyLog)
+    );
+    assert_eq!(capture.memory, MemoryForm::Image);
+    let image = fs::read(dir.join("memory-ranges")).unwrap();
+    assert_eq!(image.len() as u64, 2048 << 20);
+    assert_eq!(image[0], 0xA5);
     let update = body(&api, "vm.local-cow-update");
     assert_eq!(update["id"], "d1");
     assert_eq!(update["switch"], true);
@@ -707,6 +753,153 @@ fn a_capture_that_fails_after_the_pause_resumes_the_guest() {
         .unwrap_err();
     assert_eq!(error.disposition(), Disposition::NotApplied);
     assert_eq!(api.requests().len(), calls);
+}
+
+/// Stands the writer of the guest's next memory layer in its chain directory, as the node does.
+fn stand_memory_writer(node: &Node, size: u64) -> PathBuf {
+    let chain = node.path("chain");
+    File::create(chain.join("memory.base"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    Writer::create(
+        &chain,
+        "memory.cow",
+        ParentKind::RawFile,
+        "memory.base",
+        size,
+        WriterOptions {
+            allocate_ahead: 0,
+            ..WriterOptions::default()
+        },
+    )
+    .unwrap();
+    chain.join("memory.cow")
+}
+
+fn snapshot_of(
+    node: &Node,
+    vm: &ChVm,
+    name: &str,
+    memory: MemoryForm,
+) -> agentrun_vmm_driver::Capture {
+    let dir = node.capture_dir(name);
+    node.driver
+        .snapshot(
+            op(),
+            vm,
+            CaptureRequest {
+                dir: &dir,
+                memory,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_later_capture_writes_its_layer_into_the_memory_writer() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    snapshot_of(&node, &vm, "first", MemoryForm::Image);
+    let writer = stand_memory_writer(&node, 2048 << 20);
+    let capture = snapshot_of(&node, &vm, "second", MemoryForm::Layered);
+    assert_eq!(capture.memory, MemoryForm::Layered);
+    let offset = agentrun_cow::delta::payload_offset(2048 << 20);
+    let dir = node.path("checkpoints").join("second");
+    // The dirty log runs: the layer alone is lent, at the writer's payload offset.
+    assert_eq!(
+        body(&api, "vm.snapshot"),
+        json!({
+            "destination_url": format!("file://{}", dir.display()),
+            "memory_layer_offset": offset,
+        })
+    );
+    assert_eq!(api.calls("vm.snapshot")[1].fds.len(), 1);
+    assert_eq!(
+        api.calls("vm.written-pages").len(),
+        1,
+        "the log started once"
+    );
+    let mut page = [0u8; 1];
+    std::os::unix::fs::FileExt::read_exact_at(&File::open(&writer).unwrap(), &mut page, offset)
+        .unwrap();
+    assert_eq!(page[0], 0xA5);
+    assert!(!is_sealed(&writer).unwrap(), "the node seals the layer");
+    assert!(!dir.join("memory-ranges").exists());
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(dir.join("sandbox-manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["memory_form"], "layered");
+    assert_eq!(manifest["node_local"], writer.display().to_string());
+    assert_eq!(vm.phase(), VmPhase::Running);
+}
+
+#[test]
+fn a_layer_of_a_guest_whose_log_did_not_start_is_taken_over_zero() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    api.script("vm.written-pages", Reply::Status(400, "refused".into()));
+    snapshot_of(&node, &vm, "first", MemoryForm::Image);
+    assert_eq!(vm.manifest().written_pages, None, "the record went back");
+    stand_memory_writer(&node, 2048 << 20);
+    let capture = snapshot_of(&node, &vm, "second", MemoryForm::Layered);
+    assert_eq!(capture.memory, MemoryForm::Layered);
+    let snapshot = api.calls("vm.snapshot").remove(1);
+    assert_eq!(snapshot.body["memory_zero_base"], true);
+    assert_eq!(snapshot.fds.len(), 2, "the layer, then the pagemap");
+    assert_eq!(
+        vm.manifest().written_pages,
+        Some(agentrun_vmm_ir::WrittenPages::DirtyLog)
+    );
+}
+
+#[test]
+fn a_capture_with_no_writer_or_a_sealed_one_is_refused_before_the_pause() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    snapshot_of(&node, &vm, "first", MemoryForm::Image);
+    let calls = api.requests().len();
+    let dir = node.capture_dir("second");
+    let request = CaptureRequest {
+        dir: &dir,
+        memory: MemoryForm::Layered,
+        deadline: Instant::now() + Duration::from_secs(10),
+    };
+    let error = node.driver.snapshot(op(), &vm, request).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    let writer = stand_memory_writer(&node, 2048 << 20);
+    agentrun_chains::writer::seal(&writer).unwrap();
+    let error = node.driver.snapshot(op(), &vm, request).unwrap_err();
+    assert_eq!(error.disposition(), Disposition::NotApplied);
+    assert_eq!(api.requests().len(), calls);
+    assert_eq!(vm.phase(), VmPhase::Running);
+}
+
+#[test]
+fn a_failed_image_capture_leaves_no_image() {
+    let node = node();
+    let vm = node.create(&node.linux()).unwrap();
+    let api = api(&node, &vm);
+    api.script("vm.snapshot", Reply::Status(500, "disk full".into()));
+    let dir = node.capture_dir("bad");
+    let error = node
+        .driver
+        .snapshot(
+            op(),
+            &vm,
+            CaptureRequest {
+                dir: &dir,
+                memory: MemoryForm::Image,
+                deadline: Instant::now() + Duration::from_secs(10),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.disposition(), Disposition::StillRunning);
+    assert!(!dir.join("memory-ranges").exists());
+    assert_eq!(vm.manifest().written_pages, None);
 }
 
 #[test]
@@ -856,6 +1049,104 @@ fn a_restore_stages_the_checkpoint_and_lends_its_descriptors() {
     assert_eq!(
         manifest.written_pages,
         Some(agentrun_vmm_ir::WrittenPages::Pagemap)
+    );
+}
+
+#[test]
+fn a_restore_of_a_base_with_no_layer_maps_it_as_an_image() {
+    let node = node();
+    let checkpoint = checkpoint_of(&node);
+    let description = node.linux();
+    let claim = node.claim();
+    let base = checkpoint.join("memory-ranges");
+    let vm = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim, NetworkAttachment::None),
+                checkpoint: &checkpoint,
+                memory: MemorySource::Layers {
+                    base: &base,
+                    layers: &[],
+                    runs: None,
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+    let api = api(&node, &vm);
+    let restore = api.calls("vm.restore").remove(0);
+    assert!(restore.body["memory_runs"].is_array());
+    assert!(restore.body.get("memory_layers").is_none_or(Value::is_null));
+    assert_eq!(restore.fds.len(), 1, "the pagemap alone");
+    assert!(matches!(
+        vm.manifest().memory,
+        agentrun_vmm_ir::MemoryState::Layered { .. }
+    ));
+}
+
+#[test]
+fn a_restore_of_layers_lends_the_run_table_and_the_layers() {
+    let node = node();
+    let checkpoint = checkpoint_of(&node);
+    // A fresh root writer, as the node lays out for the restore.
+    fs::remove_file(node.path("chain").join("drive-0.cow")).unwrap();
+    node.make_writer();
+    let description = node.linux();
+    let claim = node.claim();
+    let base = checkpoint.join("memory-ranges");
+    let layer = node.path("layer.cow");
+    fs::write(&layer, b"").unwrap();
+    let runs = node.path("layer.runs");
+    let table = agentrun_cow::RunTable {
+        layers: 1,
+        file_size: 2048 << 20,
+        runs: Vec::new(),
+    };
+    fs::write(&runs, table.encode().unwrap()).unwrap();
+    let layers = [layer.clone()];
+    let vm = node
+        .driver
+        .restore(
+            op(),
+            RestoreRequest {
+                start: start(&description, &claim, NetworkAttachment::None),
+                checkpoint: &checkpoint,
+                memory: MemorySource::Layers {
+                    base: &base,
+                    layers: &layers,
+                    runs: Some(&runs),
+                },
+                mode: RestoreMode::Mmap,
+            },
+        )
+        .unwrap();
+    let api = api(&node, &vm);
+    let restore = api.calls("vm.restore").remove(0);
+    assert_eq!(restore.body["memory_layers"], 1);
+    assert_eq!(
+        restore.fds.len(),
+        3,
+        "the run table, the layer, the pagemap"
+    );
+    let manifest = vm.manifest();
+    assert_eq!(
+        manifest.written_pages,
+        Some(agentrun_vmm_ir::WrittenPages::Pagemap)
+    );
+    // Its first capture that runs on takes the pagemap's pages, then starts the dirty log.
+    node.driver.resume_restored(op(), &vm).unwrap();
+    stand_memory_writer(&node, 2048 << 20);
+    let capture = snapshot_of(&node, &vm, "after", MemoryForm::Layered);
+    assert_eq!(capture.memory, MemoryForm::Layered);
+    let snapshot = api.calls("vm.snapshot").remove(0);
+    assert!(snapshot.body.get("memory_zero_base").is_none());
+    assert_eq!(snapshot.fds.len(), 1);
+    assert_eq!(api.calls("vm.written-pages").len(), 1);
+    assert_eq!(
+        vm.manifest().written_pages,
+        Some(agentrun_vmm_ir::WrittenPages::DirtyLog)
     );
 }
 

@@ -7,6 +7,8 @@
 //!   adds, the kernel command line and the rate limiters.
 //! - [`restore`]: the one `vm.restore` request ([`RestoreRequest`]), the staging of a
 //!   checkpoint, and the memory file's data runs ([`MemoryRuns`]).
+//! - [`capture`]: where a capture writes the guest's memory: upstream's file, an image over a
+//!   zero baseline, or the writer of the next memory layer.
 //! - [`rounds`]: memory rounds ([`MemoryRounds`]): the set file, the saved ranges, the copy.
 //! - [`manifest`]: the checkpoint's `sandbox-manifest.json`.
 //! - [`features`]: a binary qualified by its feature list.
@@ -19,6 +21,7 @@
 
 pub mod advice;
 pub mod api;
+pub mod capture;
 pub mod config;
 mod driver;
 mod error;

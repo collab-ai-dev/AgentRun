@@ -1,0 +1,170 @@
+use std::fs;
+
+use agentrun_chains::writer::{Writer, WriterOptions, seal};
+use agentrun_cow::delta::ParentKind;
+use agentrun_vmm_ir::test_support::{linux_spec, resizable_spec};
+
+use super::*;
+
+fn writer(dir: &Path, size: u64) -> PathBuf {
+    fs::write(dir.join("memory.base"), b"").unwrap();
+    Writer::create(
+        dir,
+        MEMORY_WRITER,
+        ParentKind::RawFile,
+        "memory.base",
+        size,
+        WriterOptions {
+            allocate_ahead: 0,
+            ..WriterOptions::default()
+        },
+    )
+    .unwrap();
+    dir.join(MEMORY_WRITER)
+}
+
+#[test]
+fn a_diff_is_refused() {
+    assert!(plan(MemoryForm::Diff, true, false, None).is_err());
+}
+
+#[test]
+fn an_image_of_a_booted_private_guest_is_a_layer_over_zero() {
+    assert_eq!(
+        plan(MemoryForm::Image, true, false, None),
+        Ok(MemoryPlan::ZeroImage)
+    );
+    assert_eq!(
+        plan(MemoryForm::Image, true, false, Some(WrittenPages::DirtyLog)),
+        Ok(MemoryPlan::ZeroImage)
+    );
+    // Shared memory, or a restored guest's: upstream's whole file.
+    assert_eq!(
+        plan(MemoryForm::Image, true, true, None),
+        Ok(MemoryPlan::Whole)
+    );
+    assert_eq!(
+        plan(MemoryForm::Image, false, false, Some(WrittenPages::Pagemap)),
+        Ok(MemoryPlan::Whole)
+    );
+}
+
+#[test]
+fn a_layer_takes_the_baseline_the_guest_has() {
+    for written in [WrittenPages::DirtyLog, WrittenPages::Pagemap] {
+        for cold in [true, false] {
+            assert_eq!(
+                plan(MemoryForm::Layered, cold, false, Some(written)),
+                Ok(MemoryPlan::Layer { zero_base: false })
+            );
+        }
+    }
+    // A booted guest whose dirty log does not run: every present page, over zero.
+    assert_eq!(
+        plan(MemoryForm::Layered, true, false, None),
+        Ok(MemoryPlan::Layer { zero_base: true })
+    );
+    // No baseline, or shared memory: the whole image.
+    assert_eq!(
+        plan(MemoryForm::Layered, false, false, None),
+        Ok(MemoryPlan::Whole)
+    );
+    assert_eq!(
+        plan(
+            MemoryForm::Layered,
+            true,
+            true,
+            Some(WrittenPages::DirtyLog)
+        ),
+        Ok(MemoryPlan::Whole)
+    );
+}
+
+#[test]
+fn a_plans_form_and_baseline() {
+    assert_eq!(MemoryPlan::Whole.form(), MemoryForm::Image);
+    assert_eq!(MemoryPlan::ZeroImage.form(), MemoryForm::Image);
+    assert_eq!(
+        MemoryPlan::Layer { zero_base: false }.form(),
+        MemoryForm::Layered
+    );
+    assert!(MemoryPlan::ZeroImage.zero_base());
+    assert!(MemoryPlan::Layer { zero_base: true }.zero_base());
+    assert!(!MemoryPlan::Layer { zero_base: false }.zero_base());
+    assert!(!MemoryPlan::Whole.zero_base());
+}
+
+#[test]
+fn the_saved_bytes_count_the_whole_virtio_mem_region() {
+    let fixed = VmDescription::new(linux_spec("/x").unwrap()).unwrap();
+    assert_eq!(saved_memory_bytes(&fixed), 2048 << 20);
+    let resizable = VmDescription::new(resizable_spec("/x").unwrap()).unwrap();
+    let boot = resizable.spec().boot;
+    assert_eq!(
+        saved_memory_bytes(&resizable),
+        boot.mem_max_mib().unwrap() << 20
+    );
+    assert!(saved_memory_bytes(&resizable) > resizable.memory_bytes());
+    assert!(!shared_memory(&fixed));
+}
+
+#[test]
+fn a_zero_image_is_made_empty_at_the_guests_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = open_target(MemoryPlan::ZeroImage, dir.path(), None, 1 << 20)
+        .unwrap()
+        .unwrap();
+    assert_eq!(target.offset, 0);
+    assert!(target.own);
+    assert_eq!(target.path, dir.path().join(MEMORY_FILE));
+    assert_eq!(fs::metadata(&target.path).unwrap().len(), 1 << 20);
+    // A file left there is never written over.
+    assert!(open_target(MemoryPlan::ZeroImage, dir.path(), None, 1 << 20).is_err());
+    assert!(
+        open_target(MemoryPlan::Whole, dir.path(), None, 1 << 20)
+            .unwrap()
+            .is_none()
+    );
+    let body = snapshot_body(dir.path(), MemoryPlan::ZeroImage, Some(&target));
+    assert_eq!(body.memory_layer_offset, Some(0));
+    assert!(body.memory_zero_base);
+    let whole = snapshot_body(dir.path(), MemoryPlan::Whole, None);
+    assert_eq!(whole.memory_layer_offset, None);
+    assert!(!whole.memory_zero_base);
+}
+
+#[test]
+fn a_layer_is_the_unsealed_writer_at_its_payload_offset() {
+    let dir = tempfile::tempdir().unwrap();
+    let checkpoint = dir.path().join("ckpt");
+    fs::create_dir(&checkpoint).unwrap();
+    let chain = dir.path().join("chain");
+    fs::create_dir(&chain).unwrap();
+    let plan = MemoryPlan::Layer { zero_base: false };
+    // No writer stands.
+    assert!(open_target(plan, &checkpoint, Some(&chain), 1 << 20).is_err());
+    assert!(open_target(plan, &checkpoint, None, 1 << 20).is_err());
+    let path = writer(&chain, 2 << 20);
+    let target = open_target(plan, &checkpoint, Some(&chain), 2 << 20)
+        .unwrap()
+        .unwrap();
+    assert_eq!(target.path, path);
+    assert!(!target.own);
+    assert_eq!(target.offset, agentrun_cow::delta::payload_offset(2 << 20));
+    let body = snapshot_body(&checkpoint, plan, Some(&target));
+    assert_eq!(body.memory_layer_offset, Some(target.offset));
+    assert!(!body.memory_zero_base);
+    assert!(
+        snapshot_body(
+            &checkpoint,
+            MemoryPlan::Layer { zero_base: true },
+            Some(&target)
+        )
+        .memory_zero_base
+    );
+    // Smaller than the guest, or sealed: refused.
+    assert!(open_target(plan, &checkpoint, Some(&chain), 4 << 20).is_err());
+    seal(&path).unwrap();
+    assert!(open_target(plan, &checkpoint, Some(&chain), 1 << 20).is_err());
+    assert_eq!(fs::read_dir(&checkpoint).unwrap().count(), 0);
+}

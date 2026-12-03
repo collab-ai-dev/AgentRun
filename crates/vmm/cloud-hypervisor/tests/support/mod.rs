@@ -51,6 +51,10 @@ pub enum Reply {
 #[derive(Debug, Default)]
 pub struct FakeState {
     pub state: String,
+    /// A capture installed a zero baseline.
+    pub zero_base: bool,
+    /// The VM was restored copy-on-write.
+    pub copy_on_write: bool,
     pub config: Value,
     /// The writer each drive's engine serves, by drive ID.
     pub writers: HashMap<String, PathBuf>,
@@ -313,6 +317,7 @@ fn answer(endpoint: &str, body: &Value, fds: &[OwnedFd], shared: &Shared) -> (u1
             state.actual_memory = state.boot_memory + state.requested_plugged;
             record_writers(&mut state, &config);
             state.config = config;
+            state.copy_on_write = body["memory_restore_mode"] == "CopyOnWrite";
             state.state = "Paused".to_string();
             ok()
         }
@@ -355,7 +360,27 @@ fn answer(endpoint: &str, body: &Value, fds: &[OwnedFd], shared: &Shared) -> (u1
             let dir = Path::new(&dir);
             fs::write(dir.join("config.json"), state.config.to_string()).unwrap();
             fs::write(dir.join("state.json"), b"{}").unwrap();
-            fs::write(dir.join("memory-ranges"), vec![0u8; 8192]).unwrap();
+            match body["memory_layer_offset"].as_u64() {
+                // A layer lent: one page written at the offset, no memory file of its own.
+                Some(offset) => {
+                    let zero_base = body["memory_zero_base"] == true;
+                    if fds.len() != 1 + usize::from(zero_base) {
+                        return (400, format!("{} descriptors lent", fds.len()));
+                    }
+                    let layer = File::from(fds[0].try_clone().unwrap());
+                    std::os::unix::fs::FileExt::write_all_at(&layer, &[0xA5; 4096], offset)
+                        .unwrap();
+                    state.zero_base |= zero_base;
+                }
+                None if !fds.is_empty() => return (400, "a descriptor and no layer".into()),
+                None => fs::write(dir.join("memory-ranges"), vec![0u8; 8192]).unwrap(),
+            }
+            ok()
+        }
+        "vm.written-pages" => {
+            if !state.zero_base && !state.copy_on_write {
+                return (400, "no copy-on-write or zero source".into());
+            }
             ok()
         }
         "vm.local-cow-update" => {

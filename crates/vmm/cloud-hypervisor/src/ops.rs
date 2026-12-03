@@ -29,18 +29,17 @@ use crate::api::ApiClient;
 use crate::api::endpoint;
 use crate::api::model::{
     FsConfig, LocalCowUpdate, MemoryReadAdviceBody, MemoryRestoreMode, MemoryRoundBody,
-    RateLimitBody, ReadAdvice, ResizeBody, RoundVerb, SavedRange, SnapshotBody, WrittenPagesBody,
+    RateLimitBody, ReadAdvice, ResizeBody, RoundVerb, SavedRange, WrittenPagesBody,
     WrittenPagesSource,
 };
+use crate::capture;
 use crate::driver::{Inner, delta_dir_of};
 use crate::error::backend_error;
 use crate::manifest::{
     BACKEND, CompatibilityShape, MemoryFormText, RootfsBacking, SCHEMA_VERSION, SandboxManifest,
     ScratchDisk, WritableDisk,
 };
-use crate::restore::{
-    self as staging, ConfigRewrite, MemoryRuns, RestoredNic, StagedMemory, file_url,
-};
+use crate::restore::{self as staging, ConfigRewrite, MemoryRuns, RestoredNic, StagedMemory};
 use crate::rounds;
 use crate::spawn::{staged_pointer_socket, staged_vsock_socket};
 use crate::translate;
@@ -120,6 +119,13 @@ fn chain_failed(
     disposition: Disposition,
 ) -> impl Fn(agentrun_chains::ChainError) -> DriverError {
     move |error| backend_error(operation, disposition, error)
+}
+
+/// The memory a checkpoint's manifest records: its form, and the node-local writer a layer
+/// was written into.
+struct Memory {
+    form: MemoryForm,
+    node_local: Option<String>,
 }
 
 fn hold_name(dir: &Path) -> String {
@@ -240,18 +246,31 @@ impl Inner {
                     true,
                 )
             }
-            MemorySource::Layers { base, .. } => (
-                StagedMemory::Linked(base),
-                true,
-                MemoryState::Layered {
-                    base: HostPath::from_path(base)
-                        .map_err(|error| DriverError::unsupported("restore", error.to_string()))?,
-                    top: None,
-                    devices: Vec::new(),
-                },
-                None,
-                false,
-            ),
+            MemorySource::Layers { base, layers, .. } => {
+                // A base with no layer over it (an image a writer stands on) is mapped as an
+                // image is, its holes as anonymous memory.
+                let runs = if private && layers.is_empty() {
+                    let file = File::open(base).map_err(|error| {
+                        DriverError::io("restore", Disposition::NotApplied, error)
+                    })?;
+                    Some(MemoryRuns::of_file(&file)?)
+                } else {
+                    None
+                };
+                (
+                    StagedMemory::Linked(base),
+                    true,
+                    MemoryState::Layered {
+                        base: HostPath::from_path(base).map_err(|error| {
+                            DriverError::unsupported("restore", error.to_string())
+                        })?,
+                        top: layers.first().and_then(|top| HostPath::from_path(top).ok()),
+                        devices: Vec::new(),
+                    },
+                    runs,
+                    false,
+                )
+            }
             MemorySource::Pager { .. } => {
                 return Err(DriverError::unsupported(
                     "restore",
@@ -260,7 +279,7 @@ impl Inner {
             }
         };
         let (run_table, layers): (Option<File>, Vec<File>) = match &request.memory {
-            MemorySource::Layers { layers, runs, .. } => {
+            MemorySource::Layers { layers, runs, .. } if !layers.is_empty() => {
                 let open = |path: &Path| {
                     File::open(path)
                         .map_err(|error| DriverError::io("restore", Disposition::NotApplied, error))
@@ -483,10 +502,12 @@ impl Inner {
             .collect()
     }
 
-    /// A capture: the pause, the snapshot, each writable drive sealed (or cut where the guest
-    /// runs on), the dirty log started where the VM ran on pagemap, the manifest, and the
-    /// resume where the guest runs on. A failure after the pause resumes the guest:
-    /// `still_running`, or `indeterminate` where the resume fails.
+    /// A capture: the pause, the snapshot (into upstream's memory file, an image over a zero
+    /// baseline, or the guest's memory writer: [`crate::capture`]), each writable drive sealed
+    /// (or cut where the guest runs on), the dirty log started where the VM ran on pagemap or
+    /// now holds a zero baseline, the manifest, and the resume where the guest runs on. A
+    /// failure after the pause resumes the guest: `still_running`, or `indeterminate` where the
+    /// resume fails.
     pub(crate) fn capture(
         &self,
         vm: &ChVm,
@@ -494,12 +515,6 @@ impl Inner {
         form: CaptureForm,
     ) -> Result<Capture> {
         let operation = form.operation();
-        if request.memory != MemoryForm::Image {
-            return Err(DriverError::unsupported(
-                operation,
-                "a Cloud Hypervisor capture writes every page; the request names no layer",
-            ));
-        }
         match vm.phase() {
             VmPhase::Running | VmPhase::Suspended => {}
             phase => {
@@ -511,6 +526,16 @@ impl Inner {
             }
         }
         let description = vm.description();
+        let plan = {
+            let record = vm.record.lock();
+            capture::plan(
+                request.memory,
+                capture::booted_cold(&record.manifest),
+                capture::shared_memory(&description),
+                record.manifest.written_pages,
+            )
+        }
+        .map_err(|reason| DriverError::unsupported(operation, reason))?;
         let drives = self.chain_drives(vm, &description, operation)?;
         if form == CaptureForm::Resumes {
             for (_, drive) in &drives {
@@ -525,20 +550,49 @@ impl Inner {
         if form != CaptureForm::Held && !vm.record.lock().rounds.held().is_empty() {
             self.give_back_rounds(vm)?;
         }
+        // What the VMM is lent, opened before the guest stops: the layer, and the VMM's
+        // pagemap where the capture installs a zero baseline.
+        let target = capture::open_target(
+            plan,
+            request.dir,
+            delta_dir_of(&description).as_deref(),
+            capture::saved_memory_bytes(&description),
+        )
+        .map_err(|error| DriverError::io(operation, Disposition::NotApplied, error))?;
+        let discard = |target: &Option<capture::MemoryTarget>| {
+            if let Some(target) = target.as_ref().filter(|target| target.own) {
+                let _ = fs::remove_file(&target.path);
+            }
+        };
+        let pagemap = if target.is_some() && plan.zero_base() {
+            match self.host.open_pagemap(vm.process.pid()) {
+                Ok(pagemap) => Some(pagemap),
+                Err(error) => {
+                    discard(&target);
+                    return Err(DriverError::io(
+                        "the VMM's pagemap",
+                        Disposition::NotApplied,
+                        error,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let was_suspended = vm.phase() == VmPhase::Suspended;
-        if !was_suspended {
-            self.pause(vm, operation)?;
+        if !was_suspended && let Err(error) = self.pause(vm, operation) {
+            discard(&target);
+            return Err(error);
         }
         let stop = (|| -> Result<Vec<CapturedDisk>> {
             let deadline =
                 Instant::now() + self.config.timeouts.snapshot(description.memory_bytes());
-            let body = SnapshotBody {
-                destination_url: file_url(request.dir),
-                memory_layer_offset: None,
-                memory_zero_base: false,
-            };
+            let body = capture::snapshot_body(request.dir, plan, target.as_ref());
+            let mut lent: Vec<BorrowedFd<'_>> =
+                target.iter().map(|target| target.file.as_fd()).collect();
+            lent.extend(pagemap.as_ref().map(OwnedFd::as_fd));
             vm.api
-                .put(endpoint::SNAPSHOT, &body, &[], deadline)
+                .put(endpoint::SNAPSHOT, &body, &lent, deadline)
                 .map_err(|error| error.into_driver("vm.snapshot", Disposition::StillRunning))?;
             let hold = hold_name(request.dir);
             let mut disks = Vec::with_capacity(drives.len());
@@ -570,14 +624,23 @@ impl Inner {
                 });
             }
             if form == CaptureForm::Resumes {
-                self.start_dirty_log(vm);
+                self.start_dirty_log(vm, plan.zero_base());
             }
-            self.write_sandbox_manifest(vm, &description, request, form, &drives)?;
+            let memory = Memory {
+                form: plan.form(),
+                node_local: target
+                    .as_ref()
+                    .filter(|target| !target.own)
+                    .map(|target| target.path.to_string_lossy().into_owned()),
+            };
+            self.write_sandbox_manifest(vm, &description, request, form, &drives, &memory)?;
             Ok(disks)
         })();
+        drop(pagemap);
         let disks = match stop {
             Ok(disks) => disks,
             Err(error) => {
+                discard(&target);
                 if was_suspended {
                     return Err(error);
                 }
@@ -605,7 +668,7 @@ impl Inner {
             form,
             dir: request.dir.to_path_buf(),
             files,
-            memory: MemoryForm::Image,
+            memory: plan.form(),
             memory_bytes: description.memory_bytes(),
             disks,
             description,
@@ -614,11 +677,18 @@ impl Inner {
         })
     }
 
-    /// Moves a VM that ran on pagemap to the dirty log, while it is paused: the record goes to
-    /// the owner manifest first, so a switch whose answer is lost loses no page; a refusal puts
-    /// the record back and the next capture tries again.
-    fn start_dirty_log(&self, vm: &ChVm) {
-        if vm.record.lock().manifest.written_pages != Some(WrittenPages::Pagemap) {
+    /// Moves a VM that ran on pagemap, or that a capture just gave a zero baseline
+    /// (`zero_base`), to the dirty log, while it is paused: the record goes to the owner
+    /// manifest first, so a switch whose answer is lost loses no page; a refusal puts the
+    /// record back and the next capture tries again.
+    fn start_dirty_log(&self, vm: &ChVm, zero_base: bool) {
+        let before = vm.record.lock().manifest.written_pages;
+        let applies = match before {
+            Some(WrittenPages::Pagemap) => true,
+            None => zero_base,
+            Some(WrittenPages::DirtyLog) => false,
+        };
+        if !applies {
             return;
         }
         if let Err(error) =
@@ -639,8 +709,8 @@ impl Inner {
         if let Err(error) = answer
             && error.changed_nothing()
         {
-            tracing::warn!(%error, "the VM stays on pagemap until its next capture");
-            let _ = self.write_manifest(vm, |m| m.written_pages = Some(WrittenPages::Pagemap));
+            tracing::warn!(%error, "the dirty log did not start; the next capture tries again");
+            let _ = self.write_manifest(vm, |m| m.written_pages = before);
         }
     }
 
@@ -651,6 +721,7 @@ impl Inner {
         request: &CaptureRequest<'_>,
         form: CaptureForm,
         drives: &[(DriveSlot, Drive)],
+        memory: &Memory,
     ) -> Result<()> {
         let owner = vm.manifest();
         let spec = description.spec();
@@ -717,8 +788,8 @@ impl Inner {
             writable_disks,
             scratch,
             rounds: vm.record.lock().rounds.taken(),
-            memory_form: MemoryFormText::from(MemoryForm::Image),
-            node_local: None,
+            memory_form: MemoryFormText::from(memory.form),
+            node_local: memory.node_local.clone(),
             remote_base: false,
             network_adapter_profile_version: owner.network_adapter_profile_version,
             spec: description.clone(),
@@ -893,17 +964,22 @@ impl Inner {
     /// Takes one round: the VMM writes the set and answers its saved ranges; the node copies each
     /// run from the VMM's memory into the round directory's memory file at its offset.
     pub(crate) fn take_round(&self, vm: &ChVm, request: &RoundRequest<'_>) -> Result<Round> {
-        let (number, first, booted_cold) = {
+        let (number, first, booted_cold, written) = {
             let record = vm.record.lock();
             (
                 record.rounds.taken() + 1,
                 record.rounds.first(),
-                matches!(
-                    record.manifest.memory,
-                    MemoryState::Booted { base: None, .. }
-                ),
+                capture::booted_cold(&record.manifest),
+                record.manifest.written_pages,
             )
         };
+        // The VMM moves to the dirty log at its first round; the record commits first. A cold
+        // guest whose log runs already holds its zero baseline and lends no pagemap.
+        let cold = first && booted_cold && written != Some(WrittenPages::DirtyLog);
+        if cold || written == Some(WrittenPages::Pagemap) {
+            self.write_manifest(vm, |m| m.written_pages = Some(WrittenPages::DirtyLog))
+                .map_err(|error| retag(error, Disposition::NotApplied))?;
+        }
         let set_path = request.dir.join(rounds::set_name(number));
         let set = OpenOptions::new()
             .read(true)
@@ -911,7 +987,6 @@ impl Inner {
             .create_new(true)
             .open(&set_path)
             .map_err(|error| DriverError::io("take_round", Disposition::NotApplied, error))?;
-        let cold = first && booted_cold;
         let pagemap = if cold {
             Some(self.host.open_pagemap(vm.process.pid()).map_err(|error| {
                 DriverError::io("the VMM's pagemap", Disposition::NotApplied, error)
@@ -943,6 +1018,9 @@ impl Inner {
             {
                 Ok(ranges) => ranges,
                 Err(error) => {
+                    if error.changed_nothing() && written != Some(WrittenPages::DirtyLog) {
+                        let _ = self.write_manifest(vm, |m| m.written_pages = written);
+                    }
                     let written = set.metadata().map(|m| m.len() > 0).unwrap_or(true);
                     if written && error.maybe_delivered() {
                         vm.record.lock().rounds.took(set_path);
