@@ -168,3 +168,16 @@ chain names each delta's layer by its content. The encode hashes the written dat
 indexes the content-named layer apart from an assigned one of the same delta. Templates and cuts keep assigned names.
 A backing on the target reads whole the objects its hold installed beside the imports root (`<data>/published/objects`),
 as the import itself does, besides the hydration and publication stores.
+
+### A guest restored over a memory device, paused and resumed
+
+[node/memory/README.md](../node/memory/README.md#memory-forms-of-a-checkpoint) makes every pause of a guest restored over a
+memory device Layered, and [layers.md](../node/memory/layers.md#files-of-a-layered-guest) names its `memory.base` as a symlink to
+the device's node. A delta engine reads a raw base only at the disk's exact length, which a device node does not state, and the
+remote parts that would carry the served chain are not built. **Reading taken**: the restore binds the device as a disk's served
+device is bound. A `memory.device` alias links the node, a `memory.base` device descriptor names the alias and the device's
+incarnation, and the writer stands on the descriptor. The device ends with the VMM, so the seal keeps the layer as the VMM wrote
+it, with no plan copying gap pages from the base. The checkpoint keeps no base. Instead it carries the closure's served record,
+which the run directory keeps from its layout, so a restore opens the closure's devices again: disks lay their held chain over
+the device, and memory lays its held layers over it. Publishing such a checkpoint as an extension of the served chain is not
+built; its memory takes the blob path.

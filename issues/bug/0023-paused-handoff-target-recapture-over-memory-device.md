@@ -3,9 +3,11 @@ id: 23
 title: "A paused handoff's target cannot pause a guest it restored over a memory device"
 type: bug
 labels: [type/bug, area/node, area/vmm, priority/p1]
-status: open
+status: closed
 opened: 2026-12-04
 milestone: M8
+closed: 2026-12-04
+resolution: fixed in the commit after 0dc730d (a run over a memory device stands a memory writer over it)
 ---
 
 ## Summary
@@ -68,10 +70,40 @@ WARN agentrun_daemon::keepers: an unheld backing was not closed ... memory backi
    closure without starting a VM, as the design's paused transfer says.
 2. Then rerun `r3.migration.paused` on Firecracker.
 
+## Resolution
+
+A guest restored over a memory device is layered over it, as the design's memory forms say, so
+every later capture of it is `Layered`:
+
+- The restore binds the device as the chain's base: a `memory.device` alias and a
+  `memory.base` device descriptor (`agentrun_chains::bind_memory_device`). It stands a
+  `memory.cow` writer over the base, so `memory_form` answers `Layered`. A checkpoint whose hold
+  keeps memory layers lays them over the device it opens again.
+- Firecracker counts a device restore as layered and tracks its written pages. A restore of layers
+  over a device passes no file length for the base and records the device.
+- The seal keeps a chain over a served memory device as the VMM wrote it. That device ends
+  with the VMM, so the seal makes no plan. It copies no device descriptor (memory or disk) into
+  the checkpoint as a base or image.
+- The run directory keeps the closure's served record, and the seal carries it into the
+  checkpoint. A restore of the checkpoint opens the closure's devices again: disks lay their held
+  chain over the device, and memory lays its held layers over it.
+- Harness: on a real backend the paused scenario took the source's `terminal_local` row as still
+  owning the sandbox. It now reads the node record's `terminal_local`.
+
+Tests:
+- `a_checkpoint_of_a_run_over_a_served_closure_names_the_closure_and_copies_no_device` in
+  `crates/runtime/node/src/subsystems/local.test.rs`.
+- The device path is Linux-only and needs the remote process's ublk devices. It was checked on
+  real Firecracker: `r3.migration.paused` passes, and the full R3 group is 5 passed, 1 ignored.
+
+Not built: publishing a checkpoint whose memory stands on a served device, as an extension of
+the served chain. `held_memory` answers none for such a checkpoint, so its publication takes the
+blob path.
+
 ## Acceptance criteria
 
-- [ ] `r3.migration.paused` passes on Firecracker with the remote process serving devices.
-- [ ] A pause of a run restored over a memory device asks a memory form the backend accepts.
+- [x] `r3.migration.paused` passes on Firecracker with the remote process serving devices.
+- [x] A pause of a run restored over a memory device asks a memory form the backend accepts.
 
 ## References
 

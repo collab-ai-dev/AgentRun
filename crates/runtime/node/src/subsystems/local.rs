@@ -64,8 +64,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::EngineError;
 use crate::subsystems::assembly::{
-    LaidOutRestore, LayeredMemory, PublishedDisk, ResolvedTemplate, RestoreMemory, ServedClosure,
-    StartAssembly, TemplateHooks,
+    LaidOutRestore, LayeredMemory, PublishedDisk, ResolvedTemplate, RestoreMemory, SERVED_CLOSURE,
+    ServedChain, ServedClosure, StartAssembly, TemplateHooks,
 };
 use crate::subsystems::backings::ServedBackings;
 use crate::subsystems::runs;
@@ -317,6 +317,57 @@ impl MemoryFolds {
             done.wait(&mut count);
         }
     }
+}
+
+/// What a laid-out memory chain stands on.
+enum MemoryBase<'a> {
+    /// The base the checkpoint in this directory keeps.
+    Checkpoint(&'a Path),
+    /// The served memory device at `node`, which serves `chain`.
+    Device {
+        node: &'a Path,
+        chain: &'a ServedChain,
+    },
+}
+
+/// Writes the record of the closure `closure` into `dir`, in place of one there.
+fn write_served(closure: &ServedClosure, dir: &Path) -> Result<(), BoxError> {
+    let path = dir.join(SERVED_CLOSURE);
+    let bytes = serde_json::to_vec(closure).map_err(|error| {
+        boxed(EngineError::Record {
+            what: "a closure's served record",
+            error,
+            location: snafu::location!(),
+        })
+    })?;
+    let staged = dir.join(format!(".{SERVED_CLOSURE}.tmp"));
+    fs::write(&staged, bytes)
+        .and_then(|()| fs::rename(&staged, &path))
+        .map_err(io_error("write a closure's served record", &path))
+}
+
+/// Carries the record of the closure the run of `capture` stands on, which its VM directory
+/// keeps, into the checkpoint: the checkpoint's layers lie over the devices that closure
+/// serves, and a restore of it opens them again.
+fn carry_served(capture: &Capture) -> Result<(), BoxError> {
+    let Some(dir) = delta_slots(&capture.description)
+        .first()
+        .and_then(|slot| slot.path.parent().map(Path::to_path_buf))
+    else {
+        return Ok(());
+    };
+    if fs::symlink_metadata(capture.dir.join(SERVED_CLOSURE)).is_ok() {
+        return Ok(());
+    }
+    match ServedClosure::read(&dir)? {
+        Some(closure) => write_served(&closure, &capture.dir),
+        None => Ok(()),
+    }
+}
+
+/// Whether the memory chain in the VM directory `dir` stands on a served memory device.
+fn memory_on_device(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join(agentrun_chains::MEMORY_DEVICE_ALIAS)).is_ok()
 }
 
 /// The local layers of `chain` (newest first): those above its newest remote or filled part.
@@ -883,9 +934,15 @@ impl LocalAssembly {
                 .map(|closure| (closure, sandbox, generation)),
         )?;
         if let Some(closure) = &served {
-            self.served_runs()?
-                .open_memory(sandbox, generation, closure)?;
+            write_served(closure, vm.path())?;
         }
+        let device = match &served {
+            Some(closure) => self
+                .served_runs()?
+                .open_memory(sandbox, generation, closure)?
+                .zip(closure.memory.as_ref()),
+            None => None,
+        };
         let name = hold_name(checkpoint)?;
         let hold = Hold::open(&self.root, &name).ok();
         let image = checkpoint.join(&self.settings.memory_file);
@@ -893,8 +950,20 @@ impl LocalAssembly {
         if let Some(hold) = &hold {
             let head = memory_head(&name);
             if fs::symlink_metadata(hold.dir().join(&head)).is_ok() {
-                layered = Some(self.lay_out_memory(vm, hold, &head, checkpoint)?);
+                let base = match &device {
+                    Some((node, chain)) => MemoryBase::Device { node, chain },
+                    None => MemoryBase::Checkpoint(checkpoint),
+                };
+                layered = Some(self.lay_out_memory(vm, hold, &head, base)?);
             }
+        }
+        if layered.is_none()
+            && self.settings.layered_memory
+            && let Some((node, chain)) = &device
+        {
+            // A guest the memory device serves is layered over it: its next capture writes the
+            // pages it wrote into a layer of its own.
+            layered = Some(self.stand_on_device(vm, node, chain)?);
         }
         if layered.is_none()
             && served.is_none()
@@ -944,9 +1013,24 @@ impl LocalAssembly {
                 let base = self
                     .served_runs()?
                     .open_disk(vm, sandbox, generation, closure, disk)?;
-                let writer = drive_of(vm, slot.index)
-                    .create(BaseSource::Device(&base), size, self.settings.writer)
-                    .map_err(chain_error("create a writer over a served disk"))?;
+                // A checkpoint of a run over the device holds the layers the run wrote above it.
+                let head = sealed_name(&name, slot.index, None);
+                let writer = match hold
+                    .as_ref()
+                    .filter(|hold| fs::symlink_metadata(hold.dir().join(&head)).is_ok())
+                {
+                    Some(hold) => lay_out(
+                        hold,
+                        &head,
+                        &drive_of(vm, slot.index),
+                        BaseSource::Device(&base),
+                        self.settings.writer,
+                    )
+                    .map_err(chain_error("lay out a held chain over a served disk"))?,
+                    None => drive_of(vm, slot.index)
+                        .create(BaseSource::Device(&base), size, self.settings.writer)
+                        .map_err(chain_error("create a writer over a served disk"))?,
+                };
                 name_writer(&mut spec, slot, &writer.path)?;
                 continue;
             }
@@ -993,14 +1077,43 @@ impl LocalAssembly {
         Ok(spec)
     }
 
+    /// Stands a memory writer on the served memory device at `node`, which serves `chain`, in
+    /// `vm`: the device bound as the base the writer stands on. Answers the memory a restore
+    /// maps: the device alone.
+    fn stand_on_device(
+        &self,
+        vm: &VmDir,
+        node: &Path,
+        chain: &ServedChain,
+    ) -> Result<LayeredMemory, BoxError> {
+        let size =
+            agentrun_chains::bind_memory_device(vm, MEMORY_BASE, node, *chain.document.as_bytes())
+                .map_err(chain_error("bind a served memory device"))?;
+        agentrun_chains::Writer::create(
+            vm.path(),
+            MEMORY_WRITER,
+            ParentKind::DeviceDescriptor,
+            MEMORY_BASE,
+            size,
+            self.settings.writer,
+        )
+        .map_err(chain_error("create a memory writer over a served device"))?;
+        Ok(LayeredMemory {
+            base: vm.file(agentrun_chains::MEMORY_DEVICE_ALIAS),
+            layers: Vec::new(),
+            runs: None,
+        })
+    }
+
     /// Links a held memory chain into `vm`: each layer, the run table, the base, and a new
-    /// writer over the head for the next capture.
+    /// writer over the head for the next capture. A chain over a served memory device stands on
+    /// the device the restore opened, bound again as the chain's base.
     fn lay_out_memory(
         &self,
         vm: &VmDir,
         hold: &Hold,
         head: &str,
-        checkpoint: &Path,
+        base: MemoryBase<'_>,
     ) -> Result<LayeredMemory, BoxError> {
         let chain = hold
             .chain(head)
@@ -1020,8 +1133,26 @@ impl LocalAssembly {
         } else {
             None
         };
-        let base = vm.file(MEMORY_BASE);
-        link_base(&checkpoint.join(MEMORY_BASE), &base)?;
+        let base = match base {
+            MemoryBase::Checkpoint(checkpoint) => {
+                let base = vm.file(MEMORY_BASE);
+                link_base(&checkpoint.join(MEMORY_BASE), &base)?;
+                base
+            }
+            MemoryBase::Device {
+                node,
+                chain: served,
+            } => {
+                agentrun_chains::bind_memory_device(
+                    vm,
+                    MEMORY_BASE,
+                    node,
+                    *served.document.as_bytes(),
+                )
+                .map_err(chain_error("bind a served memory device"))?;
+                vm.file(agentrun_chains::MEMORY_DEVICE_ALIAS)
+            }
+        };
         agentrun_chains::Writer::create(
             vm.path(),
             MEMORY_WRITER,
@@ -1178,6 +1309,9 @@ impl LocalAssembly {
             let vm = VmDir::at(dir);
             let drive = drive_of(&vm, slot.index);
             let head = sealed_name(name, slot.index, None);
+            // A served device's descriptor stays with the closure the checkpoint names.
+            let served_base =
+                fs::symlink_metadata(vm.file(&agentrun_chains::device_alias(slot.index))).is_ok();
             // A scratch disk the checkpoint drops keeps no data of its own: the checkpoint
             // names its shared base alone, over which every restore lays a fresh writer.
             let scratch = slot
@@ -1186,7 +1320,8 @@ impl LocalAssembly {
                 .is_some_and(|disk| disk.scratch);
             if capture.drops_scratch && scratch {
                 let base = vm.file(&agentrun_chains::names::base_name(slot.index));
-                if fs::symlink_metadata(&base).is_ok()
+                if !served_base
+                    && fs::symlink_metadata(&base).is_ok()
                     && fs::symlink_metadata(capture.dir.join(image_name(slot.index))).is_err()
                 {
                     link_base_into(&vm, slot.index, &capture.dir)
@@ -1202,7 +1337,8 @@ impl LocalAssembly {
                 self.seal_drive(&vm, &drive, hold, &head, capture, &slot.path)?
             };
             let base = vm.file(&agentrun_chains::names::base_name(slot.index));
-            if fs::symlink_metadata(&base).is_ok()
+            if !served_base
+                && fs::symlink_metadata(&base).is_ok()
                 && fs::symlink_metadata(capture.dir.join(image_name(slot.index))).is_err()
             {
                 link_base_into(&vm, slot.index, &capture.dir)
@@ -1339,7 +1475,11 @@ impl LocalAssembly {
         fs::write(&runs, bytes).map_err(io_error("write a run table", &runs))?;
         let base = dir.join(MEMORY_BASE);
         let kept = capture.dir.join(MEMORY_BASE);
-        if fs::symlink_metadata(&base).is_ok() && fs::symlink_metadata(&kept).is_err() {
+        // A base the memory device serves stays with the closure the checkpoint names.
+        if !memory_on_device(dir)
+            && fs::symlink_metadata(&base).is_ok()
+            && fs::symlink_metadata(&kept).is_err()
+        {
             let source =
                 fs::canonicalize(&base).map_err(io_error("resolve a memory base", &base))?;
             agentrun_chains::link_or_copy(&source, &kept)
@@ -1380,6 +1520,9 @@ impl LocalAssembly {
             .map_err(|error| invalid(format!("a memory writer's header: {error}")))?
             .size;
         let blocks = size.div_ceil(agentrun_cow::delta::BLOCK);
+        if memory_on_device(dir) {
+            return Ok(Arc::new(std::iter::once(0..blocks).collect()));
+        }
         let base = dir.join(MEMORY_BASE);
         let Ok(meta) = fs::metadata(&base) else {
             // No base in the directory: every page counts as data, the costliest reading.
@@ -1409,8 +1552,8 @@ impl LocalAssembly {
 
     /// Plans the runs of the memory writer in `dir` over the chain below it and writes the
     /// plan into it: the pages its merges cover copied from the layer or the base that holds
-    /// them, the rest marked owned zero. A chain that stands on a remote part, whose pages
-    /// only its device serves, is sealed as the VMM wrote it.
+    /// them, the rest marked owned zero. A chain that stands on a remote part or a served memory
+    /// device, whose pages only the device serves, is sealed as the VMM wrote it.
     fn plan_memory(
         &self,
         dir: &Path,
@@ -1419,6 +1562,12 @@ impl LocalAssembly {
         join: u64,
         given_back: &[std::ops::Range<u64>],
     ) -> Result<(), BoxError> {
+        // A served memory device ends with the VMM: the pages only it holds are read from the
+        // closure again, never copied into the layer.
+        if memory_on_device(dir) {
+            tracing::debug!(dir = %dir.display(), "a memory chain over a served device is sealed unplanned");
+            return Ok(());
+        }
         let chain = DiskChain::from_writer(dir, MEMORY_WRITER)
             .map_err(chain_error("read a memory chain"))?;
         if local_layers(&chain) < chain.sealed().len() {
@@ -1859,6 +2008,7 @@ impl StartAssembly for LocalAssembly {
         _sandbox: SandboxId,
         capture: &Capture,
     ) -> Result<Option<serde_json::Value>, BoxError> {
+        carry_served(capture)?;
         let Some(held) = self.seal_in(capture)? else {
             return Ok(None);
         };

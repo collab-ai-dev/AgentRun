@@ -465,10 +465,11 @@ fn owner_node(cell: &Cell, id: &agentrun_sdk::SandboxId) -> Option<usize> {
         return cell.nodes.iter().position(|node| {
             let token = format!("{}-control-token-0123456789", node.setup.name);
             crate::raw::call(node.api, "GET", &path, &token, &[], None).is_ok_and(|answer| {
+                // The node's record names an ended row `terminal_local`.
                 answer.status == 200
                     && answer.body["state"]
                         .as_str()
-                        .is_some_and(|state| state != "ended")
+                        .is_some_and(|state| state != "terminal_local")
             })
         });
     }

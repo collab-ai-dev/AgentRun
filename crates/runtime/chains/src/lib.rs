@@ -40,7 +40,10 @@ pub use capture::{Capture, Rebase, capture_paused, capture_running, ensure_paren
 pub use chain::{ChainReader, DiskChain, SealedDelta, WriterEntry, data_blocks};
 pub use copy::{LinkOutcome, link_or_copy};
 pub use cut::{BaseSource, Cut, CutRecovery, Drive, DriveUpdater, PendingCut};
-pub use device::{bind_device, device_alias, device_descriptor_name, identify_device};
+pub use device::{
+    MEMORY_DEVICE_ALIAS, bind_device, bind_memory_device, device_alias, device_descriptor_name,
+    identify_device,
+};
 pub use error::{ChainError, Result};
 pub use fold::{FOLD_FANIN, Fold, FoldPolicy, FoldWindow, fold_apart, place_kept_fold};
 pub use hold::{HOLD_MOST, Hold, Pin, lay_out};

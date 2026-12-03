@@ -3,9 +3,11 @@ id: 16
 title: "R3 handoffs move a 1 GiB sparse disk densely (~17 s import against a 20 s stop budget)"
 type: performance
 labels: [type/performance, area/remote, area/node, priority/p1]
-status: open
+status: closed
 opened: 2026-12-04
 milestone: M8
+closed: 2026-12-04
+resolution: fixed in c13b6e0, 164bd0a, 0dc730d and the commit after it (issue 0023)
 ---
 
 ## Summary
@@ -97,8 +99,9 @@ Result on Firecracker (Lima VM, nested KVM, aarch64, 512 MiB guests):
 - Imports now move about 13 MB (with the guest's disk writes) or 1.3 MB.
 - R3 scoreboard: `r3.migration.running`, `r3.migration.interrupted-source`, `r3.evacuation` and
   `r3.host-loss` pass; `r3.cloud-hypervisor-pvm` is ignored.
-- `r3.migration.paused` fails for another reason: the target's pause of a guest restored over a
-  memory device asks for an image (issue 0023).
+- `r3.migration.paused` failed for another reason, fixed under issue 0023: the target's pause of a
+  guest restored over a memory device asked for an image. Since then the R3 group on Firecracker
+  is 5 passed, 1 ignored.
 
 Still dense (from the code):
 
@@ -111,7 +114,7 @@ Still dense (from the code):
       (simulated backend: 137,689 bytes).
 - [x] `r3.migration.running`, `r3.migration.paused` and `r3.evacuation` pass on the simulated
       backend.
-- [ ] The same on Firecracker: running and evacuation pass; paused waits on issue 0023.
+- [x] The same on Firecracker: running, paused and evacuation pass (R3: 5 passed, 1 ignored).
 
 ## References
 

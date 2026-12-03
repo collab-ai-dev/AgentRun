@@ -43,6 +43,9 @@ pub fn identify_device(device: &impl AsFd) -> Result<ExpectedDevice> {
     })
 }
 
+/// The alias of a served memory device in a VM's directory.
+pub const MEMORY_DEVICE_ALIAS: &str = "memory.device";
+
 /// Binds the served device at `node` (its block device node), whose incarnation is `device`
 /// and whose content is `content` (the assembly digest of the chain it serves), into `vm` as
 /// drive `index`'s base: the alias links the node, and the descriptor names the alias. Answers
@@ -54,8 +57,49 @@ pub fn bind_device(
     device: ExpectedDevice,
     content: [u8; 32],
 ) -> Result<String> {
-    let alias = device_alias(index);
-    let alias_path = vm.file(&alias);
+    let name = device_descriptor_name(index);
+    bind(vm, &device_alias(index), &name, node, device, content)?;
+    Ok(name)
+}
+
+/// Binds the served memory device at `node`, whose content is `content` (the digest of the
+/// chain it serves), into `vm` as the base `descriptor` a memory writer stands on: the alias
+/// [`MEMORY_DEVICE_ALIAS`] links the node, and the descriptor names the alias and the device's
+/// incarnation as the node finds it. A memory device need not be read-only: the VMM maps it
+/// privately, and a writer only reads its base. Answers the device's size.
+///
+/// Linux only; elsewhere the block layer's `unsupported`.
+pub fn bind_memory_device(
+    vm: &VmDir,
+    descriptor: &str,
+    node: &Path,
+    content: [u8; 32],
+) -> Result<u64> {
+    let file = fs::File::open(node).context(IoSnafu {
+        op: "open a served memory device",
+        path: node,
+    })?;
+    let identity = BlockIdentity::read(&file).context(DeviceSnafu)?;
+    let device = ExpectedDevice {
+        device_number: identity.device_number,
+        size: identity.size.0,
+        disk_sequence: identity.disk_sequence,
+    };
+    bind(vm, MEMORY_DEVICE_ALIAS, descriptor, node, device, content)?;
+    Ok(device.size)
+}
+
+/// Links `alias` to `node` in `vm` and writes the descriptor `name` binding it; refuses an
+/// alias that is there already.
+fn bind(
+    vm: &VmDir,
+    alias: &str,
+    name: &str,
+    node: &Path,
+    device: ExpectedDevice,
+    content: [u8; 32],
+) -> Result<()> {
+    let alias_path = vm.file(alias);
     std::os::unix::fs::symlink(node, &alias_path).context(IoSnafu {
         op: "link a served device",
         path: &alias_path,
@@ -65,12 +109,11 @@ pub fn bind_device(
         device_number: device.device_number,
         disk_sequence: device.disk_sequence,
         content,
-        name: alias,
+        name: alias.to_owned(),
         metadata_len: 0,
     };
     let bytes = descriptor.encode().context(FormatSnafu)?;
-    let name = device_descriptor_name(index);
-    let path = vm.file(&name);
+    let path = vm.file(name);
     let staged = vm.file(&format!(".{name}.tmp"));
     let written = fs::write(&staged, &bytes).and_then(|()| fs::rename(&staged, &path));
     if let Err(error) = written {
@@ -81,7 +124,7 @@ pub fn bind_device(
             path: &path,
         });
     }
-    Ok(name)
+    Ok(())
 }
 
 #[cfg(test)]

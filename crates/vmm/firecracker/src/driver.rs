@@ -896,7 +896,11 @@ impl FirecrackerDriver {
             .description
             .with_size(had.size)
             .map_err(|error| DriverError::unsupported("restore", error.to_string()))?;
-        let layered = matches!(request.memory, MemorySource::Layers { .. });
+        // A guest the memory device serves is layered over it, as one over a base file.
+        let layered = matches!(
+            request.memory,
+            MemorySource::Layers { .. } | MemorySource::Device { .. }
+        );
         let (memory_state, load_path, runs_of, lent) = match &request.memory {
             MemorySource::LocalImage { path, .. } => (
                 MemoryState::Booted {
@@ -911,7 +915,13 @@ impl FirecrackerDriver {
                 let lent = match (layers.is_empty(), runs) {
                     (true, _) => None,
                     (false, Some(runs)) => {
-                        let size = fs::metadata(base).ok().map(|m| m.len());
+                        // A device's node states no length; its run table is checked by its pages.
+                        let size = fs::metadata(base)
+                            .ok()
+                            .filter(|meta| {
+                                !std::os::unix::fs::FileTypeExt::is_block_device(&meta.file_type())
+                            })
+                            .map(|m| m.len());
                         Some(MemoryLayer::open(runs, layers, size).map_err(|error| {
                             DriverError::unsupported("restore", error.to_string())
                         })?)
@@ -925,11 +935,16 @@ impl FirecrackerDriver {
                 };
                 let base_path = HostPath::from_path(base)
                     .map_err(|error| DriverError::unsupported("restore", error.to_string()))?;
+                let devices = if is_block_device(base) {
+                    vec![base_path.clone()]
+                } else {
+                    Vec::new()
+                };
                 (
                     MemoryState::Layered {
                         base: base_path,
                         top: layers.first().and_then(|p| HostPath::from_path(p).ok()),
-                        devices: Vec::new(),
+                        devices,
                     },
                     LoadPath::Absolute(base.to_path_buf()),
                     Some(base.to_path_buf()),

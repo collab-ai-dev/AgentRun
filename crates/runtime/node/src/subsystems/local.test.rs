@@ -236,6 +236,41 @@ fn a_pause_seals_into_a_hold_and_a_restore_lays_a_new_writer_over_it() {
 }
 
 #[test]
+fn a_checkpoint_of_a_run_over_a_served_closure_names_the_closure_and_copies_no_device() {
+    let fixture = fixture();
+    let sandbox = sandbox();
+    let spec = fixture.boot(sandbox, 1);
+    let drive = root_drive(&spec);
+    fixture
+        .assembly
+        .launched(sandbox, ExecutionGeneration(1), backend(1));
+    // The run stands on a closure the remote process serves: its directory keeps the closure's
+    // record, and the drive's base is a served device's descriptor.
+    let run = fixture.assembly.run_dir(sandbox, ExecutionGeneration(1));
+    let closure = crate::subsystems::ServedClosure {
+        source: "sha256:source".to_owned(),
+        grants: Vec::new(),
+        memory: None,
+        disks: Vec::new(),
+    };
+    super::write_served(&closure, &run).unwrap();
+    std::os::unix::fs::symlink("/dev/null", run.join(agentrun_chains::device_alias(drive)))
+        .unwrap();
+
+    let capture = fixture.capture("cp-served", &spec, CaptureForm::Ends);
+    fixture.assembly.seal(sandbox, &capture).unwrap().unwrap();
+    assert_eq!(
+        crate::subsystems::ServedClosure::read(&capture.dir).unwrap(),
+        Some(closure),
+        "a restore of the checkpoint opens the closure's devices again"
+    );
+    assert!(
+        !capture.dir.join(image_name(drive)).exists(),
+        "a served device's descriptor is no image of the checkpoint"
+    );
+}
+
+#[test]
 fn a_snapshot_cuts_the_running_disk_and_a_rollback_restores_the_cut() {
     let fixture = fixture();
     let sandbox = sandbox();

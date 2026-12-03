@@ -280,7 +280,6 @@ pub struct RemoteDisk {
     pub base: Option<(usize, RemoteFile)>,
 }
 
-/// Where the node's publication store holds an object: `<data>/published/objects/<name>`.
 /// The origin's key of the object `name`: the copy the root grants it, else its name.
 fn granted_key(grants: &[Grant], name: agentrun_artifact_format::ObjectName) -> String {
     let blob = name.to_string();
@@ -294,6 +293,7 @@ fn granted_key(grants: &[Grant], name: agentrun_artifact_format::ObjectName) -> 
     }
 }
 
+/// Where the node's publication store holds an object: `<data>/published/objects/<name>`.
 fn held_object(data_dir: &Path, name: &str, size: u64) -> Option<PathBuf> {
     let path = data_dir.join("published").join("objects").join(name);
     std::fs::symlink_metadata(&path)

@@ -207,6 +207,13 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         None => None,
     };
     let memory = match (&layered, lent_device) {
+        // Layers a checkpoint of the run wrote over the device lie over it: the device is the
+        // base the plan's runs fall through to.
+        (Some(layered), Some(_)) if !layered.layers.is_empty() => MemorySource::Layers {
+            base: &layered.base,
+            layers: &layered.layers,
+            runs: layered.runs.as_deref(),
+        },
         (_, Some(device)) => MemorySource::Device { device },
         (Some(layered), None) => MemorySource::Layers {
             base: &layered.base,

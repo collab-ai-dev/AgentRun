@@ -137,12 +137,12 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0013](feature/0013-guest-agent-own-sentry.md) | feature | Guest agent runs no sentry of its own; diagnostics list only OCI sentries | open | p2 | M10 |
 | [0014](feature/0014-toolkit-build-resend-by-worker.md) | feature | A toolkit build cannot be sent again by the worker (the source key is not kept) | open | p3 | M7 |
 | [0015](performance/0015-sentry-thousands-of-threads.md) | performance | Sentry: Processes.ThousandsOfThreads takes ~116 s against 13.8 s native under TCG | open | p3 | S9 |
-| [0016](performance/0016-r3-handoff-moves-sparse-disk-densely.md) | performance | R3 handoffs move a 1 GiB sparse disk densely (~17 s import against a 20 s stop budget) | open | p1 | M8 |
+| [0016](performance/0016-r3-handoff-moves-sparse-disk-densely.md) | performance | R3 handoffs move a 1 GiB sparse disk densely (~17 s import against a 20 s stop budget) | closed | p1 | M8 |
 | [0017](test-infra/0017-real-x86-64-kvm-validation.md) | test-infra | Validate on real x86_64 KVM hardware: sentry gate, x86 VMM patches, Windows/macOS guests, PVM, MSI-X, burst and density | open | p1 | none |
 | [0018](test-infra/0018-cpu-bound-scenarios-on-nested-vm.md) | test-infra | R1 burst.simulated-50 and R2 replica-loss are CPU-bound on the nested development VM | open | p2 | none |
 | [0019](test-infra/0019-e2b-sdk-scenario-needs-real-template-images.md) | test-infra | R2 e2b.sdk on real Firecracker needs real EROFS/ext4 template images | open | p2 | M7 |
 | [0020](test-infra/0020-never-run-on-a-real-kernel.md) | test-infra | Code never run on a real kernel: guest DAMON reclaim, fstrim, /proc diagnostics, sentry dump and file answers | open | p2 | none |
 | [0021](test-infra/0021-verify-gates-musl-and-upstream-tests-on-macos.md) | test-infra | verify.py gates musl and upstream-tests cannot run on a bare Mac | open | p3 | M0 |
 | [0022](test-infra/0022-mac-sleep-jumps-lima-wall-clock.md) | test-infra | The Mac sleeping makes the Lima VM's wall clock jump during long runs | open | p3 | none |
-| [0023](bug/0023-paused-handoff-target-recapture-over-memory-device.md) | bug | A paused handoff's target cannot pause a guest it restored over a memory device | open | p1 | M8 |
+| [0023](bug/0023-paused-handoff-target-recapture-over-memory-device.md) | bug | A paused handoff's target cannot pause a guest it restored over a memory device | closed | p1 | M8 |
 | [0024](bug/0024-vmm-hangs-on-ublk-release-after-remote-process-ends.md) | bug | A VMM restored over ublk devices hangs on exit once its remote process is gone; the devices stay | open | p2 | M8 |
