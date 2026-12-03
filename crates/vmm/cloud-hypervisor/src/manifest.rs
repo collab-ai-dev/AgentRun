@@ -410,6 +410,69 @@ impl SandboxManifest {
     }
 }
 
+/// The VMM's state file in a checkpoint.
+pub const STATE_FILE: &str = "state.json";
+/// The page size of a checkpoint's memory.
+pub const PAGE_SIZE: u64 = 4096;
+
+/// The ranges a snapshot saved, in the memory file's order: each range's first guest address
+/// and length, read from the memory manager's section of the VMM's `state.json`. None where the
+/// state names no range or does not parse.
+pub fn saved_ranges(state: &[u8]) -> Option<Vec<(u64, u64)>> {
+    let vm: serde_json::Value = serde_json::from_slice(state).ok()?;
+    let section = vm
+        .get("snapshots")?
+        .get("memory-manager")?
+        .get("snapshot_data")?
+        .get("state")?
+        .as_str()?;
+    let manager: serde_json::Value = serde_json::from_str(section).ok()?;
+    let ranges = manager.get("memory_ranges")?.get("data")?.as_array()?;
+    let mut out = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let gpa = range.get("gpa")?.as_u64()?;
+        let length = range.get("length")?.as_u64()?;
+        if length == 0 || length % PAGE_SIZE != 0 || gpa % PAGE_SIZE != 0 {
+            return None;
+        }
+        out.push((gpa, length));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The layout of a checkpoint's memory, `form` as its manifest records it, in `dir`: the saved
+/// ranges back to back, the state file, the backend and its state format. An image must be the
+/// checkpoint's own `memory-ranges` and hold exactly the ranges; a layered checkpoint names the
+/// base the restore stages under that name. None for any other form, or a checkpoint whose
+/// state or image does not agree.
+pub fn memory_layout_of(
+    manifest: &SandboxManifest,
+    dir: &Path,
+    form: MemoryForm,
+) -> Option<agentrun_vmm_driver::MemoryImageLayout> {
+    if MemoryForm::from(manifest.memory_form) != form || form == MemoryForm::Diff {
+        return None;
+    }
+    let regions = saved_ranges(&fs::read(dir.join(STATE_FILE)).ok()?)?;
+    let total = regions
+        .iter()
+        .try_fold(0u64, |total, (_, length)| total.checked_add(*length))?;
+    if form == MemoryForm::Image {
+        let image = fs::metadata(dir.join(crate::restore::MEMORY_FILE)).ok()?;
+        if !image.is_file() || image.len() != total {
+            return None;
+        }
+    }
+    Some(agentrun_vmm_driver::MemoryImageLayout {
+        image: crate::restore::MEMORY_FILE.to_string(),
+        state: STATE_FILE.to_string(),
+        page_size: PAGE_SIZE,
+        regions,
+        backend: manifest.backend.clone(),
+        snapshot_format: format!("{BACKEND}-{}", manifest.cloud_hypervisor_major),
+    })
+}
+
 #[cfg(test)]
 #[path = "manifest.test.rs"]
 mod tests;

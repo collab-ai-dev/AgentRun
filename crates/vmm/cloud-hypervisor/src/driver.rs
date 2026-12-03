@@ -38,9 +38,9 @@ use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::{VMM_LOG_FILE, warn_tail};
 use agentrun_vmm_driver::{
     BalloonRequest, Capture, CaptureForm, CaptureRequest, Checkpointed, CreateRequest, Driver,
-    DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MetricSample, ProbeLine, ProbeReport,
-    ResizeRequest, Resized, RestoreRequest, Result, Round, RoundRequest, SnapshotDescription,
-    StartRequest, VmShape, VmUsage,
+    DriverError, Ended, ExitStatus, ExitWatch, HandleBack, MemoryForm, MemoryImageLayout,
+    MetricSample, ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, Round,
+    RoundRequest, SnapshotDescription, StartRequest, VmShape, VmUsage,
 };
 use agentrun_vmm_ir::{
     CapabilityMatrix, FsAttachment, GuestOs, HostPath, JailNetwork, JailShape, MemoryState,
@@ -1474,6 +1474,22 @@ impl Driver for CloudHypervisorDriver {
 
     fn checkpoint_manifest_file(&self) -> Option<&'static str> {
         Some(crate::restore::SANDBOX_MANIFEST_FILE)
+    }
+
+    fn memory_image(&self, dir: &Path) -> Result<Option<MemoryImageLayout>> {
+        Ok(
+            crate::manifest::SandboxManifest::read(dir)?.and_then(|manifest| {
+                crate::manifest::memory_layout_of(&manifest, dir, MemoryForm::Image)
+            }),
+        )
+    }
+
+    fn memory_layers_layout(&self, dir: &Path) -> Result<Option<MemoryImageLayout>> {
+        Ok(
+            crate::manifest::SandboxManifest::read(dir)?.and_then(|manifest| {
+                crate::manifest::memory_layout_of(&manifest, dir, MemoryForm::Layered)
+            }),
+        )
     }
 
     fn describe_snapshot(&self, dir: &Path) -> Result<Option<SnapshotDescription>> {

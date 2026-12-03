@@ -688,6 +688,10 @@ fn a_snapshot_pauses_captures_cuts_and_resumes() {
         Some(agentrun_vmm_ir::WrittenPages::DirtyLog)
     );
     assert_eq!(capture.memory, MemoryForm::Image);
+    // The image publishes as a memory chain: its layout is the saved ranges.
+    let layout = node.driver.memory_image(&dir).unwrap().unwrap();
+    assert_eq!(layout.regions, vec![(0, 2048 << 20)]);
+    assert!(node.driver.memory_layers_layout(&dir).unwrap().is_none());
     let image = fs::read(dir.join("memory-ranges")).unwrap();
     assert_eq!(image.len() as u64, 2048 << 20);
     assert_eq!(image[0], 0xA5);
@@ -831,6 +835,9 @@ fn a_later_capture_writes_its_layer_into_the_memory_writer() {
     let manifest: Value =
         serde_json::from_slice(&fs::read(dir.join("sandbox-manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["memory_form"], "layered");
+    let layout = node.driver.memory_layers_layout(&dir).unwrap().unwrap();
+    assert_eq!(layout.regions, vec![(0, 2048 << 20)]);
+    assert!(node.driver.memory_image(&dir).unwrap().is_none());
     assert_eq!(manifest["node_local"], writer.display().to_string());
     assert_eq!(vm.phase(), VmPhase::Running);
 }

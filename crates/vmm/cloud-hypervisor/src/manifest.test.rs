@@ -85,3 +85,79 @@ fn the_first_difference_is_named() {
         MemoryForm::Layered
     );
 }
+
+/// A VMM state whose memory manager saved `ranges`, as upstream writes `state.json`.
+fn state(ranges: &[(u64, u64)]) -> Vec<u8> {
+    let data: Vec<serde_json::Value> = ranges
+        .iter()
+        .map(|(gpa, length)| serde_json::json!({"gpa": gpa, "length": length}))
+        .collect();
+    let manager = serde_json::json!({
+        "memory_ranges": {"data": data},
+        "boot_ram": 1,
+    });
+    serde_json::json!({
+        "snapshots": {
+            "memory-manager": {
+                "snapshots": {},
+                "snapshot_data": {"state": manager.to_string()},
+            },
+            "cpu-manager": {"snapshots": {}, "snapshot_data": null},
+        },
+        "snapshot_data": null,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn the_saved_ranges_are_read_from_the_memory_managers_state() {
+    let ranges = [(0, 3 << 30), (4 << 30, 1 << 30)];
+    assert_eq!(saved_ranges(&state(&ranges)), Some(ranges.to_vec()));
+    assert_eq!(saved_ranges(&state(&[])), None);
+    assert_eq!(saved_ranges(&state(&[(0, 100)])), None, "not page sized");
+    assert_eq!(saved_ranges(b"{}"), None);
+    assert_eq!(saved_ranges(b"not json"), None);
+}
+
+#[test]
+fn an_image_or_layers_have_a_layout_of_the_saved_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let ranges = [(1 << 30, 2 << 20), (4 << 30, 4 << 20)];
+    std::fs::write(dir.path().join(STATE_FILE), state(&ranges)).unwrap();
+    let image = dir.path().join(crate::restore::MEMORY_FILE);
+    std::fs::File::create(&image)
+        .unwrap()
+        .set_len(6 << 20)
+        .unwrap();
+    let whole = manifest();
+    let layout = memory_layout_of(&whole, dir.path(), MemoryForm::Image).unwrap();
+    assert_eq!(layout.image, "memory-ranges");
+    assert_eq!(layout.state, "state.json");
+    assert_eq!(layout.page_size, 4096);
+    assert_eq!(layout.regions, ranges.to_vec());
+    assert_eq!(layout.backend, "cloud-hypervisor");
+    assert_eq!(layout.snapshot_format, "cloud-hypervisor-55");
+    assert!(memory_layout_of(&whole, dir.path(), MemoryForm::Layered).is_none());
+    // An image that does not hold exactly the ranges has no layout.
+    std::fs::File::options()
+        .write(true)
+        .open(&image)
+        .unwrap()
+        .set_len(5 << 20)
+        .unwrap();
+    assert!(memory_layout_of(&whole, dir.path(), MemoryForm::Image).is_none());
+    // A layered checkpoint holds no image of its own.
+    std::fs::remove_file(&image).unwrap();
+    let mut layered = manifest();
+    layered.memory_form = MemoryFormText::Layered;
+    let layout = memory_layout_of(&layered, dir.path(), MemoryForm::Layered).unwrap();
+    assert_eq!(layout.regions, ranges.to_vec());
+    assert!(memory_layout_of(&layered, dir.path(), MemoryForm::Image).is_none());
+    let mut diff = manifest();
+    diff.memory_form = MemoryFormText::Diff;
+    assert!(memory_layout_of(&diff, dir.path(), MemoryForm::Diff).is_none());
+    // No state, no layout.
+    std::fs::remove_file(dir.path().join(STATE_FILE)).unwrap();
+    assert!(memory_layout_of(&layered, dir.path(), MemoryForm::Layered).is_none());
+}

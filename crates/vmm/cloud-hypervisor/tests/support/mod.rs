@@ -359,7 +359,15 @@ fn answer(endpoint: &str, body: &Value, fds: &[OwnedFd], shared: &Shared) -> (u1
                 .to_string();
             let dir = Path::new(&dir);
             fs::write(dir.join("config.json"), state.config.to_string()).unwrap();
-            fs::write(dir.join("state.json"), b"{}").unwrap();
+            // The memory manager saved its boot memory and its whole hotplug region.
+            let saved = state.config["memory"]["size"].as_u64().unwrap_or(0)
+                + state.config["memory"]["hotplug_size"].as_u64().unwrap_or(0);
+            let manager = json!({"memory_ranges": {"data": [{"gpa": 0, "length": saved}]}});
+            let vm = json!({
+                "snapshots": {"memory-manager": {"snapshots": {}, "snapshot_data": {"state": manager.to_string()}}},
+                "snapshot_data": null,
+            });
+            fs::write(dir.join("state.json"), vm.to_string()).unwrap();
             match body["memory_layer_offset"].as_u64() {
                 // A layer lent: one page written at the offset, no memory file of its own.
                 Some(offset) => {
