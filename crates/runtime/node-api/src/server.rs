@@ -232,6 +232,11 @@ impl<D: Driver + 'static> NodeApi<D> {
         self.shared.settings.peer_endpoint.get().is_some()
     }
 
+    /// The peer endpoint the node states now: what its next registration carries.
+    pub fn peer_endpoint(&self) -> Option<agentrun_internal_api::models::NodePeerEndpoint> {
+        self.shared.settings.peer_endpoint.get()
+    }
+
     pub(crate) fn shared(&self) -> &Shared<D> {
         &self.shared
     }

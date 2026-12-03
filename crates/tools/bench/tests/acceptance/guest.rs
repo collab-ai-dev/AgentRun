@@ -4,9 +4,11 @@
 //! by this mock behind the agent core's platform interface: commands run as processes of this
 //! host and each VM's files live under a directory of its own, its `/`.
 //!
-//! What it answers for the node's lifecycle requests is what the simulated guest answers: no
-//! hook, reclaim steps that ran, and the CPUs and memory asked for; [`Controls`] make a hook
-//! fail or hold, as a test double of the guest.
+//! What it answers for the node's lifecycle requests is what the simulated guest answers:
+//! reclaim steps that ran, the CPUs and memory asked for, and a declared application running
+//! (none is launched). Each guest holds a hook at each
+//! point, which the agent core runs as it runs a template's; [`Controls`] make a hook fail or
+//! hold, as a test double of the guest.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -25,9 +27,10 @@ use agentrun_agent_state::{AgentBounds, SeedPlan};
 use agentrun_guest_wire::operations::{
     AgentRequest, AgentResponse, ApplicationPhase, ApplicationStatus, BootMarks,
     EnvironmentApplyMode, EnvironmentSnapshot, FileStatRequest, FileStatResponse, HookOutcome,
-    HookPoint, MemoryMetricScope, MetricsResponse, OutputStream, ReclaimGuestResponse,
-    ReclaimResult, ReclaimStepOutcome, RootfsState, RootfsTransport, RunHookResponse,
-    SetOnlineMemoryResponse, SetOnlineVcpusResponse,
+    ExecHookAction, Hook, HookAction, HookFailure, HookMode, HookPoint, MemoryMetricScope,
+    MetricsResponse, OutputStream, ReclaimGuestResponse, ReclaimResult, ReclaimStepOutcome,
+    RootfsState, RootfsTransport, SetHooksRequest, SetOnlineMemoryResponse,
+    SetOnlineVcpusResponse, StartApplicationRequest,
 };
 use agentrun_guest_wire::{AgentError, AgentErrorCode};
 use agentrun_identity::BackendId;
@@ -74,6 +77,8 @@ impl Controls {
         self.held_changed.notify_all();
     }
 
+    /// Runs the hook at `point`: recorded, held where the controls hold it, and answered
+    /// with whether it fails.
     fn run_hook(&self, point: HookPoint) -> HookOutcome {
         self.hooks_run.lock().push(point);
         {
@@ -91,6 +96,30 @@ impl Controls {
         } else {
             HookOutcome::None
         }
+    }
+}
+
+/// The program of the acceptance guest's hooks: its one argument names the point.
+const HOOK_PROGRAM: &str = "acceptance-hook";
+
+/// The hooks every acceptance guest holds: a sync hook at each point that fails only where the
+/// controls say, so a failure is ignored.
+fn acceptance_hooks() -> SetHooksRequest {
+    let hook = |point: &str, timeout_ms: u32| Hook {
+        action: HookAction::Exec(ExecHookAction {
+            argv: vec![HOOK_PROGRAM.to_owned(), point.to_owned()],
+        }),
+        mode: HookMode::Sync,
+        on_failure: HookFailure::Ignore,
+        timeout_ms,
+        on_expiry_abort: None,
+    };
+    SetHooksRequest {
+        run_as: None,
+        cwd: None,
+        env: BTreeMap::new(),
+        before_checkpoint: Some(hook("before_checkpoint", 600_000)),
+        after_restore: Some(hook("after_restore", 60_000)),
     }
 }
 
@@ -131,9 +160,15 @@ impl HostWorkload {
                     0,
                     BTreeMap::new(),
                 )),
+                application: Mutex::new(None),
             }),
             AgentBounds::DEFAULT,
         );
+        // The guest holds a hook at each point, as a template's start hands them over; each
+        // runs through the controls.
+        agent
+            .set_hooks(acceptance_hooks())
+            .map_err(|error| io::Error::other(error.message))?;
         agents.insert(vm, agent.clone());
         Ok(agent)
     }
@@ -169,9 +204,30 @@ pub struct HostGuest {
     booted: Instant,
     controls: Arc<Controls>,
     environment: Mutex<(String, u64, BTreeMap<String, String>)>,
+    /// The application a start declared and its generation: the double runs none, and answers
+    /// it running.
+    application: Mutex<Option<(StartApplicationRequest, u64)>>,
 }
 
 impl HostGuest {
+    /// The application as the guest answers it: absent, or the declared one running.
+    fn application_status(&self) -> ApplicationStatus {
+        let environment = self.environment.lock();
+        let (generation, phase) = match self.application.lock().as_ref() {
+            Some((_, generation)) => (*generation, ApplicationPhase::Running),
+            None => (0, ApplicationPhase::Absent),
+        };
+        ApplicationStatus {
+            generation,
+            phase,
+            environment_epoch: environment.0.clone(),
+            environment_revision: environment.1,
+            execution_id: None,
+            failure: None,
+            operation_id: None,
+        }
+    }
+
     /// The host path of the guest's absolute path.
     fn host_path(&self, path: &str) -> Result<String, AgentError> {
         let relative = path.strip_prefix('/').ok_or_else(|| {
@@ -202,20 +258,6 @@ impl HostGuest {
                             bytes: None,
                         })
                         .collect(),
-                })
-            }
-            AgentRequest::RunHook(hook) => {
-                let outcome = self.controls.run_hook(hook.point);
-                AgentResponse::HookRan(RunHookResponse {
-                    point: hook.point,
-                    outcome,
-                    mode: None,
-                    on_failure: None,
-                    on_expiry_abort: None,
-                    exit_code: (outcome == HookOutcome::Failed).then_some(1),
-                    http_status: None,
-                    stderr_tail: None,
-                    duration_ms: 0,
                 })
             }
             AgentRequest::SetOnlineVcpus(vcpus) => {
@@ -268,19 +310,30 @@ impl HostGuest {
                     reader_gid: None,
                 })
             }
-            // The simulated template runs no application.
-            AgentRequest::GetApplication => {
-                let held = self.environment.lock();
-                AgentResponse::Application(ApplicationStatus {
-                    generation: 0,
-                    phase: ApplicationPhase::Absent,
-                    environment_epoch: held.0.clone(),
-                    environment_revision: held.1,
-                    execution_id: None,
-                    failure: None,
-                    operation_id: None,
-                })
+            // The double runs no application: one a start declares is answered running, its
+            // readiness the node's own probe.
+            AgentRequest::StartApplication(request) => {
+                let mut held = self.application.lock();
+                match held.as_ref() {
+                    Some((declared, _)) if *declared != request => {
+                        return Err(agentrun_agent_core::refusal(
+                            AgentErrorCode::Conflict,
+                            "another application is declared",
+                        ));
+                    }
+                    Some(_) => {}
+                    None => *held = Some((request, 1)),
+                }
+                drop(held);
+                AgentResponse::Application(self.application_status())
             }
+            AgentRequest::RestartApplication(_) => {
+                if let Some((_, generation)) = self.application.lock().as_mut() {
+                    *generation += 1;
+                }
+                AgentResponse::Application(self.application_status())
+            }
+            AgentRequest::GetApplication => AgentResponse::Application(self.application_status()),
             AgentRequest::GetMetrics => AgentResponse::Metrics(MetricsResponse {
                 load1_milli: 0,
                 mem_available_bytes: 0,
@@ -435,7 +488,23 @@ impl GuestPlatform for HostGuest {
 
     fn spawn(&self, spec: LaunchSpec) -> BoxFuture<Result<SpawnedProcess, SpawnError>> {
         let root = self.root.clone();
+        let controls = Arc::clone(&self.controls);
         Box::pin(async move {
+            let mut spec = spec;
+            // A hook of the acceptance guest: the controls decide, then a shell exits as told.
+            if let [program, point] = spec.argv.as_slice()
+                && program == HOOK_PROGRAM
+            {
+                let point = match point.as_str() {
+                    "before_checkpoint" => HookPoint::BeforeCheckpoint,
+                    _ => HookPoint::AfterRestore,
+                };
+                let outcome = tokio::task::spawn_blocking(move || controls.run_hook(point))
+                    .await
+                    .map_err(refused)?;
+                let code = if outcome == HookOutcome::Failed { 1 } else { 0 };
+                spec.argv = vec!["/bin/sh".into(), "-c".into(), format!("exit {code}")];
+            }
             let Some((program, arguments)) = spec.argv.split_first() else {
                 return Err(refused("an empty argv"));
             };

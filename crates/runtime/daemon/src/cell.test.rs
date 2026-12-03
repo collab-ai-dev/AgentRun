@@ -377,7 +377,7 @@ fn a_failed_hint_waits_again_and_a_registration_required_answer_is_heard() {
     .unwrap();
     let catalog = agentrun_node::policies::PolicyCatalog::in_memory();
     let registration = Arc::new(super::Registration::default());
-    registration.accept();
+    registration.accept(None);
     let tenant = TenantId::parse("t0a1b2c3").unwrap();
     catalog.hint(tenant, Vec::new()).unwrap();
     let report = runtime.block_on(super::policy_pass(&catalog, &client, &registration));
@@ -424,7 +424,7 @@ fn an_archive_call_answered_registration_required_registers_the_node_again() {
     .unwrap()
     .with_registration(Arc::clone(&registration));
     // The link registered once; the archive calls share its client.
-    registration.accept();
+    registration.accept(None);
     assert!(registration.is_registered());
     let archives: CellArchives<SimBackend> = CellArchives::new(
         client.clone(),

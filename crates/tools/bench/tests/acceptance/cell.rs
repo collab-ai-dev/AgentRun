@@ -618,10 +618,12 @@ impl Cell {
                 "copies": copies,
                 "virtual_size": 8 * MIB,
                 "tools_release": release,
+                // The guest double answers the application running; a guest's ports are the
+                // host's, so readiness is a command the host runs.
                 "start": {
                     "argv": ["/usr/local/bin/app"],
                     "env": {},
-                    "readiness": {"probe": {"kind": "tcp", "port": 8080}, "period_ms": 100, "timeout_secs": 30},
+                    "readiness": {"probe": {"kind": "exec", "argv": ["true"]}, "period_ms": 100, "timeout_secs": 30},
                     "envd": true
                 }
             }),

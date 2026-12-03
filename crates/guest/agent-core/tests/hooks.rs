@@ -256,3 +256,29 @@ async fn a_key_answers_within_its_restore_and_runs_again_after_one() {
     .await;
     assert_eq!(record.spawns.lock().len(), 2);
 }
+
+#[tokio::test]
+async fn hooks_a_platform_hands_over_run_as_the_nodes_would() {
+    let (agent, record) = agent(AgentBounds::DEFAULT);
+    let preloaded = serde_json::from_value(json!({
+        "env": {},
+        "after_restore": exec_hook(&["exit", "0"], "sync", "ignore", 5000),
+    }))
+    .unwrap();
+    agent.set_hooks(preloaded).unwrap();
+    let mut client = Client::connect(&agent);
+    client.hello().await;
+    let answer = run(&mut client, "r1", "after_restore", 5000).await;
+    assert_eq!(answer.outcome, HookOutcome::Passed);
+    assert_eq!(record.spawns.lock().last().unwrap().argv, vec!["exit", "0"]);
+
+    // A set that breaks the points' rules is refused and the hooks held stay.
+    let broken = serde_json::from_value(json!({
+        "env": {},
+        "after_restore": exec_hook(&["exit", "0"], "sync", "ignore", 120_000),
+    }))
+    .unwrap();
+    assert!(agent.set_hooks(broken).is_err());
+    let answer = run(&mut client, "r2", "after_restore", 5000).await;
+    assert_eq!(answer.outcome, HookOutcome::Passed);
+}

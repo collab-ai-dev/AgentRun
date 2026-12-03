@@ -158,16 +158,43 @@ fn a_descriptor_the_node_cannot_restore_is_refused_before_any_read() {
 }
 
 #[test]
-fn held_sealed_and_empty_descriptors_are_refused_by_kind() {
-    let (_, resolver) = resolver();
+fn a_held_descriptor_reads_the_root_its_hold_imported_and_never_an_origin() {
+    let (asked, resolver) = resolver();
+    let artifact = ArtifactId::new_v7(false, tenant());
     let mut held =
         internal::AuthorizedArtifactDescriptor::new(internal::AuthorizedArtifactKind::Held);
-    held.held = Some(internal::HeldArtifactDescriptor::default());
+    held.held = Some(internal::HeldArtifactDescriptor {
+        artifact_id: artifact.to_string(),
+        kind: internal::ArtifactKind::Snapshot,
+        manifest_digest: format!("sha256:{}", "ab".repeat(32)),
+        tenant_id: tenant().to_string(),
+        cpu_template: "T2".to_owned(),
+        agent_wire: "1.3".to_owned(),
+        vcpus: 2,
+        mem_mib: 512,
+        disk_mib: 1_024,
+        root: format!("sha256:{}", "ef".repeat(32)),
+        ..internal::HeldArtifactDescriptor::default()
+    });
+    // The resolver's reader keeps no store: nothing was imported, and no origin is asked.
     let error = resolver.checkpoint(&held, sandbox(), u64::MAX).unwrap_err();
     assert_eq!(
         code(&error),
-        StatusCode::Internal(InternalCode::Unsupported)
+        StatusCode::Internal(InternalCode::ArtifactUnavailable)
     );
+    assert!(asked.reads.lock().is_empty());
+
+    // One the node cannot restore is refused before any read.
+    if let Some(descriptor) = held.held.as_mut() {
+        descriptor.cpu_template = "T1".to_owned();
+    }
+    let error = resolver.checkpoint(&held, sandbox(), u64::MAX).unwrap_err();
+    assert_eq!(code(&error), StatusCode::Internal(InternalCode::Infeasible));
+}
+
+#[test]
+fn sealed_and_empty_descriptors_are_refused_by_kind() {
+    let (_, resolver) = resolver();
 
     let mut sealed =
         internal::AuthorizedArtifactDescriptor::new(internal::AuthorizedArtifactKind::Sealed);

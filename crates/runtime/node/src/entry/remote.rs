@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use agentrun_artifact_format::DiskChainDocument;
 use agentrun_domain::{BootShape, Size};
-use agentrun_identity::{ArtifactId, OperationId, SandboxId, TenantId};
+use agentrun_identity::{ArtifactId, ObjectDigest, OperationId, SandboxId, TenantId};
 use agentrun_vmm_driver::Driver;
 
 use crate::engine::{CheckpointRecord, Core, Engine, SNAPSHOT_KIND};
@@ -215,6 +215,48 @@ fn install_imported(objects: &Path, store: &Path) {
     }
 }
 
+/// Links what an import fetched besides objects into the publication store at `published`:
+/// the root, under `roots/<name>`, and each chain document under `objects/<name>`, where a
+/// restore of a checkpoint only peers hold reads them.
+fn install_imported_documents(attempt: &Path, published: &Path, root: &ObjectDigest) {
+    let link = |from: &Path, to: &Path| {
+        if std::fs::symlink_metadata(to).is_ok() {
+            return;
+        }
+        let made = to
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::hard_link(from, to));
+        if let Err(error) = made {
+            tracing::warn!(file = %to.display(), %error, "an imported document was not linked");
+        }
+    };
+    link(
+        &attempt.join("root"),
+        &published
+            .join(agentrun_publication::store::ROOTS_DIR)
+            .join(root.to_string()),
+    );
+    let Ok(documents) = std::fs::read_dir(attempt.join("documents")) else {
+        return;
+    };
+    for entry in documents.flatten() {
+        let name = entry.file_name();
+        let Some(digest) = name
+            .to_str()
+            .and_then(|hex| ObjectDigest::parse(&format!("sha256:{hex}")).ok())
+        else {
+            continue;
+        };
+        link(
+            &entry.path(),
+            &published
+                .join(agentrun_publication::store::OBJECTS_DIR)
+                .join(agentrun_artifact_format::ObjectName::Content(digest).to_string()),
+        );
+    }
+}
+
 /// A disk of a remote checkpoint the publication stores as a chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteDisk {
@@ -393,9 +435,29 @@ impl<D: Driver + 'static> Engine<D> {
                 });
             }
         }
-        if !remote.files.is_empty() {
+        // An object the publication store holds whole (a hold's import installed it, or this
+        // node published it) is linked in place; the rest is fetched.
+        let data = core.settings.data_dir.as_path();
+        let mut wanted = Vec::with_capacity(remote.files.len());
+        for file in &remote.files {
+            let held = held_object(data, object_name_of(&file.digest), file.size);
+            let linked = held.is_some_and(|object| {
+                let path = staging.join(&file.name);
+                path.parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| {
+                        std::fs::hard_link(&object, &path)
+                            .or_else(|_| std::fs::copy(&object, &path).map(|_| ()))
+                    })
+                    .is_ok()
+            });
+            if !linked {
+                wanted.push(file.clone());
+            }
+        }
+        if !wanted.is_empty() {
             let fetched = core.remote.fetch(
-                &remote.files,
+                &wanted,
                 &staging,
                 u64::try_from(deadline_ms).unwrap_or(0),
                 Some(request.sandbox_id.tenant()),
@@ -621,12 +683,10 @@ impl<D: Driver + 'static> Engine<D> {
             Core::<D>::subsystem("remote process", "import a closure from a peer", error)
         })?;
         if let Some(root) = &core.settings.peer_imports {
-            let objects = root
-                .join("attempts")
-                .join(import.attempt.to_string())
-                .join("objects");
-            let store = core.settings.data_dir.join("published").join("objects");
-            install_imported(&objects, &store);
+            let attempt = root.join("attempts").join(import.attempt.to_string());
+            let published = core.settings.data_dir.join("published");
+            install_imported(&attempt.join("objects"), &published.join("objects"));
+            install_imported_documents(&attempt, &published, &imported.root);
         }
         Ok(imported)
     }

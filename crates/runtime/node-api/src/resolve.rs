@@ -6,8 +6,9 @@
 //! An authorized descriptor is checked from local state before anything is fetched: the agent
 //! wire major the checkpoint's guest speaks must be one the node restores, and its CPU template
 //! the node's own where the node states one; either refusal is `infeasible`. A `ready`
-//! descriptor is read from its root; a `held` one only peers hold, which this node does not
-//! import; a `sealed` or `committed` one only its producing node holds.
+//! descriptor is read from its root; a `held` one only peers hold, and its root is the one the
+//! hold imported into the node's publication store; a `sealed` or `committed` one only its
+//! producing node holds.
 
 use std::sync::Arc;
 
@@ -124,6 +125,53 @@ impl PublishedResolver {
     }
 }
 
+impl PublishedResolver {
+    /// A checkpoint only peers hold: the closure the hold imported, its root read from the
+    /// node's publication store; what the import left out is read from the holders.
+    fn held(
+        &self,
+        held: &internal::HeldArtifactDescriptor,
+        sandbox: SandboxId,
+        deadline_unix_ms: u64,
+    ) -> Result<(RemoteCheckpoint, Vec<RemoteDisk>), BoxError> {
+        self.check_local(&held.agent_wire, &held.cpu_template)
+            .map_err(boxed)?;
+        let artifact = agentrun_identity::ArtifactId::parse(&held.artifact_id)
+            .map_err(|error| boxed(NodeApiError::invalid(format!("artifact: {error}"))))?;
+        let manifest = ContentDigest::parse(&held.manifest_digest)
+            .map_err(|error| boxed(NodeApiError::invalid(format!("manifest digest: {error}"))))?;
+        let root = ObjectDigest::parse(&held.root)
+            .map_err(|error| boxed(NodeApiError::invalid(format!("root: {error}"))))?;
+        let chain = |chain: Option<&String>| -> Result<Option<ObjectDigest>, BoxError> {
+            chain
+                .map(|text| {
+                    ObjectDigest::parse(text).map_err(|error| {
+                        boxed(NodeApiError::invalid(format!("chain document: {error}")))
+                    })
+                })
+                .transpose()
+        };
+        let holders = held.holders.iter().filter_map(seed_peer).collect::<Vec<_>>();
+        self.reader
+            .checkpoint(&PublishedCheckpoint {
+                artifact,
+                manifest,
+                location: "",
+                reader: sandbox.tenant(),
+                sandbox,
+                rootfs_chain: chain(held.rootfs_chain.as_ref().map(|c| &c.document_digest))?,
+                memory_chain: chain(held.memory_chain.as_ref().map(|c| &c.document_digest))?,
+                cpu_template: &held.cpu_template,
+                size: Size::new(held.vcpus, held.mem_mib).ok(),
+                disk_mib: Some(held.disk_mib),
+                deadline_unix_ms,
+                holders: &holders,
+                held_root: Some(root),
+            })
+            .map_err(BoxError::new)
+    }
+}
+
 impl ArtifactResolver for PublishedResolver {
     fn checkpoint(
         &self,
@@ -132,10 +180,8 @@ impl ArtifactResolver for PublishedResolver {
         deadline_unix_ms: u64,
     ) -> Result<(RemoteCheckpoint, Vec<RemoteDisk>), BoxError> {
         let Some(ready) = &descriptor.ready else {
-            if descriptor.held.is_some() {
-                return Err(boxed(NodeApiError::unsupported(
-                    "a checkpoint only peers hold: this node imports no closure from a peer",
-                )));
+            if let Some(held) = &descriptor.held {
+                return self.held(held, sandbox, deadline_unix_ms);
             }
             if descriptor.sealed.is_some() || descriptor.committed.is_some() {
                 return Err(boxed(NodeApiError::refused(
@@ -189,6 +235,7 @@ impl ArtifactResolver for PublishedResolver {
                 disk_mib: ready.disk_mib,
                 deadline_unix_ms,
                 holders: &holders,
+                held_root: None,
             })
             .map_err(BoxError::new)
     }

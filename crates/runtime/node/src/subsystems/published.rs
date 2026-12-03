@@ -5,22 +5,26 @@
 //! disks the publication stores as chains, and what the checkpoint's record keeps.
 //!
 //! The root anchors the restore: it must bind the artifact and the manifest the descriptor
-//! names, and name the same disk and memory chains. A blob is read from the copy the root binds,
+//! names, and name the same disk and memory chains. The root of a checkpoint only peers hold is
+//! the one the hold imported into the node's publication store, read there by its name, as are
+//! the chain documents and objects the import installed. A blob is read from the copy the root binds,
 //! never through the store. Memory the publication stores as a chain is served by the remote
 //! process's memory device: the closure names the chain and its memory file is a hole.
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentrun_artifact_format::{
     ChainedFile, Closure, CopyEntry, DiskChainDocument, MemoryChainDocument, ObjectName,
-    PublicationRoot,
+    PublicationRoot, root_name,
 };
 use agentrun_domain::{BootShape, Size};
 use agentrun_error::BoxError;
 use agentrun_identity::{ArtifactId, ContentDigest, ObjectDigest, SandboxId, TenantId};
 use agentrun_node_channel::records::backing::Grant;
 use agentrun_node_channel::records::peer::{PeerSeed, SeedPeer};
+use agentrun_publication::store::{OBJECTS_DIR, ROOTS_DIR};
 use ahash::AHashMap;
 use parking_lot::Mutex;
 
@@ -88,6 +92,9 @@ pub struct PublishedCheckpoint<'a> {
     /// The nodes the descriptor names as holders of the checkpoint: a restore reads from them
     /// from its first read.
     pub holders: &'a [SeedPeer],
+    /// The root of a checkpoint only peers hold, which the hold imported into the node's
+    /// publication store: read there, by its name, and never from an origin.
+    pub held_root: Option<ObjectDigest>,
 }
 
 /// The most digests and the most peers one seed names.
@@ -149,6 +156,9 @@ pub struct PublishedReader {
     reads: Arc<dyn PublicationReads>,
     kept: Mutex<Kept>,
     limit: usize,
+    /// The node's publication store, where a hold's import keeps the roots and documents it
+    /// installed.
+    store: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for PublishedReader {
@@ -204,7 +214,19 @@ impl PublishedReader {
             reads,
             kept: Mutex::new(Kept::default()),
             limit,
+            store: None,
         }
+    }
+
+    /// The same reader finding what a hold imported in the publication store at `published`.
+    pub fn with_store(mut self, published: PathBuf) -> Self {
+        self.store = Some(published);
+        self
+    }
+
+    /// The bytes the publication store keeps under `relative`, where it keeps them.
+    fn stored(&self, relative: &Path) -> Option<Vec<u8>> {
+        std::fs::read(self.store.as_ref()?.join(relative)).ok()
     }
 
     /// The documents of the registered template `reference` names, read before
@@ -224,6 +246,23 @@ impl PublishedReader {
     }
 
     fn root(&self, asked: &PublishedCheckpoint<'_>) -> Result<Arc<[u8]>, EngineError> {
+        // A root only peers hold is the one the hold imported, checked against its name.
+        if let Some(name) = asked.held_root {
+            let relative = Path::new(ROOTS_DIR).join(name.to_string());
+            let bytes = self.stored(&relative).ok_or_else(|| {
+                unavailable(format!(
+                    "the root {name} of {}, which only peers hold, was not imported",
+                    asked.artifact
+                ))
+            })?;
+            if root_name(&bytes) != name {
+                return Err(unavailable(format!(
+                    "the imported root of {} is not {name}",
+                    asked.artifact
+                )));
+            }
+            return Ok(bytes.into());
+        }
         if let Some(bytes) = self.kept.lock().get(asked.location) {
             return Ok(bytes);
         }
@@ -328,9 +367,14 @@ impl PublishedReader {
         let document_of =
             |digest: ObjectDigest, what: &'static str| -> Result<Vec<u8>, EngineError> {
                 let name = ObjectName::Content(digest);
-                let document = match carried.get(&name) {
-                    Some(bytes) => bytes.to_vec(),
-                    None => self
+                // A document a hold imported is in the publication store.
+                let imported = asked
+                    .held_root
+                    .and_then(|_| self.stored(&Path::new(OBJECTS_DIR).join(name.to_string())));
+                let document = match (carried.get(&name), imported) {
+                    (Some(bytes), _) => bytes.to_vec(),
+                    (None, Some(bytes)) => bytes,
+                    (None, None) => self
                         .reads
                         .fetch_document(&object_key(root, name), asked.deadline_unix_ms)
                         .map_err(|error| EngineError::Subsystem {

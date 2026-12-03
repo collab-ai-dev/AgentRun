@@ -159,6 +159,18 @@ impl<P: GuestPlatform> Agent<P> {
         self.shared.supervisor.set_timings(timings);
     }
 
+    /// Holds `hooks` as a `set_hooks` request would hand them over: a platform that knows its
+    /// template's hooks before the node's first connection. A set that breaks the points' rules
+    /// is refused and the hooks held stay.
+    pub fn set_hooks(
+        &self,
+        hooks: agentrun_guest_wire::operations::SetHooksRequest,
+    ) -> Result<(), agentrun_guest_wire::AgentError> {
+        crate::hooks::check_set(&hooks)?;
+        self.shared.hooks.set(hooks);
+        Ok(())
+    }
+
     /// Whether every supervised liveness check is held now: the guest's filesystems are frozen,
     /// or a `before_checkpoint` hook holds the checks.
     pub fn checks_held(&self) -> bool {

@@ -57,6 +57,29 @@ fn the_incarnation_is_kept_for_the_host_s_boot() {
 }
 
 #[test]
+fn starts_that_race_serve_the_one_incarnation_kept() {
+    for _ in 0..20 {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(4);
+        let drawn: Vec<_> = std::thread::scope(|scope| {
+            let starts: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        host_boot(dir.path(), None).unwrap().instance
+                    })
+                })
+                .collect();
+            starts.into_iter().map(|start| start.join().unwrap()).collect()
+        });
+        assert!(drawn.windows(2).all(|pair| pair[0] == pair[1]), "{drawn:?}");
+        assert_eq!(host_boot(dir.path(), None).unwrap().instance, drawn[0]);
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "only the kept incarnation stays");
+    }
+}
+
+#[test]
 fn the_descriptor_need_grows_with_the_sandboxes_and_the_threads() {
     let mut configuration = NodeConfiguration::default();
     let dir = tempfile::tempdir().unwrap();

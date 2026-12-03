@@ -118,20 +118,34 @@ pub fn host_boot(run_dir: &Path, configured: Option<&str>) -> Result<StoreIdenti
             Ok(text) => {
                 InstanceId::parse(text.trim()).map_err(boxed("read the kept incarnation"))?
             }
-            Err(_) => {
-                let instance = InstanceId::from_uuid(Uuid::now_v7());
-                let staged = run_dir.join(".incarnation.tmp");
-                std::fs::write(&staged, instance.to_string())
-                    .and_then(|()| std::fs::rename(&staged, &path))
-                    .map_err(|error| DaemonError::io("keep the incarnation in", &path, error))?;
-                instance
-            }
+            Err(_) => keep_incarnation(run_dir, &path)?,
         },
     };
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
         .map(|text| text.trim().to_owned())
         .unwrap_or_else(|_| instance.to_string());
     Ok(StoreIdentity { instance, boot_id })
+}
+
+/// Keeps a new incarnation at `path`, unless another process of this boot kept one first: the
+/// staged file is the drawer's own and is linked into place only where none is, so two starts
+/// that race each serve the one incarnation kept.
+fn keep_incarnation(run_dir: &Path, path: &Path) -> Result<InstanceId> {
+    let drawn = InstanceId::from_uuid(Uuid::now_v7());
+    let staged = run_dir.join(format!(".incarnation.{drawn}.tmp"));
+    let kept = std::fs::write(&staged, drawn.to_string())
+        .and_then(|()| match std::fs::hard_link(&staged, path) {
+            Ok(()) => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                std::fs::read_to_string(path).map(Some)
+            }
+            Err(error) => Err(error),
+        });
+    let _ = std::fs::remove_file(&staged);
+    match kept.map_err(|error| DaemonError::io("keep the incarnation in", path, error))? {
+        None => Ok(drawn),
+        Some(text) => InstanceId::parse(text.trim()).map_err(boxed("read the kept incarnation")),
+    }
 }
 
 /// The host as the node measures it at start: its memory, its CPUs and the guest volume.
@@ -1006,6 +1020,7 @@ impl<B: Backend> ControlProcess<B> {
         )?);
         // The node encodes a running handoff's rounds into its own publication store.
         let rounds = RoundEncoder::of(&settings);
+        let published_store = settings.data_dir.join("published");
         let mut parts = EngineParts::new(settings, store, driver, node_identity, guest, assembly);
         // The host's memory as it stands now: the first admission reads no placeholder.
         if let Some(reading) = std::fs::read_to_string("/proc/meminfo")
@@ -1023,8 +1038,11 @@ impl<B: Backend> ControlProcess<B> {
         parts.sessions = Arc::clone(&net) as _;
         parts.remote = Arc::new(remote.clone());
         // A start of a published checkpoint the node does not hold reads its root through the
-        // remote process.
-        let published = Arc::new(PublishedReader::new(Arc::new(remote.clone())));
+        // remote process; one only peers hold, from what its hold imported into the store.
+        let published = Arc::new(
+            PublishedReader::new(Arc::new(remote.clone()))
+                .with_store(published_store),
+        );
         parts.publication = Arc::new(RemotePublication::new(remote).with_rounds(rounds));
         if let Some(archives) = archives {
             parts.archives = archives;

@@ -318,8 +318,16 @@ impl<B: agentrun_vmm_driver::Driver + 'static> ArchiveAuthority for CellArchives
         true
     }
 
+    /// A handoff goes to its target over the peer transport only where the cell holds the peer
+    /// endpoint the node states now: a target the cell names no endpoint to could import
+    /// nothing, and the closure would reach no origin either.
     fn handoffs_to_peers(&self) -> bool {
-        self.api.get().is_some_and(NodeApi::states_peer_endpoint)
+        let Some(peer) = self.api.get().and_then(NodeApi::peer_endpoint) else {
+            return false;
+        };
+        self.client
+            .registration()
+            .is_some_and(|registration| registration.states_peer(&peer))
     }
 
     fn commit(&self, attempt: &ArchiveAttempt) -> std::result::Result<ArchiveAnswer, BoxError> {
@@ -463,6 +471,9 @@ pub struct Registration {
     registered: AtomicBool,
     accepted: AtomicU64,
     required: Notify,
+    /// The peer endpoint the last accepted registration stated: the one the cell names to a
+    /// handoff's target.
+    peer: parking_lot::Mutex<Option<internal::NodePeerEndpoint>>,
 }
 
 impl Registration {
@@ -482,9 +493,21 @@ impl Registration {
         self.required.notify_one();
     }
 
-    fn accept(&self) {
+    fn accept(&self, peer: Option<internal::NodePeerEndpoint>) {
+        *self.peer.lock() = peer;
         self.accepted.fetch_add(1, Ordering::SeqCst);
         self.registered.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the cell holds `peer` as the node's peer endpoint: an accepted registration
+    /// stated it.
+    pub fn states_peer(&self, peer: &internal::NodePeerEndpoint) -> bool {
+        self.is_registered() && self.peer.lock().as_ref() == Some(peer)
+    }
+
+    /// Whether the endpoint the node states now differs from the one the cell holds.
+    fn peer_moved(&self, now: Option<&internal::NodePeerEndpoint>) -> bool {
+        self.peer.lock().as_ref() != now
     }
 }
 
@@ -503,12 +526,14 @@ pub fn registration_required(status: StatusCode, body: &[u8]) -> bool {
 }
 
 /// What one registration came to.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Registered {
     /// The cell accepted it and the node adopted its answer, holding these condemnations.
     Accepted {
         /// The condemnations the answer carried that the node now holds.
         condemnations: usize,
+        /// The peer endpoint the registration stated.
+        peer: Option<internal::NodePeerEndpoint>,
     },
     /// The tag names another node: the node drew another before the next registration.
     TagTaken,
@@ -988,10 +1013,16 @@ pub async fn register_once<D: agentrun_vmm_driver::Driver + 'static>(
         Err(error) => return Registered::Unanswered(format!("an undecodable answer: {error}")),
     };
     match api.adopt_registration(&answer).await {
-        Ok(condemnations) => Registered::Accepted { condemnations },
+        Ok(condemnations) => Registered::Accepted {
+            condemnations,
+            peer: request.peer,
+        },
         Err(error) => Registered::Refused(format!("the answer was not adopted: {error}")),
     }
 }
+
+/// How often a registered node checks that the cell holds the peer endpoint it states now.
+pub const PEER_RECHECK: Duration = Duration::from_secs(1);
 
 /// Registers until the cell accepts, then waits until a call is answered
 /// `node_registration_required` and registers again; ends at `stop`.
@@ -1009,9 +1040,14 @@ async fn register_loop<D: agentrun_vmm_driver::Driver + 'static>(
     let mut failures = 0u32;
     let mut taken = 0u32;
     loop {
-        if registration.is_registered() {
+        // A registered node registers again when a call asks, or when the peer endpoint it
+        // states moved (the remote process opened it after the registration, or opened
+        // another): the cell names it to handoffs' targets.
+        if registration.is_registered() && !registration.peer_moved(api.peer_endpoint().as_ref())
+        {
             tokio::select! {
                 () = registration.required.notified() => continue,
+                () = tokio::time::sleep(PEER_RECHECK) => continue,
                 () = stop.cancelled() => return,
             }
         }
@@ -1023,9 +1059,12 @@ async fn register_loop<D: agentrun_vmm_driver::Driver + 'static>(
             0
         };
         let wait = match &outcome {
-            Registered::Accepted { condemnations } => {
+            Registered::Accepted {
+                condemnations,
+                peer,
+            } => {
                 failures = 0;
-                registration.accept();
+                registration.accept(peer.clone());
                 tracing::info!(condemnations, tag = %api.engine().identity().node_tag(), "the cell accepted the node's registration");
                 continue;
             }

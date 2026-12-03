@@ -150,6 +150,7 @@ fn asked(artifact: ArtifactId, root: &PublicationRoot) -> PublishedCheckpoint<'s
         disk_mib: Some(64),
         deadline_unix_ms: u64::MAX,
         holders: &[],
+        held_root: None,
     }
 }
 
@@ -520,4 +521,49 @@ fn holders_are_seeded_before_the_root_is_read() {
 
 fn asked_plain(artifact: ArtifactId, root: &PublicationRoot) -> PublishedCheckpoint<'static> {
     asked(artifact, root)
+}
+
+#[test]
+fn a_root_only_peers_hold_is_read_where_the_hold_imported_it() {
+    let node = FakeNode::new();
+    let (disk, _) = node.publish_chain(4 << 20, 0, false);
+    let document = disk.document.clone();
+    let artifact = ArtifactId::new_v7(false, tenant());
+    let files: &[(&str, &[u8])] = &[("manifest.json", b"{}"), ("memory.img", &[7u8; 4096])];
+    let file = ChainedFile {
+        name: "drive-0.img".to_owned(),
+        size: 4 << 20,
+    };
+    let (root, stored) = root_of(artifact, files, &["manifest.json"], Some((file, &document)));
+    let name = agentrun_artifact_format::root_name(&stored);
+    let published = tempfile::tempdir().unwrap();
+    let (reads, reader) = reader_of(Vec::new());
+    let reader = reader.with_store(published.path().to_path_buf());
+    let mut held = asked(artifact, &root);
+    held.location = "";
+    held.held_root = Some(name);
+
+    // Nothing imported: unavailable, and no origin is asked.
+    assert!(reader.checkpoint(&held).is_err());
+    assert_eq!(reads.roots_read.load(Ordering::SeqCst), 0);
+
+    // The import's root and document, as the hold installs them.
+    let roots = published.path().join("roots");
+    std::fs::create_dir_all(&roots).unwrap();
+    std::fs::write(roots.join(name.to_string()), &stored).unwrap();
+    let objects = published.path().join("objects");
+    std::fs::create_dir_all(&objects).unwrap();
+    let document_name = ObjectName::Content(ObjectDigest::of_bytes(&document));
+    std::fs::write(objects.join(document_name.to_string()), &document).unwrap();
+    let (checkpoint, disks) = reader.checkpoint(&held).unwrap();
+    assert_eq!(checkpoint.artifact_id, artifact);
+    assert_eq!(disks.len(), 1);
+    assert_eq!(disks[0].document, document);
+    assert_eq!(checkpoint.files.len(), 1);
+    assert_eq!(reads.roots_read.load(Ordering::SeqCst), 0);
+    assert_eq!(reads.documents_read.load(Ordering::SeqCst), 0);
+
+    // An imported root that is not its name is refused.
+    std::fs::write(roots.join(name.to_string()), b"another root").unwrap();
+    assert!(reader.checkpoint(&held).is_err());
 }
