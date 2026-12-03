@@ -11,11 +11,12 @@ use std::time::Duration;
 
 use ahash::AHashMap;
 use parking_lot::Mutex;
-use postgres::config::Host;
+use postgres::config::{Host, SslMode};
 use postgres::error::SqlState;
 use postgres::types::{IsNull, ToSql, Type, to_sql_checked};
 use postgres::{Client, Config, NoTls, Statement};
 
+use super::postgres_tls::PostgresTls;
 use super::{Access, Clock, Cond, Lock, Order, Row, Select, Tx, Value};
 use crate::error::{
     BackendSnafu, CommitUnknownSnafu, ConfigSnafu, ContendedSnafu, LayoutMismatchSnafu, Result,
@@ -79,6 +80,8 @@ pub struct PostgresDatabase {
     config: Config,
     settings: PostgresSettings,
     idle: Mutex<Vec<Connection>>,
+    /// The connector of the `tls` transport; cleartext where `None`.
+    tls: Option<PostgresTls>,
     /// The clock a transaction reads its time from; the database server's where `None`.
     clock: Option<Arc<dyn Clock>>,
 }
@@ -108,8 +111,20 @@ impl fmt::Debug for PostgresDatabase {
     }
 }
 
+/// An error with each of its causes: the driver's own text names only the kind of failure.
+fn describe(error: &postgres::Error) -> String {
+    let mut reason = error.to_string();
+    let mut cause = std::error::Error::source(error);
+    while let Some(next) = cause {
+        reason.push_str(": ");
+        reason.push_str(&next.to_string());
+        cause = next.source();
+    }
+    reason
+}
+
 fn classify(error: postgres::Error) -> StoreError {
-    let reason = error.to_string();
+    let reason = describe(&error);
     if error.is_closed() {
         return UnavailableSnafu { reason }.build();
     }
@@ -319,12 +334,29 @@ impl PostgresDatabase {
             }
             .build()
         })?;
-        match &settings.transport {
-            Transport::Tls { .. } => {
-                return ConfigSnafu {
-                    reason: "the tls transport is not built into this store yet; use trusted-proxy or loopback-cleartext".to_owned(),
+        let tls = match &settings.transport {
+            Transport::Tls { ca_file } => {
+                if config
+                    .get_hosts()
+                    .iter()
+                    .any(|h| matches!(h, Host::Unix(_)))
+                {
+                    return ConfigSnafu {
+                        reason: "the tls transport names a Unix socket host".to_owned(),
+                    }
+                    .fail();
                 }
-                .fail();
+                if config.get_ssl_mode() == SslMode::Disable {
+                    return ConfigSnafu {
+                        reason:
+                            "the connection string sets sslmode=disable, and the transport is tls"
+                                .to_owned(),
+                    }
+                    .fail();
+                }
+                // Never a cleartext fallback: a server that refuses TLS is not reached.
+                config.ssl_mode(SslMode::Require);
+                Some(PostgresTls::from_ca_file(ca_file)?)
             }
             Transport::LoopbackCleartext => {
                 if config.get_hosts().is_empty() || !config.get_hosts().iter().all(is_loopback) {
@@ -333,9 +365,10 @@ impl PostgresDatabase {
                     }
                     .fail();
                 }
+                None
             }
-            Transport::TrustedProxy => {}
-        }
+            Transport::TrustedProxy => None,
+        };
         config
             .connect_timeout(CONNECT_TIMEOUT)
             .keepalives(true)
@@ -351,6 +384,7 @@ impl PostgresDatabase {
             config,
             settings,
             idle: Mutex::new(Vec::new()),
+            tls,
             clock: None,
         };
         let mut conn = db.connect()?;
@@ -361,7 +395,11 @@ impl PostgresDatabase {
     }
 
     fn connect(&self) -> Result<Connection> {
-        let client = self.config.connect(NoTls).map_err(classify)?;
+        let client = match &self.tls {
+            Some(tls) => self.config.connect(tls.clone()),
+            None => self.config.connect(NoTls),
+        }
+        .map_err(classify)?;
         Ok(Connection {
             client,
             statements: AHashMap::new(),

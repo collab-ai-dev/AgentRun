@@ -8,6 +8,7 @@ use crate::error::{InvariantSnafu, Result};
 use crate::schema::{Table, TableDef};
 
 pub mod postgres;
+mod postgres_tls;
 pub mod sqlite;
 
 /// One value of a column.

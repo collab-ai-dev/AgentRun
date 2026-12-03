@@ -876,6 +876,8 @@ def gate_store_postgres():
         run([os.path.join(tools, "pg_ctl"), "-D", data, "-l", os.path.join(scratch, "server.log"), "-o", options, "-w", "start"], capture=True)
         try:
             env = dict(ENV, AGENTRUN_TEST_POSTGRES_URL=f"postgresql://agentrun@127.0.0.1:{port}/postgres")
+            # The TLS transport's test starts a server of its own, with TLS, from the same install.
+            env["AGENTRUN_TEST_POSTGRES_BIN"] = tools
             # Every test of the store, each harness in a schema of its own, one test at a time: on
             # PostgreSQL a reader's horizon is one below its snapshot's xmin, which any transaction
             # of the cluster holds back, so a test that reads its own write must not share the
