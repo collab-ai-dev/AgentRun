@@ -361,5 +361,8 @@ fn a_handoff_keeps_its_root_for_the_peers_and_stores_nothing_in_the_origin() {
         assert!(decoded.copy_of(&object.name).is_some(), "{}", object.name);
     }
     // Held again (a step sent again), the same root.
-    assert_eq!(hold_for_peers(&bed.store, &bed.journal, &order).unwrap(), root);
+    assert_eq!(
+        hold_for_peers(&bed.store, &bed.journal, &order).unwrap(),
+        root
+    );
 }

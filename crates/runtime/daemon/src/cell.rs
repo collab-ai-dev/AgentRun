@@ -703,8 +703,7 @@ pub fn members_due(
     match written {
         None => true,
         Some((last, earliest_expiry)) => {
-            last != members
-                || now_unix.saturating_add(MEMBERS_REWRITE.as_secs()) >= earliest_expiry
+            last != members || now_unix.saturating_add(MEMBERS_REWRITE.as_secs()) >= earliest_expiry
         }
     }
 }
@@ -775,7 +774,10 @@ pub async fn keep_members(
                 .map(|entry| {
                     (
                         entry["endpoint"].as_str().unwrap_or_default().to_owned(),
-                        entry["node_instance"].as_str().unwrap_or_default().to_owned(),
+                        entry["node_instance"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
                     )
                 })
                 .collect();

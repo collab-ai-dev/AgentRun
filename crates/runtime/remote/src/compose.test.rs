@@ -404,7 +404,10 @@ fn an_import_links_what_the_node_holds_already_and_fetches_only_the_rest() {
     // A hold sent again (a commit retried) must not fetch a closure the node imported or
     // published before: the import links from the hydration store, the publication store, and
     // where the node installs what it imported.
-    let hydrated = vec![PathBuf::from("/data0/hydrated"), PathBuf::from("/data1/hydrated")];
+    let hydrated = vec![
+        PathBuf::from("/data0/hydrated"),
+        PathBuf::from("/data1/hydrated"),
+    ];
     let dirs = import_object_dirs(
         &hydrated,
         Path::new("/data0/artifacts/published/objects"),

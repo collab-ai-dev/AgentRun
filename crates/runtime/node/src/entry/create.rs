@@ -446,9 +446,18 @@ impl<D: Driver + 'static> Engine<D> {
         // delivered; the start's own environment is every sandbox's defaults beneath the
         // create's.
         let start = (admitted.entry.record.start.kind == agentrun_node_store::StartKind::Boot)
-            .then(|| admitted.entry.record.start.template_version.as_deref())
-            .flatten()
-            .and_then(|reference| self.template_start(reference));
+            .then(|| {
+                options.start.clone().or_else(|| {
+                    admitted
+                        .entry
+                        .record
+                        .start
+                        .template_version
+                        .as_deref()
+                        .and_then(|reference| self.template_start(reference))
+                })
+            })
+            .flatten();
         let mut environment = start
             .as_ref()
             .map(crate::entry::register::start_environment)

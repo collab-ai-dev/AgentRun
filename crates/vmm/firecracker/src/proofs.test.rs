@@ -80,7 +80,10 @@ fn the_hotplug_guest_keeps_a_process_alive_on_the_tools_root() {
     let (kernel, init) = line.split_once(" -- ").unwrap();
     assert!(kernel.contains("root=/dev/vda ro"), "{kernel}");
     assert!(kernel.contains("rootfstype=erofs"), "{kernel}");
-    assert!(kernel.contains("memhp_default_state=online_movable"), "{kernel}");
+    assert!(
+        kernel.contains("memhp_default_state=online_movable"),
+        "{kernel}"
+    );
     assert!(kernel.contains("init=/agentrun/bin/sh"), "{kernel}");
     assert!(init.starts_with("-c \"") && init.ends_with('"'), "{init}");
 }
@@ -89,7 +92,11 @@ fn the_hotplug_guest_keeps_a_process_alive_on_the_tools_root() {
 fn a_hotplug_step_is_judged_by_the_plugged_size() {
     assert_eq!(
         hotplug_verdict(Some(128), Some(0)),
-        (true, true, "one 128 MiB step plugged and unplugged".to_owned())
+        (
+            true,
+            true,
+            "one 128 MiB step plugged and unplugged".to_owned()
+        )
     );
     let (grow, shrink, why) = hotplug_verdict(Some(128), Some(64));
     assert!(grow && !shrink, "{why}");

@@ -436,3 +436,47 @@ fn a_restore_reads_each_overlay_image_from_this_node_s_decoded_store() {
         "/var/lib/source/system/decoded/sha256-00.img"
     );
 }
+
+#[test]
+fn a_version_s_start_shapes_its_vm() {
+    let node = node();
+    let published = publish(&node, 1);
+    let mut template = RegisteredTemplate::from_reference(&published.reference).unwrap();
+    template.start = Some(serde_json::json!({
+        "argv": ["srv"],
+        "env": {},
+        "readiness": {"probe": {"kind": "tcp", "port": 80}, "period_ms": 100, "timeout_secs": 5},
+        "disk_atime": "relatime",
+        "hooks": {
+            "after_restore": {
+                "action": {"kind": "exec", "argv": ["srv", "--warm"]},
+                "mode": "sync",
+                "on_failure": "ignore",
+                "timeout_ms": 1_000,
+            },
+        },
+    }));
+    let root = read_registered(&reads(&node), template.clone(), u64::MAX).unwrap();
+    let pull = node.engine().registered_pull(root).unwrap();
+    assert!(pull.template.hooks.after_restore);
+    assert!(!pull.template.hooks.before_checkpoint);
+    assert_eq!(pull.template.spec.disk_atime, DiskAtime::Relatime);
+    assert!(!pull.template.spec.sentry);
+    assert_eq!(pull.template.boot_args, "console=off");
+
+    // A sentry start boots the sentry's line; a start that names no readiness is refused.
+    let mut sentry = template.clone();
+    sentry.start = Some(serde_json::json!({"argv": [], "env": {}, "sentry": true}));
+    let root = read_registered(&reads(&node), sentry, u64::MAX).unwrap();
+    match node.engine().registered_pull(root) {
+        Ok(pull) => {
+            assert!(pull.template.spec.sentry);
+            assert_ne!(pull.template.boot_args, "console=off");
+        }
+        Err(error) => assert!(error.to_string().contains("sentry"), "{error}"),
+    }
+    let mut unready = template;
+    unready.start = Some(serde_json::json!({"argv": ["srv"], "env": {}}));
+    let root = read_registered(&reads(&node), unready, u64::MAX).unwrap();
+    assert!(node.engine().registered_pull(root).is_err());
+}

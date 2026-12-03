@@ -386,6 +386,7 @@ fn registered_pull<D: Driver + 'static>(
     template: &internal::RegisteredTemplateRef,
     reference: &str,
     budget: std::time::Duration,
+    start: Option<&serde_json::Value>,
 ) -> Result<Option<agentrun_node::TemplatePull>> {
     if engine.holds_template(reference) {
         return Ok(None);
@@ -395,7 +396,10 @@ fn registered_pull<D: Driver + 'static>(
         .context(crate::error::ResolveSnafu {
             what: "a registered template",
         })
-        .and_then(|root| Ok(engine.registered_pull(root)?));
+        .and_then(|mut root| {
+            root.template.start = start.cloned();
+            Ok(engine.registered_pull(root)?)
+        });
     if let Err(error) = &pulled {
         tracing::warn!(template = %reference, %error, "a registered template's pull is refused");
     }
@@ -435,7 +439,14 @@ pub(crate) fn start_workload<D: Driver + 'static>(
                 let StartSource::Template { reference } = &create.source else {
                     return Err(NodeApiError::invalid("a boot names its template"));
                 };
-                registered_pull(engine, resolver, &template, reference, create.budget)?
+                registered_pull(
+                    engine,
+                    resolver,
+                    &template,
+                    reference,
+                    create.budget,
+                    options.start.as_ref(),
+                )?
             }
             Some(Registered::Snapshot(_)) => {
                 return Err(NodeApiError::invalid("warm stock is built by a boot"));
@@ -449,7 +460,15 @@ pub(crate) fn start_workload<D: Driver + 'static>(
             let StartSource::Template { reference } = &create.source else {
                 return Err(NodeApiError::invalid("a boot names its template"));
             };
-            match registered_pull(engine, resolver, &template, reference, create.budget)? {
+            let pulled = registered_pull(
+                engine,
+                resolver,
+                &template,
+                reference,
+                create.budget,
+                options.start.as_ref(),
+            )?;
+            match pulled {
                 Some(pull) => Ok(engine.create_pulling_with(create, pull, offer, options)?),
                 None => Ok(engine.create_placed(create, offer, options)?),
             }

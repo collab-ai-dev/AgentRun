@@ -101,6 +101,9 @@ pub struct RegisteredTemplate {
     pub tools: Option<PinnedTools>,
     /// The kernel the version pins.
     pub kernel: Option<PoolPin>,
+    /// The version's start, in the template start's shape, where the start carries it: its
+    /// sentry, its hooks and its disks' access times shape the VM.
+    pub start: Option<serde_json::Value>,
 }
 
 fn invalid(what: impl Into<String>) -> EngineError {
@@ -195,6 +198,7 @@ impl RegisteredTemplate {
             lower_manifests,
             tools,
             kernel,
+            start: None,
         })
     }
 
@@ -367,6 +371,68 @@ fn decode(bytes: &[u8]) -> Result<DiskChainDocument> {
         .map_err(|error| unavailable(format!("a template's chain does not decode: {error}")))
 }
 
+/// What a version's start makes of its VM: the sentry's boot line, the hooks a capture and a
+/// restore run, and the access-time mode of its writable disks.
+struct StartShape {
+    boot_args: Option<String>,
+    hooks: TemplateHooks,
+    disk_atime: agentrun_vmm_ir::DiskAtime,
+}
+
+impl StartShape {
+    /// The shape `start` asks of a VM of `runtime` over `base`; none keeps the base's.
+    fn of(
+        start: Option<&serde_json::Value>,
+        runtime: GuestRuntime,
+        base: &crate::entry::GuestBase,
+    ) -> Result<Self> {
+        let Some(start) = start else {
+            return Ok(StartShape {
+                boot_args: None,
+                hooks: TemplateHooks::default(),
+                disk_atime: base.disk_atime,
+            });
+        };
+        crate::entry::register::application_of(start)?;
+        let hooks = crate::entry::register::hooks_of(start)?;
+        let declared = |point: &str| {
+            hooks
+                .as_ref()
+                .and_then(|hooks| serde_json::to_value(hooks).ok())
+                .is_some_and(|hooks| hooks.get(point).is_some_and(|hook| !hook.is_null()))
+        };
+        let hooks = TemplateHooks {
+            before_checkpoint: declared("before_checkpoint"),
+            after_restore: declared("after_restore"),
+        };
+        let disk_atime = match start.get("disk_atime").and_then(serde_json::Value::as_str) {
+            None => base.disk_atime,
+            Some("relatime") => agentrun_vmm_ir::DiskAtime::Relatime,
+            Some(other) => return Err(invalid(format!("a start's disk_atime {other}"))),
+        };
+        let boot_args = match crate::entry::register::sentry_of(Some(start))? {
+            None => None,
+            Some(sentry) => {
+                if runtime.os != GuestOs::Linux || runtime.architecture != GuestArch::X86_64 {
+                    return Err(EngineError::refused(agentrun_launch::Refusal::new(
+                        agentrun_launch::RefusalCode::NodeInfeasible,
+                        "a sentry guest is an x86_64 Linux guest",
+                    )));
+                }
+                Some(crate::entry::register::sentry_boot_line(
+                    &base.boot_args,
+                    &sentry,
+                )?)
+            }
+        };
+        Ok(StartShape {
+            boot_args,
+            hooks,
+            disk_atime,
+        })
+    }
+}
+
 impl<D: Driver + 'static> Engine<D> {
     /// The pull of the registered template `root` names: its VM over the decoded root and
     /// images and the pinned tools, and what the pull fetches.
@@ -459,6 +525,7 @@ impl<D: Driver + 'static> Engine<D> {
                 "the pinned tools image serves another architecture than the root's",
             ));
         }
+        let shape = StartShape::of(template.start.as_ref(), runtime, base)?;
         let size = base.default_size;
         let boot =
             BootShape::at_create(size, None, None).map_err(|error| invalid(error.to_string()))?;
@@ -491,8 +558,8 @@ impl<D: Driver + 'static> Engine<D> {
             nics: Vec::new(),
             metadata_service: false,
             free_page_hinting: base.free_page_hinting,
-            disk_atime: base.disk_atime,
-            sentry: false,
+            disk_atime: shape.disk_atime,
+            sentry: shape.boot_args.is_some(),
         };
         let description = VmDescription::new(spec.clone())
             .map_err(|error| invalid(format!("the template's VM: {error}")))?;
@@ -516,8 +583,8 @@ impl<D: Driver + 'static> Engine<D> {
                 spec,
                 disk_mib: upper.virtual_size.div_ceil(1 << 20),
                 kernel,
-                boot_args: base.boot_args.clone(),
-                hooks: TemplateHooks::default(),
+                boot_args: shape.boot_args.unwrap_or_else(|| base.boot_args.clone()),
+                hooks: shape.hooks,
                 agent_wire: tools.agent_wire.major,
                 network_adapter_profile_version: base.network_adapter_profile_version,
             },

@@ -159,7 +159,10 @@ fn a_checkpoint_only_its_peers_hold_restores_from_a_held_descriptor() {
         vcpus: Some(2),
         mem_mib: Some(256),
         disk_mib: Some(1024),
-        held: Some(internal::PeerHeld::new(root.to_owned(), vec![holder.clone()])),
+        held: Some(internal::PeerHeld::new(
+            root.to_owned(),
+            vec![holder.clone()],
+        )),
         ..internal::InternalArtifactRecord::default()
     };
     let view = crate::nodes::NodeTable::new().view();

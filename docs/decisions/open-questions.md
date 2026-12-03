@@ -328,6 +328,19 @@ out, the root (its copies minted once and kept in the step's plan, so a step sen
 `published/roots/<digest>` for the range provider, nothing is stored in the origin, and the job ends published with that root and no
 location or copies, so the commit binds no copy and names no durable location. **Still open**: the root of such a handoff binds copies
 no origin holds; a later archive of the moved sandbox publishes its own closure, but nothing reads those copies.)*
+*(Since, readings taken: the cell's restore of such a handoff names its checkpoint by a `held` descriptor (root and holders) where the
+store keeps no durable location, and the target restores the closure its hold imported. A node that states no peer endpoint to its
+cell (its holders are named by node and no target's hold imports from it) still sends a handoff's publication to the origin, since
+"where none states a peer endpoint, the restore reads it from the origin". Imports of one closure take turns in the remote process,
+so a hold the cell sends again links what the first import installed. **Still open**: a target whose hold could not import (a
+peer unreachable within the stop) has nothing to restore from, and the cell then tries its next candidate, which holds nothing
+either unless it is the source; and the closure travels dense, so a sparse 1 GiB disk costs a 1 GiB transfer inside the stop.)*
+
+*(Found on Firecracker, reading taken: a checkpoint names each overlay lower image where the node that captured it decoded it,
+`<its data directory>/decoded/<name>`, so a restore on another node opened a path of that node (outside its jail, and on a real
+cell not present at all). A restore now points each image at the same name in its own decoded store, which holds every template
+image it registered; one it does not hold is left as named and the restore fails. A drive that stands on a served device opens
+it through a node the driver makes in the run directory, as the memory device does, never through `/dev`.)*
 
 ### A registered template's pull names no root and no copies
 

@@ -103,7 +103,9 @@ pub fn import_object_dirs(
     let mut dirs = hydration_dirs.to_vec();
     dirs.push(store_objects.to_path_buf());
     if let Some(data) = imports_root.parent() {
-        let installed = INSTALLED_OBJECTS.iter().fold(data.to_path_buf(), |dir, part| dir.join(part));
+        let installed = INSTALLED_OBJECTS
+            .iter()
+            .fold(data.to_path_buf(), |dir, part| dir.join(part));
         if !dirs.contains(&installed) {
             dirs.push(installed);
         }
@@ -255,7 +257,8 @@ pub async fn compose<P: DevicePlane + 'static>(
             |dir| dir.join(IMPORTS_DIR),
         );
     let peer_client = Arc::clone(&client);
-    let object_dirs = import_object_dirs(&composition.hydration_dirs, &store.objects(), &imports_root);
+    let object_dirs =
+        import_object_dirs(&composition.hydration_dirs, &store.objects(), &imports_root);
     let imports = PeerImports::new(
         client,
         imports_root,

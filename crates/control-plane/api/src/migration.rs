@@ -1120,12 +1120,13 @@ impl ApiService {
         let Some(mut ready) = convert::ready_descriptor(&readable) else {
             // A handoff publishes to no origin: its checkpoint only its peers hold, and the
             // target imported it at its hold.
-            let held = held_descriptor(&artifact, peers, &self.nodes().view()).ok_or_else(|| {
-                ApiError::refused(
-                    PublicCode::ArtifactUnavailable,
-                    "the checkpoint has no durable location to restore from",
-                )
-            })?;
+            let held =
+                held_descriptor(&artifact, peers, &self.nodes().view()).ok_or_else(|| {
+                    ApiError::refused(
+                        PublicCode::ArtifactUnavailable,
+                        "the checkpoint has no durable location to restore from",
+                    )
+                })?;
             return Ok(internal::AuthorizedArtifactDescriptor {
                 kind: internal::AuthorizedArtifactKind::Held,
                 sealed: None,

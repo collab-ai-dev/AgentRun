@@ -129,7 +129,10 @@ async fn imports_of_one_closure_take_turns_and_wait_no_longer_than_their_deadlin
     let error = imports.import(again).await.unwrap_err();
     assert!(error.to_string().contains("deadline"), "{error}");
     assert!(started.elapsed() >= std::time::Duration::from_millis(200));
-    assert!(!dir.path().join("attempts").exists(), "nothing is bound while it waits");
+    assert!(
+        !dir.path().join("attempts").exists(),
+        "nothing is bound while it waits"
+    );
     drop(held);
     drop(first);
     // Every turn ended: the next asks forget them.

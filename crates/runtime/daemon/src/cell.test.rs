@@ -494,8 +494,16 @@ fn the_members_are_read_every_two_seconds_and_written_when_they_change() {
     assert!(members_due(Some((one.as_slice(), expiry)), &two, now + 2));
     // The same members, their entries near their expiry: written again.
     let ahead = MEMBERS_REWRITE.as_secs();
-    assert!(!members_due(Some((one.as_slice(), expiry)), &one, expiry - ahead - 1));
-    assert!(members_due(Some((one.as_slice(), expiry)), &one, expiry - ahead));
+    assert!(!members_due(
+        Some((one.as_slice(), expiry)),
+        &one,
+        expiry - ahead - 1
+    ));
+    assert!(members_due(
+        Some((one.as_slice(), expiry)),
+        &one,
+        expiry - ahead
+    ));
     // The wall clock stepped past the written entries (a host that slept): written at once,
     // not a minute of monotonic time later.
     assert!(members_due(Some((one.as_slice(), expiry)), &one, now + 600));

@@ -658,7 +658,10 @@ impl Backend for FirecrackerDriver {
         }
         let choice = configuration.vmm.firecracker.memory_device;
         let (proved, found) = match choice {
-            Choice::Off => (false, "turned off by vmm.firecracker.memory_device".to_owned()),
+            Choice::Off => (
+                false,
+                "turned off by vmm.firecracker.memory_device".to_owned(),
+            ),
             Choice::Auto | Choice::On => memory_device_proof(self, kernel, configuration),
         };
         let shown = match choice {
@@ -666,7 +669,12 @@ impl Backend for FirecrackerDriver {
             Choice::On => "on",
             Choice::Off => "off",
         };
-        decided(HostCapability::FirecrackerMemoryDevice, shown, proved, &found);
+        decided(
+            HostCapability::FirecrackerMemoryDevice,
+            shown,
+            proved,
+            &found,
+        );
         self.set_memory_device_proved(proved);
         let (grow, shrink, found) = match configuration.vmm.tools_drive.as_deref() {
             Some(tools) => memory_hotplug_proof(self, kernel, tools, configuration),
@@ -676,8 +684,18 @@ impl Backend for FirecrackerDriver {
                 "no proof ran: vmm.tools_drive names no tools drive".to_owned(),
             ),
         };
-        decided(HostCapability::FirecrackerMemoryHotplug, "auto", grow, &found);
-        decided(HostCapability::FirecrackerMemoryUnplug, "auto", grow && shrink, &found);
+        decided(
+            HostCapability::FirecrackerMemoryHotplug,
+            "auto",
+            grow,
+            &found,
+        );
+        decided(
+            HostCapability::FirecrackerMemoryUnplug,
+            "auto",
+            grow && shrink,
+            &found,
+        );
         self.set_memory_hotplug_proved(grow, shrink);
     }
 }
@@ -695,7 +713,12 @@ fn memory_device_proof(
     let file = dir.join("memory-device.json");
     let key = match proofs::proof_key(&config.binary, kernel) {
         Ok(key) => key,
-        Err(error) => return (false, format!("the binary or kernel is unreadable: {error}")),
+        Err(error) => {
+            return (
+                false,
+                format!("the binary or kernel is unreadable: {error}"),
+            );
+        }
     };
     if let Some(kept) = proofs::kept_answer(&file, &key) {
         return (kept.proved, format!("kept: {}", kept.found));

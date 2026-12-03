@@ -8,16 +8,24 @@ use super::{repoint, served_aliases};
 
 /// A block device node of this host, if it has one.
 fn some_block_device() -> Option<PathBuf> {
-    fs::read_dir("/dev").ok()?.flatten().map(|entry| entry.path()).find(|path| {
-        fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_block_device())
-    })
+    fs::read_dir("/dev")
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_block_device())
+        })
 }
 
 #[test]
 fn only_an_alias_of_a_block_device_is_a_served_device() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("drive-1.writer"), b"").unwrap();
-    symlink(dir.path().join("drive-1.writer"), dir.path().join("drive-1.base")).unwrap();
+    symlink(
+        dir.path().join("drive-1.writer"),
+        dir.path().join("drive-1.base"),
+    )
+    .unwrap();
     symlink("/nowhere", dir.path().join("drive-3.device")).unwrap();
     // A host without a block device node still checks that nothing else is taken.
     let Some(device) = some_block_device() else {

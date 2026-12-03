@@ -36,6 +36,10 @@ fn a_staged_capture_is_found_at_its_final_name_with_its_memory_moved() {
 #[test]
 fn another_capture_is_not_the_held_one() {
     let capture = held("/data/checkpoints/.c1.tmp");
-    assert!(capture.placed_at(Path::new("/data/checkpoints/c2")).is_none());
+    assert!(
+        capture
+            .placed_at(Path::new("/data/checkpoints/c2"))
+            .is_none()
+    );
     assert!(capture.placed_at(Path::new("/other/c1")).is_none());
 }

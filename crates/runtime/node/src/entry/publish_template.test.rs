@@ -221,6 +221,7 @@ fn source(node: &FakeNode) -> RegisteredRoot {
             lower_manifests: vec![serde_json::from_slice(encoded.manifest.bytes()).unwrap()],
             tools: None,
             kernel: None,
+            start: None,
         },
         root: upper.document.bytes().to_vec(),
         images: vec![encoded.document.bytes().to_vec()],

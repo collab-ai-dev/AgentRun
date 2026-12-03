@@ -240,7 +240,12 @@ pub fn memory_device(
     let state = dir.join("proof.vmstate");
     let memory = dir.join("proof.memory");
     let clear = || {
-        for name in ["proof.vmstate", "proof.memory", "proof-a.vsock", "proof-b.vsock"] {
+        for name in [
+            "proof.vmstate",
+            "proof.memory",
+            "proof-a.vsock",
+            "proof-b.vsock",
+        ] {
             let _ = fs::remove_file(dir.join(name));
         }
     };
@@ -512,7 +517,11 @@ pub fn memory_hotplug(
         }
     }
     // The first step is asked again until the guest's driver takes it, within the boot's bound.
-    let plugged = step_to(&vmm, HOTPLUG_STEP_MIB, HOTPLUG_BOOT_BOUND + HOTPLUG_STEP_BOUND);
+    let plugged = step_to(
+        &vmm,
+        HOTPLUG_STEP_MIB,
+        HOTPLUG_BOOT_BOUND + HOTPLUG_STEP_BOUND,
+    );
     let unplugged = match plugged {
         Some(HOTPLUG_STEP_MIB) => step_to(&vmm, 0, HOTPLUG_STEP_BOUND),
         _ => None,

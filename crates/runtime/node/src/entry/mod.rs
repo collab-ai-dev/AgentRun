@@ -306,6 +306,10 @@ pub struct StartOptions {
     pub diagnostics: Option<DiagnosticsAsk>,
     /// The start's toolkit mounts and export path, served over the native network.
     pub toolkits: toolkits::ToolkitStart,
+    /// The start a registered template's version carries, in the template start's shape: a
+    /// boot launches its application and hands its hooks over. None takes the start of the
+    /// template the node's configuration registered.
+    pub start: Option<serde_json::Value>,
 }
 
 /// The tenancy and the lease of an archived resume's restore on its target node.
@@ -332,6 +336,7 @@ impl StartOptions {
             && !self.restart_application
             && self.diagnostics.is_none()
             && self.toolkits.is_empty()
+            && self.start.is_none()
     }
 }
 
