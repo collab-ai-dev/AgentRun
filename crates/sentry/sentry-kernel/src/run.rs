@@ -120,23 +120,35 @@ fn settle_file_answers(ctx: &mut ThreadContext) {
     if held == 0 {
         return;
     }
-    let work = ctx.thread.work();
-    let (_, files, write) = ctx.thread.filter_allows();
-    if held & published::FILE_CALLS != 0 {
-        let keep = (work == 0 || (work == SECCOMP_FILTER && files))
-            && !ctx.thread.creds.in_child_userns()
-            && !io::async_signals_regular_io(&ctx.kernel);
-        if !keep {
-            for call in [nr::READ, nr::PREAD64, nr::LSEEK, nr::FSTAT] {
-                ctx.space.publish(u64::from(call), None);
-            }
-            ctx.answers.published &= !published::FILE_CALLS;
+    if held & published::FILE_CALLS != 0 && !may_have_file_answers(ctx) {
+        for call in [nr::READ, nr::PREAD64, nr::LSEEK, nr::FSTAT] {
+            ctx.space.publish(u64::from(call), None);
         }
+        ctx.answers.published &= !published::FILE_CALLS;
     }
-    if held & published::SINK_WRITE != 0 && !(work == 0 || (work == SECCOMP_FILTER && write)) {
+    if held & published::SINK_WRITE != 0 && !may_have_sink_answer(ctx) {
         ctx.space.publish(u64::from(nr::WRITE), None);
         ctx.answers.published &= !published::SINK_WRITE;
     }
+}
+
+/// Whether the thread may have the four file answers: no work bit, or only a filter that always
+/// allows the four calls whatever their arguments; not in a child user namespace (the sentry
+/// writes that namespace's IDs into an `fstat`); and no file with `O_ASYNC` of every kind.
+pub fn may_have_file_answers(ctx: &ThreadContext) -> bool {
+    let work = ctx.thread.work();
+    let (_, files, _) = ctx.thread.filter_allows();
+    (work == 0 || (work == SECCOMP_FILTER && files))
+        && !ctx.thread.creds.in_child_userns()
+        && !io::async_signals_regular_io(&ctx.kernel)
+}
+
+/// Whether the thread may have the answer of a sink's `write`: no work bit, or only a filter that
+/// always allows `write`.
+pub fn may_have_sink_answer(ctx: &ThreadContext) -> bool {
+    let work = ctx.thread.work();
+    let (_, _, write) = ctx.thread.filter_allows();
+    work == 0 || (work == SECCOMP_FILTER && write)
 }
 
 /// Handles one exit (step 5 of the loop).

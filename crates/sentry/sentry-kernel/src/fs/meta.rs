@@ -162,7 +162,11 @@ pub fn sys_fstat(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (fd, buf) = (ctx.arg_i32(0), ctx.arg(1));
     let f = by_fd(ctx, if fd == AT_FDCWD { -1 } else { fd })?;
     let s = stat_file(ctx, &f)?;
-    write_stat(ctx, buf, &s)
+    write_stat(ctx, buf, &s)?;
+    if let Some(file) = &f.file {
+        super::slots::at_file_call(ctx, fd, file);
+    }
+    Ok(0)
 }
 
 /// Reads the path of an `*at` call that takes `AT_EMPTY_PATH`: a null path with the flag is the

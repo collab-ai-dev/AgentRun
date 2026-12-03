@@ -35,6 +35,7 @@ pub mod mounts;
 pub mod names;
 pub mod open;
 pub mod path;
+pub mod slots;
 pub mod trees;
 pub mod types;
 pub mod utf8;
@@ -199,6 +200,12 @@ pub trait HostFs {
 
     /// Whether the file's filesystem flushes at each close (NFS, FUSE, or a type it cannot read).
     fn flushes_at_close(&self, _fd: i32) -> bool {
+        false
+    }
+
+    /// Whether the filesystem of real descriptor `fd` may serve the switcher's file answers
+    /// (ext4, tmpfs, XFS, Btrfs, NFS, an overlay, a FUSE file that seeks); asked once a file.
+    fn runs_direct(&self, _fd: i32) -> bool {
         false
     }
 
@@ -760,14 +767,20 @@ pub fn drop_cache(ctx: &mut ThreadContext) {
     ctx.fs.state = None;
 }
 
-/// An exec's descriptors: a table another process shares is copied first; then every
-/// close-on-exec entry goes, each ended with no lock held.
+/// An exec's descriptors: a table another process shares is copied first (its slots cleared);
+/// the table starts over with the pages of numbers; then every close-on-exec entry goes, each
+/// ended with no lock held.
 pub fn exec_files(ctx: &mut ThreadContext) {
     if fd::table_shared(ctx) {
-        let copy = Arc::new(fd::table(ctx).copy());
+        let old = fd::table(ctx);
+        old.clear_slots(false);
+        let copy = Arc::new(old.copy());
+        drop(old);
         drop(fd::replace_table(ctx, copy));
     }
     let table = fd::table(ctx);
+    // The new image's space has its own pages: every slot cleared, naming on, the units at 0.
+    table.reset_slots();
     let ended = table.take_cloexec();
     ctx.fs.cache.clear();
     for (_, entry) in ended {

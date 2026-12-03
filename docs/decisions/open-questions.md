@@ -1959,7 +1959,8 @@ non-empty range to a blocking socket whose bytes the sentry need not see (no cre
 request would cut, no ICMP or IPv4 UDP datagram past 65,535 bytes) is carried as `sendto` with `MSG_DONTWAIT | MSG_NOSIGNAL`, its
 least count its length; a short count or any error comes back and the sentry writes the rest, waiting with the socket's send
 timeout. The futex answer publishes once the space's waiter table is mapped and declared at its first futex call; the waiters of private
-words of the space count in it. **Meanwhile**: the file answers and sinks (the pages of numbers) are not built; those calls exit.
+words of the space count in it. The file answers and sinks (the pages of numbers) are built since; see
+[The pages of numbers in the sentry](#the-pages-of-numbers-in-the-sentry).
 
 ### Socket timeouts of `read` and `write`
 
@@ -2154,15 +2155,21 @@ open**: whether the exporter's daemon outlives a paused VM's disconnect is the e
 
 A restore whose memory is a started memory device names `/dev/ublkbN`, which the jailed VMM cannot open: its account holds no
 access to the host's device. **Reading taken**: the driver makes a block-device node of the same device number in the run directory
-(user 0, mode 0440, shared with the VMM's group, as every device node of the jail) and loads from it. **Still open**: whether the remote
-process should hand a per-VMM node instead.
+(user 0, mode 0440, shared with the VMM's group, as every device node of the jail) and loads from it. The VMM asks a block device its
+size (`BLKGETSIZE64`), which Landlock (ABI 5 and later) refuses on a device beneath no rule that grants `ioctl_dev`; since a pooled
+VMM's ruleset is fixed before any restore names its device, the run directory's rule grants `ioctl_dev` (the VMM makes no device
+node anywhere, so the only devices there are the node's). **Still open**: the start-up proof of the memory device runs its VMMs
+unjailed, so it proves the binary and the kernel, not the jail; whether it should run under the jail of a VMM account.
 
 ### How often a node reads its range members
 
 The cell hands each member entry 120 s and the provider admits no caller whose entry passed; a node that read its members each
 minute admitted a new peer (a move's target) only up to a minute after it joined, and a wall clock that stepped forward (a host that
 slept) expired every entry at once. **Reading taken**: a node reads its members every 2 s, writes them when an endpoint or incarnation
-changes, and writes the same members again once the wall clock comes within 60 s of the earliest written expiry. A provider that
+changes, and writes the same members again once the wall clock comes within 60 s of the earliest written expiry. A hold sent again
+(a commit the API server did not answer in time, sent again every second) imports the closure again under a fresh attempt; the
+import links every object the node already holds (its hydration store, its publication store, and the objects it installed from
+earlier imports) and fetches only the rest, so a repeated hold costs a lookup per object, not the closure. A provider that
 answers a caller `busy` because it is no member logs the caller, since the answer carries no reason on the wire.
 
 ### When a start takes its VMM process
@@ -2182,3 +2189,25 @@ from the new `MemTotal`, rebases the memory guard, and raises `/dev/shm` (never 
 The plugged ranges are committed to reclaim only where a DAMON context runs (`kdamonds/0` `on`): the guest's ranges of `System RAM`,
 those within 1 GiB joined, written as the context's target regions and committed. **Still open**: the Linux agent starts no DAMON
 context, so `reclaim_ranges` is 0 on every guest today; which component starts it, with which scheme, is not written.
+
+## Found while building the pages of numbers
+
+### The pages of numbers in the sentry
+
+The kernel side (the slot read around a counted take of the file, the file answers of `read`, `pread64`, `lseek` and `fstat`,
+sinks, the answer counts, and the four self-test groups of the `page` program) was already in the switcher patch at revision 30,
+and its groups passed on the default and the KASAN kernels; the sentry's slots are written to that interface, so no revision
+was added. **Readings taken** on the sentry side:
+
+- The interface `Numbers` carries the mapping of a later page (`more(fd)`) and the space's end (`ended()`), in place of
+  `Space::more_numbers` and of the table's weak reference of the space: a table holds the pages it took, so a clear is a plain
+  store with no upgrade of a shared count, and it learns the space's end from the pages themselves.
+- An open names a number with no look at the address map (the pages' rule), which would let a thread of a process whose `vfork`
+  child still runs name a slot that the child's own table gives another meaning. A clone that shares the map but not the table
+  clears the parent's slots and records the shared map in the parent's table; while another holder keeps that map, an open
+  names nothing. A call's ask reads the map's count as the pages say.
+- The ask runs at every served `read`, `pread64`, `lseek` and `fstat` of a regular real file (after the call's own checks; for
+  `fstat`, after its answer was written), whether or not the call is carried: `fstat` is not carried by the sentry.
+- A memfd counts as a regular file: the guest's file is regular, on tmpfs.
+- The sink's `write` is published with the same answer kind as the four file calls (kind 10).
+- `Space::answered()` reads the page's answered count; no statistic consumes it yet.

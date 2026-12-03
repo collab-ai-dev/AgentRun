@@ -1,9 +1,9 @@
 //! Published answers: the high byte of a call's copy descriptor in page 0 marks how the switcher
 //! answers the call with no exit while the thread's answers are on: a fixed value from an answer
-//! slot (`getpid` slot 0, `gettid` slot 1), the guest's own `sched_yield`, or an uncontended
-//! private futex wake once the space has its waiter table. The file answers need the pages of
-//! numbers, which this platform does not map: their publish answers false and the calls exit as
-//! before.
+//! slot (`getpid` slot 0, `gettid` slot 1), the guest's own `sched_yield`, an uncontended
+//! private futex wake once the space has its waiter table, and the file answers: `read`,
+//! `pread64`, `lseek` and `fstat` of a number whose slot in the space's pages of numbers names a
+//! regular file, and `write` of a number whose slot names a sink (one kind, 10, for all five).
 
 use std::sync::atomic::Ordering;
 
@@ -16,6 +16,24 @@ const GETPID: u64 = 39;
 const GETTID: u64 = 186;
 const SCHED_YIELD: u64 = 24;
 const FUTEX: u64 = 202;
+const READ: u64 = 0;
+const WRITE: u64 = 1;
+const FSTAT: u64 = 5;
+const LSEEK: u64 = 8;
+const PREAD64: u64 = 17;
+
+/// Every call this platform publishes an answer for, for a reuse's take-back.
+const MARKED: [u64; 9] = [
+    GETPID,
+    GETTID,
+    SCHED_YIELD,
+    FUTEX,
+    READ,
+    WRITE,
+    FSTAT,
+    LSEEK,
+    PREAD64,
+];
 
 /// The high byte `answer` marks call `nr` with, and the answer slot and value it needs; none for
 /// an answer this platform does not give.
@@ -25,6 +43,9 @@ pub fn mark_of(nr: u64, answer: Answer) -> Option<(u8, Option<(usize, i64)>)> {
         (GETTID, Answer::Value(v)) => Some((AnswerKind::Slot(1).mark(), Some((1, v)))),
         (SCHED_YIELD, Answer::Yield) => Some((AnswerKind::Yield.mark(), None)),
         (FUTEX, Answer::Futex) => Some((AnswerKind::Futex.mark(), None)),
+        (READ | PREAD64 | LSEEK | FSTAT | WRITE, Answer::File) => {
+            Some((AnswerKind::File.mark(), None))
+        }
         _ => None,
     }
 }
@@ -91,7 +112,7 @@ pub fn reset(m: &PageMapping) {
             w.store(0, Ordering::Relaxed);
         }
     }
-    for nr in [GETPID, GETTID, SCHED_YIELD, FUTEX] {
+    for nr in MARKED {
         set_high(m, nr, 0);
     }
     for at in [

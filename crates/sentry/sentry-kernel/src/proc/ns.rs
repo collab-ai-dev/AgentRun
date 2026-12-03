@@ -606,7 +606,13 @@ pub fn unshare(ctx: &mut ThreadContext) -> SysResult<u64> {
         drop(old);
     }
     if flags & CLONE_FILES != 0 && fs::fd::table_shared(ctx) {
-        let copy = Arc::new(fs::fd::table(ctx).copy());
+        // The old table's slots go. A process with another thread leaves both tables naming
+        // nothing until an exec: its threads would use two tables in one space.
+        let old = fs::fd::table(ctx);
+        let others = ctx.process.threads().len() > 1;
+        old.clear_slots(others);
+        let copy = Arc::new(if others { old.copy_off() } else { old.copy() });
+        drop(old);
         drop(fs::fd::replace_table(ctx, copy));
     }
     if let Some(context) = made.context {

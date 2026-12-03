@@ -13,6 +13,7 @@ use agentrun_aspace_sys::abi::ThreadState;
 use agentrun_aspace_sys::device::{self, Device, Via};
 use agentrun_sentry_kernel::exec::ExecFile;
 use agentrun_sentry_kernel::fs::handle::FileHandle;
+use agentrun_sentry_kernel::fs::slots::{FsAnswers, fs_answers};
 use agentrun_sentry_kernel::fs::types::make_dev;
 use agentrun_sentry_kernel::fs::{FileId, HostFs, LauncherBind, MadeMount, Stat, StatFs};
 use agentrun_sentry_kernel::mm::HostMm;
@@ -186,6 +187,27 @@ impl LinuxHost {
             .clear();
     }
 
+    /// The magic of the filesystem of `fd`, kept by device: one `fstat` a call, and one `fstatfs`
+    /// a device. `None` where either fails.
+    fn magic_of(&self, fd: i32) -> Option<i64> {
+        let st = sys::fstat(fd).ok()?;
+        let kept = self
+            .magics
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&st.st_dev)
+            .copied();
+        if kept.is_some() {
+            return kept;
+        }
+        let magic = sys::fstatfs(fd).ok()?.f_type;
+        self.magics
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(st.st_dev, magic);
+        Some(magic)
+    }
+
     /// The host: takes the placeholder from the device and keeps the spare space.
     pub fn new(parts: HostParts) -> SysResult<Arc<LinuxHost>> {
         let placeholder = parts.device.placeholder()?;
@@ -353,6 +375,26 @@ fn page_words(addr: usize) -> Option<(u64, [u64; 3])> {
             word(regs + 12 * 8),
         ],
     ))
+}
+
+/// Reads the four answer counts of a page: answered reads, their bytes, answered writes, their
+/// bytes. Only the switcher writes them, the thread itself.
+#[allow(unsafe_code)]
+fn page_counts(addr: usize) -> [u64; 4] {
+    use agentrun_aspace_sys::page::offsets;
+    [
+        offsets::ANSWERED_READS,
+        offsets::ANSWERED_READ_BYTES,
+        offsets::ANSWERED_WRITES,
+        offsets::ANSWERED_WRITE_BYTES,
+    ]
+    .map(|off| {
+        // SAFETY: `addr` is the start of a live 8 KiB page mapping registered by its thread,
+        // which removes it from the registry under the lock the caller holds before it unmaps;
+        // the offset is an aligned 64-bit field of page 0, and a stale word is a value of a
+        // moment before.
+        unsafe { std::ptr::read_volatile((addr + off) as *const u64) }
+    })
 }
 
 /// Arms or disarms `O_ASYNC` of a real descriptor for the watcher: `F_SETOWN_EX` naming process
@@ -653,8 +695,12 @@ impl HostCore for LinuxHost {
         self.pool.give(f, self.reuse.load(Ordering::Relaxed))
     }
 
-    fn answered_io(&self, _tid: i32) -> [u64; 4] {
-        [0; 4]
+    fn answered_io(&self, tid: i32) -> [u64; 4] {
+        let pages = self.shared.pages.lock();
+        match pages.iter().find(|(t, _)| *t == tid) {
+            Some(&(_, addr)) => page_counts(addr),
+            None => [0; 4],
+        }
     }
 
     fn gettid(&self) -> i32 {
@@ -1056,27 +1102,21 @@ impl HostFs for LinuxHost {
     }
 
     fn flushes_at_close(&self, fd: i32) -> bool {
-        let Ok(st) = sys::fstat(fd) else {
-            return true;
-        };
-        let kept = self
-            .magics
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&st.st_dev)
-            .copied();
-        if let Some(m) = kept {
-            return m == NFS_MAGIC || m == FUSE_MAGIC;
+        self.magic_of(fd)
+            .is_none_or(|m| m == NFS_MAGIC || m == FUSE_MAGIC)
+    }
+
+    fn runs_direct(&self, fd: i32) -> bool {
+        match self.magic_of(fd).map(fs_answers) {
+            Some(FsAnswers::Every) => true,
+            // A FUSE daemon may open a file as a stream, which the answer would read at a position.
+            Some(FsAnswers::IfSeeks) => plain(
+                libc::SYS_lseek,
+                args(&[fd as u64, 0, libc::SEEK_CUR as u64]),
+            )
+            .is_ok(),
+            Some(FsAnswers::None) | None => false,
         }
-        let Ok(fs) = sys::fstatfs(fd) else {
-            return true;
-        };
-        let magic = fs.f_type;
-        self.magics
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(st.st_dev, magic);
-        magic == NFS_MAGIC || magic == FUSE_MAGIC
     }
 
     fn dup_min(&self, fd: i32, min: i32) -> SysResult<i32> {

@@ -5,8 +5,8 @@
 
 use std::cell::RefCell;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use agentrun_aspace_sys::abi::{
     Iovec, MAP_ANONYMOUS, MAP_FIXED, MAP_NORESERVE, MAP_POPULATE, MAP_SHARED, MREMAP_MAY_MOVE,
@@ -20,7 +20,10 @@ use agentrun_sentry_kernel::fs::SpaceFs;
 use agentrun_sentry_kernel::futex::{AtomicOp, SpaceFutex};
 use agentrun_sentry_kernel::io::SpaceIo;
 use agentrun_sentry_kernel::mm::{SpaceMap, SpaceMm};
-use agentrun_sentry_kernel::platform::{Errno, Exit, Regs, Space, SpaceCore, SysResult};
+use agentrun_sentry_kernel::platform::numbers::{NumberPages, SlotPage};
+use agentrun_sentry_kernel::platform::{
+    Errno, Exit, Naming, Numbers, Regs, Space, SpaceCore, SysResult,
+};
 use parking_lot::Mutex;
 
 /// Serials of spaces: no two spaces of the sentry's life share one.
@@ -47,6 +50,56 @@ pub struct Record {
     /// The space's waiter table, mapped and declared at the first futex call; a failure is kept
     /// (none: every wake exits).
     waiters: std::sync::OnceLock<Option<PageMapping>>,
+    /// The space's pages of numbers, their first page mapped at the first ask; a failure is kept
+    /// (none: every file call exits).
+    numbers: std::sync::OnceLock<Option<Arc<LinuxNumbers>>>,
+}
+
+/// A page of numbers mapped from a space descriptor: 512 slots of 64 bits.
+#[derive(Debug)]
+struct NumbersPage(PageMapping);
+
+impl SlotPage for NumbersPage {
+    fn slot(&self, i: usize) -> Option<&AtomicU64> {
+        self.0.word64(i.checked_mul(8)?)
+    }
+}
+
+/// The pages of numbers of a Linux space. The first descriptor's record keeps them; a table that
+/// took them keeps them too, and sees the space's end by the record's.
+#[derive(Debug)]
+pub struct LinuxNumbers {
+    pages: NumberPages<NumbersPage>,
+    record: Weak<Record>,
+}
+
+impl Numbers for LinuxNumbers {
+    fn name_file(&self, fd: i32, real: i32) -> Naming {
+        self.pages.name_file(fd, real)
+    }
+
+    fn name_sink(&self, fd: i32) -> Naming {
+        self.pages.name_sink(fd)
+    }
+
+    fn clear(&self, fd: i32) {
+        self.pages.clear(fd);
+    }
+
+    fn more(&self, fd: i32) -> bool {
+        let Some(record) = self.record.upgrade() else {
+            return false;
+        };
+        self.pages.more(fd, |k| {
+            PageMapping::numbers_page(record.fd.as_fd(), k)
+                .ok()
+                .map(NumbersPage)
+        })
+    }
+
+    fn ended(&self) -> bool {
+        self.record.strong_count() == 0
+    }
 }
 
 /// One handle of a Linux address space.
@@ -97,6 +150,7 @@ impl LinuxSpace {
                 fd,
                 serial: SERIAL.fetch_add(1, Ordering::Relaxed),
                 waiters: std::sync::OnceLock::new(),
+                numbers: std::sync::OnceLock::new(),
                 vdso,
             }),
             own: None,
@@ -334,6 +388,26 @@ impl SpaceCore for LinuxSpace {
                 .as_ref()
                 .is_some_and(|page| super::answers::enable(&page.mapping, on))
         })
+    }
+
+    fn answered(&self) -> u64 {
+        PAGE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .and_then(|page| page.mapping.word64(offsets::ANSWERED))
+                .map_or(0, |w| w.load(Ordering::Relaxed))
+        })
+    }
+
+    fn numbers(&self) -> Option<Arc<dyn Numbers>> {
+        let pages = self.first.numbers.get_or_init(|| {
+            let first = PageMapping::numbers_page(self.first.fd.as_fd(), 0).ok()?;
+            Some(Arc::new(LinuxNumbers {
+                pages: NumberPages::new(NumbersPage(first)),
+                record: Arc::downgrade(&self.first),
+            }))
+        });
+        pages.as_ref().map(|p| Arc::clone(p) as Arc<dyn Numbers>)
     }
 
     fn publish(&self, nr: u64, answer: Option<agentrun_sentry_kernel::platform::Answer>) -> bool {

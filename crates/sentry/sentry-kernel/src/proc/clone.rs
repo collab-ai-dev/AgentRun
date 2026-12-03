@@ -455,6 +455,20 @@ fn make_task(
     if let Some(context) = &made.context {
         drop(fs_part.context.replace(Arc::clone(context)));
     }
+    // A clone that shares the address map but not the table: the parent's slots go, since the
+    // child's numbers mean other files in the same space. A thread's leaves both tables naming
+    // nothing until an exec; any other keeps every table of the map from naming while the child
+    // holds the map.
+    if f & CLONE_VM != 0 && f & CLONE_FILES == 0 {
+        let parent_table = ctx.thread.fs.files.get();
+        if thread_clone {
+            parent_table.clear_slots(true);
+            fs_part.files.get().clear_slots(true);
+        } else {
+            let any: Arc<dyn std::any::Any + Send + Sync> = parent_map.clone();
+            parent_table.map_shared(Arc::downgrade(&any));
+        }
+    }
     let thread = Thread::new(ThreadInit {
         id,
         process: Arc::downgrade(&process),

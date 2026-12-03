@@ -162,6 +162,9 @@ pub struct FsScript {
     trash: Mutex<Vec<u64>>,
     /// The filesystem that holds the ramfs directories.
     scratch_dev: Mutex<Option<u64>>,
+    /// Whether every file's filesystem may serve the switcher's answers, and the asks so far.
+    direct: AtomicBool,
+    pub direct_asks: std::sync::atomic::AtomicUsize,
 }
 
 const ROOT_CAPS: u64 = u64::MAX;
@@ -727,6 +730,11 @@ impl FsScript {
         *locked(&self.flush_answer) = answer;
     }
 
+    /// Whether `runs_direct` answers yes.
+    pub fn runs_direct(&self, yes: bool) {
+        self.direct.store(yes, Ordering::SeqCst);
+    }
+
     /// The room's duplicate answers `other` for a number past `max`.
     pub fn script_room(&self, max: i32, other: Errno) {
         *locked(&self.room) = Some((max, other));
@@ -874,6 +882,11 @@ impl HostFs for TestHost {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    fn runs_direct(&self, _fd: i32) -> bool {
+        self.fs.direct_asks.fetch_add(1, Ordering::SeqCst);
+        self.fs.direct.load(Ordering::SeqCst)
     }
 
     fn flushes_at_close(&self, fd: i32) -> bool {

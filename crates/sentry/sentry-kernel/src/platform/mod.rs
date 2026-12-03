@@ -19,11 +19,13 @@
 
 mod fd;
 mod host;
+pub mod numbers;
 mod space;
 mod types;
 
 pub use fd::{FdNumber, HostFd, NumberHold, RealFile};
 pub use host::HostCore;
+pub use numbers::{Naming, Numbers};
 pub use space::{SpaceCore, SpaceCounts};
 pub use types::{
     Answer, CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, Errno, Exit, FileIdentity, FrameFpu,

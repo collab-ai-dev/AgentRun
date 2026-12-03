@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 use crate::context::ThreadContext;
 use crate::kernel::{Kernel, KernelConfig, KernelEvent, Listener};
 use crate::log::{Level, Limit, LogSink, Value};
+use crate::platform::numbers::HeapNumbers;
 use crate::platform::{
     Answer, CLOCK_REALTIME, Errno, Exit, FileIdentity, HostCore, POLLIN, PollEntry, Regs, Space,
     SpaceCore, SysResult, TaskSleep, Usage,
@@ -571,6 +572,9 @@ pub struct TestSpace {
     /// The calls armed: number, arguments, pass, least.
     pub armed: Mutex<Vec<ArmedCall>>,
     on_kick: Mutex<Option<KickHook>>,
+    /// Whether the space offers pages of numbers; off by default.
+    pub offers_numbers: AtomicBool,
+    numbers: Mutex<Option<Arc<HeapNumbers>>>,
     pub enters: AtomicUsize,
     pub kicked: AtomicUsize,
     pub mm: mm::SpaceMmScript,
@@ -594,6 +598,8 @@ impl TestSpace {
             carries: AtomicBool::new(false),
             armed: Mutex::new(Vec::new()),
             on_kick: Mutex::new(None),
+            offers_numbers: AtomicBool::new(false),
+            numbers: Mutex::new(None),
             enters: AtomicUsize::new(0),
             kicked: AtomicUsize::new(0),
             mm: mm::SpaceMmScript::default(),
@@ -641,6 +647,11 @@ impl TestSpace {
 
     pub fn published(&self) -> HashMap<u64, Answer> {
         locked(&self.published).clone()
+    }
+
+    /// The pages of numbers the space made, if any.
+    pub fn heap_numbers(&self) -> Option<Arc<HeapNumbers>> {
+        locked(&self.numbers).clone()
     }
 
     /// Writes application memory directly, as a test sets an argument.
@@ -709,6 +720,15 @@ impl SpaceCore for TestSpace {
 
     fn call_done(&self) -> Option<SysResult<u64>> {
         locked(&self.call_done).take()
+    }
+
+    fn numbers(&self) -> Option<Arc<dyn crate::platform::Numbers>> {
+        if !self.offers_numbers.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut n = locked(&self.numbers);
+        let pages = n.get_or_insert_with(|| Arc::new(HeapNumbers::new()));
+        Some(Arc::clone(pages) as Arc<dyn crate::platform::Numbers>)
     }
 
     fn arm_call(&self, nr: u32, args: [u64; 6], pass: u32, least: u64) -> bool {

@@ -113,6 +113,7 @@ fn sys_read(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (fd, buf, count) = (ctx.arg_i32(0), ctx.arg(1), ctx.arg(2));
     let file = checks(ctx, fd, Dir::Read, false)?;
     check_range(buf, count)?;
+    crate::fs::slots::at_file_call(ctx, fd, &file);
     if super::carry::read(ctx, &file, buf, count, None) {
         return Ok(0);
     }
@@ -124,6 +125,9 @@ fn sys_write(ctx: &mut ThreadContext) -> SysResult<u64> {
     let (fd, buf, count) = (ctx.arg_i32(0), ctx.arg(1), ctx.arg(2));
     let file = checks(ctx, fd, Dir::Write, false)?;
     check_range(buf, count)?;
+    if sentry_kind(&file) == Some(SentryKind::Device(Device::Null)) {
+        crate::fs::slots::at_sink_write(ctx, fd, &file);
+    }
     if super::carry::write(ctx, &file, buf, count, None) {
         return Ok(0);
     }
@@ -139,6 +143,7 @@ fn sys_pread64(ctx: &mut ThreadContext) -> SysResult<u64> {
     let file = checks(ctx, fd, Dir::Read, true)?;
     check_range(buf, count)?;
     check_end(&file, offset, count)?;
+    crate::fs::slots::at_file_call(ctx, fd, &file);
     if super::carry::read(ctx, &file, buf, count, Some(offset)) {
         return Ok(0);
     }
@@ -733,6 +738,7 @@ fn sys_lseek(ctx: &mut ThreadContext) -> SysResult<u64> {
     if whence > SEEK_HOLE {
         return Err(Errno::EINVAL);
     }
+    crate::fs::slots::at_file_call(ctx, fd, &file);
     if super::carry::lseek(ctx, &file, offset as u64, whence) {
         return Ok(0);
     }

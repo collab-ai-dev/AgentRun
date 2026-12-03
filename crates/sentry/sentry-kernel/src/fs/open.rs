@@ -71,7 +71,7 @@ fn open_classic(
     let flags = classic_flags(flags)?;
     let path = path::read_nonempty(ctx, addr)?;
     let mode = if creates(flags) { mode & 0o7777 } else { 0 };
-    open_path(ctx, dirfd, &path, flags, mode, 0).map(|fd| fd as u64)
+    open_path_as(ctx, dirfd, &path, flags, mode, 0, true).map(|fd| fd as u64)
 }
 
 /// `openat2(dirfd, path, how, size)`: the struct's checks before the path is read, then an
@@ -169,6 +169,20 @@ pub fn open_path(
     mode: u32,
     resolve: u64,
 ) -> SysResult<i32> {
+    open_path_as(ctx, dirfd, path, flags, mode, resolve, false)
+}
+
+/// [`open_path`]; a `classic` open (`open`, `creat`, `openat`) gives a regular real file its slot
+/// in the pages of numbers as it gives it its number.
+fn open_path_as(
+    ctx: &mut ThreadContext,
+    dirfd: i32,
+    path: &[u8],
+    flags: u32,
+    mode: u32,
+    resolve: u64,
+    classic: bool,
+) -> SysResult<i32> {
     let trailing = trailing_slash(path);
     if trailing && flags & O_CREAT != 0 {
         return Err(Errno::EISDIR);
@@ -234,6 +248,9 @@ pub fn open_path(
             })
         }
     };
+    if classic {
+        return super::slots::install_opened(ctx, file, flags & O_CLOEXEC != 0);
+    }
     fd::install(ctx, file, 0, flags & O_CLOEXEC != 0)
 }
 

@@ -1,7 +1,9 @@
 //! What the core uses of one application address space.
 
 use std::fmt;
+use std::sync::Arc;
 
+use super::numbers::Numbers;
 use super::types::{Answer, Exit, FrameFpu, Regs, SysResult};
 
 /// The core's part of [`Space`](super::Space). Each fast-path member has a default that says
@@ -23,6 +25,17 @@ pub trait SpaceCore: Send + Sync + fmt::Debug {
     /// Publishes how the switcher answers call `nr` with no exit; `None` takes it back.
     fn publish(&self, _nr: u64, _answer: Option<Answer>) -> bool {
         false
+    }
+
+    /// The space's pages of numbers, made at the first ask and kept; `None` where the space has
+    /// none (a failed mapping stays failed for the space's life).
+    fn numbers(&self) -> Option<Arc<dyn Numbers>> {
+        None
+    }
+
+    /// The calls of the calling thread that the switcher answered with no exit so far.
+    fn answered(&self) -> u64 {
+        0
     }
 
     /// The answer of the call the last enter ran, once.

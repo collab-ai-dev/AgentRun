@@ -16,6 +16,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use super::slots::{self, Ask, OpenNaming, TableSlots};
 use super::types::{
     FileId, O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_EXCL, O_LARGEFILE,
     O_NOATIME, O_NOCTTY, O_NOFOLLOW, O_PATH, O_TRUNC, Stat,
@@ -23,7 +24,7 @@ use super::types::{
 use crate::context::ThreadContext;
 use crate::kernel::Kernel;
 use crate::lock::Lock;
-use crate::platform::{Errno, Host, HostFd, SysResult};
+use crate::platform::{Errno, Host, HostFd, Naming, Space, SysResult};
 use crate::task::Process;
 
 /// The kind of an attached descriptor.
@@ -179,6 +180,8 @@ pub struct OpenFile {
     /// Another subsystem's part.
     pub object: Option<Arc<dyn FileObject>>,
     flush: AtomicU8,
+    /// The count of calls toward the pages of numbers ([`OpenFile::direct_turn`]).
+    direct: AtomicU8,
     /// The credential ID of the first installer, 0 before the first install.
     opener: AtomicU64,
     /// Set by the record-lock code while the file may hold a POSIX lock: the removal of a number
@@ -211,6 +214,7 @@ impl OpenFile {
             id: init.id,
             object: init.object,
             flush: AtomicU8::new(FLUSH_UNREAD),
+            direct: AtomicU8::new(0),
             opener: AtomicU64::new(0),
             posix_locked: AtomicBool::new(false),
             lock_end: std::sync::OnceLock::new(),
@@ -292,6 +296,42 @@ impl OpenFile {
             .compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire);
     }
 
+    /// The direct count at a call that may ask for a slot: calls 1 to 7 only count; the 8th asks
+    /// `ask` once (whether the file's filesystem may serve answers) and keeps the answer, so later
+    /// calls ask nothing. Relaxed: racing threads may lose a count, which delays the slot by a
+    /// call.
+    pub fn direct_turn(&self, ask: impl FnOnce() -> bool) -> bool {
+        match self.direct.load(Ordering::Relaxed) {
+            slots::DIRECT_YES => true,
+            slots::DIRECT_NEVER => false,
+            n if n + 1 < slots::DIRECT_ASK_AT => {
+                self.direct.store(n + 1, Ordering::Relaxed);
+                false
+            }
+            _ => self.direct_now(ask),
+        }
+    }
+
+    /// The direct count's answer now: asked once with `ask` and kept, whatever the count.
+    pub fn direct_now(&self, ask: impl FnOnce() -> bool) -> bool {
+        match self.direct.load(Ordering::Relaxed) {
+            slots::DIRECT_YES => true,
+            slots::DIRECT_NEVER => false,
+            _ => {
+                let yes = ask();
+                self.direct.store(
+                    if yes {
+                        slots::DIRECT_YES
+                    } else {
+                        slots::DIRECT_NEVER
+                    },
+                    Ordering::Relaxed,
+                );
+                yes
+            }
+        }
+    }
+
     /// Whether its filesystem flushes at each close, asked once and kept.
     fn owes_flush(&self, host: &dyn Host, fd: i32) -> bool {
         match self.flush.load(Ordering::Relaxed) {
@@ -335,17 +375,172 @@ pub fn open_status(flags: u32) -> u32 {
 pub struct Entry {
     pub file: Arc<OpenFile>,
     pub cloexec: bool,
+    /// The pages of numbers name this entry: its number's slot names its file or a sink.
+    named: bool,
 }
 
-#[derive(Debug, Default, Clone)]
+impl Entry {
+    fn new(file: Arc<OpenFile>, cloexec: bool) -> Entry {
+        Entry {
+            file,
+            cloexec,
+            named: false,
+        }
+    }
+
+    /// Whether the pages of numbers name this entry.
+    pub fn named(&self) -> bool {
+        self.named
+    }
+}
+
+#[derive(Debug, Default)]
 struct Entries {
     dense: Vec<Option<Entry>>,
     sparse: BTreeMap<i32, Entry>,
     /// Every number below it is taken.
     taken_below: i32,
+    /// The pages of numbers the table writes and its entries' slots.
+    slots: TableSlots,
+}
+
+impl Drop for Entries {
+    /// The end of a table clears every slot it wrote: the address space can outlive the table.
+    fn drop(&mut self) {
+        self.clear_slots();
+    }
 }
 
 impl Entries {
+    /// A copy: the same open files, no pages, no flag set; naming off where `off`.
+    fn copied(&self, off: bool) -> Entries {
+        let clean = |e: &Entry| Entry::new(Arc::clone(&e.file), e.cloexec);
+        Entries {
+            dense: self.dense.iter().map(|e| e.as_ref().map(clean)).collect(),
+            sparse: self.sparse.iter().map(|(&n, e)| (n, clean(e))).collect(),
+            taken_below: self.taken_below,
+            slots: TableSlots {
+                off,
+                ..TableSlots::default()
+            },
+        }
+    }
+
+    /// Rule 1 of the slot store: before an entry leaves its number, a set flag is cleared, the
+    /// count lowered and the slot cleared.
+    fn unname(&mut self, n: i32) {
+        let named = match self.get_mut(n) {
+            Some(e) if e.named => {
+                e.named = false;
+                true
+            }
+            _ => false,
+        };
+        if named {
+            self.slots.unnamed(n);
+        }
+    }
+
+    /// Clears every slot the table wrote.
+    fn clear_slots(&mut self) {
+        if self.slots.named == 0 {
+            return;
+        }
+        let mut cleared = Vec::with_capacity(self.slots.named);
+        for (i, e) in self.dense.iter_mut().enumerate() {
+            if let Some(e) = e
+                && e.named
+            {
+                e.named = false;
+                cleared.push(i as i32);
+            }
+        }
+        for (&n, e) in &mut self.sparse {
+            if e.named {
+                e.named = false;
+                cleared.push(n);
+            }
+        }
+        for n in cleared {
+            self.slots.unnamed(n);
+        }
+    }
+
+    /// Steps 5 and 6 of a call's ask, under the table's lock: names `n` when it still holds
+    /// `file`, the table may name, and the pages of the caller's space are the table's.
+    fn name(&mut self, n: i32, file: &Arc<OpenFile>, ask: &Ask<'_>) -> bool {
+        if self.slots.off || !ask.map_alone() {
+            return false;
+        }
+        let named = match self.get(n) {
+            Some(e) if Arc::ptr_eq(&e.file, file) => e.named,
+            _ => return false,
+        };
+        if !self.ready(ask.space, ask.units) {
+            return false;
+        }
+        named || self.write(n, ask.real)
+    }
+
+    /// The pages of the caller's space, by the table's record: a recorded space that is alive
+    /// and another clears every slot and turns naming off; one that ended clears its slots, lets
+    /// the pages go and starts the units again; a table with no pages adds `units` and takes the
+    /// pages of `space` at [`slots::TAKE_UNITS`].
+    fn ready(&mut self, space: &Arc<dyn Space>, units: u8) -> bool {
+        if let Some(pages) = &self.slots.pages {
+            if pages.ended() {
+                self.clear_slots();
+                self.slots.forget_pages();
+            } else if self.slots.space != space.id() {
+                self.clear_slots();
+                self.slots.off = true;
+                return false;
+            }
+        }
+        if self.slots.pages.is_none() {
+            self.slots.units = self.slots.units.saturating_add(units);
+            if self.slots.units < slots::TAKE_UNITS {
+                return false;
+            }
+            let Some(pages) = space.numbers() else {
+                return false;
+            };
+            self.slots.pages = Some(pages);
+            self.slots.space = space.id();
+        }
+        true
+    }
+
+    /// Writes the slot of `n` (real descriptor `real`, or a sink for `None`); on "no page" maps
+    /// the page of `n` once and writes again. On success the entry's flag is set.
+    fn write(&mut self, n: i32, real: Option<i32>) -> bool {
+        let Some(pages) = self.slots.pages.clone() else {
+            return false;
+        };
+        let name = || match real {
+            Some(r) => pages.name_file(n, r),
+            None => pages.name_sink(n),
+        };
+        let mut naming = name();
+        if naming == Naming::NoPage && pages.more(n) {
+            naming = name();
+        }
+        if naming != Naming::Named {
+            return false;
+        }
+        match self.get_mut(n) {
+            Some(e) => {
+                e.named = true;
+                self.slots.named += 1;
+                true
+            }
+            None => {
+                pages.clear(n);
+                false
+            }
+        }
+    }
+
     fn get(&self, n: i32) -> Option<&Entry> {
         if n < DENSE {
             self.dense.get(n as usize).and_then(Option::as_ref)
@@ -380,8 +575,9 @@ impl Entries {
         n
     }
 
-    /// Puts `entry` at `n`; answers the entry it replaced.
+    /// Puts `entry` at `n`; answers the entry it replaced, its slot cleared first.
     fn put(&mut self, n: i32, entry: Entry) -> Option<Entry> {
+        self.unname(n);
         if n < DENSE {
             let i = n as usize;
             if self.dense.len() <= i {
@@ -396,6 +592,7 @@ impl Entries {
     /// Takes the entry at `n`: trailing empties go, and an array with capacity above 64 and
     /// length below a quarter of it shrinks to twice its length.
     fn take(&mut self, n: i32) -> Option<Entry> {
+        self.unname(n);
         let old = if n < DENSE {
             let old = self.dense.get_mut(n as usize).and_then(Option::take);
             if old.is_some() {
@@ -499,13 +696,7 @@ impl FdTable {
                 id: FileId::default(),
                 object: None,
             });
-            e.put(
-                a.target,
-                Entry {
-                    file,
-                    cloexec: false,
-                },
-            );
+            e.put(a.target, Entry::new(file, false));
         }
         let mut n = 0;
         while e.get(n).is_some() {
@@ -569,11 +760,104 @@ impl FdTable {
         if u64::try_from(n).map_or(true, |n| n >= limit) || n >= NR_OPEN_MAX {
             return Err(Errno::EMFILE);
         }
-        e.put(n, Entry { file, cloexec });
+        e.put(n, Entry::new(file, cloexec));
         if at_mark {
             e.taken_below = n + 1;
         }
         Ok((n, self.stripe(n)))
+    }
+
+    /// [`FdTable::insert`] by an open of a regular real file (`real`), and step 3 of the open's
+    /// naming under the same hold of the lock: naming off answers nothing; a table with no pages
+    /// adds [`slots::OPEN_UNITS`] and answers "due" at [`slots::TAKE_UNITS`]; a table whose
+    /// recorded space is not `space`, or ended, answers "due"; without `direct` "bound";
+    /// otherwise the number is named: "entered", or nothing.
+    #[track_caller]
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_naming(
+        &self,
+        file: Arc<OpenFile>,
+        min: i32,
+        cloexec: bool,
+        limit: u64,
+        space: &Arc<dyn Space>,
+        real: i32,
+        direct: bool,
+    ) -> SysResult<(i32, u64, OpenNaming)> {
+        let mut e = self.entries.lock();
+        let at_mark = min <= e.taken_below;
+        let n = e.first_free(min.max(e.taken_below));
+        if u64::try_from(n).map_or(true, |n| n >= limit) || n >= NR_OPEN_MAX {
+            return Err(Errno::EMFILE);
+        }
+        e.put(n, Entry::new(file, cloexec));
+        if at_mark {
+            e.taken_below = n + 1;
+        }
+        let naming = if e.slots.off || e.slots.shared() {
+            OpenNaming::Nothing
+        } else {
+            let recorded = e
+                .slots
+                .pages
+                .as_ref()
+                .map(|p| !p.ended() && e.slots.space == space.id());
+            match recorded {
+                None => {
+                    e.slots.units = e.slots.units.saturating_add(slots::OPEN_UNITS);
+                    if e.slots.units >= slots::TAKE_UNITS {
+                        OpenNaming::Due
+                    } else {
+                        OpenNaming::Nothing
+                    }
+                }
+                Some(false) => OpenNaming::Due,
+                Some(true) if !direct => OpenNaming::Bound,
+                Some(true) if e.write(n, Some(real)) => OpenNaming::Entered,
+                Some(true) => OpenNaming::Nothing,
+            }
+        };
+        Ok((n, self.stripe(n), naming))
+    }
+
+    /// Steps 5 and 6 of an ask for the slot of `fd`, which must still hold `file`.
+    #[track_caller]
+    pub fn name(&self, fd: i32, file: &Arc<OpenFile>, ask: &Ask<'_>) -> bool {
+        self.entries.lock().name(fd, file, ask)
+    }
+
+    /// Clears every slot the table wrote; with `off`, naming is off until an exec.
+    #[track_caller]
+    pub fn clear_slots(&self, off: bool) {
+        let mut e = self.entries.lock();
+        e.clear_slots();
+        if off {
+            e.slots.off = true;
+        }
+    }
+
+    /// A clone that shares the address map but not this table: every slot is cleared, and the
+    /// table names nothing at an open while another holder keeps `map`.
+    #[track_caller]
+    pub fn map_shared(&self, map: slots::MapRef) {
+        let mut e = self.entries.lock();
+        e.clear_slots();
+        e.slots.sharer = Some(map);
+    }
+
+    /// An exec: every slot cleared, the pages let go, naming on again, the units at 0.
+    #[track_caller]
+    pub fn reset_slots(&self) {
+        let mut e = self.entries.lock();
+        e.clear_slots();
+        e.slots = TableSlots::default();
+    }
+
+    /// The entries the pages name now, and whether naming is off.
+    #[track_caller]
+    pub fn slots_state(&self) -> (usize, bool) {
+        let e = self.entries.lock();
+        (e.slots.named, e.slots.off)
     }
 
     /// Whether a number from `min` below `limit` (and [`NR_OPEN_MAX`]) is free now: a call that must
@@ -590,7 +874,7 @@ impl FdTable {
     #[track_caller]
     pub fn set(&self, fd: i32, file: Arc<OpenFile>, cloexec: bool) -> Option<Entry> {
         let mut e = self.entries.lock();
-        let old = e.put(fd, Entry { file, cloexec });
+        let old = e.put(fd, Entry::new(file, cloexec));
         if old.is_some() {
             self.bump(fd);
         }
@@ -717,10 +1001,18 @@ impl FdTable {
         out
     }
 
-    /// A copy sharing the open files, with fresh change counts and a new lock owner.
+    /// A copy sharing the open files, with fresh change counts and a new lock owner; it holds no
+    /// pages and no slot.
     #[track_caller]
     pub fn copy(&self) -> FdTable {
-        let e = self.entries.lock().clone();
+        let e = self.entries.lock().copied(false);
+        FdTable::with_entries(e)
+    }
+
+    /// [`FdTable::copy`] with naming off until an exec.
+    #[track_caller]
+    pub fn copy_off(&self) -> FdTable {
+        let e = self.entries.lock().copied(true);
         FdTable::with_entries(e)
     }
 
@@ -876,6 +1168,33 @@ pub fn install(
     let (n, seen) = table.insert(Arc::clone(&file), min, cloexec, limit)?;
     cache.remember(n, &file, seen);
     Ok(n)
+}
+
+/// [`install`] of a regular real file an open made, with the open's naming under the same hold
+/// of the table's lock ([`FdTable::insert_naming`]).
+pub fn install_naming(
+    ctx: &mut ThreadContext,
+    file: Arc<OpenFile>,
+    cloexec: bool,
+    real: i32,
+    direct: bool,
+) -> SysResult<(i32, OpenNaming)> {
+    let limit = ctx.process.nofile_limit();
+    file.record_opener(ctx.thread.creds.id());
+    let thread = &ctx.thread;
+    let cache = &mut ctx.fs.cache;
+    let table = cache.table.get_or_insert_with(|| thread.fs.files.get());
+    let (n, seen, naming) = table.insert_naming(
+        Arc::clone(&file),
+        0,
+        cloexec,
+        limit,
+        &ctx.space,
+        real,
+        direct,
+    )?;
+    cache.remember(n, &file, seen);
+    Ok((n, naming))
 }
 
 /// Whether the calling thread's table has a free number below the soft `RLIMIT_NOFILE`.
