@@ -184,3 +184,75 @@ fn a_checkpoint_only_its_peers_hold_restores_from_a_held_descriptor() {
     };
     assert!(super::held_descriptor(&partial, None, &view).is_none());
 }
+
+fn round(deadline_at: u64) -> internal::HandoffRoundRequest {
+    internal::HandoffRoundRequest {
+        migration_id: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(0x42)),
+        sandbox_id: "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-n9x8y7w6".to_owned(),
+        artifact_id: "artifact".to_owned(),
+        round: 2,
+        memory_chain: format!("sha256:{}", "ab".repeat(32)),
+        deadline_at,
+        rootfs_chain: None,
+        rootfs_base: None,
+    }
+}
+
+fn node_key(node: &str, uid: u128) -> internal::NodeInstanceKey {
+    internal::NodeInstanceKey {
+        node_id: node.to_owned(),
+        instance_uid: agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(
+            0x0190_f000_aaaa_7bbb_8ccc_0000_0000_0000 + uid,
+        )),
+    }
+}
+
+#[test]
+fn only_the_source_of_a_migration_under_way_relays_its_rounds() {
+    let running = operation("running", serde_json::Value::Null);
+    let source = node_key("node-a", 1);
+    let target = super::round_target(&running, &source, &round(5_000)).unwrap();
+    assert_eq!(target, node_key("node-b", 2));
+    // The target, or another incarnation of the source, is not the source.
+    for caller in [node_key("node-b", 2), node_key("node-a", 9)] {
+        assert!(super::round_target(&running, &caller, &round(5_000)).is_err());
+    }
+    // An ended migration takes no round.
+    let ended = operation("completed", json!({"outcome": "running_on_target"}));
+    assert!(super::round_target(&ended, &source, &round(5_000)).is_err());
+    // A round of another sandbox is no round of this migration.
+    let mut other = round(5_000);
+    other.sandbox_id = "ar1-t0a1b2c3-03c61udfy6vnlkxtsl9zcw6v7-00000000".to_owned();
+    assert!(super::round_target(&running, &source, &other).is_err());
+}
+
+#[test]
+fn a_round_s_fetch_names_the_source_and_waits_at_most_20_s() {
+    let mut migration = operation("running", serde_json::Value::Null);
+    migration.deadline = Some(1_000_000);
+    let holder = internal::PeerHolder {
+        instance: node_key("node-a", 1),
+        endpoint_id: "ab".repeat(32),
+        direct_addresses: vec!["10.0.0.1:7443".to_owned()],
+    };
+    let fetch = super::round_prefetch(&round(900_000), holder.clone(), &migration, 1_000).unwrap();
+    assert_eq!(fetch.holders, vec![holder.clone()]);
+    assert_eq!(fetch.deadline_at, 21_000);
+    assert_eq!(fetch.memory_chain, round(0).memory_chain);
+    // The nearer of the round's and the migration's deadlines bounds it.
+    assert_eq!(
+        super::round_prefetch(&round(5_000), holder.clone(), &migration, 1_000)
+            .unwrap()
+            .deadline_at,
+        5_000
+    );
+    migration.deadline = Some(3_000);
+    assert_eq!(
+        super::round_prefetch(&round(900_000), holder.clone(), &migration, 1_000)
+            .unwrap()
+            .deadline_at,
+        3_000
+    );
+    // A round past its deadline is not fetched.
+    assert!(super::round_prefetch(&round(900), holder, &migration, 1_000).is_err());
+}

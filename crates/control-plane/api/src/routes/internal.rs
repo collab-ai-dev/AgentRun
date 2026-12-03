@@ -38,7 +38,7 @@ pub fn internal_router() -> Router<State> {
         .route("/internal/v1/archives:fail", post(archive_fail))
         .route(
             "/internal/v1/archives:handoff-round",
-            post(node_not_offered),
+            post(archive_handoff_round),
         )
         .route("/internal/v1/replicas:commit", post(replica_commit))
         .route("/internal/v1/replicas:release", post(replica_release))
@@ -258,6 +258,19 @@ async fn archive_handoff(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) 
             let request: internal::HandoffCommitRequest = decode_internal("handoff commit", &body)?;
             let caller = caller_of(&s, &node)?;
             let answer = s.service.handoff_commit(caller, request).await?;
+            Answer::ok(&answer)
+        }
+        .await,
+    )
+}
+
+async fn archive_handoff_round(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> Response {
+    internal_respond(
+        async {
+            let node = s.auth.node(&headers)?;
+            let request: internal::HandoffRoundRequest = decode_internal("handoff round", &body)?;
+            let caller = caller_of(&s, &node)?;
+            let answer = s.service.handoff_round(caller, request).await?;
             Answer::ok(&answer)
         }
         .await,
@@ -636,13 +649,6 @@ async fn ranges_discover(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) 
             next_member_cursor: next,
             interests: Vec::new(),
         })
-    })())
-}
-
-async fn node_not_offered(Axum(s): Axum<State>, headers: HeaderMap) -> Response {
-    internal_respond((|| {
-        s.auth.node(&headers)?;
-        Err(not_offered("this node call"))
     })())
 }
 

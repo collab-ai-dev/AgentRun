@@ -1065,6 +1065,26 @@ impl Driver for FakeDriver {
         }))
     }
 
+    fn memory_layers_layout(
+        &self,
+        dir: &Path,
+    ) -> agentrun_vmm_driver::Result<Option<agentrun_vmm_driver::MemoryImageLayout>> {
+        // A checkpoint keeps the base of its layers beside it.
+        let Some(checkpoint) = FakeDriver::read_checkpoint(dir)
+            .filter(|_| dir.join(crate::subsystems::MEMORY_BASE).exists())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(agentrun_vmm_driver::MemoryImageLayout {
+            image: crate::subsystems::MEMORY_BASE.to_owned(),
+            state: CHECKPOINT_FILE.to_owned(),
+            page_size: 4096,
+            regions: vec![(0, checkpoint.description.memory_bytes())],
+            backend: "fake".to_owned(),
+            snapshot_format: "fake-v1".to_owned(),
+        }))
+    }
+
     fn validate_snapshot(&self, dir: &Path) -> agentrun_vmm_driver::Result<()> {
         match FakeDriver::read_checkpoint(dir) {
             Some(_) => Ok(()),

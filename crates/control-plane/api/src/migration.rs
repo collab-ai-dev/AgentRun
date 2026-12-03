@@ -11,6 +11,10 @@
 //!   holds the closure; a target that refuses for good, or still fails once the stop has lasted
 //!   5 s, answers the commit `refused` without asking the store. A commit the store applied is
 //!   advanced at once.
+//! - **A round** (`archives:handoff-round`, the source's): the caller must be the plan's source
+//!   and the migration not ended; the target is asked to fetch the round from the source as its
+//!   peer (`artifacts/{id}:prefetch`), within 20 s and the round's deadline, and its answer is the
+//!   round's.
 //! - **Advance** (any replica, the admin worker, the migrator): the recovery's current attempt
 //!   is asked its status; a target with no record of it is sent the restore (the deadline
 //!   inherited, activated as the handoff's mode); a run it proves is confirmed; a refusal or a
@@ -45,6 +49,9 @@ pub const HOLD_RETRY_WINDOW: Duration = Duration::from_secs(5);
 
 /// The bound of one call to a node of a migration.
 const NODE_CALL: Duration = Duration::from_secs(20);
+
+/// The longest a round's fetch on the target runs.
+pub const ROUND_FETCH: Duration = Duration::from_secs(20);
 
 fn now_ms(service: &ApiService) -> i64 {
     i64::try_from(service.clock().unix_ms()).unwrap_or(i64::MAX)
@@ -650,6 +657,49 @@ impl ApiService {
             });
         }
         Ok(answer)
+    }
+
+    /// Relays a running handoff's round to its target, which fetches the round's objects from
+    /// the source as its peer; answers what the target holds of it.
+    pub async fn handoff_round(
+        self: &Arc<Self>,
+        caller: internal::NodeInstanceKey,
+        request: internal::HandoffRoundRequest,
+    ) -> Result<internal::NodeArtifactPrefetchResult> {
+        let operation = self
+            .store()
+            .operation(request.migration_id)
+            .await?
+            .ok_or_else(|| ApiError::refused(PublicCode::NotFound, "no such migration"))?;
+        let target = round_target(&operation, &caller, &request)?;
+        let nodes = self.nodes().view();
+        let target = nodes
+            .nodes()
+            .find(|node| {
+                node.node_id.as_str() == target.node_id && node.instance == target.instance_uid
+            })
+            .cloned()
+            .ok_or_else(|| conflict("the migration's target is not registered"))?;
+        let now = u64::try_from(now_ms(self)).unwrap_or(0);
+        let prefetch = round_prefetch(&request, peer_holder(&nodes, &caller), &operation, now)?;
+        let path = format!("/internal/v1/artifacts/{}:prefetch", request.artifact_id);
+        let answer = self
+            .client()
+            .verb::<internal::NodeArtifactPrefetchResult>(
+                &target,
+                Method::POST,
+                &path,
+                Some(encode("round prefetch", &prefetch)?),
+                Duration::from_millis(prefetch.deadline_at.saturating_sub(now)),
+            )
+            .await?;
+        tracing::debug!(
+            migration = %request.migration_id,
+            round = request.round,
+            fetched_bytes = answer.body.fetched_bytes,
+            "a handoff's target fetched a round"
+        );
+        Ok(answer.body)
     }
 
     /// Does the next step of a committed handoff now.
@@ -1412,6 +1462,63 @@ fn held_descriptor(
             .collect(),
         memory_chain: record.memory_chain.clone(),
         rootfs_chain: record.rootfs_chain.clone(),
+    })
+}
+
+/// The target of the migration a round names, where the caller is its source and it has not
+/// ended.
+fn round_target(
+    operation: &internal::InternalOperationView,
+    caller: &internal::NodeInstanceKey,
+    request: &internal::HandoffRoundRequest,
+) -> Result<internal::NodeInstanceKey> {
+    if operation.kind != internal::OperationKind::Migrate
+        || operation.sandbox_id.as_deref() != Some(request.sandbox_id.as_str())
+    {
+        return Err(ApiError::refused(
+            PublicCode::NotFound,
+            "no such migration of the sandbox",
+        ));
+    }
+    let plan = operation.coordinator_plan.as_ref();
+    if plan.and_then(|plan| plan.source_node.as_ref()) != Some(caller) {
+        return Err(ApiError::refused(
+            PublicCode::Forbidden,
+            "the caller is not the migration's source",
+        ));
+    }
+    if terminal(operation.status) {
+        return Err(conflict("the migration has ended"));
+    }
+    plan.and_then(|plan| plan.target_node.clone())
+        .ok_or_else(|| conflict("the migration has no target"))
+}
+
+/// The target's fetch of a round: the source its one holder, until the round's deadline, the
+/// migration's and at most 20 s from `now`.
+fn round_prefetch(
+    request: &internal::HandoffRoundRequest,
+    source: internal::PeerHolder,
+    operation: &internal::InternalOperationView,
+    now: u64,
+) -> Result<internal::NodeArtifactPrefetchRequest> {
+    let ceiling = now.saturating_add(u64::try_from(ROUND_FETCH.as_millis()).unwrap_or(u64::MAX));
+    let migration = operation
+        .deadline
+        .and_then(|deadline| u64::try_from(deadline).ok())
+        .unwrap_or(u64::MAX);
+    let deadline_at = request.deadline_at.min(migration).min(ceiling);
+    if deadline_at <= now {
+        return Err(conflict("the round's deadline passed"));
+    }
+    Ok(internal::NodeArtifactPrefetchRequest {
+        migration_id: request.migration_id,
+        sandbox_id: request.sandbox_id.clone(),
+        memory_chain: request.memory_chain.clone(),
+        holders: vec![source],
+        deadline_at,
+        rootfs_chain: request.rootfs_chain.clone(),
+        rootfs_base: request.rootfs_base.clone(),
     })
 }
 

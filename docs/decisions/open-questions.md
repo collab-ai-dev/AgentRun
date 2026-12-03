@@ -2438,3 +2438,74 @@ referenced. Naming them needs the template's chain document at capture time, whi
 - A publication past its depth ceiling folds its tail in the disk encoder. The publication store must hold every folded
   layer whole. A tail that reaches an inherited layer the node does not hold is still refused as too large. A running
   handoff's round does not yet prepare the fold with a slot reserved for the stop.
+
+## Found while building Cloud Hypervisor's layered captures
+
+### The memory form of each capture on Cloud Hypervisor
+
+"The memory form of each capture" above left a Cloud Hypervisor node standing no memory writer, so every capture wrote the
+guest's whole memory, while [vmm/cloud-hypervisor.md](../vmm/cloud-hypervisor.md#written-pages) carries layer captures, a cold
+guest's zero baseline and the dirty log after a capture. **Reading taken**: a Cloud Hypervisor node stands writers as a
+Firecracker node does, and the driver chooses what the VMM is lent:
+
+- An image of a guest that runs on its boot's private memory is written as a layer at offset 0 over a zero baseline
+  (`memory_zero_base`, the VMM's pagemap lent after it) into the checkpoint's `memory-ranges`, made empty at the boot memory
+  plus the whole virtio-mem region: a sparse file with the bytes of a full image, after which the dirty log can start.
+- A layer goes into the writer at its payload offset: the dirty log's pages where the log runs, the pagemap's private pages over
+  the restore's source before it does, and, for a booted guest whose log never started, every present page over a zero
+  baseline (a superset of what it wrote, which a layer over the earlier image may hold).
+- Shared memory (a guest with filesystems), and a guest restored with no copy-on-write source, take no layer: the capture
+  writes upstream's whole memory file and answers an image, whatever form the node asked, so the node seals no writer.
+- A restore over a base with no layer (a writer stood on an image) maps the base as an image, its holes anonymous.
+- A cold guest's first round records the dirty log before it asks, as the first capture does.
+
+### The frozen cut on Cloud Hypervisor
+
+[node/disks/chains.md](../node/disks/chains.md#frozen-cuts) says Cloud Hypervisor refuses both frozen cuts before the guest is
+touched. The driver now has every step of one: `vm.pause`, the root's cut by `vm.local-cow-update` (switch) while the vCPUs
+stand, `vm.resume`. **Reading taken**: a template publication's frozen cut runs on Cloud Hypervisor as on Firecracker. A
+publication whose root chain stands on a served device stays refused, for the reason "A root served from a device has no chain
+document to encode over" gives. The persistent root-disk checkpoint keeps its own refusal until its owner lifts it.
+
+## Found while building the encode of a layered checkpoint's memory
+
+### A lineage over a published base is encoded as a seed
+
+[artifacts/encode.md](../artifacts/encode.md#what-is-encoded-and-when) encodes a layered checkpoint's memory as one
+generation over the chain of its lineage. A checkpoint keeps only the base its oldest layer stands on (`memory.base`). It
+does not record the published chain, if any, that the base was laid out from. **Reading taken**: the node encodes the
+lineage when it builds the publication's encode order, into the publication store the remote process reads. It reads the
+hold's layers over the base, each page from the layer that holds it, and encodes one generation that owns every page: a
+seed under `snapshot.memory_object_compression`. Its objects are named by content, so an encode after a restart names
+the same chain. The order then carries the chain as sealed, standing for `memory.base`, and the artifact row it
+carries names the chain. A base laid out from a template's published chain is therefore sent again rather than
+referenced, until a checkpoint records its base's chain. A layer chain that stands on a remote part, whose pages only the
+part's device serves, is refused, and its memory stays a blob of the closure, as before.
+
+### Smaller readings of the lineage encode
+
+- The backend states a layered checkpoint's regions through a new driver call, `memory_layers_layout`. Firecracker answers
+  it from its manifest. Cloud Hypervisor answers neither this call nor `memory_image` yet.
+- The encode runs in the publication's ensure, once per artifact. A second ensure waits for it and finds the job the
+  first one wrote. A failure that can clear (a disk or a store) refuses the ensure as `artifact_unavailable`, so the
+  caller tries again.
+- A running handoff's rounds still take no round: no publisher encodes a round. A round is an extension generation over the
+  memory the guest was paged in from. The node holds no chain of that memory while the guest runs, and the first round has
+  no parent to encode over.
+
+### The round relay and the target's fetch
+
+- The API server relays a round only for the migration's source incarnation (its operation's `source_node`), for the
+  sandbox the operation names, while the operation is not terminal; the target's call is bounded by the nearest of the
+  round's `deadline_at`, the migration's deadline and 20 s. A target that refuses or does not answer fails the call, which
+  the source reads as a failed round (see above).
+- The target refuses a memory chain whose `subject` is not the path's checkpoint, and a chain document whose bytes are not
+  its digest; it tries the round's holders that state a peer endpoint in turn, the source being the one the cell names.
+  The memory chain's objects (state, bitmaps, data) go in one fetch and the disk chain's layers in another; objects the
+  hydration store holds already are not fetched again, which is how a later round fetches only its new generation.
+  `rootfs_base` is not read: every content-named layer is asked and the store skips those it holds. Only content-named
+  objects are fetched; an assigned (writer-named) object is no peer's to serve by digest. At most 2 rounds are fetched at
+  once per node process, each on a blocking thread; one that finds no turn before its deadline is refused
+  `capacity_unavailable`.
+- **Still open**: the round's part (placing each round's generation into a part under the base) is not built; the
+  restore reads the fetched objects from the hydration store.
