@@ -135,3 +135,26 @@ generation over the rounds' chain, and the order carries it as sealed, standing 
 diff's layout through a new driver call, `memory_diff_layout`, which Firecracker answers from its manifest. An encode that
 fails refuses the ensure as `artifact_unavailable`, and the archive tries again. A diff is never published as a blob,
 because a blob would lose the rounds' pages.
+
+## Found while giving the simulated backend memory chains
+
+### A chained memory on a node that serves no memory device
+
+[node/remote-process.md](../node/remote-process.md) has a node that serves no remote memory refuse a paged guest's
+import, and the restore of a closure whose memory the publication stores as a chain needs a memory device. A node whose
+remote process presents no device (any macOS node, a Linux node without ublk) then cannot be a handoff's target for any
+guest whose memory was encoded, although it lays every published disk out. **Reading taken**: such a node lays the memory
+out as it lays a disk out. Before the closure is placed, the remote process flattens the chain into the file the chain
+stands for (the flatten of the image catalog, with no part and no device). It reads the chain's objects from the
+publication store where a peer import or this node's publication left them whole, and from the hydration of a fetch
+beside the staging otherwise, each fetched by the copy the root grants. The file is sealed read-only and the closure
+keeps no served record, so the restore maps an image. A chain that does not decode is refused before anything is fetched.
+The cost is the decode's writes of the non-zero pages inside the restore's budget, where a device would page them in.
+
+### What the simulated backend states of its memory
+
+The simulated backend answers `memory_image`, `memory_layers_layout` and `memory_diff_layout` from its checkpoint's
+manifest by the form the capture asked, as Firecracker answers from its own: one region of the guest's size from guest
+address 0, the state file beside it, the backend named `simulated` and the restore format its layout tag. Its memory file
+holds a placeholder page and holes past it, so a published simulated checkpoint carries one data page of memory. A
+checkpoint written before the form was recorded states no layout, and its memory stays a blob.

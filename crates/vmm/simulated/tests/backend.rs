@@ -447,6 +447,35 @@ fn an_image_is_refused_past_a_booted_guests_first_capture_as_firecracker_refuses
     assert_eq!(layer.memory, MemoryForm::Layered);
     node.backend.kill(op(), vm).unwrap();
 
+    // Each checkpoint states its memory's layout by the form it holds, as Firecracker's
+    // manifest does: one region of the guest's size, the state file beside it.
+    let image = node.backend.memory_image(&first).unwrap().unwrap();
+    assert_eq!(image.image, MEMORY_FILE);
+    assert_eq!(image.regions, vec![(0, 2048 << 20)]);
+    assert_eq!(image.page_size, 4096);
+    assert!(first.join(&image.state).is_file());
+    assert!(node.backend.memory_layers_layout(&first).unwrap().is_none());
+    assert!(node.backend.memory_diff_layout(&first).unwrap().is_none());
+    let layers = node.capture_dir("l2");
+    assert!(node.backend.memory_image(&layers).unwrap().is_none());
+    assert_eq!(
+        node.backend
+            .memory_layers_layout(&layers)
+            .unwrap()
+            .unwrap()
+            .regions,
+        image.regions
+    );
+    assert!(
+        node.backend
+            .memory_image(&node.capture_dir("none"))
+            .unwrap()
+            .is_none()
+    );
+    // The image holds no bytes where the guest wrote none.
+    use std::os::unix::fs::MetadataExt as _;
+    assert!(std::fs::metadata(first.join(MEMORY_FILE)).unwrap().blocks() * 512 < 1 << 20);
+
     // A booted guest has no memory a layer lies over.
     let vm = create(&node, &node.backend, &description).unwrap();
     let layered = CaptureRequest {

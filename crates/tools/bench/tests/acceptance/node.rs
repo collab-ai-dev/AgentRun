@@ -468,8 +468,11 @@ root = "{origin}"
     ))
 }
 
+/// The template disk's size.
+const TEMPLATE_DISK_MIB: u64 = 1_024;
+
 /// The record of the template every scenario boots, as the template's registration leaves it:
-/// the test VM description of the simulated backend.
+/// the test VM description of the simulated backend, its disk an ext4 filesystem.
 pub fn template_record(dir: &Path, reference: &str) -> Result<TemplateRecord, String> {
     let spec = agentrun_vmm_ir::test_support::linux_spec(&dir.display().to_string())
         .map_err(|e| e.to_string())?;
@@ -477,8 +480,8 @@ pub fn template_record(dir: &Path, reference: &str) -> Result<TemplateRecord, St
         reference: reference.to_owned(),
         identity: Some(serde_json::json!({ "root": "sha256:acceptance" })),
         spec,
-        disk_mib: 1_024,
-        disk_base: None,
+        disk_mib: TEMPLATE_DISK_MIB,
+        disk_base: Some(template_disk(dir)?),
         kernel: None,
         boot_args: "console=off".to_owned(),
         before_checkpoint: true,
@@ -486,6 +489,30 @@ pub fn template_record(dir: &Path, reference: &str) -> Result<TemplateRecord, St
         agent_wire: 1,
         network_adapter_profile_version: 1,
     })
+}
+
+/// The template's disk base in `dir`, written once: a sparse file of the disk's size holding
+/// an ext4 superblock (4 KiB blocks) and holes past it, as an empty filesystem a guest formats
+/// reads to the node; a handoff then moves the disk as a chain of what the guest wrote.
+fn template_disk(dir: &Path) -> Result<PathBuf, String> {
+    let path = dir.join("template-disk.ext4");
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() == TEMPLATE_DISK_MIB << 20) {
+        return Ok(path);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let staged = dir.join(format!(".template-disk.{}.tmp", std::process::id()));
+    let file = std::fs::File::create(&staged).map_err(|e| e.to_string())?;
+    file.set_len(TEMPLATE_DISK_MIB << 20)
+        .map_err(|e| e.to_string())?;
+    let mut superblock = [0u8; 1024];
+    // s_log_block_size 2 (4 KiB blocks), then the magic.
+    superblock[0x18] = 2;
+    superblock[0x38..0x3a].copy_from_slice(&0xEF53u16.to_le_bytes());
+    std::os::unix::fs::FileExt::write_all_at(&file, &superblock, 1024)
+        .map_err(|e| e.to_string())?;
+    drop(file);
+    std::fs::rename(&staged, &path).map_err(|e| e.to_string())?;
+    Ok(path)
 }
 
 /// The file name of a template record.

@@ -432,7 +432,7 @@ fn a_backing_that_cannot_open_unwinds_the_start() {
 }
 
 #[test]
-fn a_node_that_serves_no_memory_refuses_a_chained_memory() {
+fn a_node_that_serves_no_memory_refuses_a_chain_that_does_not_decode_before_any_fetch() {
     let node = FakeNode::local();
     let (remote, disk, _) = published_served(&node);
     let error = node
@@ -443,8 +443,108 @@ fn a_node_that_serves_no_memory_refuses_a_chained_memory() {
             vec![disk],
         )
         .unwrap_err();
-    assert!(matches!(error, EngineError::Unsupported { .. }), "{error}");
+    assert!(
+        matches!(error, EngineError::ArtifactUnavailable { .. }),
+        "{error}"
+    );
     assert_eq!(node.remote.fetches.load(Ordering::SeqCst), 0);
+    assert!(node.remote.flattens.lock().is_empty());
+}
+
+/// A memory chain of `pages` zero pages encoded into the node's publication store, as a peer
+/// import installs one: its manifest text.
+fn stored_memory_chain(node: &FakeNode, artifact: ArtifactId, pages: u64) -> String {
+    let work = tempfile::tempdir().unwrap();
+    let image = work.path().join("memory");
+    std::fs::File::create(&image)
+        .unwrap()
+        .set_len(pages * 4096)
+        .unwrap();
+    let state = work.path().join("state");
+    std::fs::write(&state, b"vm state").unwrap();
+    let store = agentrun_publication::store::PublicationStore::open(
+        &node.settings.data_dir.join("published"),
+    )
+    .unwrap();
+    let encoded = agentrun_publication::memory::encode_seed(
+        &store,
+        &agentrun_publication::memory::SeedInput {
+            image: &image,
+            state: &state,
+            regions: &[agentrun_artifact_format::Region {
+                guest_base: 0,
+                len: pages * 4096,
+            }],
+            vmm: agentrun_artifact_format::VmmIdentity {
+                backend: "simulated".to_owned(),
+                snapshot_format: "sim-v1".to_owned(),
+                cpu_template: "T0".to_owned(),
+            },
+            compression: Default::default(),
+            subject: artifact,
+            producer: "test",
+        },
+        &agentrun_publication::Stop::new(),
+    )
+    .unwrap();
+    String::from_utf8(encoded.document.bytes().to_vec()).unwrap()
+}
+
+#[test]
+fn a_node_that_serves_no_memory_decodes_a_chained_memory_into_its_file() {
+    let node = FakeNode::local();
+    let (mut remote, disk, _) = published_served(&node);
+    let manifest = stored_memory_chain(&node, remote.artifact_id, 256);
+    let served = remote.served.as_mut().unwrap();
+    served.memory = Some(ServedChain {
+        document: agentrun_identity::ObjectDigest::of_bytes(manifest.as_bytes()),
+        manifest: manifest.clone(),
+    });
+    let id = sandbox();
+    let created = node
+        .engine()
+        .create_from_published(
+            remote_request(&node, id, &remote),
+            remote.clone(),
+            vec![disk],
+        )
+        .unwrap();
+    assert_eq!(created.sandbox.state(), NodeState::Running);
+    assert!(!node.host.calls().contains(&"restore over a memory device"));
+    // The chain's objects were read where the store holds them: the closure's files and the
+    // disk's layers were fetched, never an object of the chain.
+    let flattens = node.remote.flattens.lock().clone();
+    assert_eq!(flattens.len(), 1);
+    assert_eq!(flattens[0].manifest, manifest);
+    assert!(
+        flattens[0]
+            .roots
+            .contains(&node.settings.data_dir.join("published").join("objects"))
+    );
+    assert!(!flattens[0].keep_writable);
+    // The closure holds the decoded file the chain stood for, and no served record.
+    let record =
+        crate::entry::create::load_checkpoint(&node.engine().core, &remote.artifact_id).unwrap();
+    let closure = PathBuf::from(&record.directory);
+    assert_eq!(
+        std::fs::metadata(closure.join(crate::testing::MEMORY_FILE))
+            .unwrap()
+            .len(),
+        256 * 4096
+    );
+    assert!(
+        crate::subsystems::ServedClosure::read(&closure)
+            .unwrap()
+            .is_none()
+    );
+    // Nothing fetched beside the staging stays.
+    let left: Vec<_> = std::fs::read_dir(node.settings.snapshots_dir())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .filter(|name| name.to_string_lossy().ends_with(".memory"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
 }
 
 #[test]
@@ -468,4 +568,21 @@ fn a_lost_backing_ends_its_run_and_only_its_run() {
     assert!(!node.backings.closed.lock().is_empty());
     // A second verdict finds the run ended.
     assert!(!node.engine().end_lost_backing(id, generation).unwrap());
+}
+
+#[test]
+fn an_object_the_root_grants_a_copy_is_fetched_by_that_copy() {
+    let digest = agentrun_identity::ObjectDigest::of_bytes(b"a layer");
+    let name = agentrun_artifact_format::ObjectName::Content(digest);
+    let copy = agentrun_identity::CopyId::new_v7();
+    let grants = vec![agentrun_node_channel::records::backing::Grant {
+        blob: name.to_string(),
+        copy,
+    }];
+    assert_eq!(
+        super::granted_key(&grants, name),
+        format!("objects/{name}.{copy}")
+    );
+    // An object no copy is granted for is keyed by its name.
+    assert_eq!(super::granted_key(&[], name), name.to_string());
 }

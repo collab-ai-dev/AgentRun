@@ -107,6 +107,20 @@ pub trait RemoteStore: Send + Sync {
     ) -> Result<agentrun_node_channel::records::peer::PeerFetched, BoxError> {
         Err(no_peer("a peer's objects"))
     }
+
+    /// Decodes a memory chain whose objects the job's roots hold whole into the job's output
+    /// file, holes where a page reads as zero; answers how it ended.
+    fn flatten(
+        &self,
+        _job: &agentrun_node_channel::records::jobs::FlattenJob,
+    ) -> Result<agentrun_node_channel::records::jobs::FlattenOutcome, BoxError> {
+        Err(BoxError::new(EngineError::RemoteRefused {
+            what: "a flatten".to_owned(),
+            reason: "this node runs no remote process".to_owned(),
+            retryable: false,
+            location: snafu::location!(),
+        }))
+    }
 }
 
 fn no_peer(what: &str) -> BoxError {
@@ -921,6 +935,13 @@ impl RemoteStore for RemoteChannel {
         fetch: &agentrun_node_channel::records::peer::PeerObjectsFetch,
     ) -> Result<agentrun_node_channel::records::peer::PeerFetched, BoxError> {
         RemoteChannel::fetch_peer_objects(self, fetch).map_err(BoxError::new)
+    }
+
+    fn flatten(
+        &self,
+        job: &agentrun_node_channel::records::jobs::FlattenJob,
+    ) -> Result<agentrun_node_channel::records::jobs::FlattenOutcome, BoxError> {
+        RemoteChannel::flatten(self, job).map_err(BoxError::new)
     }
 }
 

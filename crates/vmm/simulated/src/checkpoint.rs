@@ -35,7 +35,65 @@ pub struct SimCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
     pub memory_bytes: u64,
+    /// What the memory file holds; none in a checkpoint written before it was recorded, whose
+    /// memory states no layout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_form: Option<SimMemoryForm>,
 }
+
+/// What a checkpoint's memory file holds, as the capture's memory form asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SimMemoryForm {
+    /// Every page: the image of the guest's memory.
+    Image,
+    /// A layer over the base the guest stands on.
+    Layered,
+    /// The pages written since the guest was paged in, at their image offsets.
+    Diff,
+}
+
+impl SimMemoryForm {
+    /// The form a capture asked.
+    pub fn of(form: agentrun_vmm_driver::MemoryForm) -> Self {
+        match form {
+            agentrun_vmm_driver::MemoryForm::Image => SimMemoryForm::Image,
+            agentrun_vmm_driver::MemoryForm::Layered => SimMemoryForm::Layered,
+            agentrun_vmm_driver::MemoryForm::Diff => SimMemoryForm::Diff,
+        }
+    }
+}
+
+/// The memory file's length: the guest's size in whole pages.
+pub fn memory_len(memory_bytes: u64) -> u64 {
+    memory_bytes
+        .div_ceil(4096)
+        .saturating_mul(4096)
+        .max(MEMORY_PLACEHOLDER.len() as u64)
+}
+
+/// The layout of a checkpoint's memory file where it holds `form`: one region of the guest's
+/// size from guest address 0, the state file beside it. None for another form, or a checkpoint
+/// that recorded none.
+pub fn memory_layout(
+    checkpoint: &SimCheckpoint,
+    form: SimMemoryForm,
+) -> Option<agentrun_vmm_driver::MemoryImageLayout> {
+    if checkpoint.memory_form != Some(form) {
+        return None;
+    }
+    Some(agentrun_vmm_driver::MemoryImageLayout {
+        image: MEMORY_FILE.to_owned(),
+        state: STATE_FILE.to_owned(),
+        page_size: 4096,
+        regions: vec![(0, memory_len(checkpoint.memory_bytes))],
+        backend: MEMORY_BACKEND.to_owned(),
+        snapshot_format: checkpoint.format_key.layout_tag().to_owned(),
+    })
+}
+
+/// The backend a simulated memory chain names.
+pub const MEMORY_BACKEND: &str = "simulated";
 
 /// Writes the placeholders, then the manifest by rename, so a manifest names a whole checkpoint.
 pub fn write(dir: &Path, checkpoint: &SimCheckpoint) -> io::Result<Vec<CapturedFile>> {
@@ -43,11 +101,7 @@ pub fn write(dir: &Path, checkpoint: &SimCheckpoint) -> io::Result<Vec<CapturedF
     fs::write(dir.join(MEMORY_FILE), MEMORY_PLACEHOLDER)?;
     // The memory is the guest's size, holes past the placeholder: the base a layer of a later
     // capture lies over.
-    let memory_len = checkpoint
-        .memory_bytes
-        .div_ceil(4096)
-        .saturating_mul(4096)
-        .max(MEMORY_PLACEHOLDER.len() as u64);
+    let memory_len = memory_len(checkpoint.memory_bytes);
     fs::OpenOptions::new()
         .write(true)
         .open(dir.join(MEMORY_FILE))?

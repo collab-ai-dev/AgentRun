@@ -2719,6 +2719,8 @@ pub struct FakeRemote {
     pub peer_fetches: Mutex<Vec<agentrun_node_channel::records::peer::PeerObjectsFetch>>,
     /// The objects the hydration store holds already, by digest.
     pub hydrated: Mutex<std::collections::BTreeSet<String>>,
+    /// Every flatten asked.
+    pub flattens: Mutex<Vec<agentrun_node_channel::records::jobs::FlattenJob>>,
 }
 
 impl FakeRemote {
@@ -2805,6 +2807,53 @@ impl crate::subsystems::RemoteStore for FakeRemote {
             objects: fetch.objects.iter().map(|object| object.digest).collect(),
             bytes: fetch.objects.iter().map(|object| object.size).sum(),
             fetched_bytes,
+        })
+    }
+
+    /// Writes the output as holes of the chain's size where every object the chain names is in
+    /// one of the job's roots, as the remote process's decode of a chain of zero pages would.
+    fn flatten(
+        &self,
+        job: &agentrun_node_channel::records::jobs::FlattenJob,
+    ) -> Result<agentrun_node_channel::records::jobs::FlattenOutcome, BoxError> {
+        use agentrun_node_channel::records::jobs::{FlattenEnd, FlattenOutcome};
+        self.flattens.lock().push(job.clone());
+        let document =
+            agentrun_artifact_format::MemoryChainDocument::decode(job.manifest.as_bytes())
+                .map_err(BoxError::new)?;
+        let document = document.document();
+        let mut names = vec![document.state.name.to_string()];
+        for generation in &document.generations {
+            names.push(generation.owned.name.to_string());
+            names.push(generation.zero.name.to_string());
+        }
+        let missing = names
+            .iter()
+            .find(|name| !job.roots.iter().any(|root| root.join(name).is_file()));
+        let end = match missing {
+            Some(name) => FlattenEnd::Failed {
+                reason: format!("{name} is not held whole in the flatten's roots"),
+                retryable: true,
+                out_of_space: false,
+            },
+            None => {
+                let bytes = document.total_pages() * agentrun_artifact_format::PAGE_SIZE;
+                fs::File::create(&job.output)
+                    .and_then(|file| file.set_len(bytes))
+                    .unwrap();
+                FlattenEnd::Flattened {
+                    image_bytes: bytes,
+                    data_pages: 0,
+                    zero_pages: document.total_pages(),
+                    written_bytes: 0,
+                    verified_bytes: 0,
+                }
+            }
+        };
+        Ok(FlattenOutcome {
+            version: agentrun_node_channel::records::RecordVersion::CURRENT,
+            key: job.key.clone(),
+            end,
         })
     }
 }

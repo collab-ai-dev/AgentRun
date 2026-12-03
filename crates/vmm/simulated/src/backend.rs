@@ -21,9 +21,10 @@ use agentrun_vmm_driver::validate::{check_description, check_restore};
 use agentrun_vmm_driver::vmm_log::warn_tail;
 use agentrun_vmm_driver::{
     Capture, CaptureForm, CaptureRequest, CapturedDisk, Checkpointed, CreateRequest, Driver,
-    DriverError, Ended, ExitStatus, ExitWatch, FileIdentity, HandleBack, MemoryForm, MemorySource,
-    ProbeLine, ProbeReport, ResizeRequest, Resized, RestoreRequest, Result, RootCut, Round,
-    RoundRequest, SnapshotDescription, StartRequest, Vm, VmShape, VmUsage,
+    DriverError, Ended, ExitStatus, ExitWatch, FileIdentity, HandleBack, MemoryForm,
+    MemoryImageLayout, MemorySource, ProbeLine, ProbeReport, ResizeRequest, Resized,
+    RestoreRequest, Result, RootCut, Round, RoundRequest, SnapshotDescription, StartRequest, Vm,
+    VmShape, VmUsage,
 };
 use agentrun_vmm_ir::{
     Adoption, CapabilityMatrix, HostPath, HostProofs, MemoryState, OwnerKey, OwnerManifest,
@@ -585,8 +586,24 @@ impl SimBackend {
                 description: description.clone(),
                 machine_id: vm.process.guest.machine_id(),
                 memory_bytes: description.memory_bytes(),
+                memory_form: Some(checkpoint::SimMemoryForm::of(request.memory)),
             },
         )
+    }
+
+    /// The layout of the memory of the checkpoint in `dir` where it holds `form`, as Firecracker
+    /// answers from its manifest; none where the directory holds no simulated checkpoint.
+    fn memory_layout(
+        &self,
+        dir: &Path,
+        form: checkpoint::SimMemoryForm,
+        operation: &'static str,
+    ) -> Result<Option<MemoryImageLayout>> {
+        match checkpoint::read(dir) {
+            Ok(Some(checkpoint)) => Ok(checkpoint::memory_layout(&checkpoint, form)),
+            Ok(None) => Ok(None),
+            Err(error) => Err(DriverError::io(operation, Disposition::NotApplied, error)),
+        }
     }
 
     fn read_checkpoint(&self, dir: &Path) -> Result<SimCheckpoint> {
@@ -1165,6 +1182,22 @@ impl Driver for SimBackend {
                 error,
             )),
         }
+    }
+
+    fn memory_image(&self, dir: &Path) -> Result<Option<MemoryImageLayout>> {
+        self.memory_layout(dir, checkpoint::SimMemoryForm::Image, "memory_image")
+    }
+
+    fn memory_layers_layout(&self, dir: &Path) -> Result<Option<MemoryImageLayout>> {
+        self.memory_layout(
+            dir,
+            checkpoint::SimMemoryForm::Layered,
+            "memory_layers_layout",
+        )
+    }
+
+    fn memory_diff_layout(&self, dir: &Path) -> Result<Option<MemoryImageLayout>> {
+        self.memory_layout(dir, checkpoint::SimMemoryForm::Diff, "memory_diff_layout")
     }
 
     fn validate_snapshot(&self, dir: &Path) -> Result<()> {
