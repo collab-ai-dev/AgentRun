@@ -75,6 +75,7 @@ pub use entry::{
     sentry_boot_line, sentry_of, toolkits,
 };
 pub use entry::{BUILD_GRACE, build_lifecycle};
+pub use entry::{RootfsAccepted, RootfsDisposition, RootfsSettings};
 pub use error::{EngineError, RECOVERING_RETRY_AFTER, Result, refusal_code};
 pub use kp::{Crash, Point};
 pub use metrics::{EngineMetrics, METRICS};

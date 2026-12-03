@@ -121,3 +121,162 @@ fn only_a_create_that_left_no_sandbox_gives_its_quota_charge_back() {
     )));
     assert!(!leaves_no_sandbox(&after(Reason::Cancelled, vec![node])));
 }
+
+fn node(
+    name: &str,
+    format: Option<(&str, u64)>,
+    templates: &[&str],
+    memory_mib: u64,
+) -> crate::nodes::NodeEntry {
+    crate::nodes::NodeEntry {
+        node_id: agentrun_identity::NodeId::parse(name).unwrap(),
+        instance: agentrun_identity::Uuid::now_v7(),
+        tag: agentrun_identity::NodeTag::parse("node0001").unwrap(),
+        control_origin: format!("https://{name}.test"),
+        data_plane_address: format!("https://{name}.data.test:443"),
+        fact_address: None,
+        peer: None,
+        restore_format: format.map(|(f, r)| (f.to_owned(), r)),
+        cpu_templates: templates.iter().map(|t| (*t).to_owned()).collect(),
+        memory_bytes: memory_mib * MIB,
+    }
+}
+
+fn class(family: &str, revision: u64, template: &str) -> internal::NodeClass {
+    internal::NodeClass {
+        restore_format: internal::RestoreFormat {
+            family: family.to_owned(),
+            revision,
+            virt: None,
+        },
+        cpu_template: template.to_owned(),
+    }
+}
+
+fn shape(adapter: u32) -> internal::GuestNetworkShape {
+    internal::GuestNetworkShape {
+        egress_mode: internal::EgressMode::Native,
+        adapter_profile_version: adapter,
+    }
+}
+
+/// A version with one startup checkpoint per `(class, network, built_at, ready)`.
+fn version(startups: &[(internal::NodeClass, u32, i64, bool)]) -> internal::StoreTemplateRecord {
+    let mut record = internal::StoreTemplateRecord {
+        owner: "t0a1b2c3".to_owned(),
+        name: "python".to_owned(),
+        version: 3,
+        ..internal::StoreTemplateRecord::default()
+    };
+    for (i, (class, adapter, built_at, ready)) in startups.iter().enumerate() {
+        let artifact_id = format!("art1-t0a1b2c3-0190000{i}-0000-8000-8000-000000000000");
+        record.startups.push(internal::TemplateStartup {
+            artifact_id: artifact_id.clone(),
+            vcpus: 2,
+            mem_mib: 1024,
+            network: shape(*adapter),
+            class: class.clone(),
+            built_at: *built_at,
+            ..internal::TemplateStartup::default()
+        });
+        record
+            .startup_artifacts
+            .push(internal::InternalArtifactRecord {
+                artifact_id,
+                tenant_id: "t0a1b2c3".to_owned(),
+                kind: internal::ArtifactKind::Snapshot,
+                state: if *ready {
+                    internal::ArtifactState::Ready
+                } else {
+                    internal::ArtifactState::Staging
+                },
+                manifest_digest: Some(format!("sha256:{}", "a".repeat(64))),
+                compatibility_fingerprint: Some("fp".to_owned()),
+                cpu_template: Some(class.cpu_template.clone()),
+                restore_format: Some(class.restore_format.clone()),
+                agent_wire: Some("1.0".to_owned()),
+                boot_fingerprint: Some("boot".to_owned()),
+                ready_revision: Some(1),
+                durable_locations: vec!["s3://bucket/x".to_owned()],
+                ..internal::InternalArtifactRecord::default()
+            });
+    }
+    record
+}
+
+#[test]
+fn a_startup_restore_takes_the_class_most_nodes_restore_under_its_network() {
+    let a = class("fc", 2, "t2");
+    let b = class("fc", 1, "t3");
+    let record = version(&[
+        (a.clone(), 1, 10, true),
+        (b.clone(), 1, 20, true),
+        (b.clone(), 2, 30, true),
+        (a.clone(), 1, 40, false),
+    ]);
+    assert!(has_ready_startup(&record));
+    let n1 = node("nodea", Some(("fc", 2)), &["t2"], 4096);
+    let n2 = node("nodeb", Some(("fc", 3)), &["t2", "t3"], 4096);
+    let n3 = node("nodec", Some(("fc", 1)), &["t3"], 4096);
+    let n4 = node("noded", None, &["t3"], 4096);
+    // A newer revision of the family restores; an older one, another template, or none does not.
+    assert!(restores_class(&n2, &a) && restores_class(&n2, &b));
+    assert!(!restores_class(&n3, &a) && !restores_class(&n4, &b));
+
+    // Two nodes restore `b`, two `a`: the newest among equals, under the create's network.
+    let (picked, ready) = pick_startup(&record, &shape(1), &[&n1, &n2, &n3]).unwrap();
+    assert_eq!(picked.built_at, 20);
+    assert_eq!(ready.artifact_id, picked.artifact_id);
+    let (picked, _) = pick_startup(&record, &shape(1), &[&n1, &n2]).unwrap();
+    assert_eq!(
+        picked.class, a,
+        "the class two nodes restore over the one of one"
+    );
+    let (picked, _) = pick_startup(&record, &shape(2), &[&n3]).unwrap();
+    assert_eq!(picked.built_at, 30);
+
+    let refused = pick_startup(&record, &shape(9), &[&n1]).unwrap_err();
+    assert_eq!(
+        refused.public_answer(OperationKind::Create).code,
+        PublicCode::SnapshotNotReady
+    );
+    let refused = pick_startup(&record, &shape(1), &[&n4]).unwrap_err();
+    let answer = refused.public_answer(OperationKind::Create);
+    assert_eq!(answer.code, PublicCode::SnapshotNotRestorable);
+    assert!(answer.retryable);
+    assert!(!has_ready_startup(&version(&[(a, 1, 1, false)])));
+}
+
+#[test]
+fn a_startup_build_runs_on_the_node_with_the_most_memory_of_a_class_the_version_may_take() {
+    let record = version(&[(class("fc", 1, "t1"), 1, 1, true)]);
+    let small = node("nodea", Some(("fc", 1)), &["t1"], 2048);
+    let large = node("nodeb", Some(("fc", 1)), &["t2"], 8192);
+    let classless = node("nodec", None, &["t1"], 65536);
+    let picked = pick_build_node(&record, &[&small, &large, &classless], 1024 * MIB).unwrap();
+    assert_eq!(picked.node_id, large.node_id);
+    let picked = pick_build_node(&record, &[&small, &large], 4096 * MIB).unwrap();
+    assert_eq!(picked.node_id, large.node_id);
+    let refused = pick_build_node(&record, &[&small], 4096 * MIB).unwrap_err();
+    assert_eq!(
+        refused.public_answer(OperationKind::Other).code,
+        PublicCode::CapacityUnavailable
+    );
+
+    // A version of eight classes builds only on a node of one of them.
+    let full: Vec<_> = (0..STARTUP_CLASSES_MAX)
+        .map(|i| (class("fc", 1, &format!("t{i}")), 1, 1, true))
+        .collect();
+    let record = version(&full);
+    let ninth = node("noded", Some(("fc", 1)), &["t9"], 8192);
+    let picked = pick_build_node(&record, &[&small, &ninth], MIB).unwrap();
+    assert_eq!(
+        picked.node_id, small.node_id,
+        "t1 is held, t9 would be a ninth"
+    );
+    let refused = pick_build_node(&record, &[&ninth], MIB).unwrap_err();
+    assert_eq!(
+        refused.public_answer(OperationKind::Other).code,
+        PublicCode::InvalidRequest
+    );
+}

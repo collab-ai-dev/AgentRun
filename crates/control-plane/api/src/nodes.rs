@@ -67,6 +67,12 @@ pub struct NodeEntry {
     pub fact_address: Option<String>,
     /// Its remote process's peer endpoint, where it serves one.
     pub peer: Option<StatedPeer>,
+    /// The restore format it reads, where it stated one: its family and revision.
+    pub restore_format: Option<(String, u64)>,
+    /// The CPU templates it presents: its current one first, then the others it qualifies for.
+    pub cpu_templates: Vec<String>,
+    /// The memory it sells, in bytes.
+    pub memory_bytes: u64,
 }
 
 /// A node's peer endpoint as its registration stated it.
@@ -92,6 +98,21 @@ impl NodeEntry {
                 endpoint_id: peer.endpoint_id.clone(),
                 direct_addresses: peer.direct_addresses.clone(),
             }),
+            restore_format: record
+                .restore_format
+                .as_ref()
+                .map(|f| (f.family.clone(), f.revision)),
+            cpu_templates: std::iter::once(record.cpu.current_template.clone())
+                .chain(
+                    record
+                        .cpu
+                        .qualified_templates
+                        .iter()
+                        .filter(|t| **t != record.cpu.current_template)
+                        .cloned(),
+                )
+                .collect(),
+            memory_bytes: record.allocatable.get("memory").copied().unwrap_or(0),
         })
     }
 

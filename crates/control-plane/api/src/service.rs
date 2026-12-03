@@ -2017,6 +2017,91 @@ impl ApiService {
             replayed: !created,
         })
     }
+
+    /// `POST /v1/templates/{owner}/{name}/startup`: the owner's request to build a startup
+    /// checkpoint of a version on one node. Stages the private checkpoint the operation derives
+    /// and records a `template_prepare` operation whose worker asks the node to build it; `202`.
+    pub async fn template_startup(
+        &self,
+        caller: &TenantCaller,
+        owner: &str,
+        name: &str,
+        request: public::TemplateStartupRequest,
+        key: &IdempotencyKey,
+    ) -> Result<Reply<public::Operation>> {
+        let template =
+            agentrun_identity::TemplateName::parse(&format!("{owner}/{name}")).map_err(|e| {
+                ApiError::refused(
+                    PublicCode::InvalidRequest,
+                    format!("the template name: {e}"),
+                )
+            })?;
+        if template.tenant() != caller.tenant {
+            return Err(ApiError::refused(
+                PublicCode::NotFound,
+                "only the template's owner builds its startup checkpoints",
+            ));
+        }
+        let operation = OperationId::mutation(caller.tenant, &template.to_string(), key.as_str());
+        let mutation = internal::NodeMutationRequest {
+            request_id: request_uuid(),
+            operation_id: uuid_of(operation),
+            operation_digest: digest_of(DigestRoute::TemplatesStartup, &request)?,
+            tenant_id: caller.tenant.to_string(),
+        };
+        let artifact = agentrun_identity::ArtifactId::of_operation(
+            false,
+            caller.tenant,
+            operation,
+            agentrun_identity::ArtifactPurpose::StartupCheckpoint,
+        );
+        let build = self
+            .create
+            .startup_build(caller, &template, &request, mutation, &artifact)
+            .await?;
+        let now = i64::try_from(self.clock.unix_ms()).unwrap_or(i64::MAX);
+        let (view, created) = self
+            .store
+            .create_operation(&internal::OperationCreateRequest {
+                operation_id: uuid_of(operation),
+                tenant_id: caller.tenant.to_string(),
+                idempotency_key: key.as_str().to_owned(),
+                request_digest: build.request.mutation.operation_digest.clone(),
+                sandbox_id: None,
+                kind: internal::OperationKind::TemplatePrepare,
+                requested_completion: internal::RequestedCompletion::ArtifactReady,
+                coordinator_plan: Some(internal::CoordinatorPlan {
+                    source_node: None,
+                    target_node: Some(internal::NodeInstanceKey {
+                        node_id: build.node.node_id.to_string(),
+                        instance_uid: build.node.instance,
+                    }),
+                    fork_source_request: None,
+                    accepted_at: u64::try_from(now).unwrap_or(0),
+                    fork_network_authority: None,
+                    template_prepare_request: Some(build.request),
+                    template_publish: None,
+                    migration_on_timeout: None,
+                }),
+                artifact_stage: Some(internal::ArtifactStageRequest {
+                    artifact_id: artifact.to_string(),
+                    tenant_id: caller.tenant.to_string(),
+                    created_by: caller.tenant.to_string(),
+                    kind: internal::ArtifactKind::Snapshot,
+                    parent_id: None,
+                    operation_id: uuid_of(operation),
+                    toolkit: None,
+                }),
+                children: Vec::new(),
+                deadline: None,
+            })
+            .await?;
+        Ok(Reply {
+            status: StatusCode::ACCEPTED,
+            body: convert::operation(&view)?,
+            replayed: !created,
+        })
+    }
 }
 
 #[cfg(test)]

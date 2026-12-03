@@ -110,6 +110,61 @@ fn a_start_binds_its_network_and_names_its_registered_snapshot() {
         StartSource::Checkpoint { .. }
     ));
     assert!(start.options.network.is_some());
+    assert!(start.options.start.is_none());
+
+    let registered = serde_json::to_value(&restore).unwrap()["start"]["registered"].clone();
+    // A registered template's startup checkpoint restores as a published checkpoint, with the
+    // version's start beside it.
+    let application = json!({
+        "argv": ["/app"],
+        "env": {"A": "1"},
+        "readiness": {"probe": {"kind": "tcp", "port": 8080}, "period_ms": 100, "timeout_secs": 30},
+        "hooks": {"after_restore": {
+            "action": {"kind": "exec", "argv": ["/hook"]},
+            "mode": "sync",
+            "on_failure": "ignore",
+            "timeout_ms": 1_000
+        }}
+    });
+    let startup = workload(|w| {
+        w["start"] = json!({
+            "kind": "restore_startup_registered",
+            "registered": registered.clone(),
+            "source": descriptor.clone(),
+            "application": application.clone(),
+        });
+    });
+    let startup = serde_json::to_value(&startup).unwrap();
+    let startup: internal::NodeWorkload = serde_json::from_value(startup).unwrap();
+    let start = workload_start(&startup, Some(&resources()), attempt(), MAX, true).unwrap();
+    assert!(matches!(start.registered, Some(Registered::Snapshot(_))));
+    assert!(matches!(
+        start.create.source,
+        StartSource::Checkpoint { .. }
+    ));
+    assert_eq!(start.options.start.as_ref().unwrap()["argv"], json!(["/app"]));
+    let mut warm = serde_json::to_value(&startup).unwrap();
+    warm["start"]["warm"] = json!({"key": "k"});
+    if let Ok(warm) = serde_json::from_value::<internal::NodeWorkload>(warm) {
+        assert!(workload_start(&warm, Some(&resources()), attempt(), MAX, true).is_err());
+    }
+
+    // A boot of a registered version carries its start to the engine.
+    let boot = workload(|w| {
+        w["start"] = json!({
+            "kind": "boot_registered",
+            "registered": registered.clone(),
+            "application": application.clone(),
+        });
+    });
+    let boot = serde_json::to_value(&boot).unwrap();
+    let boot: internal::NodeWorkload = serde_json::from_value(boot).unwrap();
+    let start = workload_start(&boot, Some(&resources()), attempt(), MAX, true).unwrap();
+    assert!(matches!(start.registered, Some(Registered::Template(_))));
+    assert_eq!(
+        start.options.start.as_ref().unwrap()["hooks"]["after_restore"]["action"]["argv"],
+        json!(["/hook"])
+    );
 }
 
 #[test]

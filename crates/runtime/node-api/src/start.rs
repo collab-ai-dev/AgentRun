@@ -612,6 +612,8 @@ pub(crate) fn workload_start(
         ));
     }
     let mut toolkits = agentrun_node::ToolkitStart::default();
+    // The start a registered version carries, in the template start's shape.
+    let mut application = None;
     let (source, vcpus_max, resize, mounts, registered, warm) = match &workload.start {
         internal::NodeStart::NodeBootConfigured(boot) => {
             toolkits = toolkit_start(boot.toolkit_mounts.as_ref(), boot.export_path.as_ref());
@@ -643,7 +645,7 @@ pub(crate) fn workload_start(
         ),
         internal::NodeStart::NodeBootRegistered(boot) => {
             toolkits = toolkit_start(boot.toolkit_mounts.as_ref(), boot.export_path.as_ref());
-            refuse_some(&boot.application, "an application of a registered template")?;
+            application = start_of(boot.application.as_ref())?;
             let mounts = live_mounts(boot.mounts.as_ref(), boot.live_fs.as_ref())?;
             let resizable = boot.vcpus_max.is_some() || boot.mem_resize.is_some();
             let warm = stock_build(boot.warm.as_ref(), &mounts, resizable)?;
@@ -659,10 +661,7 @@ pub(crate) fn workload_start(
             )
         }
         internal::NodeStart::NodeRestoreSnapshotRegistered(restore) => {
-            refuse_some(
-                &restore.application,
-                "an application of a registered template",
-            )?;
+            application = start_of(restore.application.as_ref())?;
             (
                 StartSource::Checkpoint {
                     artifact_id: descriptor_artifact(&restore.source)?,
@@ -691,10 +690,25 @@ pub(crate) fn workload_start(
                 None,
             )
         }
-        internal::NodeStart::NodeRestoreStartupRegistered(_) => {
-            return Err(NodeApiError::unsupported(
-                "a start from a registered template's startup checkpoint",
-            ));
+        // A registered template's startup checkpoint is a published checkpoint of its owner:
+        // the node that holds it restores it as it lies, any other fetches its publication.
+        internal::NodeStart::NodeRestoreStartupRegistered(restore) => {
+            toolkits = toolkit_start(
+                restore.toolkit_mounts.as_ref(),
+                restore.export_path.as_ref(),
+            );
+            refuse_some(&restore.warm, "warm stock of a startup checkpoint")?;
+            application = start_of(restore.application.as_ref())?;
+            (
+                StartSource::Checkpoint {
+                    artifact_id: descriptor_artifact(&restore.source)?,
+                },
+                None,
+                None,
+                live_mounts(restore.mounts.as_ref(), restore.live_fs.as_ref())?,
+                Some(Registered::Snapshot(Box::new(restore.source.clone()))),
+                None,
+            )
         }
     };
     let boot = matches!(source, StartSource::Template { .. });
@@ -765,11 +779,23 @@ pub(crate) fn workload_start(
             diagnostics,
             replica_period_secs: workload.replica_period_secs,
             toolkits,
+            start: application,
             ..StartOptions::default()
         },
         registered,
         warm,
     })
+}
+
+/// A registered version's start as the engine takes it: the template start's shape.
+fn start_of(start: Option<&internal::TemplateStart>) -> Result<Option<serde_json::Value>> {
+    start
+        .map(|start| {
+            serde_json::to_value(start).map_err(|error| {
+                NodeApiError::invalid(format!("a registered version's start: {error}"))
+            })
+        })
+        .transpose()
 }
 
 /// What a standalone public create starts: the engine's create, what it binds beside it, the

@@ -33,7 +33,9 @@ pub(crate) mod remote;
 pub(crate) mod replica;
 mod resize;
 pub(crate) mod resume;
+pub(crate) mod rootfs_cut;
 mod rollback;
+pub(crate) mod rounds;
 pub(crate) mod slots;
 pub(crate) mod snapshot;
 mod startup;
@@ -92,6 +94,7 @@ pub use registered::{
 pub use remote::{ARTIFACT_PLACEHOLDER, CarriedFile, RemoteCheckpoint, RemoteDisk};
 pub use replica::{ReplicaReport, ReplicaStage};
 pub use resume::{ResumeRequest, resume_size};
+pub use rootfs_cut::{RootfsAccepted, RootfsDisposition, RootfsSettings};
 pub use startup::{StartupBuildSettings, StartupCheckpoint, node_tenant};
 pub use sweep::SweepReport;
 pub use toolkits::{ToolkitImageRef, ToolkitMode, ToolkitMount, ToolkitStart};

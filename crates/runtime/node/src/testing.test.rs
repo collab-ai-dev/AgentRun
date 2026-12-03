@@ -110,6 +110,10 @@ pub enum FakeFault {
     WholeMemory,
     /// The next detach of a filesystem device fails before the device is gone.
     DetachFsFails,
+    /// The next round fails with this disposition; its set stays in the journal.
+    RoundFails(Disposition),
+    /// The next give back of the rounds is refused.
+    GiveBackFails,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -148,6 +152,10 @@ struct HostState {
     calls: Vec<&'static str>,
     /// The CPU time every VMM reads, in microseconds past its 1 ms start.
     cpu_usec: u64,
+    /// The VMs take rounds: the pages each next round copies (1 where none is left).
+    rounds: Option<Vec<u64>>,
+    /// The sets each VM's journal holds.
+    journals: BTreeMap<BackendId, u32>,
 }
 
 /// The fake host: its VMMs outlive every engine built over it.
@@ -169,6 +177,21 @@ impl FakeHost {
     /// the chain directory.
     pub fn firecracker_memory(&self) {
         self.state.lock().firecracker_memory = true;
+    }
+
+    /// The VMs take rounds, each next one copying the next of `pages`.
+    pub fn take_rounds(&self, pages: &[u64]) {
+        self.state.lock().rounds = Some(pages.to_vec());
+    }
+
+    /// The sets a VM's journal holds.
+    pub fn journal(&self, backend: BackendId) -> u32 {
+        self.state
+            .lock()
+            .journals
+            .get(&backend)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The memory form of each capture asked so far.
@@ -709,6 +732,60 @@ impl Driver for FakeDriver {
     fn unsuspend(&self, _op: OperationId, vm: &FakeVm) -> agentrun_vmm_driver::Result<()> {
         self.call("unsuspend");
         self.live(vm, "unsuspend")
+    }
+
+    fn takes_rounds(&self, vm: &FakeVm) -> bool {
+        self.host.state.lock().rounds.is_some() && self.live(vm, "take_round").is_ok()
+    }
+
+    fn take_round(
+        &self,
+        _op: OperationId,
+        vm: &FakeVm,
+        request: agentrun_vmm_driver::RoundRequest<'_>,
+    ) -> agentrun_vmm_driver::Result<agentrun_vmm_driver::Round> {
+        self.call("take_round");
+        self.live(vm, "take_round")?;
+        if let Some(FakeFault::RoundFails(disposition)) = self
+            .host
+            .take(|fault| matches!(fault, FakeFault::RoundFails(_)))
+        {
+            *self
+                .host
+                .state
+                .lock()
+                .journals
+                .entry(vm.backend_id)
+                .or_default() += 1;
+            return Err(failed("take_round", disposition));
+        }
+        fs::write(request.dir.join("round.memory"), b"pages").unwrap();
+        let mut state = self.host.state.lock();
+        let pages = match state.rounds.as_mut() {
+            Some(script) if !script.is_empty() => script.remove(0),
+            Some(_) => 1,
+            None => return Err(DriverError::unsupported("take_round", "no rounds")),
+        };
+        let journal = state.journals.entry(vm.backend_id).or_default();
+        *journal += 1;
+        Ok(agentrun_vmm_driver::Round {
+            number: *journal,
+            pages,
+        })
+    }
+
+    fn give_back_rounds(&self, _op: OperationId, vm: &FakeVm) -> agentrun_vmm_driver::Result<()> {
+        self.call("give_back_rounds");
+        self.live(vm, "give_back_rounds")?;
+        if self
+            .host
+            .take(|fault| matches!(fault, FakeFault::GiveBackFails))
+            .is_some()
+        {
+            return Err(failed("give_back_rounds", Disposition::NotApplied));
+        }
+        self.host.state.lock().journals.remove(&vm.backend_id);
+        Ok(())
     }
 
     fn cut_root(
@@ -2402,6 +2479,12 @@ pub struct PublisherState {
     pub cancelled: Vec<(ArtifactId, u64)>,
     /// Every step ordered, as its record.
     pub steps: Vec<serde_json::Value>,
+    /// The publisher carries a running handoff's rounds.
+    pub encodes_rounds: bool,
+    /// Every round encoded: its checkpoint, its number and the chain of the round before.
+    pub round_encodes: Vec<(ArtifactId, u32, Option<ContentDigest>, bool)>,
+    /// The next round encodes fail.
+    pub round_encode_fails: u32,
 }
 
 /// The fake remote process's publication steps: each outcome is recorded under its fence
@@ -2500,6 +2583,39 @@ impl crate::subsystems::Publication for FakePublisher {
     fn cancel(&self, artifact: ArtifactId, fence: u64) -> Result<(), BoxError> {
         self.state.lock().cancelled.push((artifact, fence));
         Ok(())
+    }
+
+    fn encodes_rounds(&self) -> bool {
+        self.state.lock().encodes_rounds
+    }
+
+    fn encode_round(
+        &self,
+        round: &crate::subsystems::RoundEncode<'_>,
+    ) -> Result<crate::subsystems::EncodedRound, BoxError> {
+        let mut state = self.state.lock();
+        assert!(round.dir.join("round.memory").is_file());
+        state.round_encodes.push((
+            round.artifact,
+            round.round,
+            round.parent,
+            round.root_cut.is_some(),
+        ));
+        if state.round_encode_fails > 0 {
+            state.round_encode_fails -= 1;
+            return Err(BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a round's encode".to_owned(),
+                reason: "an injected failure".to_owned(),
+                retryable: false,
+                location: snafu::location!(),
+            }));
+        }
+        Ok(crate::subsystems::EncodedRound {
+            memory_chain: ContentDigest::of_bytes(
+                format!("{}:{}", round.artifact, round.round).as_bytes(),
+            ),
+            rootfs_chain: None,
+        })
     }
 }
 
@@ -3278,6 +3394,12 @@ pub struct FakeArchives {
     /// Each commit takes this long by this clock before it answers, as a call that runs to its
     /// timeout does.
     pub slow: Mutex<Option<(ManualClock, i64)>>,
+    /// The node states a peer endpoint: a handoff's closure reaches its target over the peers.
+    pub peers: std::sync::atomic::AtomicBool,
+    /// Every round relayed.
+    pub handoff_rounds: Mutex<Vec<crate::subsystems::HandoffRound>>,
+    /// The next round relays fail: the target did not take them.
+    pub round_refusals: std::sync::atomic::AtomicU32,
 }
 
 impl FakeArchives {
@@ -3338,6 +3460,34 @@ impl crate::subsystems::ArchiveAuthority for FakeArchives {
     ) -> Result<crate::subsystems::ArchiveAnswer, BoxError> {
         self.commits.lock().push(attempt.clone());
         self.answer()
+    }
+
+    fn handoffs_to_peers(&self) -> bool {
+        self.peers.load(Ordering::SeqCst)
+    }
+
+    fn handoff_round(
+        &self,
+        round: &crate::subsystems::HandoffRound,
+    ) -> Result<crate::subsystems::RoundFetched, BoxError> {
+        self.handoff_rounds.lock().push(*round);
+        let refused = self
+            .round_refusals
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if refused {
+            return Err(BoxError::new(crate::EngineError::RemoteRefused {
+                what: "a round's fetch".to_owned(),
+                reason: "the target refused the round".to_owned(),
+                retryable: false,
+                location: snafu::location!(),
+            }));
+        }
+        Ok(crate::subsystems::RoundFetched {
+            objects: 3,
+            bytes: 4096,
+            fetched_bytes: 4096,
+        })
     }
 
     fn fail_handoff(

@@ -1177,3 +1177,48 @@ async fn a_live_policy_update_reaches_the_owner_under_the_run_s_own_network() {
     assert_eq!(again.status, StatusCode::OK);
     assert_eq!(again.header("idempotency-replayed"), Some("true"));
 }
+
+#[tokio::test]
+async fn a_startup_build_is_the_owner_s_and_names_a_version_it_may_read() {
+    let cell = Cell::new().await;
+    let owner = cell.tenant();
+    let build = |path: String, body: serde_json::Value, k: &'static str| {
+        let cell = &cell;
+        async move {
+            cell.call_with(Method::POST, &path, Some(TENANT_TOKEN), Some(body), &key(k))
+                .await
+        }
+    };
+    let missing = cell
+        .call_with(
+            Method::POST,
+            &format!("/v1/templates/{owner}/python/startup"),
+            Some(TENANT_TOKEN),
+            Some(json!({})),
+            NO_KEY,
+        )
+        .await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST, "{}", missing.body);
+    // Another tenant's template is not the caller's to build; an unknown one is not found.
+    let foreign = build(
+        "/v1/templates/t0b1c2d3/python/startup".to_owned(),
+        json!({}),
+        "s-1",
+    )
+    .await;
+    assert_eq!(foreign.status, StatusCode::NOT_FOUND, "{}", foreign.body);
+    let unknown = build(
+        format!("/v1/templates/{owner}/python/startup"),
+        json!({"version": 2, "vcpus": 1}),
+        "s-2",
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND, "{}", unknown.body);
+    let wrong = build(
+        format!("/v1/templates/{owner}/python/startup"),
+        json!({"vcpus": 0}),
+        "s-3",
+    )
+    .await;
+    assert_eq!(wrong.status, StatusCode::BAD_REQUEST, "{}", wrong.body);
+}

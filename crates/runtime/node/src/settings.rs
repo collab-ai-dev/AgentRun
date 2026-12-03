@@ -170,6 +170,9 @@ pub struct EngineSettings {
     pub memory_object_compression: agentrun_publication::Compression,
     /// The steps of a startup build between its ready guest and its capture.
     pub startup_build: crate::entry::StartupBuildSettings,
+    /// The persistent root-disk checkpoints: their backlog's bounds, the maintenance loop's
+    /// period and how their layers are stored.
+    pub rootfs: crate::entry::RootfsSettings,
 }
 
 /// The diagnostics store and its drain: what the store keeps, how often the guests that asked
@@ -277,6 +280,7 @@ impl EngineSettings {
             diagnostics: DiagnosticsSettings::default(),
             memory_object_compression: agentrun_publication::Compression::MEMORY_DEFAULT,
             startup_build: crate::entry::StartupBuildSettings::default(),
+            rootfs: crate::entry::RootfsSettings::default(),
         }
     }
 
@@ -338,13 +342,18 @@ impl EngineSettings {
         settings.publication_jobs = count(control.publication.concurrent_jobs);
         settings.publication_retry_after =
             Duration::from_secs(control.publication.retry_after_secs.max(1));
-        settings.memory_object_compression = match control.snapshot.memory_object_compression {
+        let compression = |compression| match compression {
             agentrun_node_config::Compression::Lz4 => agentrun_publication::Compression::Lz4,
             agentrun_node_config::Compression::Zstd(level) => {
                 agentrun_publication::Compression::Zstd(level)
             }
             agentrun_node_config::Compression::None => agentrun_publication::Compression::None,
         };
+        settings.memory_object_compression = compression(control.snapshot.memory_object_compression);
+        settings.rootfs = crate::entry::RootfsSettings::from_config(
+            control.remote_block,
+            compression(control.snapshot.disk_object_compression),
+        );
         let diagnostics = control.diagnostics;
         let reserve_cap = match capacity.disk.node_reserve_mib {
             0 => u64::MAX,

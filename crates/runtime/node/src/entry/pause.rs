@@ -387,6 +387,46 @@ pub(crate) fn run_pause<D: Driver + 'static>(
         });
     }
 
+    // A running handoff's rounds, with the row still `running`.
+    let rounds = if run.handoff.as_ref().is_some_and(|handoff| handoff.running) {
+        crate::entry::rounds::run_rounds(core, entry, run, &live)
+    } else {
+        crate::entry::rounds::RoundsOutcome::None
+    };
+    if let Some((reason, failure)) = match &rounds {
+        crate::entry::rounds::RoundsOutcome::NotConverging(end) => Some((
+            format!("the handoff's rounds did not converge ({})", end.as_str()),
+            "not_converging",
+        )),
+        crate::entry::rounds::RoundsOutcome::Refused(reason) => {
+            Some((reason.clone(), "source_failed"))
+        }
+        _ => None,
+    } {
+        core.live.file(sandbox, live);
+        let error = ErrorRecord::new(InternalCode::Conflict, reason.clone(), false);
+        let mut running = entry.to_draft();
+        running.state = NodeState::Running;
+        let record = failed(
+            &run.operation,
+            Disposition::NotApplied,
+            &error,
+            core.now_ms(),
+        )?;
+        core.commit(
+            &operation,
+            WriterUse::Step,
+            sandbox,
+            Some(running),
+            &[record],
+            None,
+        )?;
+        source_resumed(core, entry, &target, operation);
+        crate::entry::handoff::tell_rounds_failure(core, entry, run, failure);
+        return NotCapturableSnafu { sandbox, reason }.fail();
+    }
+    let after_rounds = matches!(rounds, crate::entry::rounds::RoundsOutcome::Taken { .. });
+
     // Step 9: `pausing`, the operation checkpointing. A pause of the disks alone records the
     // guest's environment in the boot record its cold boot applies.
     let mut pausing = entry.to_draft();
@@ -460,6 +500,9 @@ pub(crate) fn run_pause<D: Driver + 'static>(
     if prepared.is_ok() && disks_alone {
         crate::entry::disk_pause::quiesce(core, &target, operation);
     } else if prepared.is_ok()
+        // After rounds no reclaim runs: the rounds copied the page cache already, and a sync
+        // would write it again into the stop's disk layer.
+        && !after_rounds
         && let Err(error) = core.guest.prepare_capture(
             &target,
             run.drop_page_cache,

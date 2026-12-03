@@ -56,7 +56,7 @@ use crate::subsystems::GuestTarget;
 use snafu::IntoError;
 
 /// The table a cut's record is encoded for.
-const CUTS: &str = "rootfs_cuts";
+pub(crate) const CUTS: &str = "rootfs_cuts";
 
 /// A cut row's phase while the node owes its guest a resume and a thaw.
 pub(crate) const GUEST_PENDING: &str = "guest_pending";
@@ -569,68 +569,14 @@ impl<D: Driver + 'static> Engine<D> {
             .write(WriterUse::DiskRecords, |txn| txn.put_rootfs_cut(&row))
             .context(StoreSnafu)?;
         kp::kp_tp1(&operation);
-        let key = operation.to_string();
-        if let Err(error) = core.guest.freeze_filesystems(&target, &key, FREEZE_BOUND) {
-            thaw(core, &target, operation);
-            discharge(core, operation);
-            return Err(EngineError::Unsupported {
-                what: format!("a frozen cut: the guest did not freeze its filesystems: {error}"),
-                location: snafu::location!(),
-            });
-        }
-        // What the cut left: its outcome, and whether the vCPUs run (none paused them, or they
-        // resumed).
-        let (cut, runs) = core
-            .live
-            .with(&sandbox, |live| {
-                if let Err(source) = core.driver.suspend(operation, &live.vm) {
-                    let runs = source.disposition() == Disposition::NotApplied;
-                    let error = EngineError::Driver {
-                        operation: "pause the vCPUs",
-                        source,
-                        location: snafu::location!(),
-                    };
-                    return (Err(error), runs);
-                }
-                kp::kp_tp2(&operation);
-                let cut = core.driver.cut_root(operation, &live.vm).map_err(|source| {
-                    EngineError::Driver {
-                        operation: "cut the root",
-                        source,
-                        location: snafu::location!(),
-                    }
-                });
-                kp::kp_tp3(&operation);
-                match core.driver.unsuspend(operation, &live.vm) {
-                    Ok(()) => (cut, true),
-                    Err(source) => {
-                        let error = EngineError::Driver {
-                            operation: "resume the vCPUs",
-                            source,
-                            location: snafu::location!(),
-                        };
-                        (cut.and(Err(error)), false)
-                    }
-                }
-            })
-            .unwrap_or_else(|| {
-                let error = EngineError::recovering(format!(
-                    "sandbox {sandbox}: the node does not hold its VM"
-                ));
-                (Err(error), true)
-            });
-        thaw(core, &target, operation);
-        if runs {
+        let switched = frozen_switch(core, sandbox, operation, &target);
+        if switched.runs {
             discharge(core, operation);
         } else {
             tracing::warn!(%sandbox, %operation, "a frozen cut left its guest owed a resume and a thaw; the next start mends it");
         }
-        let cut = cut?;
-        if let Some(Err(error)) = core.live.with(&sandbox, |live| {
-            core.driver.index_disks(operation, &live.vm)
-        }) {
-            tracing::debug!(%sandbox, %error, "the cut's chain is not indexed; the next capture indexes it");
-        }
+        let cut = switched.cut?;
+        index_cut(core, sandbox, operation);
         drop(_lock);
         self.pin_cut(operation, &cut, source)
     }
@@ -801,6 +747,7 @@ impl<D: Driver + 'static> Engine<D> {
             tracing::info!(%sandbox, operation = %row.operation_id, "a guest a frozen cut left owed is resumed and thawed");
             discharge(core, row.operation_id);
         }
+        self.mend_rootfs_cuts(false);
     }
 }
 
@@ -826,8 +773,101 @@ fn upper_time(direct: &Path) -> Result<i64> {
     Ok(0)
 }
 
+/// What a frozen switch left: the cut, and whether the guest runs (none paused its vCPUs, or
+/// they resumed).
+pub(crate) struct FrozenSwitch {
+    /// The cut, or why there is none.
+    pub cut: Result<RootCut>,
+    /// The guest's vCPUs run: nothing is owed to it but what the caller's row records.
+    pub runs: bool,
+}
+
+/// The guest steps of a frozen cut, under the sandbox lock its caller holds: the freeze, the
+/// vCPUs paused for the seal and switch of the root's writer, the resume and the thaw. A freeze
+/// that fails thaws what froze and touches nothing else. No journal write runs inside.
+pub(crate) fn frozen_switch<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    operation: OperationId,
+    target: &GuestTarget,
+) -> FrozenSwitch {
+    let key = operation.to_string();
+    if let Err(error) = core.guest.freeze_filesystems(target, &key, FREEZE_BOUND) {
+        thaw(core, target, operation);
+        return FrozenSwitch {
+            cut: Err(EngineError::Unsupported {
+                what: format!("a frozen cut: the guest did not freeze its filesystems: {error}"),
+                location: snafu::location!(),
+            }),
+            runs: true,
+        };
+    }
+    // What the cut left: its outcome, and whether the vCPUs run (none paused them, or they
+    // resumed).
+    let (cut, runs) = core
+        .live
+        .with(&sandbox, |live| {
+            if let Err(source) = core.driver.suspend(operation, &live.vm) {
+                let runs = source.disposition() == Disposition::NotApplied;
+                let error = EngineError::Driver {
+                    operation: "pause the vCPUs",
+                    source,
+                    location: snafu::location!(),
+                };
+                return (Err(error), runs);
+            }
+            kp::kp_tp2(&operation);
+            let cut = core.driver.cut_root(operation, &live.vm).map_err(|source| {
+                EngineError::Driver {
+                    operation: "cut the root",
+                    source,
+                    location: snafu::location!(),
+                }
+            });
+            kp::kp_tp3(&operation);
+            match core.driver.unsuspend(operation, &live.vm) {
+                Ok(()) => (cut, true),
+                Err(source) => {
+                    let error = EngineError::Driver {
+                        operation: "resume the vCPUs",
+                        source,
+                        location: snafu::location!(),
+                    };
+                    (cut.and(Err(error)), false)
+                }
+            }
+        })
+        .unwrap_or_else(|| {
+            let error = EngineError::recovering(format!(
+                "sandbox {sandbox}: the node does not hold its VM"
+            ));
+            (Err(error), true)
+        });
+    thaw(core, target, operation);
+    FrozenSwitch { cut, runs }
+}
+
+/// Builds the cut chain's index once the guest runs; a failure is a warning only: the next
+/// capture indexes the chain from every delta.
+pub(crate) fn index_cut<D: Driver + 'static>(
+    core: &Core<D>,
+    sandbox: SandboxId,
+    operation: OperationId,
+) {
+    if let Some(Err(error)) = core
+        .live
+        .with(&sandbox, |live| core.driver.index_disks(operation, &live.vm))
+    {
+        tracing::debug!(%sandbox, %error, "the cut's chain is not indexed; the next capture indexes it");
+    }
+}
+
 /// Thaws what a freeze of `operation` froze, where the guest runs on.
-fn thaw<D: Driver + 'static>(core: &Core<D>, target: &GuestTarget, operation: OperationId) {
+pub(crate) fn thaw<D: Driver + 'static>(
+    core: &Core<D>,
+    target: &GuestTarget,
+    operation: OperationId,
+) {
     if let Err(error) = core
         .guest
         .thaw_filesystems(target, &operation.to_string(), THAW_BOUND)

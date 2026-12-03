@@ -530,6 +530,80 @@ pub trait Publication: Send + Sync {
     fn cancel(&self, _artifact: ArtifactId, _fence: u64) -> Result<(), BoxError> {
         Ok(())
     }
+
+    /// Whether the publisher carries a running handoff's rounds: it encodes each round as one
+    /// more generation of the memory chain named for the handoff's checkpoint, and the stop's
+    /// capture over that chain. Where it does not, a handoff takes no round and its stop
+    /// captures every page.
+    fn encodes_rounds(&self) -> bool {
+        false
+    }
+
+    /// Encodes one round of a running handoff: its pages as one more generation over the
+    /// round before, and the root's chain at its cut, laid out for the node's peers.
+    fn encode_round(&self, round: &RoundEncode<'_>) -> Result<EncodedRound, BoxError> {
+        let _ = round;
+        Err(BoxError::new(crate::error::EngineError::Unsupported {
+            what: "a round's encode on a node that encodes no round".to_owned(),
+            location: snafu::location!(),
+        }))
+    }
+}
+
+/// One round of a running handoff to encode.
+#[derive(Clone, Copy, Debug)]
+pub struct RoundEncode<'a> {
+    /// The sandbox moved.
+    pub sandbox: SandboxId,
+    /// The handoff's checkpoint, which the chain is named for.
+    pub artifact: ArtifactId,
+    /// The round's number, from 1.
+    pub round: u32,
+    /// The directory the driver wrote the round into.
+    pub dir: &'a std::path::Path,
+    /// The chain of the round before; none at the first round.
+    pub parent: Option<agentrun_identity::ContentDigest>,
+    /// The root's cut at this round, where it was cut.
+    pub root_cut: Option<&'a agentrun_vmm_driver::RootCut>,
+}
+
+/// An encoded round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EncodedRound {
+    /// The memory chain's document, the round its newest generation.
+    pub memory_chain: agentrun_identity::ContentDigest,
+    /// The root's chain document at the round's cut, where it was cut and published.
+    pub rootfs_chain: Option<agentrun_identity::ContentDigest>,
+}
+
+/// `archives:handoff-round`: the target of a running handoff is asked to fetch a round.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HandoffRound {
+    /// The migration.
+    pub migration: agentrun_identity::Uuid,
+    /// The sandbox moved.
+    pub sandbox: SandboxId,
+    /// The handoff's checkpoint.
+    pub artifact: ArtifactId,
+    /// The round's number, from 1.
+    pub round: u32,
+    /// The round's memory chain.
+    pub memory_chain: agentrun_identity::ContentDigest,
+    /// The root's chain at the round's cut.
+    pub rootfs_chain: Option<agentrun_identity::ContentDigest>,
+    /// When the target gives the fetch up, Unix milliseconds.
+    pub deadline_ms: i64,
+}
+
+/// What the target's fetch of a round came to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoundFetched {
+    /// The objects the round names.
+    pub objects: u64,
+    /// Their bytes.
+    pub bytes: u64,
+    /// The bytes the target took from the source.
+    pub fetched_bytes: u64,
 }
 
 /// An archive's attempt as the node commits or abandons it in the control store.
@@ -648,6 +722,12 @@ pub trait ArchiveAuthority: Send + Sync {
     ) -> Result<(), BoxError> {
         let _ = (attempt, failure);
         Ok(())
+    }
+    /// `archives:handoff-round`: the cell asks the plan's target to fetch a round of a running
+    /// handoff from this node. An error is a round the target did not take.
+    fn handoff_round(&self, round: &HandoffRound) -> Result<RoundFetched, BoxError> {
+        let _ = round;
+        Err(no_archives())
     }
     /// `replicas:commit`: the round's replica on the anchor.
     fn replica_commit(&self, round: &ReplicaRound) -> Result<ReplicaAnswer, BoxError> {

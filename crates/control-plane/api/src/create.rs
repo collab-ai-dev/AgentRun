@@ -96,10 +96,9 @@ fn bind_mounts(start: &mut Start, request: &public::CreateSandboxRequest) -> Res
             s.mounts = mounts;
             s.live_fs = live_fs;
         }
-        internal::NodeStart::NodeRestoreStartupRegistered(_) => {
-            return Err(unsupported(
-                "live mounts on a start from a registered template's startup checkpoint",
-            ));
+        internal::NodeStart::NodeRestoreStartupRegistered(s) => {
+            s.mounts = mounts;
+            s.live_fs = live_fs;
         }
     }
     Ok(())
@@ -454,10 +453,12 @@ impl CreateBoundary {
                             constraints: PlacementConstraints::default(),
                         })
                     }
-                    (public::RestoreFrom::StartupRestore(_), _) => Err(ApiError::refused(
-                        PublicCode::SnapshotNotReady,
-                        "no startup checkpoint of the template is ready for this cell",
-                    )),
+                    (public::RestoreFrom::StartupRestore(_), registered) => {
+                        let pin = registered
+                            .registered()
+                            .map_err(|e| invalid(format!("template: {e}")))?;
+                        self.startup_start(caller, request, &pin).await
+                    }
                     (public::RestoreFrom::SnapshotRestore(from), pin) => {
                         self.snapshot_start(caller, &from.snapshot, pin).await
                     }
@@ -526,7 +527,7 @@ impl CreateBoundary {
                         kind: internal::node_restore_snapshot_registered::Kind::RestoreSnapshotRegistered,
                         registered: registered_ref(&template),
                         source,
-                        application: None,
+                        application: template.start.clone(),
                         mounts: None,
                         live_fs: None,
                     },
@@ -544,6 +545,117 @@ impl CreateBoundary {
                 ..PlacementConstraints::default()
             },
         })
+    }
+
+    /// A create by restore of a registered template's startup checkpoint: the version the pin
+    /// resolves to, and of its ready checkpoints under the create's guest network shape the one
+    /// whose node class the most nodes of the table restore, the newest among equals. The size
+    /// is the checkpoint's; placement takes a node of its class.
+    async fn startup_start(
+        &self,
+        caller: &TenantCaller,
+        request: &public::CreateSandboxRequest,
+        pin: &agentrun_domain::RegisteredPin,
+    ) -> Result<Start> {
+        let wanted = request.network.clone().unwrap_or_else(default_network);
+        let shape = internal::GuestNetworkShape {
+            egress_mode: same_shape("egress mode", &wanted.egress_mode)?,
+            adapter_profile_version: wanted.adapter_profile_version,
+        };
+        let record = self.startup_version(caller.tenant, pin).await?;
+        let view = self.nodes.view();
+        let nodes: Vec<&crate::nodes::NodeEntry> = view.nodes().map(|n| &**n).collect();
+        let (startup, ready) = pick_startup(&record, &shape, &nodes)?;
+        let artifact = ArtifactId::parse(&record.artifact_id).map_err(|e| {
+            ApiError::refused(PublicCode::Internal, format!("a template's artifact: {e}"))
+        })?;
+        let constraints = PlacementConstraints {
+            registered_template: Some(artifact),
+            origin: Some(record.origin.clone()),
+            cpu_template: Some(startup.class.cpu_template.clone()),
+            restore_format: Some(startup.class.restore_format.family.clone()),
+            ..PlacementConstraints::default()
+        };
+        Ok(Start {
+            start: internal::NodeStart::NodeRestoreStartupRegistered(
+                internal::NodeRestoreStartupRegistered {
+                    kind: internal::node_restore_startup_registered::Kind::RestoreStartupRegistered,
+                    registered: registered_ref(&record),
+                    source: internal::AuthorizedArtifactDescriptor {
+                        kind: internal::AuthorizedArtifactKind::Ready,
+                        sealed: None,
+                        committed: None,
+                        ready: Some(ready),
+                        held: None,
+                    },
+                    warm: None,
+                    application: record.start.clone(),
+                    mounts: None,
+                    live_fs: None,
+                    toolkit_mounts: None,
+                    export_path: None,
+                },
+            ),
+            vcpus: startup.vcpus,
+            mem_mib: startup.mem_mib,
+            disk_mib: record.virtual_size.div_ceil(MIB).max(1),
+            served_from: public::ServedFrom::Snapshot,
+            constraints,
+        })
+    }
+
+    /// The version a startup restore of `pin` takes: the version it names, else the highest
+    /// version with a ready startup checkpoint `reader` may read. The latest version is read
+    /// first, from the catalog; only where it has no ready checkpoint are the others listed.
+    async fn startup_version(
+        &self,
+        reader: TenantId,
+        pin: &agentrun_domain::RegisteredPin,
+    ) -> Result<Arc<internal::StoreTemplateRecord>> {
+        let not_ready = || {
+            ApiError::refused(
+                PublicCode::SnapshotNotReady,
+                format!("no startup checkpoint of {pin} is ready"),
+            )
+        };
+        let latest = self.catalog.template(reader, pin).await?;
+        if has_ready_startup(&latest) {
+            return Ok(latest);
+        }
+        let agentrun_domain::RegisteredPin::Latest(name) = pin else {
+            return Err(not_ready());
+        };
+        let mut best: Option<internal::StoreTemplateRecord> = None;
+        let mut after: Option<String> = None;
+        for _ in 0..VERSION_PAGES_MAX {
+            let mut path = format!(
+                "/internal/v1/templates/{}/{}/versions?reader={reader}&limit={VERSION_PAGE}",
+                name.tenant(),
+                name.name()
+            );
+            if let Some(after) = &after {
+                path.push_str(&format!("&after={after}"));
+            }
+            let page: internal::StoreTemplatePage = self
+                .catalog
+                .store()
+                .find(&path)
+                .await?
+                .ok_or_else(not_ready)?;
+            for version in page.templates {
+                if version.version < latest.version
+                    && has_ready_startup(&version)
+                    && best.as_ref().is_none_or(|b| b.version < version.version)
+                {
+                    best = Some(version);
+                }
+            }
+            match page.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        best.map(Arc::new).ok_or_else(not_ready)
     }
 
     async fn boot(&self, caller: &TenantCaller, boot: &public::BootSource) -> Result<Start> {
@@ -613,7 +725,7 @@ impl CreateBoundary {
                     start: internal::NodeStart::NodeBootRegistered(internal::NodeBootRegistered {
                         kind: internal::node_boot_registered::Kind::BootRegistered,
                         registered: registered_ref(&record),
-                        application: None,
+                        application: record.start.clone(),
                         mounts: None,
                         live_fs: None,
                         toolkit_mounts: None,
@@ -631,6 +743,118 @@ impl CreateBoundary {
                 })
             }
         }
+    }
+
+    /// The build a startup checkpoint request of `template` asks, under `mutation`, staged as
+    /// `artifact`: the version (named, else the latest) booted under its owner at the request's
+    /// shape and class on one node of the table that has room, the most memory first. A version
+    /// holds checkpoints of at most [`STARTUP_CLASSES_MAX`] node classes: once it does, only a
+    /// node of one of them builds.
+    pub async fn startup_build(
+        &self,
+        caller: &TenantCaller,
+        template: &agentrun_identity::TemplateName,
+        request: &public::TemplateStartupRequest,
+        mutation: internal::NodeMutationRequest,
+        artifact: &ArtifactId,
+    ) -> Result<StartupBuild> {
+        let policy = &caller.policy;
+        let pin = match request.version {
+            Some(n) => {
+                let n = u32::try_from(n).map_err(|_| invalid("version is above 2^32 - 1"))?;
+                agentrun_domain::RegisteredPin::Version(
+                    agentrun_identity::TemplateVersion::new(template.clone(), n)
+                        .map_err(|e| invalid(format!("version: {e}")))?,
+                )
+            }
+            None => agentrun_domain::RegisteredPin::Latest(template.clone()),
+        };
+        let record = self.catalog.template(caller.tenant, &pin).await?;
+        if record
+            .startups
+            .iter()
+            .any(|s| s.producer == internal::TemplateStartupProducer::Source)
+        {
+            return Err(unsupported(
+                "a version whose checkpoint carries its source's memory takes no other",
+            ));
+        }
+        let vcpus = request.vcpus.unwrap_or(self.settings.default_vcpus);
+        let mem_mib = request.mem_mib.unwrap_or(self.settings.default_mem_mib);
+        if vcpus == 0 || mem_mib == 0 {
+            return Err(invalid("a build has at least one vCPU and 1 MiB"));
+        }
+        if vcpus > policy.sandbox_vcpus_max || mem_mib > policy.sandbox_mem_mib_max {
+            return Err(invalid(format!(
+                "a sandbox of the tenant has at most {} vCPUs and {} MiB",
+                policy.sandbox_vcpus_max, policy.sandbox_mem_mib_max
+            )));
+        }
+        let class = self.class(policy, request.class)?;
+        let limits = self.limits(&class, vcpus, None)?;
+        let network = self.network(caller.tenant, policy, None).await?;
+        let view = self.nodes.view();
+        let nodes: Vec<&crate::nodes::NodeEntry> = view.nodes().map(|n| &**n).collect();
+        let node = pick_build_node(&record, &nodes, mem_mib.saturating_mul(MIB))?.clone();
+        let tenant = caller.tenant;
+        let operation = OperationId::from_uuid(mutation.operation_id);
+        let sandbox = SandboxId::create_attempt(
+            tenant,
+            operation,
+            agentrun_identity::InstanceId::from_uuid(node.instance),
+            node.tag,
+        );
+        let workload = internal::NodeWorkload {
+            restart_application: None,
+            tenant_id: tenant.to_string(),
+            start: internal::NodeStart::NodeBootRegistered(internal::NodeBootRegistered {
+                kind: internal::node_boot_registered::Kind::BootRegistered,
+                registered: registered_ref(&record),
+                application: record.start.clone(),
+                mounts: None,
+                live_fs: None,
+                toolkit_mounts: None,
+                export_path: None,
+                mount_placeholders: None,
+                warm: None,
+                vcpus_max: None,
+                mem_resize: None,
+            }),
+            budget_ms: self.settings.wait_ceiling_secs.saturating_mul(1_000),
+            effective_lifecycle: self.lifecycle(None)?,
+            network: network.input,
+            labels: std::collections::HashMap::new(),
+            class: same_shape("class", &class)?,
+            limits,
+            diagnostics: None,
+            memory_guard: None,
+            remote_memory: Vec::new(),
+            rootfs: policy.rootfs.clone(),
+            archive_target: internal::ArchiveTarget::None,
+            archive_after_secs: None,
+            replica_period_secs: None,
+            env: None,
+        };
+        Ok(StartupBuild {
+            request: internal::NodeTemplatePrepareRequest {
+                mutation,
+                sandbox_id: sandbox.to_string(),
+                workload,
+                resources: internal::ResourceRequest {
+                    vcpus,
+                    mem_mib,
+                    disk_mib: record.virtual_size.div_ceil(MIB).max(1),
+                },
+                artifact_id: artifact.to_string(),
+                class: None,
+                memory_compression: request
+                    .memory_compression
+                    .map(|c| same_shape("memory compression", &c))
+                    .transpose()?,
+                hydrate: request.hydrate,
+            },
+            node,
+        })
     }
 
     fn class(
@@ -973,6 +1197,160 @@ impl CreateBoundary {
 struct ResolvedNetwork {
     native: bool,
     input: internal::NodeNetworkInput,
+}
+
+/// The most node classes one version holds startup checkpoints of.
+pub const STARTUP_CLASSES_MAX: usize = 8;
+
+/// A startup build a request asks: the node that builds, and what the worker sends it.
+#[derive(Clone, Debug)]
+pub struct StartupBuild {
+    /// The node that builds.
+    pub node: crate::nodes::NodeEntry,
+    /// The build request.
+    pub request: internal::NodeTemplatePrepareRequest,
+}
+
+/// The node class a node's checkpoints are of: its restore format and its current CPU template.
+fn class_of(node: &crate::nodes::NodeEntry) -> Option<(&str, u64, &str)> {
+    let (family, revision) = node.restore_format.as_ref()?;
+    Some((family, *revision, node.cpu_templates.first()?))
+}
+
+/// The node of `nodes` a startup build of `record` runs on: one with `memory_bytes` to spare
+/// whose class the version holds where it already holds [`STARTUP_CLASSES_MAX`] classes; the
+/// one that sells the most memory.
+pub fn pick_build_node<'a>(
+    record: &internal::StoreTemplateRecord,
+    nodes: &[&'a crate::nodes::NodeEntry],
+    memory_bytes: u64,
+) -> Result<&'a crate::nodes::NodeEntry> {
+    let mut distinct: Vec<(&str, u64, &str)> = record
+        .startups
+        .iter()
+        .map(|s| {
+            (
+                s.class.restore_format.family.as_str(),
+                s.class.restore_format.revision,
+                s.class.cpu_template.as_str(),
+            )
+        })
+        .collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let full = distinct.len() >= STARTUP_CLASSES_MAX;
+    let classed: Vec<&'a crate::nodes::NodeEntry> = nodes
+        .iter()
+        .copied()
+        .filter(|node| class_of(node).is_some_and(|c| !full || distinct.contains(&c)))
+        .collect();
+    if classed.is_empty() {
+        return Err(if full {
+            invalid(format!(
+                "a version holds startup checkpoints of at most {STARTUP_CLASSES_MAX} node classes, and no node of this cell is of one of them"
+            ))
+        } else {
+            ApiError::refused(
+                PublicCode::CapacityUnavailable,
+                "no node of this cell states a node class",
+            )
+        });
+    }
+    classed
+        .into_iter()
+        .filter(|node| node.memory_bytes >= memory_bytes)
+        .max_by_key(|node| {
+            (
+                node.memory_bytes,
+                std::cmp::Reverse(node.node_id.to_string()),
+            )
+        })
+        .ok_or_else(|| {
+            ApiError::refused(
+                PublicCode::CapacityUnavailable,
+                "no node of this cell has room for the build",
+            )
+        })
+}
+
+/// A page of versions a startup restore lists, and the most pages it reads.
+const VERSION_PAGE: u32 = 100;
+const VERSION_PAGES_MAX: usize = 64;
+
+/// The ready descriptor of a startup checkpoint of `record`, where its artifact is ready.
+fn ready_startup(
+    record: &internal::StoreTemplateRecord,
+    startup: &internal::TemplateStartup,
+) -> Option<internal::ReadyArtifactDescriptor> {
+    record
+        .startup_artifacts
+        .iter()
+        .find(|a| a.artifact_id == startup.artifact_id)
+        .and_then(convert::ready_descriptor)
+}
+
+/// Whether `record` holds a ready startup checkpoint.
+pub fn has_ready_startup(record: &internal::StoreTemplateRecord) -> bool {
+    record
+        .startups
+        .iter()
+        .any(|s| ready_startup(record, s).is_some())
+}
+
+/// Whether `node` restores a checkpoint of `class`: it presents the class's CPU template and
+/// reads its restore format's family at the same or a newer revision.
+pub fn restores_class(node: &crate::nodes::NodeEntry, class: &internal::NodeClass) -> bool {
+    node.restore_format
+        .as_ref()
+        .is_some_and(|(family, revision)| {
+            *family == class.restore_format.family && *revision >= class.restore_format.revision
+        })
+        && node.cpu_templates.contains(&class.cpu_template)
+}
+
+/// Of `record`'s ready startup checkpoints under `shape`, the one whose class the most of
+/// `nodes` restore, the newest among equals; `snapshot_not_ready` where none is ready under the
+/// shape, `snapshot_not_restorable` where no node restores any.
+pub fn pick_startup(
+    record: &internal::StoreTemplateRecord,
+    shape: &internal::GuestNetworkShape,
+    nodes: &[&crate::nodes::NodeEntry],
+) -> Result<(internal::TemplateStartup, internal::ReadyArtifactDescriptor)> {
+    let mut best: Option<(
+        usize,
+        i64,
+        &internal::TemplateStartup,
+        internal::ReadyArtifactDescriptor,
+    )> = None;
+    for startup in record.startups.iter().filter(|s| s.network == *shape) {
+        let Some(ready) = ready_startup(record, startup) else {
+            continue;
+        };
+        let count = nodes
+            .iter()
+            .filter(|node| restores_class(node, &startup.class))
+            .count();
+        if best
+            .as_ref()
+            .is_none_or(|(c, at, ..)| (count, startup.built_at) > (*c, *at))
+        {
+            best = Some((count, startup.built_at, startup, ready));
+        }
+    }
+    match best {
+        None => Err(ApiError::refused(
+            PublicCode::SnapshotNotReady,
+            format!(
+                "no startup checkpoint of {}/{}@{} is ready under the create's network",
+                record.owner, record.name, record.version
+            ),
+        )),
+        Some((0, ..)) => Err(ApiError::refused(
+            PublicCode::SnapshotNotRestorable,
+            "no node of this cell restores a startup checkpoint of the version",
+        )),
+        Some((_, _, startup, ready)) => Ok((startup.clone(), ready)),
+    }
 }
 
 /// The registered template reference a node starts from.

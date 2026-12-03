@@ -142,6 +142,7 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
     let mut capture = match held {
         Ok(capture) => capture,
         Err(error) => {
+            crate::entry::rounds::remove_rounds(&run.directory);
             let disposition = error.disposition();
             let error = EngineError::Driver {
                 operation: "checkpoint_held",
@@ -159,6 +160,9 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
         }
     };
     kp::kp_p3(&operation);
+    // The held capture is the rest of the rounds, which the VMM's journal keeps until the
+    // commit is decided; their directory has served its purpose.
+    crate::entry::rounds::remove_rounds(&run.directory);
     capture.dir = run.directory.clone();
     let captured = Captured {
         capture: capture.clone(),
@@ -196,6 +200,36 @@ pub(crate) fn hold_at_stop<D: Driver + 'static>(
             }
             Err(error)
         }
+    }
+}
+
+/// Tells the migration that a running handoff's rounds failed the move before any stop: the
+/// guest runs on at the source.
+pub(crate) fn tell_rounds_failure<D: Driver + 'static>(
+    core: &Core<D>,
+    entry: &SandboxEntry,
+    run: &PauseRun,
+    reason: &'static str,
+) {
+    let attempt = crate::subsystems::ArchiveAttempt {
+        sandbox: entry.sandbox_id,
+        artifact: run.artifact_id,
+        tenancy: entry.record.tenancy.0,
+        attempt: 0,
+        operation: Some(run.operation.operation_id),
+        commit_not_after_ms: 0,
+        location: None,
+        copies: Vec::new(),
+        held_root: None,
+        manifest_digest: None,
+        handoff: run.handoff.as_deref().cloned(),
+    };
+    let failure = HandoffFailure {
+        reason,
+        outcome: HandoffOutcome::RunningOnSource,
+    };
+    if let Err(error) = core.archives.fail_handoff(&attempt, failure) {
+        tracing::info!(sandbox = %entry.sandbox_id, %error, "a handoff's failure was not told");
     }
 }
 

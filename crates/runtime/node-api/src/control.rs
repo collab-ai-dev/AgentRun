@@ -735,10 +735,7 @@ async fn action_inner<D: Driver + 'static>(
             .await
         }
         "cancel-create" => cancel_create(shared, sandbox, body).await,
-        "checkpoint-rootfs" => {
-            decode::<internal::NodeRootfsCheckpointRequest>(body)?;
-            Err(NodeApiError::unsupported("a root disk checkpoint"))
-        }
+        "checkpoint-rootfs" => checkpoint_rootfs(shared, sandbox, body).await,
         "fork-source" => fork_source(shared, sandbox, body).await,
         "hold-inbound" => crate::mobility::hold_inbound(shared, sandbox, body).await,
         "release-inbound" => crate::mobility::release_inbound(shared, body).await,
@@ -786,6 +783,30 @@ fn publish_template<D: Driver + 'static>(
                 shared.engine.identity().node_id()
             ),
             current_phase: internal::NodeOperationPhase::Checkpointing,
+        },
+    ))
+}
+
+/// A persistent root-disk checkpoint: the frozen cut and its hold, answered `202` once the
+/// node owns the capture and its guest runs again; the export is the maintenance loop's.
+async fn checkpoint_rootfs<D: Driver + 'static>(
+    shared: &Shared<D>,
+    sandbox: SandboxId,
+    body: &[u8],
+) -> Result<Response> {
+    let request: internal::NodeRootfsCheckpointRequest = decode(body)?;
+    let mutation = mutation_of(&request.mutation, &sandbox, None)?;
+    let accepted = shared
+        .run(LaneKind::Mutations, move |engine| {
+            Ok(engine.checkpoint_rootfs(sandbox, mutation)?)
+        })
+        .await?;
+    Ok(json(
+        StatusCode::ACCEPTED,
+        &internal::NodeRootfsCheckpointAccepted {
+            operation_id: accepted.operation.uuid(),
+            blocks: accepted.blocks,
+            installs_revision: accepted.installs_revision,
         },
     ))
 }
@@ -1597,6 +1618,29 @@ async fn disposition_inner<D: Driver + 'static>(
                         .or_else(|| view.as_ref().map(|view| view.entry().updated_at_ms))
                         .unwrap_or(0),
                     template_published: engine.publication_outcome(&entry),
+                });
+            }
+            // A root-disk checkpoint's operation names its cut row.
+            if let Some(cut) = engine.rootfs_disposition(operation)? {
+                let view = engine.get(cut.sandbox).ok();
+                return Ok(internal::NodeOperationDisposition {
+                    operation_id: operation.uuid(),
+                    disposition: wire_disposition(cut.disposition),
+                    phase: wire_phase(cut.phase),
+                    execution_id: view
+                        .as_ref()
+                        .and_then(SandboxView::execution_id)
+                        .map(|id| id.uuid()),
+                    sandbox: view
+                        .as_ref()
+                        .map(|view| record_of(engine, view, &owner))
+                        .transpose()?,
+                    pause_sealed: None,
+                    fork_source_sealed: None,
+                    checkpoint_failure: None,
+                    error: None,
+                    updated_at: view.as_ref().map_or(0, |view| view.entry().updated_at_ms),
+                    template_published: None,
                 });
             }
             // A create's operation names its row.

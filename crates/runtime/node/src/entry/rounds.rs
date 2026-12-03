@@ -1,0 +1,446 @@
+//! The rounds of a running handoff on its source: the guest's written pages copied while its
+//! vCPUs run, before the stop.
+//!
+//! The rounds run inside the handoff's pause, after its journal and the guest's
+//! `before_checkpoint` hook, with the row still `running`; the `pausing` commit comes after the
+//! last round. Each round:
+//!
+//! 1. records that a round is in flight, then has the driver harvest and copy the pages written
+//!    since the round before into the round's directory (kill point H2 at its entry);
+//! 2. cuts the root's chain while the guest runs, where the root is a local chain;
+//! 3. has the publisher encode the round as one more generation of the memory chain named for
+//!    the handoff's checkpoint (and the root's chain at its cut);
+//! 4. asks the cell to have the plan's target fetch the round (`archives:handoff-round`);
+//! 5. records where the rounds stand, and decides by the stop rules whether another round runs.
+//!
+//! A round that fails gives every round back, so the stop captures every page as if no round
+//! ran. Rounds that end without converging give every round back and fail the move where the
+//! plan aborts (`not_converging`, the guest running on); where it forces completion, the stop
+//! comes all the same. A guest whose rounds cannot be given back is not captured: it runs on.
+//!
+//! **Recovery.** The record lives beside the checkpoint's staging directory. A control process
+//! that restarts during the rounds ends that delivery; recovery runs the pause again from the
+//! journal. A record that shows a round in flight disagrees with what the VMM may hold: the
+//! capture is refused and the guest runs on. A whole record has its rounds given back and the
+//! stop captures every page.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agentrun_error::Disposition;
+use agentrun_identity::ContentDigest;
+use agentrun_node_store::SandboxEntry;
+use agentrun_vmm_driver::{Driver, RoundRequest};
+use serde::{Deserialize, Serialize};
+
+use crate::engine::{Core, HandoffRecord, LiveVm};
+use crate::entry::pause::PauseRun;
+use crate::kp;
+use crate::subsystems::{HandoffRound, RoundEncode};
+
+/// The bytes of a page a round counts.
+const PAGE_BYTES: u64 = 4096;
+/// The record of the rounds, in the rounds' directory.
+pub(crate) const RECORD_FILE: &str = "rounds.json";
+/// A round that copied more than this share of the round before, in percent, did not shrink.
+const STALL_PERCENT: u64 = 90;
+
+/// What the plan does when the rounds end without converging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum OnTimeout {
+    /// Give the rounds back and fail the move; the guest runs on.
+    Abort,
+    /// Stop the guest all the same.
+    ForceComplete,
+}
+
+/// A running handoff's budget of rounds, as its plan states it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RoundsBudget {
+    /// The most rounds before the stop.
+    pub max_rounds: u32,
+    /// A round of at most this many bytes...
+    pub residual_bytes: u64,
+    /// ...that took at most this long is the last.
+    pub residual: Duration,
+    /// How long the rounds may run in all.
+    pub budget: Duration,
+    pub on_timeout: OnTimeout,
+}
+
+impl RoundsBudget {
+    /// The budget a handoff's plan states; none where it takes no rounds.
+    pub(crate) fn of(handoff: &HandoffRecord) -> Option<RoundsBudget> {
+        if !handoff.running {
+            return None;
+        }
+        let rounds = handoff.plan.get("mode")?.get("rounds")?;
+        let number = |key: &str| rounds.get(key).and_then(serde_json::Value::as_u64);
+        let max_rounds = u32::try_from(number("max_rounds")?).ok()?;
+        if max_rounds == 0 {
+            return None;
+        }
+        let on_timeout = match rounds.get("on_timeout").and_then(serde_json::Value::as_str) {
+            Some("force_complete") => OnTimeout::ForceComplete,
+            _ => OnTimeout::Abort,
+        };
+        Some(RoundsBudget {
+            max_rounds,
+            residual_bytes: number("residual_mib")?.saturating_mul(1 << 20),
+            residual: Duration::from_millis(number("residual_ms")?),
+            budget: Duration::from_secs(number("budget_secs")?),
+            on_timeout,
+        })
+    }
+}
+
+/// Why the rounds stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RoundsEnd {
+    /// The last round was small and quick: the one convergence.
+    Converged,
+    /// The plan's most rounds were taken.
+    MostRounds,
+    /// The next round, as long as the last, would end past the budget.
+    OutOfTime,
+    /// No chain has room for another round beside the stop's.
+    Deepest,
+    /// The rounds stopped shrinking.
+    Stalled,
+}
+
+impl RoundsEnd {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            RoundsEnd::Converged => "converged",
+            RoundsEnd::MostRounds => "most_rounds",
+            RoundsEnd::OutOfTime => "out_of_time",
+            RoundsEnd::Deepest => "deepest",
+            RoundsEnd::Stalled => "stalled",
+        }
+    }
+}
+
+/// One round taken: what it copied and how long it took, from the start of its copy to the end
+/// of its target's fetch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Taken {
+    pub pages: u64,
+    pub took: Duration,
+}
+
+/// Whether the rounds stop after `taken`, `elapsed` into them; `deepest` where no chain has
+/// room for another round. Convergence is checked first: it is the one end that is not a
+/// timeout.
+pub(crate) fn rounds_end(
+    budget: &RoundsBudget,
+    taken: &[Taken],
+    elapsed: Duration,
+    deepest: bool,
+) -> Option<RoundsEnd> {
+    let last = taken.last()?;
+    if last.pages.saturating_mul(PAGE_BYTES) <= budget.residual_bytes
+        && last.took <= budget.residual
+    {
+        return Some(RoundsEnd::Converged);
+    }
+    if deepest {
+        return Some(RoundsEnd::Deepest);
+    }
+    if taken.len() >= budget.max_rounds as usize {
+        return Some(RoundsEnd::MostRounds);
+    }
+    if let [.., a, b, c] = taken
+        && b.pages.saturating_mul(100) > a.pages.saturating_mul(STALL_PERCENT)
+        && c.pages.saturating_mul(100) > b.pages.saturating_mul(STALL_PERCENT)
+    {
+        return Some(RoundsEnd::Stalled);
+    }
+    if elapsed.saturating_add(last.took) > budget.budget {
+        return Some(RoundsEnd::OutOfTime);
+    }
+    None
+}
+
+/// Where a handoff's rounds stand, as the source records it after each round.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RoundsRecord {
+    /// The checkpoint the rounds are named for.
+    pub checkpoint: String,
+    /// The rounds taken whole.
+    pub rounds: u32,
+    /// A round was started and not recorded whole.
+    pub in_flight: bool,
+    /// The memory chain of the last round taken whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_chain: Option<String>,
+}
+
+impl RoundsRecord {
+    fn read(dir: &Path) -> io::Result<Option<RoundsRecord>> {
+        match fs::read(dir.join(RECORD_FILE)) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Writes the record by rename, so a reader finds a whole one.
+    fn write(&self, dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
+        let json = serde_json::to_vec(self).map_err(io::Error::other)?;
+        let temporary = dir.join(format!("{RECORD_FILE}.tmp"));
+        fs::write(&temporary, json)?;
+        fs::rename(&temporary, dir.join(RECORD_FILE))
+    }
+}
+
+/// The directory of a pause's rounds, beside its checkpoint's.
+pub(crate) fn rounds_dir(directory: &Path) -> PathBuf {
+    let name = directory
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    directory.with_file_name(format!(".{name}.rounds"))
+}
+
+/// Removes a pause's rounds once its checkpoint no longer needs them.
+pub(crate) fn remove_rounds(directory: &Path) {
+    let dir = rounds_dir(directory);
+    match fs::remove_dir_all(&dir) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            tracing::debug!(dir = %dir.display(), %error, "a handoff's rounds stay for the sweep");
+        }
+        _ => {}
+    }
+}
+
+/// How a handoff's rounds ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RoundsOutcome {
+    /// No round stands (none was taken, or they were given back): the stop captures every page,
+    /// after the guest's reclaim.
+    None,
+    /// The rounds stand: the held capture is the rest of them, and no reclaim runs.
+    Taken {
+        rounds: u32,
+        end: RoundsEnd,
+        memory_chain: ContentDigest,
+    },
+    /// The rounds did not converge and the plan aborts: they were given back; the guest runs on.
+    NotConverging(RoundsEnd),
+    /// The rounds' record disagrees with the VMM, or they could not be given back: no capture
+    /// may be taken, and the guest runs on.
+    Refused(String),
+}
+
+/// Whether a handoff's guest takes rounds: a running handoff whose plan budgets them, a
+/// publisher that carries them, a VM that takes them, a guest with no shared RAM (a virtiofs
+/// mount).
+fn takes_rounds<D: Driver + 'static>(core: &Core<D>, live: &LiveVm<D::Vm>) -> bool {
+    core.publication.encodes_rounds()
+        && core.archives.handoffs_to_peers()
+        && core.driver.takes_rounds(&live.vm)
+        && core
+            .driver
+            .vm_description(&live.vm)
+            .is_none_or(|description| description.spec().filesystems.is_empty())
+}
+
+/// Runs a running handoff's rounds; answers how they ended.
+pub(crate) fn run_rounds<D: Driver + 'static>(
+    core: &Arc<Core<D>>,
+    entry: &SandboxEntry,
+    run: &PauseRun,
+    live: &LiveVm<D::Vm>,
+) -> RoundsOutcome {
+    let Some(handoff) = run.handoff.as_deref() else {
+        return RoundsOutcome::None;
+    };
+    let dir = rounds_dir(&run.directory);
+    let operation = run.operation.operation_id;
+    let sandbox = entry.sandbox_id;
+    // A delivery before this one took rounds: recovery runs the pause again.
+    match RoundsRecord::read(&dir) {
+        Ok(None) => {}
+        Ok(Some(record)) if !record.in_flight => {
+            return give_back(core, live, operation, &dir, RoundsOutcome::None);
+        }
+        Ok(Some(_)) | Err(_) => {
+            let _ = give_back(core, live, operation, &dir, RoundsOutcome::None);
+            return RoundsOutcome::Refused(
+                "the record of the handoff's rounds disagrees with the VMM".to_owned(),
+            );
+        }
+    }
+    let Some(budget) = RoundsBudget::of(handoff) else {
+        return RoundsOutcome::None;
+    };
+    if !takes_rounds(core, live) {
+        return RoundsOutcome::None;
+    }
+    let started = Instant::now();
+    let deadline = started + budget.budget;
+    let mut record = RoundsRecord {
+        checkpoint: run.artifact_id.to_string(),
+        ..RoundsRecord::default()
+    };
+    let mut taken: Vec<Taken> = Vec::new();
+    let mut chain: Option<ContentDigest> = None;
+    let mut cuts = true;
+    let end = loop {
+        let number = record.rounds.saturating_add(1);
+        record.in_flight = true;
+        if let Err(error) = record.write(&dir) {
+            tracing::info!(%sandbox, %error, "a handoff's rounds were not recorded; the stop captures every page");
+            break None;
+        }
+        let round_dir = dir.join(format!("{number:04}"));
+        if let Err(error) = fs::create_dir_all(&round_dir) {
+            tracing::info!(%sandbox, %error, "a round's directory was not made");
+            break None;
+        }
+        let at = Instant::now();
+        kp::kp_h2(&operation);
+        let round = match core.driver.take_round(
+            operation,
+            &live.vm,
+            RoundRequest {
+                dir: &round_dir,
+                deadline,
+            },
+        ) {
+            Ok(round) => round,
+            Err(error) => {
+                tracing::info!(%sandbox, %error, round = number, "a round failed; the stop captures every page");
+                break None;
+            }
+        };
+        let mut deepest = false;
+        let cut = if cuts {
+            match core.driver.cut_root(operation, &live.vm) {
+                Ok(cut) => Some(cut),
+                Err(error) if unsupported(&error) => {
+                    cuts = false;
+                    None
+                }
+                Err(error) => {
+                    // The root's chain has no room for another cut beside the stop's seal.
+                    tracing::debug!(%sandbox, %error, "a round's root cut was refused");
+                    deepest = true;
+                    cuts = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let encoded = match core.publication.encode_round(&RoundEncode {
+            sandbox,
+            artifact: run.artifact_id,
+            round: number,
+            dir: &round_dir,
+            parent: chain,
+            root_cut: cut.as_ref(),
+        }) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                tracing::info!(%sandbox, %error, round = number, "a round was not encoded; the stop captures every page");
+                break None;
+            }
+        };
+        let fetched = core.archives.handoff_round(&HandoffRound {
+            migration: handoff.migration,
+            sandbox,
+            artifact: run.artifact_id,
+            round: number,
+            memory_chain: encoded.memory_chain,
+            rootfs_chain: encoded.rootfs_chain,
+            deadline_ms: core.now_ms().saturating_add(
+                i64::try_from(deadline.saturating_duration_since(Instant::now()).as_millis())
+                    .unwrap_or(i64::MAX),
+            ),
+        });
+        if let Err(error) = fetched {
+            tracing::info!(%sandbox, %error, round = number, "the target did not take a round; the stop captures every page");
+            break None;
+        }
+        chain = Some(encoded.memory_chain);
+        record.rounds = number;
+        record.in_flight = false;
+        record.memory_chain = Some(encoded.memory_chain.to_string());
+        if let Err(error) = record.write(&dir) {
+            tracing::info!(%sandbox, %error, "a handoff's rounds were not recorded; the stop captures every page");
+            break None;
+        }
+        taken.push(Taken {
+            pages: round.pages,
+            took: at.elapsed(),
+        });
+        if let Some(end) = rounds_end(&budget, &taken, started.elapsed(), deepest) {
+            break Some(end);
+        }
+    };
+    let (Some(end), Some(memory_chain)) = (end, chain) else {
+        return give_back(core, live, operation, &dir, RoundsOutcome::None);
+    };
+    tracing::info!(%sandbox, rounds = record.rounds, end = end.as_str(), "a handoff's rounds ended");
+    if end != RoundsEnd::Converged && budget.on_timeout == OnTimeout::Abort {
+        return give_back(
+            core,
+            live,
+            operation,
+            &dir,
+            RoundsOutcome::NotConverging(end),
+        );
+    }
+    RoundsOutcome::Taken {
+        rounds: record.rounds,
+        end,
+        memory_chain,
+    }
+}
+
+fn unsupported(error: &agentrun_vmm_driver::DriverError) -> bool {
+    matches!(error, agentrun_vmm_driver::DriverError::Unsupported { .. })
+}
+
+/// Gives every round back, so the stop captures every page, and removes the rounds; answers
+/// `then`, or a refusal where the VMM did not take them back.
+fn give_back<D: Driver + 'static>(
+    core: &Core<D>,
+    live: &LiveVm<D::Vm>,
+    operation: agentrun_identity::OperationId,
+    dir: &Path,
+    then: RoundsOutcome,
+) -> RoundsOutcome {
+    match core.driver.give_back_rounds(operation, &live.vm) {
+        Ok(()) => {}
+        // A VM that took no round holds none to give back.
+        Err(error) if unsupported(&error) => {}
+        Err(error) => {
+            let reason = format!("the handoff's rounds were not given back: {error}");
+            if error.disposition() != Disposition::NotApplied {
+                tracing::warn!(%reason, "a handoff's guest runs on");
+            }
+            return RoundsOutcome::Refused(reason);
+        }
+    }
+    match fs::remove_dir_all(dir) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            tracing::debug!(dir = %dir.display(), %error, "a handoff's rounds stay for the sweep");
+        }
+        _ => {}
+    }
+    then
+}
+
+#[cfg(test)]
+#[path = "rounds.test.rs"]
+mod tests;

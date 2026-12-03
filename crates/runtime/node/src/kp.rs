@@ -83,6 +83,9 @@ kill_points! {
     kp_pj3 => "PJ3";
     /// Handoff target, after the inbound hold is held.
     kp_h1 => "H1";
+    /// Handoff source, a round of the rounds while the guest runs, at the entry of the driver's
+    /// `take_round`.
+    kp_h2 => "H2";
     /// Handoff source, the VM held and sealed, the commit not sent.
     kp_h3 => "H3";
     /// Handoff source, the commit sent and its answer not yet acted on.

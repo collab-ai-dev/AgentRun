@@ -900,7 +900,7 @@ async fn template_versions(
 async fn template_startup(
     Axum(s): Axum<State>,
     headers: HeaderMap,
-    Path((_owner, _name)): Path<(String, String)>,
+    Path((owner, name)): Path<(String, String)>,
     body: Bytes,
 ) -> Response {
     tenant_route(
@@ -908,10 +908,14 @@ async fn template_startup(
         &headers,
         |_| RateGroup::Mutate,
         OTHER,
-        async |_caller| {
-            idempotency_key(&headers)?;
-            let _: public::TemplateStartupRequest = decode_public(&body)?;
-            Err(not_offered("a template startup build"))
+        async |caller| {
+            let key = idempotency_key(&headers)?;
+            let request: public::TemplateStartupRequest = decode_public(&body)?;
+            operation_answer(
+                s.service
+                    .template_startup(&caller, &owner, &name, request, &key)
+                    .await?,
+            )
         },
     )
     .await

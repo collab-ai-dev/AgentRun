@@ -2286,6 +2286,24 @@ most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), an
 - **The request's class and memory compression.** The node does not check that it is of the class the request names (the API server
   picked it by class); the publication encodes the memory with the node's `snapshot.memory_object_compression`.
 
+### The cell's side of startup checkpoints
+
+- **Which node builds.** The request's `class` is a sandbox class (the build's workload class), not a node class: the build's node
+  class is the class of the node the API server picks, and the artifact the build seals states it (the request to the node names
+  no class). **Reading taken**: the API server picks from its node table, which knows each node's restore format, CPU templates and
+  sold memory but not its free memory, its holdings of the template's bytes, its runtime or the origins it reads. It takes the node
+  that sells the most memory among those with room for the build's memory; "nearest the template's bytes, then most free memory"
+  waits for the table to carry the placement view's facts. A version that holds 8 classes builds only on a node of one of them,
+  else `invalid_request`; no node with a class or no room is `capacity_unavailable`.
+- **The build's start.** The build boots the version under its owner with the cell's default network, lifecycle and the create
+  ceiling as its budget; the firmware's one shape a runtime may name is not checked. The operation records no sandbox (the build
+  sandbox is not a tenant's sandbox) and completes at `artifact_ready`.
+- **A startup restore's version.** The latest version is read first, from the catalog; only when it has no ready checkpoint does
+  the API server list the versions the caller may read (at most 64 pages of 100) for the highest one that has. A missing checkpoint
+  under the create's guest network shape is `snapshot_not_ready`; no node of the table of any ready class is
+  `snapshot_not_restorable`. The class count is of the table's nodes, not of live placeable ones of the policy's virtualization
+  kind, and placement then takes a node of the class (CPU template and restore format family).
+
 ## Found while building the guest agent's hooks, reclaim, supervision and diagnostics
 
 ### Where hooks and supervision live

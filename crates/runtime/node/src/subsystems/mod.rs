@@ -53,6 +53,7 @@ pub use planes::{
     NetworkPlane, NoArchives, NoMounts, NoNetwork, NoPublication, NoSessions, PolicyEvidence,
     PolicyStep, PolicyTransfer, Publication, ReplicaAnswer, ReplicaRound, SessionActivity,
 };
+pub use planes::{EncodedRound, HandoffRound, RoundEncode, RoundFetched};
 pub use published::{
     KEPT_ROOT_BYTES, PublicationReads, PublishedCheckpoint, PublishedReader, SEED_LIFE_SECS,
     seed_of,
