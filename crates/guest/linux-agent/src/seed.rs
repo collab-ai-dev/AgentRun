@@ -60,8 +60,8 @@ pub struct SeedTaker {
     pub reclaim_hold: Arc<AtomicBool>,
     /// Whether the agent sets the realtime clock (it runs as the guest's PID 1).
     pub sets_clock: bool,
-    /// The reclaim age a seed gave, for the reclaim it starts.
-    pub reclaim_min_age_ms: parking_lot::Mutex<Option<u64>>,
+    /// The reclaim age the command line or a seed gave, which the reclaim pacer reads.
+    pub reclaim_min_age_ms: Arc<parking_lot::Mutex<Option<u64>>>,
     /// The freezes a capture took, which a seed thaws.
     pub freezer: Arc<crate::freeze::Freezer>,
 }

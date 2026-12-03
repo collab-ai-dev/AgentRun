@@ -9,6 +9,7 @@
 //!   a reply from an event;
 //! - Unix only: [`ControlClient`], which says hello, sends requests with their descriptors and
 //!   waits for each reply;
+//! - [`SentryIndex`]: the index of running sentries the OCI runtime keeps, as a reader lists it;
 //! - the dump tool ([`dump`]) and what it reads with: an ELF reader ([`elf`]), an `.eh_frame`
 //!   unwinder ([`unwind`]), the stack scan for return addresses ([`scan`]) and a demangler of
 //!   Rust symbol names ([`demangle`]). The sentry's panic record walks its own stack with them.
@@ -26,6 +27,7 @@ mod error;
 mod event;
 pub mod frame;
 mod incoming;
+pub mod index;
 mod reply;
 mod request;
 pub mod scan;
@@ -40,6 +42,7 @@ pub use error::Error;
 pub use event::{Event, ExitStatus, MemoryCause};
 pub use frame::{FRAME_BOUND, Frame, FrameBuffer, VERSION, encode_frame};
 pub use incoming::Incoming;
+pub use index::{INDEX_DIR, IndexEntry, SentryIndex};
 pub use reply::{
     HealthItem, HealthReport, MetricKind, MetricSample, ProcessEntry, Reply, ThreadInfo,
     ThreadsReport,

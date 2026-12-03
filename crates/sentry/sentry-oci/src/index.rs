@@ -5,59 +5,21 @@
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::error::{Error, IoContext, io, refused};
 
 /// The index's directory.
-pub const INDEX_DIR: &str = "/run/agentrun-sentry-index";
+pub const INDEX_DIR: &str = agentrun_sentry_control::INDEX_DIR;
 
-/// One entry of the index.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IndexEntry {
-    pub pid: i32,
-    pub container: String,
-    pub socket: PathBuf,
-    pub log: PathBuf,
-}
+/// One entry of the index, as its readers parse it.
+pub use agentrun_sentry_control::IndexEntry;
 
-impl IndexEntry {
-    fn text(&self) -> Result<String, Error> {
-        let socket = self.socket.to_string_lossy();
-        let log = self.log.to_string_lossy();
-        for field in [self.container.as_str(), &socket, &log] {
-            if field.contains('\n') || field.contains('\r') {
-                return Err(refused("an index field holds a line break"));
-            }
-        }
-        Ok(format!(
-            "pid={}\ncontainer={}\nsocket={socket}\nlog={log}\n",
-            self.pid, self.container
-        ))
-    }
-
-    /// Parses an entry's text; `None` when a field is missing.
-    pub fn parse(text: &str) -> Option<IndexEntry> {
-        let mut pid = None;
-        let mut container = None;
-        let mut socket = None;
-        let mut log = None;
-        for line in text.lines() {
-            match line.split_once('=') {
-                Some(("pid", v)) => pid = v.parse().ok(),
-                Some(("container", v)) => container = Some(v.to_owned()),
-                Some(("socket", v)) => socket = Some(PathBuf::from(v)),
-                Some(("log", v)) => log = Some(PathBuf::from(v)),
-                _ => {}
-            }
-        }
-        Some(IndexEntry {
-            pid: pid?,
-            container: container?,
-            socket: socket?,
-            log: log?,
-        })
-    }
+/// An entry's lines, refused where a field holds a line break.
+fn text_of(entry: &IndexEntry) -> Result<String, Error> {
+    entry
+        .text()
+        .ok_or_else(|| refused("an index field holds a line break"))
 }
 
 /// The index at a directory.
@@ -75,7 +37,7 @@ impl GuestIndex {
     /// Writes an entry: the first writer makes the directory (mode 0755); the entry is a file of
     /// mode 0644 written to `.<pid>.partial` and renamed.
     pub fn write(&self, entry: &IndexEntry) -> Result<(), Error> {
-        let text = entry.text()?;
+        let text = text_of(entry)?;
         match fs::DirBuilder::new().mode(0o755).create(&self.dir) {
             Ok(()) => fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o755))
                 .io_context(|| format!("chmod {}", self.dir.display()))?,
@@ -112,33 +74,8 @@ impl GuestIndex {
     /// The entries by rising PID whose file name is their `pid=` and whose process's first
     /// argument ends in `agentrun-sentry`: an entry that a crashed launcher left is passed over.
     pub fn list(&self, first_argument: impl Fn(i32) -> Option<Vec<u8>>) -> Vec<IndexEntry> {
-        let Ok(dir) = fs::read_dir(&self.dir) else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for item in dir.flatten() {
-            let name = item.file_name();
-            let Some(pid) = name.to_str().and_then(|n| n.parse::<i32>().ok()) else {
-                continue;
-            };
-            let Some(entry) = read_entry(&item.path()) else {
-                continue;
-            };
-            if entry.pid != pid {
-                continue;
-            }
-            if !first_argument(pid).is_some_and(|a| a.ends_with(b"agentrun-sentry")) {
-                continue;
-            }
-            out.push(entry);
-        }
-        out.sort_by_key(|e| e.pid);
-        out
+        agentrun_sentry_control::SentryIndex::at(&self.dir).list(first_argument)
     }
-}
-
-fn read_entry(path: &Path) -> Option<IndexEntry> {
-    IndexEntry::parse(&fs::read_to_string(path).ok()?)
 }
 
 #[cfg(test)]

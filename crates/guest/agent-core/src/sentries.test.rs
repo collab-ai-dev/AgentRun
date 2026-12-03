@@ -19,16 +19,6 @@ fn process(proc: &Path, pid: i32, first: &str) {
 }
 
 #[test]
-fn an_entry_parses_from_its_lines() {
-    let entry = parse_entry("pid=12\ncontainer=web\nsocket=/run/s.sock\nlog=/run/s.log\n").unwrap();
-    assert_eq!(entry.pid, 12);
-    assert_eq!(entry.container, "web");
-    assert_eq!(entry.socket, PathBuf::from("/run/s.sock"));
-    assert!(parse_entry("pid=12\ncontainer=web\n").is_none());
-    assert!(parse_entry("pid=x\ncontainer=web\nsocket=s\nlog=l\n").is_none());
-}
-
-#[test]
 fn the_index_names_live_sentries_by_rising_pid() {
     let dir = tempfile::tempdir().unwrap();
     let index = dir.path().join("index");

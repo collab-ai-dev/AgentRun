@@ -2,10 +2,9 @@
 //! the sentries it starts, each sentry's log past a cursor that answers confirm, its metrics and
 //! its watchdog's check through its control socket, and its dump.
 //!
-//! - **The index.** `/run/agentrun-sentry-index/<waiter pid>` holds `pid=`, `container=`,
-//!   `socket=` and `log=` lines; an entry is taken, by rising pid, only where its file name is its
-//!   `pid=` and that process's first argument ends in `agentrun-sentry`, so an entry a crashed
-//!   launcher left is passed over.
+//! - **The index** is read through the sentry control crate's [`SentryIndex`]: by rising pid,
+//!   only the entries whose file name is their `pid=` and whose process's first argument ends in
+//!   `agentrun-sentry`, so an entry a crashed launcher left is passed over.
 //! - **A drain** answers within 384 KiB and 10 s, at most 64 sentries while 8 KiB of room
 //!   remains, each wait at most the smaller of the time left and 5 s. Metrics past half the room
 //!   are dropped with an error; the log gets half of the text room, at most 64 KiB, the newest
@@ -20,18 +19,19 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use agentrun_guest_wire::operations::{
     SentryDiagnostics, SentryHealth, SentryLauncher, SentryMetric, SentryMetricKind, SentryStuck,
 };
+pub use agentrun_sentry_control::IndexEntry;
 use agentrun_sentry_control::{
-    ControlClient, HealthReport, MetricKind, MetricSample, Reply, Request,
+    ControlClient, HealthReport, MetricKind, MetricSample, Reply, Request, SentryIndex,
 };
 
 /// The OCI runtime's index of its sentries.
-pub const INDEX: &str = "/run/agentrun-sentry-index";
+pub const INDEX: &str = agentrun_sentry_control::INDEX_DIR;
 /// A drain's room in an answer.
 pub const DRAIN_ROOM: usize = 384 << 10;
 /// A dump answer's room.
@@ -53,59 +53,10 @@ const ERROR_MOST: usize = 1024;
 /// The offers open at once.
 const OFFERS_OPEN: usize = 8;
 
-/// One sentry the index names.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IndexEntry {
-    /// The sentry's waiter.
-    pub pid: i32,
-    /// Its OCI container.
-    pub container: String,
-    /// Its control socket.
-    pub socket: PathBuf,
-    /// Its log file.
-    pub log: PathBuf,
-}
-
-/// Parses one entry: its `pid=`, `container=`, `socket=` and `log=` lines.
-pub fn parse_entry(text: &str) -> Option<IndexEntry> {
-    let mut fields: BTreeMap<&str, &str> = BTreeMap::new();
-    for line in text.lines() {
-        if let Some((key, value)) = line.split_once('=') {
-            fields.insert(key, value);
-        }
-    }
-    Some(IndexEntry {
-        pid: fields.get("pid")?.parse().ok()?,
-        container: (*fields.get("container")?).to_string(),
-        socket: PathBuf::from(fields.get("socket")?),
-        log: PathBuf::from(fields.get("log")?),
-    })
-}
-
 /// The sentries of the index at `index`, by rising pid: entries named by their `pid=` whose
 /// process (read under `proc`) runs `agentrun-sentry`.
 pub fn read_index(index: &Path, proc: &Path) -> Vec<IndexEntry> {
-    let Ok(entries) = std::fs::read_dir(index) else {
-        return Vec::new();
-    };
-    let mut found: Vec<IndexEntry> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name().to_str()?.parse::<i32>().ok()?;
-            let parsed = parse_entry(&std::fs::read_to_string(entry.path()).ok()?)?;
-            (parsed.pid == name).then_some(parsed)
-        })
-        .filter(|entry| {
-            std::fs::read(proc.join(entry.pid.to_string()).join("cmdline")).is_ok_and(|cmdline| {
-                cmdline
-                    .split(|byte| *byte == 0)
-                    .next()
-                    .is_some_and(|first| first.ends_with(b"agentrun-sentry"))
-            })
-        })
-        .collect();
-    found.sort_by_key(|entry| entry.pid);
-    found
+    SentryIndex::at(index).list_under(proc)
 }
 
 /// One sentry's log cursor.

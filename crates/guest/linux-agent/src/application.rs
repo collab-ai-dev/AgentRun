@@ -14,6 +14,12 @@
 //!   environment version and the generation it expects, and an identical retry under its key
 //!   answers the kept outcome. A supervision's restart policy starts an ended command again
 //!   after a pause that doubles from 10 s to 300 s, reset by a run of 600 s.
+//! - **Liveness.** Where the declaration's supervision names a liveness, it is checked like a
+//!   named execution's: every `period_ms` from `initial_delay_ms` after each start, and
+//!   `failure_threshold` failures in a row end the process (SIGTERM to its group, SIGKILL after
+//!   10 s), which the restart policy counts as a failure. No check runs while the agent's
+//!   checks are held (a freeze or a `before_checkpoint` hook), and after a restore's seed each
+//!   check waits out its initial delay again.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -23,8 +29,8 @@ use agentrun_agent_core::{BoxFuture, conflict, refusal};
 use agentrun_guest_wire::AgentError;
 use agentrun_guest_wire::operations::{
     AgentErrorCode, ApplicationPhase, ApplicationProbe, ApplicationStatus, EnvironmentApplyMode,
-    EnvironmentSnapshot, ExecRequest, RestartApplicationRequest, RestartPolicy,
-    SetEnvironmentRequest, StartApplicationRequest,
+    EnvironmentSnapshot, ExecRequest, Liveness, LivenessProbe, RestartApplicationRequest,
+    RestartPolicy, SetEnvironmentRequest, StartApplicationRequest,
 };
 use parking_lot::Mutex;
 use tokio::sync::watch;
@@ -205,6 +211,102 @@ async fn run_to_end<H: AppHost>(
     Ok(code)
 }
 
+/// What holds the application's liveness checks, as it holds a named execution's.
+pub trait CheckGate: Send + Sync + 'static {
+    /// Whether every liveness check is held now.
+    fn held(&self) -> bool;
+    /// Moves at each restore's seed: a check then waits out its initial delay again.
+    fn restores(&self) -> watch::Receiver<u64>;
+}
+
+impl<P: agentrun_agent_core::GuestPlatform> CheckGate for agentrun_agent_core::Agent<P> {
+    fn held(&self) -> bool {
+        self.checks_held()
+    }
+
+    fn restores(&self) -> watch::Receiver<u64> {
+        agentrun_agent_core::Agent::restores(self)
+    }
+}
+
+/// The gate of the checks, once the agent that holds them exists.
+type Gate = Arc<Mutex<Option<Arc<dyn CheckGate>>>>;
+
+/// Waits for a launch's end, checking the liveness where one is declared; answers its exit code
+/// and whether a liveness end ended it.
+async fn until_end<H: AppHost>(
+    host: &H,
+    gate: &Gate,
+    liveness: Option<&Liveness>,
+    exit: &mut watch::Receiver<Option<i64>>,
+    signal: &Stopper,
+) -> Option<(i64, bool)> {
+    let code_of = |code: Option<i64>| code.unwrap_or(-1);
+    let Some(liveness) = liveness else {
+        let code = exit.wait_for(Option::is_some).await.ok()?;
+        return Some((code_of(*code), false));
+    };
+    let probe = match &liveness.probe {
+        LivenessProbe::Tcp(tcp) => ApplicationProbe::Tcp(*tcp),
+        LivenessProbe::Http(http) => ApplicationProbe::Http(http.clone()),
+    };
+    let initial = Duration::from_millis(u64::from(liveness.initial_delay_ms.unwrap_or(0)));
+    let period = Duration::from_millis(u64::from(liveness.period_ms.max(1)));
+    let timeout = Duration::from_millis(u64::from(liveness.timeout_ms.max(1))).min(period);
+    let threshold = liveness.failure_threshold.max(1);
+    let mut restores = gate.lock().as_ref().map(|gate| gate.restores());
+    let mut next = tokio::time::Instant::now() + initial;
+    let mut failures = 0u32;
+    let mut ended = false;
+    let watched = exit.clone();
+    loop {
+        tokio::select! {
+            code = async { exit.wait_for(Option::is_some).await.ok().map(|code| *code) } => {
+                return Some((code_of(code?), ended));
+            }
+            () = restored(&mut restores) => {
+                failures = 0;
+                next = tokio::time::Instant::now() + initial;
+            }
+            () = tokio::time::sleep_until(next), if !ended => {
+                next = tokio::time::Instant::now() + period;
+                if gate.lock().as_ref().is_some_and(|gate| gate.held()) {
+                    continue;
+                }
+                if host.check(probe.clone(), BTreeMap::new(), timeout).await {
+                    failures = 0;
+                    continue;
+                }
+                failures += 1;
+                if failures >= threshold {
+                    ended = true;
+                    signal(false);
+                    let kill = Arc::clone(signal);
+                    let mut waited = watched.clone();
+                    tokio::spawn(async move {
+                        if wait_exit(&mut waited, STOP_GRACE).await.is_none() {
+                            kill(true);
+                        }
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Answers at each restore's seed; never where no gate is attached.
+async fn restored(restores: &mut Option<watch::Receiver<u64>>) {
+    match restores {
+        Some(receiver) => {
+            if receiver.changed().await.is_err() {
+                *restores = None;
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// The application's state.
 #[derive(Default)]
 struct State {
@@ -233,6 +335,7 @@ struct Running {
 pub struct Application<H: AppHost> {
     host: Arc<H>,
     state: Arc<Mutex<State>>,
+    gate: Gate,
     /// Serializes starts and replacements.
     turn: tokio::sync::Mutex<()>,
 }
@@ -253,8 +356,14 @@ impl<H: AppHost> Application<H> {
         Application {
             host,
             state: Arc::new(Mutex::new(State::default())),
+            gate: Arc::new(Mutex::new(None)),
             turn: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Holds the liveness checks by `gate` from now on.
+    pub fn attach_checks(&self, gate: Arc<dyn CheckGate>) {
+        *self.gate.lock() = Some(gate);
     }
 
     /// The application as it stands under `environment`.
@@ -467,15 +576,24 @@ impl<H: AppHost> Application<H> {
         };
         let state = Arc::clone(&self.state);
         let host = Arc::clone(&self.host);
+        let gate = Arc::clone(&self.gate);
+        let mut signal = Arc::clone(&running.signal);
         tokio::spawn(async move {
             let mut id = id;
             let mut exit = exit;
             let mut pause = RESTART_FIRST;
             loop {
                 let started = tokio::time::Instant::now();
-                let code = match exit.wait_for(Option::is_some).await {
-                    Ok(code) => code.unwrap_or(-1),
-                    Err(_) => return,
+                let liveness = state
+                    .lock()
+                    .declaration
+                    .as_ref()
+                    .and_then(|declaration| declaration.command.supervision.as_ref())
+                    .and_then(|supervision| supervision.liveness.clone());
+                let Some((code, by_liveness)) =
+                    until_end(host.as_ref(), &gate, liveness.as_ref(), &mut exit, &signal).await
+                else {
+                    return;
                 };
                 let (command, env) = {
                     let mut held = state.lock();
@@ -495,13 +613,17 @@ impl<H: AppHost> Application<H> {
                         .unwrap_or(RestartPolicy::Never);
                     let again = match policy {
                         RestartPolicy::Never => false,
-                        RestartPolicy::OnFailure => code != 0,
+                        RestartPolicy::OnFailure => by_liveness || code != 0,
                         RestartPolicy::Always => true,
                     };
                     if !again {
                         held.running = None;
                         held.phase = Some(ApplicationPhase::Failed);
-                        held.failure = Some(format!("the application exited {code}"));
+                        held.failure = Some(if by_liveness {
+                            format!("the application failed its liveness check and exited {code}")
+                        } else {
+                            format!("the application exited {code}")
+                        });
                         return;
                     }
                     (declaration.command, held.env.clone())
@@ -525,9 +647,10 @@ impl<H: AppHost> Application<H> {
                 }
                 id = next.id;
                 exit = next.exit.clone();
+                signal = Arc::from(next.signal);
                 held.running = Some(Running {
                     id: next.id,
-                    signal: Arc::from(next.signal),
+                    signal: Arc::clone(&signal),
                     exit: next.exit,
                 });
             }

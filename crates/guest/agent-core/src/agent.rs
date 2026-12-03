@@ -159,6 +159,18 @@ impl<P: GuestPlatform> Agent<P> {
         self.shared.supervisor.set_timings(timings);
     }
 
+    /// Whether every supervised liveness check is held now: the guest's filesystems are frozen,
+    /// or a `before_checkpoint` hook holds the checks.
+    pub fn checks_held(&self) -> bool {
+        self.shared.platform.checks_held() || self.shared.hooks.holds_checks()
+    }
+
+    /// Moves at each restore's seed the agent takes: a liveness check then waits out its initial
+    /// delay again.
+    pub fn restores(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.shared.supervisor.subscribe_restores()
+    }
+
     /// The platform.
     pub fn platform(&self) -> &Arc<P> {
         &self.shared.platform

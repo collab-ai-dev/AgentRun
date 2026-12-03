@@ -181,6 +181,11 @@ impl Supervisor {
             .send_modify(|count| *count = count.wrapping_add(1));
     }
 
+    /// Moves at each restore's seed.
+    pub(crate) fn subscribe_restores(&self) -> watch::Receiver<u64> {
+        self.restores.subscribe()
+    }
+
     fn current(&self, name: &str, entry: &Arc<Entry>) -> bool {
         self.names
             .lock()

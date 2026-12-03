@@ -34,7 +34,7 @@ fn taking_a_seed_releases_the_hold_writes_the_id_and_keeps_the_age() {
         machine_id_file: dir.path().join("machine-id"),
         reclaim_hold: Arc::clone(&hold),
         sets_clock: false,
-        reclaim_min_age_ms: parking_lot::Mutex::new(None),
+        reclaim_min_age_ms: std::sync::Arc::new(parking_lot::Mutex::new(None)),
         freezer: Arc::new(crate::freeze::Freezer::of_system()),
     };
     taker
@@ -59,7 +59,7 @@ fn a_machine_id_that_cannot_be_written_fails_the_seed() {
         machine_id_file: "/proc/no-such-dir/machine-id".into(),
         reclaim_hold: Arc::new(AtomicBool::new(false)),
         sets_clock: false,
-        reclaim_min_age_ms: parking_lot::Mutex::new(None),
+        reclaim_min_age_ms: std::sync::Arc::new(parking_lot::Mutex::new(None)),
         freezer: Arc::new(crate::freeze::Freezer::of_system()),
     };
     let plan = SeedPlan {
@@ -106,7 +106,7 @@ fn a_seed_thaws_what_a_capture_froze() {
         machine_id_file: dir.path().join("machine-id"),
         reclaim_hold: Arc::new(AtomicBool::new(false)),
         sets_clock: false,
-        reclaim_min_age_ms: parking_lot::Mutex::new(None),
+        reclaim_min_age_ms: std::sync::Arc::new(parking_lot::Mutex::new(None)),
         freezer: Arc::clone(&freezer),
     };
     freezer.quiesce().unwrap();

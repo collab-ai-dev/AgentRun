@@ -55,7 +55,7 @@ fn guest(dir: &std::path::Path) -> LinuxGuest {
             machine_id_file: dir.join("machine-id"),
             reclaim_hold: Arc::new(AtomicBool::new(true)),
             sets_clock: false,
-            reclaim_min_age_ms: Mutex::new(None),
+            reclaim_min_age_ms: std::sync::Arc::new(Mutex::new(None)),
             freezer: Arc::new(crate::freeze::Freezer::of_system()),
         },
         diagnostics: crate::diagnostics::Recorder::new(

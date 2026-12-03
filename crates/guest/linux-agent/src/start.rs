@@ -5,8 +5,10 @@
 //!    it or without pidfds.
 //! 3. Build the runtime and the birth threads; read the kernel log for OOM kills.
 //! 4. Bind the listeners: the ready mark.
-//! 5. Make the workload cgroup, start the memory guard, and move the agent into the cgroup.
-//! 6. Accept.
+//! 5. Start the reclaim context where the command line names a reclaim age, then the reclaim
+//!    pacer.
+//! 6. Make the workload cgroup, start the memory guard, and move the agent into the cgroup.
+//! 7. Accept.
 
 #[cfg(target_os = "linux")]
 pub use linux::run;
@@ -150,7 +152,11 @@ mod linux {
                 launcher: launcher.clone(),
             },
         )));
-        let reclaim_hold = Arc::new(AtomicBool::new(false));
+        let reclaim_hold = Arc::new(crate::reclaim::ReclaimHold {
+            held: Arc::new(AtomicBool::new(false)),
+            floor: AtomicU64::new(0),
+        });
+        let reclaim_age = Arc::new(Mutex::new(boot.reclaim_min_age_ms));
         let guest = Arc::new(LinuxGuest {
             rootfs,
             vm_generation_device: vm_generation_device("/sys/bus/platform/drivers/vmgenid"),
@@ -169,18 +175,15 @@ mod linux {
             application,
             seed: SeedTaker {
                 machine_id_file: MACHINE_ID_FILE.into(),
-                reclaim_hold: Arc::clone(&reclaim_hold),
+                reclaim_hold: Arc::clone(&reclaim_hold.held),
                 sets_clock: pid1,
-                reclaim_min_age_ms: Mutex::new(boot.reclaim_min_age_ms),
+                reclaim_min_age_ms: Arc::clone(&reclaim_age),
                 freezer: Arc::new(crate::freeze::Freezer::of_system()),
             },
             reclaim: crate::reclaim::Reclaim::new(
                 Arc::new(crate::reclaim::KernelReclaim),
                 crate::reclaim::ReclaimPaths::of_guest(),
-                Arc::new(crate::reclaim::ReclaimHold {
-                    held: reclaim_hold,
-                    floor: AtomicU64::new(0),
-                }),
+                Arc::clone(&reclaim_hold),
             ),
             diagnostics: crate::diagnostics::Recorder::new(
                 crate::diagnostics::DiagnosticsPaths::of_guest(pid1),
@@ -196,6 +199,7 @@ mod linux {
             started,
         });
         let agent = Agent::new(Arc::clone(&guest), AgentBounds::DEFAULT);
+        guest.application.attach_checks(Arc::new(agent.clone()));
         tokio::spawn(read_kernel_log(agent.clone(), Arc::clone(&oom)));
         let wire = VsockListener::bind(AGENT_PORT).map_err(system("bind the agent's port"))?;
         let forwards =
@@ -203,6 +207,9 @@ mod linux {
         guest
             .ready_uptime_us
             .store(uptime_us(started), Ordering::Release);
+        if pid1 {
+            start_reclaim(reclaim_hold, reclaim_age);
+        }
         if pid1 {
             let meminfo = std::fs::read_to_string("/proc/meminfo")
                 .map_err(system("read the guest's memory"))?;
@@ -248,6 +255,37 @@ mod linux {
         });
         tokio::join!(wire_loop, forward_loop);
         Ok(())
+    }
+
+    /// Starts the reclaim context where an age is given, then the reclaim pacer, which looks
+    /// every 30 s on the blocking pool.
+    fn start_reclaim(hold: Arc<crate::reclaim::ReclaimHold>, age: Arc<Mutex<Option<u64>>>) {
+        let pacer = Arc::new(crate::damon::Pacer::new(
+            Arc::new(crate::reclaim::KernelReclaim),
+            crate::reclaim::ReclaimPaths::of_guest(),
+            crate::memory::IOMEM.into(),
+            hold,
+            age,
+        ));
+        pacer.start();
+        tokio::spawn(async move {
+            let mut looks = tokio::time::interval_at(
+                tokio::time::Instant::now() + crate::damon::LOOK,
+                crate::damon::LOOK,
+            );
+            looks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                looks.tick().await;
+                let pacer = Arc::clone(&pacer);
+                if tokio::task::spawn_blocking(move || pacer.look())
+                    .await
+                    .is_err()
+                {
+                    log::line("the reclaim pacer stopped");
+                    return;
+                }
+            }
+        });
     }
 
     /// Starts Android's init through `--android-init`, from the workload's cgroup; its PID is in

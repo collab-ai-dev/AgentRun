@@ -9,6 +9,7 @@ pub mod android;
 pub mod application;
 pub mod cgroup;
 pub mod cpus;
+pub mod damon;
 pub mod diagnostics;
 pub mod env_exec;
 pub mod env_file;
