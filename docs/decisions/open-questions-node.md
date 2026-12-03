@@ -1,0 +1,667 @@
+# Open questions: the node
+
+| Field | Value |
+|---|---|
+| Status | Register. Proposed target design; no implementation exists. |
+| Scope | The gaps the node's lifecycle verbs, disks, memory folds, mounts, network policy updates, startup builds and acceptance harnesses met, with the reading each took |
+| Owner area | decisions |
+| Depends on | [decisions/open-questions.md](open-questions.md), [decisions/register.md](register.md) |
+
+A part of [open-questions.md](open-questions.md). Each entry is a gap or a conflict that an implementation step met in this design; **Meanwhile** or **Reading taken** names what the implementation does until the owning page decides it.
+
+## Found while building the macOS acceptance harness
+
+### Where a cell-level acceptance test lives
+
+[implementation/test-strategy.md](../implementation/test-strategy.md#levels) runs integration and acceptance on Linux/KVM hosts,
+and [architecture/workspace.md](../architecture/workspace.md#tests) puts integration tests in a crate's `tests/`. The node's
+processes are composed by `agentrun-daemon`, but no crate composes a cell: a control-plane crate may not reach the node
+(rule 8), and the daemon may not name the CLI (rule 11). **Meanwhile**: the harness that runs the acceptance scenarios on a
+macOS or Linux host without KVM is an integration test of `agentrun-bench` (`tests/acceptance`, its own runner): a tools
+crate may depend on any crate, and only `agentrun-bench` may depend on another tools crate. It composes the daemon's
+processes, the control store, the API servers, the admin worker and the SDK in one process, runs the CLI as its built
+binary, and writes a scoreboard of every scenario. A check that needs a Linux/KVM host is reported with its reason, never
+run against a mock that tests nothing of ours.
+
+### Kill points without a debugger
+
+[implementation/fault-injection.md](../implementation/fault-injection.md#kill-points) stops a debug build at a named boundary
+with a debugger and sends `SIGKILL`; the simulated backend's VMs live in the process that runs it, so a killed process takes
+its guests with it. **Meanwhile**: on a host without KVM the harness stops the driver's operations at their entry and
+return (boundaries the breakpoint means names) through the simulated host's breakpoints, then crashes the control process in
+the same OS process: its engine halts where it stands, the stopped thread never runs again, and a new control process over
+the same directories and simulated host takes inventory. The boundaries between two commits that no driver call or guest
+request marks (`P4`, the encode's `E1` to `E4`) stay for the debugger harness on Linux.
+
+### The simulated guest's workload
+
+[vmm/README.md](../vmm/README.md#the-simulated-backend) gives the simulated backend "a deterministic regular exec"; its guest
+answers readiness, the seed and the node's lifecycle requests, and refuses exec, files and PTY sessions as `unsupported`.
+**Meanwhile**: the simulated host takes a workload that serves each agent-port connection in place of its built-in agent,
+through a relay that carries bytes only while the guest's vCPUs run; the harness serves the agent core there over a
+platform of host processes, so exec, transfers and PTY sessions cross the SDK, owner ingress, tickets and the relay as on a
+real node. The built-in exec stays to be written.
+
+### One simulated host per system directory
+
+A `SimHost` outlives each backend over it, as a host outlives its control process, but the daemon built a new host at each
+start of the control process, so a control process restarted in the same OS process found no VM. **Meanwhile**: the
+daemon's simulated backend takes the process-wide host of its system directory (`SimHost::shared`); a development node
+runs one control process per OS process, so nothing else changes.
+
+### A macOS guest's second pointer
+
+[guest/macos.md](../guest/macos.md) gives a macOS launch a tablet and a mouse, and the pointer requests of
+[guest/desktop-services.md](../guest/desktop-services.md#screen-and-pointer) include wheel turns, which only the mouse
+(relative axes and a wheel) carries; the node stages, moves and rewrites one pointer socket. **Meanwhile**: the VMM serves
+`input` entries of both kinds and the driver's model names both, but a create and a restore describe the tablet alone,
+until the pointer service lends the mouse's socket beside the tablet's.
+
+## Found while building the node's lifecycle verbs
+
+### What the binding digest of a native admission names
+
+[node/network/enforcement.md](../node/network/enforcement.md#admissions-and-marks) gives an admission's `policy_digest` as the effective
+digest, while the node's interfaces named a start's binding by the semantic digest of its selection alone, which no policy source can map
+back to content and which does not change with the inspection profile, the DNS servers or the deny set. **Meanwhile**: a native start binds
+its network in the node's policy catalog: the pins resolve to content the tenant's scope still binds (the ceiling and inline content
+intersect as restrictions), the composition is checked against the profile, and the binding is kept under its effective digest
+(`bindings/<digest>.json` beside the catalog's contents), which the native network's policy source resolves for the policy table and the
+egress workers. A standalone node binds the inline document alone. A native node opens the catalog whether or not a cell fills it.
+
+### A lifecycle patch and the running deadline
+
+[contracts/api/sandboxes.md](../contracts/api/sandboxes.md#patch-kill-and-delete) says a lifecycle patch of a running sandbox restarts
+nothing, without saying whether a new TTL moves the deadline it runs to. **Meanwhile**: a patch replaces the row's labels and lifecycle in
+one write with its operation and leaves the running deadline where it is; the new TTL counts from the next start, touch or resume. A
+standalone node's default TTL stands where the patched policy names none, as at create.
+
+### The journal of an environment update and an application restart
+
+[lifecycle/README.md](../lifecycle/README.md#rules-every-transition-keeps) journals a mutation before its first side effect, and
+[guest/linux-agent.md](../guest/linux-agent.md#environment) makes the agent the fence of a delivery: it refuses another run's epoch and a
+lower revision, an equal revision needs equal values, and it keeps a replacement's outcome under its key. **Meanwhile**: an update and a
+restart are committed with their operation once the agent answered; a retry of one whose commit was lost meets the agent's answer again, so
+recovery has nothing to finish. The row keeps the environment's epoch, revision and names, never its values; a patch that removes names
+reads the guest's map and replaces it. A restored run's environment section is dropped (a reseed renews the epoch) and the next read asks
+the guest. An update's reader group is delivered to the agent, which keeps it for the file from that revision on, and the status answers
+the group the agent states; `envd_applied` is not stated until the SDK daemon's delivery is built.
+
+### The operation of the resize after a sized resume
+
+[lifecycle/resize.md](../lifecycle/resize.md#a-resume-that-names-a-size) derives it as `v8(resume operation ‖ "resume-resize")` without
+fixing the bytes of `‖`. **Meanwhile**: `v8(H("agentrun-resume-resize", resume operation))` with the shared hash, its digest that of the
+resize route over `{vcpus, mem_mib}`. A standalone node is its own API server and resizes after the restore; a node control resume checks
+the size and leaves the resize to the API server.
+
+### A pause's `reuse`
+
+`NodePauseRequest.reuse` is a hint that a snapshot will be restored many times, never a promise. **Meanwhile**: the node accepts it and
+keeps nothing of it: it prices a clone of the checkpoint at its first restore either way.
+
+### Guest diagnostics and the memory guard at a start
+
+[contracts/node-control.md](../contracts/node-control.md#bodies) carries `diagnostics` and `memory_guard` on a start. **Meanwhile**: a
+memory guard is sent to the ready guest (`SetMemoryGuard`), and a start that turns diagnostics off asks for nothing; one that turns them on
+is refused `unsupported_combination`, since the node runs no recorder (no drain, no store of samples) yet.
+
+### An artifact's release while something holds it
+
+`POST /internal/v1/artifacts/{id}:release` drops the node's row of an artifact nothing will consume here again. **Meanwhile**: a release
+of an artifact a live row stands on, an archive owes or a publication runs on is refused, since the caller's notice raced a consumer; one
+the node does not hold answers `dropped: false`.
+
+### `artifact_unavailable` on a create
+
+[contracts/errors.md](../contracts/errors.md#the-nodes-answers-on-the-wire) maps a create's host fault to `capacity_unavailable` and an
+artifact that cannot be read now to `artifact_unavailable`, while the node answered both as capacity. **Meanwhile**: a create answers
+`artifact_unavailable` as it is; a remote process or a backing that failed stays a create's host fault (`capacity_unavailable`).
+
+### A sentry start of a node-configured template
+
+[sentry/integration.md](../sentry/integration.md#the-node) checks the backend, the guest and the tools pairing at create. **Meanwhile**: a
+node-configured template checks its start's sentry options and the pairing at registration and keeps the rewritten boot line and the sentry
+flag in the held template, and a boot checks the pairing again against the kit of the running process; a restore is not checked.
+
+### Network slots of a simulated node
+
+Every create of a cell asks for one native network slot (`native` is the only egress mode), and a node sells slots only
+with its native network, which needs Linux (TAP queues, nf_tables, network namespaces); a managed node on the simulated
+backend therefore could take no create of its cell. **Meanwhile**: a node on the simulated backend sells its configured
+slots (`admission.max_network_slots`) with no native plane, as the backend takes a jail's TAP queues structurally: the
+cell's placement and the node's ledger count them, and no guest gets a network. A real backend sells slots only with
+its native network, as before.
+
+## Found while running the acceptance scenarios on the simulated backend
+
+### A second kill of an ended sandbox
+
+[lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#kill) has a node answer a kill of an `ended` row `not_held`
+and says a second kill under another key "answers `404` or `410` from the row or the anchor";
+[contracts/api/sandboxes.md](../contracts/api/sandboxes.md) and `specs/openapi/public.yaml` say a repeat of
+`DELETE /v1/sandboxes/{id}` answers the final record. **Reading taken**: the node's engine and its control verb keep
+`not_held` (resolution reads the row or the anchor); a standalone node's public API, which is the resolver there, answers
+the ended row's final record with `200`, and a read of the ended sandbox answers `410 gone` while the row exists.
+
+### A kill whose VMM outlives its `SIGKILL`
+
+The driver's `kill` answers `still_running` when the process outlives `SIGKILL` for the kill exit bound
+([vmm/README.md](../vmm/README.md)), while a node's kill commits `ended` once the VMM has its signal
+([lifecycle/delete-expiry.md](../lifecycle/delete-expiry.md#kill), V21). **Reading taken**: the node's kill sends the
+signal with `end` (a signal that cannot be sent is the "kill that cannot stop the VM"), waits at most 2 s for the exit,
+and a VMM still alive then ends the run logically: the commit keeps its CPU and memory charged to the VMM, and its exit
+releases the launch and the handle.
+
+### The step budget of the shed before a pause
+
+The pre-pause reclaim runs each step within `reclaim.step_budget_ms` (500) ([node/memory/README.md](../node/memory/README.md));
+the agent wire bounds `step_budget_ms` to 60,000. The node had sent a capture hook's bound (600 s), which the agent's
+schema check refuses. **Reading taken**: the node sends `reclaim.step_budget_ms`, clamped to the wire's 1 to 60,000, and
+bounds the exchange by the steps' budgets. `reclaim.steps` is not yet read: the node sends `sync`, and `drop_caches`
+where the pause asks.
+
+## Found while reviewing the local copy-on-write path
+
+### The depth of a chain headed by a sealed writer
+
+[node/disks/format.md](../node/disks/format.md#validation) refuses "a chain deeper than `MAX_LAYERS - 1` sealed files above the base",
+while its chain index holds `count` up to 32 ("a full chain is 32 sealed files once its writer is sealed") and
+[node/disks/chains.md](../node/disks/chains.md#depth-limit) lets a writer stand on 31 sealed deltas. Read literally for every chain, a pause
+of a guest at the depth limit seals its writer into a chain of 32 and then refuses to hold, fold or index it. **Reading taken**: the
+validation bounds a *writer's* chain (at most 31 sealed files below a writer); a chain headed by a sealed file holds at most 32. Nothing
+stands a writer on a chain of 32: a cut is refused before it, and a hold of 32 folds to `hold_most`.
+
+### The rounds of a multi-queue drive update
+
+[node/disks/operations.md](../node/disks/operations.md#multi-queue-drives) has each engine join an update and "leave the update before its next
+request", and says nothing of an engine that serves no request before the next update, nor of a round a VMM abandons when one queue
+refuses. A Firecracker drive hands each update to every worker and never asks the idle ones to leave, so its second update of an idle
+drive was refused, and a round abandoned part-way left the gate refusing every later round. **Reading taken**: the gate counts joins of
+one *round*; the round that applies closes itself (its joined count returns to zero), an engine that left a round before it applied takes
+its join back, and an engine that joins while still holding a join of an earlier round leaves that one first. Nothing applies half joined
+(the joined count must reach the attached count within one round), and no flag outlives a round. A switch whose child is the writer the
+drive serves (what a queue computes from the writer it served before the last update) is that writer's seal.
+
+### Allocation a failed change leaves
+
+[node/disks/operations.md](../node/disks/operations.md#zero-and-discard) marks the engine after a failed zero so every later zero punches,
+because allocation under a block that reads as zero would come back as data in a rebuilt map. A data write that fails after part of it
+reached the payload (`ENOSPC` on its second segment, an error after a partial block's first edge) leaves the same: allocation under a block
+whose owner it did not change, which a later zero did not punch, so the zeroed range read the failed write's bytes after the next reopen
+or the node's seal. An unseal kept the sealed map but not the payload under it, so a sealed `zero` over allocation became `data` once the
+writer was rebuilt. **Reading taken**: a failed data write marks the engine as a failed zero does (a switch clears the mark: the child is
+new); an unseal (by the engine or the node) first punches the allocation of every block its map does not call `data`, so the writer's
+rebuild reads as the sealed file did. The punch is idempotent and changes nothing a reader of the sealed file sees, so an unseal that dies
+part-way leaves either file whole.
+
+### A fold's blocks of zeros
+
+[node/disks/chains.md](../node/disks/chains.md#fold) has a fold copy each block once from its newest owner. **Reading taken**, for density:
+a `data` block whose bytes are all zero (a guest that wrote zeros rather than discarding) stays a hole in the fold under a `data` map byte,
+which a sealed file reads as zero; and a map page every folded delta inherits whole is passed over without reading its blocks.
+
+## Found while building the pause of the disks alone and the memory folds
+
+### What a checkpoint of the disks alone holds, and its boot fingerprint
+
+[lifecycle/pause-resume.md](../lifecycle/pause-resume.md#local-resume) has the node check "the checkpoint's boot fingerprint against its
+own boot of the template" and calls a checkpoint sealed on disk when "the manifest exists and decodes", but a pause of the disks alone has
+no VMM to write a manifest, and no page defines the fingerprint. **Reading taken**: the node writes the manifest itself,
+`disk-checkpoint.json` (mode 0400) in the checkpoint directory: the VM's description at the pause (from the driver, else the VM's owner
+manifest), the template reference, and the fingerprint, a SHA-256 of the template's kernel, command line, guest runtime, agent wire and
+network profile. It is staged before the driver ends the VM, so a crash after the end finds a checkpoint whose manifest decodes and
+recovery seals it (ending an adopted VM first), as it does a memory checkpoint. A resume whose fingerprint differs from the node's boot of
+the template now is refused `artifact_unavailable` and the row stays paused. The disks' bases are linked as `drive-<i>.img` and the
+sealed writers held as a memory pause's are; nothing of memory is written.
+
+### A guest whose agent does not freeze before a pause of its disks
+
+Step 10 of a local pause has a filesystem-only pause freeze the guest's filesystems, and its failure column rolls the pause back. No
+guest agent of this round answers `quiesce_guest` yet (the Linux agent answers `unsupported`), so read strictly every such pause would be
+refused, an expiry's included, which retries without end. **Reading taken**, for availability: the node asks for the freeze; where the
+agent does not freeze, it thaws (in case part froze), asks the guest to sync (the reclaim's `sync` step, as a memory pause's shed does),
+logs it, and takes the disks as a power cut after the sync leaves them. A freeze that succeeds is thawed only where the VM runs on (a
+failed end); a VM that ends frozen needs no thaw. **Since**: the Linux agent answers `quiesce_guest` and `thaw_guest` (each writable
+block filesystem once per device, outermost first; a failed freeze thaws what it took and answers an error; a failed thaw stays
+tracked; a restore's seed thaws what a capture froze, so it answers `thaws_at_reseed: true`), checked on an aarch64 Firecracker guest:
+a write to the frozen root's disk waits until the thaw. The sync fallback stays for an agent that does not freeze.
+
+### What a cold boot restarts
+
+The local resume of a checkpoint of the disks alone "starts the application from the row's boot record", and the agent's environment page
+has "a disk-only boot applies the boot record again", but the row's `boot` section is written by nothing and the row keeps the
+environment's names, never its values. **Reading taken**: the boot record holds the environment's values (they stay on the node, as the
+guest's map does) and the template's application start. A create writes it: the map it delivered where it knows the guest's whole map
+(a boot's, or what a restore replaced its map with; none for a restore that delivered none or a take), and the start a boot launches. A
+pause of the disks alone reads the guest's map again before it commits `pausing` (a guest that does not answer keeps the record), and
+the checkpoint's `disk-checkpoint.json` carries the record, so a cold boot elsewhere applies it. A cold boot, once the agent answers,
+delivers the map as its run's first revision under the new epoch (committed with `running`), then launches the application and waits
+for its readiness; a failure ends the VM and the row stays paused. A cold boot asked to restart an application is `invalid` where the
+record holds none, and is the boot's own launch otherwise.
+
+### The limits of a cold boot that names vCPUs
+
+[lifecycle/resize.md](../lifecycle/resize.md#a-resume-that-names-a-size) has a cold boot's vCPU change "need limits (400), which replace the
+row's"; the row keeps no limits and the node's resume carries none. **Reading taken**: the cold boot keeps the limits of the VM the
+checkpoint recorded; the API server's re-derived limits reach the VM by the ordinary resize after, which finds the size already reached.
+An archive of a pause of the disks alone publishes the checkpoint as it lies (its node manifest, `disk-checkpoint.json`, is the
+closure's manifest; the disks go as a memory pause's do) and commits `resume_mode: cold_boot`; its archived resume, on any node, boots it
+where the node resolves the template with the same boot fingerprint (else `artifact_unavailable`, not applied), applying the boot record
+the manifest carries.
+
+### The run plan's given-back pages and a chain over a part
+
+The run plan of [node/memory/capture.md](../node/memory/capture.md#the-run-plan) hands spans of given-back pages over base data back to
+the base first, and copies a merge's pages from a part's device. The VMMs report no given-back ranges to the node yet, and the node's
+engine reads no part device. **Meanwhile**: the plan classifies each page as the writer's, a lower layer's (data or zero) or the base's
+(data or hole), merges the cheapest pair first (lower pages, zeros and the gap's base pages and holes are its cost; two zero spans over a
+gap with no base data merge for nothing), and fills the writer's spans through the engine (a read through the chain, a write; a discard
+for each covered zero) before the writer is sealed; a chain that stands on a remote or filled part is sealed as the VMM wrote it. The
+table counts a layer's zero pages between its data in the layer's run, and zero runs apart only by holes of the base as one, as the
+derivation's rules say. The base's data is sought once per base file (keyed by its device, inode, length and change time, at most
+256 kept) and reused by every later seal over it. **Still open**: the Firecracker driver records the given-back ranges in its
+checkpoint manifest (`discarded`), but step 3's hand-back of given-back spans over base data to the base would have the table map the base
+under a lower layer that owns those pages, which no ownership map expresses and the table, a function of the maps, cannot derive: the
+hand-back needs either a writer mark that reads through to the base or a table that is not the maps' function. Until that is decided
+the plan does not take given-back ranges. *(Since, reading taken: the plan classifies each page by its owner below the writer, so a
+page given back "over base data" is one no lower layer owns and the base holds data at; one a lower layer owns with data is given
+back over a layer, and one that already reads as zero below stays as it is. The hand-back of step 3 is then the writer not marking
+those pages: the table, still a function of the maps, maps the base there, and no lower layer is mapped under. The plan takes the
+Firecracker driver's given-back ranges (the capture's `given_back`, the manifest's `discarded`), marks each over data owned zero,
+and, above the cap, leaves the smallest spans made only of pages given back over base data unmarked first, at most count − cap of
+them, before any merge.)* A chain over a remote part stays unplanned on this build: its merge's pages are read from the
+part's device, which only the remote process serves (Linux).
+
+### Where a running guest's memory fold waits
+
+[node/memory/layers.md](../node/memory/layers.md#memory-chain-folds) has "one worker of the driver" fold a restored chain of `FOLD_AT` local
+layers into `memory.fold.<name>` while the guest runs. **Reading taken**: the local assembly (which lays the chain out) runs that worker,
+one thread started at the first fold, queued in restore order; the fold is written in `merging/` and renamed to `memory.fold.<head>` in
+the VM's directory, changing no name the VMM was lent. The next capture renames it onto the head's name and removes the other folded
+names before it plans and seals the writer, so the hold links the fold in place of the layers. A capture that comes before the fold ends
+seals over the layers; the late fold is left in the directory, which goes with the VM.
+
+## Found while building diagnostics, the application at boot and toolkit builds
+
+### Where the diagnostics store's statements live
+
+[node/store.md](../node/store.md#the-diagnostics-store) keeps `diagnostics.sqlite` apart from the node stores, while
+[architecture/crates.md](../architecture/crates.md) confines SQL to the stores' backend modules. **Reading taken**: the diagnostics
+store is a module of `agentrun-node-store` (its statements in the backend module, its one writer thread beside them), opened by the
+engine at its start; the engine's drain, its offers and the range read are the engine's. A store that does not open leaves the node
+recording nothing: a drain and a read then answer `unsupported_combination`, and every other path runs on.
+
+### What a drain asks of a guest the node cannot tell runs a sentry
+
+[guest/linux-agent.md](../guest/linux-agent.md#diagnostics) asks the sentry's report with each drain of a sentry guest. **Reading
+taken**: the row's `diagnostics` section records whether the boot's template runs the sentry, and only then does a drain ask for
+`sentry`; a restore records no sentry (its checkpoint names none), so a restored sentry guest's reports are not drained. A batch the
+writer's full queue drops leaves its offer unconfirmed; the offers of runs no longer drained are forgotten at the next listing.
+**Meanwhile**: the node record answers no `diagnostics` (the field stays absent), so a restore specification carried to another node
+does not carry the recording.
+
+### Who checks an application's readiness at a boot
+
+[lifecycle/create.md](../lifecycle/create.md#node-side-create-by-boot) has step 18 start the template's application and wait for its readiness
+check, and the agent's wire has a launch answer `running` "whose readiness the node owns", without saying how the node checks. **Reading
+taken**: the node runs the start's probe itself, every `period_ms` within the readiness timeout and the attempt's deadline: a `tcp` probe
+is a forward to the guest's port, an `http` probe a `GET` over such a forward that answers 2xx, an `exec` probe an execution through the
+agent that exits 0. An unanswered probe is tried again; a probe that does not pass in time fails the start as a guest fault. The start's
+`env` is delivered as the sandbox's environment beneath the create's own (the agent launches the application with it); a node-configured
+template whose start names an `argv` must name its readiness (registration refuses one without), and warm stock starts the application
+under no environment, which a take's restart replaces.
+
+### The Linux agent's application beside the core's processes
+
+[guest/linux-agent.md](../guest/linux-agent.md#the-application-and-its-replacement) keeps the application under the reserved name
+`template-start` of the agent's executions. **Meanwhile**: the Linux agent launches it on its birth threads outside the core's process
+table, so an execute naming `template-start` is not refused, the metrics' `supervised` list does not name it, and its output is read
+and dropped; its restart policy runs (10 s doubling to 300 s, reset by a run of 600 s) and so does its liveness, under the same holds
+as a named execution's. A reseed after a restore keeps the environment's epoch.
+
+### A toolkit build's fetch, formats and stored copy
+
+[node/toolkits-and-exports.md](../node/toolkits-and-exports.md#build) fetches the source "through a resolver that answers no denied
+address" without naming the denied set, and stores the image "in the durable origin under its digest". **Reading taken**: a build
+refuses a host off its allow list (the endpoint's too), and a host that resolves to any loopback, link-local (the instance metadata
+address included), unspecified, multicast or broadcast address, checked before the origin client resolves it again; no redirect is
+followed; an S3 source is read path-style at its endpoint and signed with SigV4 where it carries a key. The image is stored as a new
+physical copy, `objects/sha256:<hex>.<copy>`, whose key the build answers as `origin`; at most 2 builds run at once (a third answers
+`capacity_unavailable`, retryable) and an ended build's result is kept an hour (the `zip` and `directory` sources: below). **Meanwhile**: the child runs with a bounded heap and enters no network namespace nor account the node names.
+
+### Which publications encode their memory
+
+[artifacts/encode.md](../artifacts/encode.md#what-is-encoded-and-when) encodes a standalone memory image as a seed at publication, and a
+layered checkpoint's memory as one generation over its lineage, which the control process encodes into the publication store.
+**Reading taken**: a publication's order whose memory plan nobody settled asks the backend whether the checkpoint holds every page in its
+own memory file; where it does (a Firecracker checkpoint of the `image` form, whose regions the driver derives from its description and
+lay back to back to the file's size), the memory is encoded as a seed under `snapshot.memory_object_compression`. **Meanwhile**: the
+memory of a `diff` or `layered` checkpoint is still published as a blob of the closure; the control process's encode of a lineage into
+the publication store is not built.
+
+## Found while finishing the disks-alone pause, the archive commit and the reverted handoff
+
+### The fallback of an expiry whose hook aborts
+
+[lifecycle/pause-resume.md](../lifecycle/pause-resume.md#a-nodes-own-pause) has `on_expiry_abort: filesystem_only` take a disk-only pause
+that runs no hook, and the row records no hook declaration. **Reading taken**: the guest's `run_hook` answer carries the hook's
+`on_expiry_abort`, so the node reads it from the abort itself; the fallback is the own pause `expiry-disk-pause` at the same anchor, with
+a hook bound of zero (a capture given no time for its hook runs none), carrying the row's archive as the expiry's pause would; a fallback
+that fails kills the sandbox with `end_reason: hook_aborted`.
+
+### When an archive call is sent again
+
+[lifecycle/archive.md](../lifecycle/archive.md#archive-stages-on-the-node) sends a commit again after 2 s, doubling. A call whose answer is
+dropped runs to the cell client's timeout, so counted from the call's start the wait had passed and the commit went out again at the
+next pass. **Reading taken**: the wait counts from the failure.
+
+### A reverted handoff target
+
+[lifecycle/migration.md](../lifecycle/migration.md) reverts a target that fails after the commit, and
+[lifecycle/archive.md](../lifecycle/archive.md#settling-a-pending-restore) fences a target that knows no restore. **Reading taken**: the
+`advance` fences a target that knows no restore past its lease and acts on the fence's answer (`running` confirms; `fenced` or `failed`
+reverts), and after reverting an admitted target asks it to discard the attempt's run (`discard-superseded-run` with the exact instance,
+tenancy and execution), best effort: the reverted owner on the anchor is the positive evidence. A node's fence counts a paused row at
+the tenancy (a paused handoff's target) as restored. The node's discard follows the six steps of the obsolete-run check; a repeat of a
+discard that ended the run answers `discarded` from its internal kill's record.
+
+## Found while building the live network policy update
+
+### Where a transfer goes
+
+[contracts/node-channels.md](../contracts/node-channels.md#the-network-channel) lists `PolicyTransfer` among the network channel's messages
+and [node/network/README.md](../node/network/README.md#process-split) gives admissions to the egress workers alone. **Reading taken**: a
+transfer goes on the feed of the worker group that serves the admission (its replacement placed in the same group at `PREPARE`) and waits
+for that connection's `PolicyTransferAck` of the operation, replacement and phase until the update's deadline; a connection that ends fails
+every transfer waiting on it. The network process (owner ingress) is never sent one and still answers one as serving no admission. A node
+whose admissions no worker serves (no native network) refuses an update `unsupported_combination` before any side effect.
+
+### A transfer that fails before its commit
+
+[node/network/enforcement.md](../node/network/enforcement.md#live-policy-updates) has "a failed transfer" close both marks. **Reading
+taken**, for availability: an update the kernel did not commit (a refused stage, a worker that does not prepare, a commit whose evidence
+reads back uncommitted) is abandoned: the worker is sent `CLOSE`, the replacement's mark is cut in both gates, the hold chain goes and the
+evidence is written again stating the binding that stands, which keeps its revision; the update fails `network_unavailable`, retryable,
+and the binding reads `applied` with the failure. Only a failure after the commit (a publication the worker does not acknowledge, or a
+commit whose evidence does not read) closes both marks; a later update of a closed binding is a repair, a fresh admission under its digest.
+
+### The fields a live update leaves open
+
+**Reading taken**: the run fence of the evidence is the SHA-256 of `<sandbox ID>:<execution ID>`; the hold chain's serial is the revision
+the update moves to; an update to the digest that stands moves the revision alone, with no kernel change; at most 32 updates prepare at
+once on a node, one past them refused `capacity_unavailable`, retryable; the update's kill points are `NP1` (staged), `NP2` (committed,
+before the replacement is recorded) and `NP3` (published, before the outcome). A restart settles an update it finds in flight by the
+kernel's evidence: a commit of its operation and replacement mark is applied, a close of its operation stays closed, anything else is
+abandoned and journaled not applied. A standalone node's `PUT` names a selection alone: its update keeps the inspection profile and the
+DNS servers of the binding that stands, and the cell's API server sends the owner the run's own egress mode, required capabilities,
+adapter profile and inspection with the selection pinned as a create's. The canonical request digest of the public `PUT` takes the
+operation name `sandboxes.network_policy.update`, which [contracts/identity.md](../contracts/identity.md#canonical-request-digest) lacks.
+
+### The sockets a transfer retags
+
+`PREPARE` "retags proven surviving sockets". **Reading taken**: every flow registers its guest-side socket at its accept, and its
+upstream socket once it connects, with what it proved: the node's own server (a live mount's forward, the export server), its
+destination, or its destination and the name a TLS hello verified. The worker holds a duplicate descriptor of each (two descriptors a
+proxied flow beside the six of its budget). At `PREPARE` each proven flow is judged again under the replacement's policy, the deny set
+first, with no lookup; one that passes has each socket given the replacement's mark (`SO_MARK`), so it passes the gates once the commit
+opens that mark; any other flow is cut, among them every flow still being recognized, every HTTP flow (judged request by request, its
+upstream reconnects under the replacement) and every DNS flow. A `CLOSE` of a transfer the worker never published gives each retagged
+socket its previous mark back; after a publication the replacement shares the registry and the export table follows its key (the
+previous key names both). Between `PREPARE` and the commit a retagged socket carries a mark not yet open, so its packets wait for TCP's
+retransmission.
+
+## Found while building exports, toolkit mounts and live mounts in a guest
+
+### The export server's reader of an image
+
+[architecture/crates.md](../architecture/crates.md#the-crate-table) names `ErofsImage` in `agentrun-layer-codec` and gives the egress
+worker layer-codec, while the reader lives in `agentrun-image-builder`, which a process crate does not link. **Reading taken**: the
+egress worker carries its own reader of the plain layout a toolkit image has (4,096-byte blocks, flat plain or flat inline data, no
+compression, chunks or devices), with positioned reads of the image's descriptor; a node ID is the inode number a handle carries. The
+worker keeps an image while a table names it, forgets it when no table does, and trusts the control process's check of its digest.
+
+### Listing positions and the parent of an image's root
+
+[node/toolkits-and-exports.md](../node/toolkits-and-exports.md#export-server) gives an image's entry "the cookie of the position, in the
+directory's data, of the entry after it". **Reading taken**: an entry's position is the byte offset of its 12-byte record in the
+directory's data (its block's start plus 12 for each record before it); the last entry's cookie is the directory's size, and a `.`
+the directory omits is listed at its size with the cookie size + 1. The `..` of an image's root is its tree's root (file ID 1). A
+`READ` lets the owner read whatever its mode, root read anything and execute what anyone may; `ACCESS` never grants a write.
+
+### What the node tells a guest of its servers
+
+The agent's NFS requests name the server's address, and no engine path knew the guest's gateway. **Reading taken**: the network plane
+answers the node's gateway (the second address of the guest subnet, one for every slot) and each guest target carries it. A live mount
+is the server's `/`; its remount generation crosses the wire as the tenancy in the high 32 bits over the execution generation, each held
+to its half. A writable toolkit mount's upper is under `/run/agentrun-storage/root/toolkit-uppers/<toolkit>` where the root's disk is
+mounted there, else under `/var/lib/agentrun/toolkit-uppers/<toolkit>` on the root itself (a whole disk).
+
+### An export call's commit and its retry
+
+**Reading taken**: an export holds its image first, then commits the row (kill point `X1` after it), then adds the entry to the
+worker's table (an `ExportAdd` that waits for its `ExportAdded`, each image handed over first), then has the guest mount the tree and
+look the name up. The call writes no journal: the same toolkit and name again answers the exports as they are after bringing the table
+and the guest to the row again, so a retry finishes a call a crash or a worker cut. A restart restates each open admission with its
+row's table, an export recorded after the admission opened included; a reconnect of a worker's feed restates the plane's, which the
+call extended. A take of warm stock holds the images before any stock moves, opens a fresh admission with the table (stock's own
+admission carries none) and has the guest mount the toolkits after its live mounts. **Meanwhile**: a restore on another node does not
+carry toolkit mounts or exports (its specification's are not admitted). *(Since: a restore of a specification (an archived resume, a move's
+target) takes its toolkit mounts, export path and exports at their indexes; a restore of a published snapshot through
+`NodeRestoreSnapshot*` still carries none, since those starts name no toolkit field on the wire.)* *(Since, reading taken: no wire
+field carries them, since the page has a create from a checkpoint take the checkpoint's toolkits and the API server holds none of
+them: the node's checkpoint record keeps the captured run's toolkit mounts, export path and exports, the publication writes them as
+the root's `toolkits`, and a restore that fetches the publication keeps them in the fetched closure's record. A create from a
+checkpoint whose start names none takes the checkpoint's, holds each image and serves the same indexes; a start that names its own
+(a restore of a specification) keeps them.)*
+
+### An overlay over an NFS lower on the test host
+
+The Ubuntu 7.0 kernel of the build VM refuses an overlay's copy-up from an NFS lower (`EOPNOTSUPP`), so on that host a write to a file
+of a writable toolkit mount fails while a new file succeeds. The pinned guest kernel copies up from the export server's tree: in a
+Firecracker guest a writable toolkit mount took a changed file and a new one, the tree's file unchanged. **Meanwhile**: a toolkit's
+upper on a host kernel is not a supported layout; nothing runs a toolkit mount outside a guest.
+
+## Found while building the live mount provider
+
+### The crate of the mount server
+
+[architecture/crates.md](../architecture/crates.md#the-crate-table) names no crate for the verification provider's daemon, whose
+writable NFSv3 server and S3 client are a data path that `agentrun-mounts` (no SQL, no VM, no store client) should not own.
+**Reading taken**: `agentrun-mount-server` (`crates/runtime/mount-server`) holds the daemon, its control protocol and manifests, the
+NFSv3 and MOUNT programs over a session's volume, the S3 side (through `agentrun-origin`) and the node's blocking client;
+`agentrun-daemon` composes the provider (`ServerProviders`, one client and so one daemon for every configured provider) and runs the
+daemon as `agentrund mount-server`. Its fake S3 store and NFS client are behind the `test-support` feature.
+
+### A live mount's store, credential and namespace
+
+The pages give a provider `endpoint`, `region`, `product` and `cache_max_bytes`, and a mount a `volume` and `subpath`, but not how they
+map onto a store or what the credential file holds. **Reading taken**: the volume is the bucket, the subpath a prefix in it
+(`<subpath>/`); `product = "aws"` addresses the bucket by virtual host, any other by path; an absent region signs `us-east-1`. The
+credential file is `key=value` (or `key: value`) lines naming `access_key_id` and `secret_access_key` (an `aws_` prefix taken too); a
+mount with no credential is refused at its start. A server lists its prefix once at its start and every 30 s after, taking in what
+other writers changed (a key that appeared or went, a file of another size or time, its cached bytes dropped) and never touching what
+it owes the store; a directory is a marker object (`dir/`) or implied by the keys under it, and an implied one that loses its last entry
+is given a marker so it stays. The store keeps no mode or owner: a file is 0666 and a directory 0777, owned by root, until a `SETATTR`
+changes them for the server's life; links, symlinks and devices are refused (`NFS3ERR_NOTSUPP`), and a rename uploads each file under
+its new key and deletes the old one, since the store has no rename.
+
+### When a live mount's writes reach the store
+
+"A write reaches the server before the guest is answered" and "each uploads what it holds and stops" leave open when a write reaches the
+store while the server runs. **Reading taken**: a `WRITE` answers `FILE_SYNC` once the bytes are in the session's cache (a whole-file
+cache under the daemon's directory, never synced: the verification provider promises nothing past its process); a file is uploaded
+once quiet for 2 s, at once past the cache bound, and every owed file, delete and marker at the stop, which answers only once the store
+has them all. A stop whose upload fails keeps the server unserving with its volume and credential in memory, so the plane's next release
+sends it again; a daemon that dies leaves the cache's journal, which the session's next start (the reconciliation's reacquire, or a
+resume's acquire, both of which carry the credential) adopts and uploads. Clean files leave the cache least recently used first past
+`cache_max_bytes`; an owed file, and the file a read is serving, never does.
+
+### The guest's unmounts around a capture
+
+[node/mounts.md](../node/mounts.md#pause-and-resume) has the agent unmount each live mount strictly before egress closes under
+`detach_on_pause`, and the scratch disks' table names the captures that drop the disks, but no engine path sent either. **Reading
+taken**: before a pause's admission closes, the guest unmounts (`unmount_nfs`) each live mount under `detach_on_pause` and, where the
+capture may leave this memory or this node (an archived pause, a move, a pause of the disks alone), each scratch disk (`unmount_block`,
+in name order); a snapshot (any snapshot may be a fork's source) unmounts both, keeps the live mounts' servers, and has the guest mount
+both again after the capture. A busy mount refuses the capture as `not_capturable` (`live_fs_busy`, with the holders the guest named)
+with the guest running on, after mounting again what was unmounted; a capture that fails after the unmounts sets the live mounts up
+again (their servers acquired again where the capture released them), reopens the admission with their forwards and has the guest
+mount them and the parked disks again, under keys of the operation so a later attempt is not answered from an earlier one.
+**Meanwhile**: a restore of a capture that dropped the disks lays out their checkpointed drives as before and sends no `mount_block`, so
+its guest keeps the parked paths until the disks are mounted again; the devices a capture's unmount named are held in memory alone.
+*(Since, reading taken: the seal of a capture that drops the disks (a pause that archives, moves or takes the disks alone, and every
+snapshot, since any may be a fork's source) holds no chain of a scratch drive and links the drive's shared base into the checkpoint
+as its image, so every restore of it lays a fresh writer over the base: the guest finds an empty disk with the declared root again.
+A restore of the run's own checkpoint (a resume, a cold boot of the disks alone) has the guest mount each scratch disk from the
+restored VM's drive with its fresh root before the live mounts, computed from the declarations and the restored layout, not from
+memory; a disk the capture kept the agent answers as mounted.)* *(Since, reading taken: the eligibility table's "a checkpoint
+whose device mounts differ fails the compatibility check" and the scratch disks' "after a capture that drops the disk, the guest finds
+an empty disk with the declared root again" together say how a disk follows its sandbox: on the checkpoint's drive, fresh over the
+base the seal linked into it, not as a mount the start adds. So a restore's scratch disks are carried by its source, as a template's
+mounts are by its version: those its start names (an archived resume or a move's target names its record's), else those its
+checkpoint's capture dropped, which the checkpoint record now names (a fork's child, a create from the checkpoint). They must be
+exactly the checkpoint's scratch drives, in name order and of their sizes, or the restore is refused as `unsupported` before any side
+effect; a request may not add another. The node builds no base, delta or ledger row for a carried disk (the drive carries it), keeps it
+among the sandbox's mounts (and in the row's mounts section, which a restarted process reads back) so the run's captures drop it,
+and has the guest mount each from the restored drive after readiness, before the live mounts. An archive's commit now releases the
+ended sandbox's mounts, as an ended run does. A recovery that seals a capture again reads whether it drops the disks from its journal
+(a pause's archive, move or disks-alone request; every snapshot drops them). **Still open**: a publication's root carries no scratch
+disk, so a fork's child or a create from a published snapshot on another node, which names none, restores the drive and leaves the
+path parked on its read-only `tmpfs`; should the root carry the dropped declarations as it carries the toolkits?)*
+
+### Live filesystems in a boot and at a capture
+
+**Reading taken**: a boot joins each live filesystem's virtio-fs device to its specification after the template's, and the readiness
+barrier has the agent mount each by its tag (`mount_filesystems`, `coldplug`, waiting up to 10 s for the device) before the scratch
+disks; any other start still refuses one before any side effect. **Meanwhile**: the checkpoint of a VM with live filesystems (detach each
+device, wait until the guest reports it absent, reattach after) is in `agentrun-mounts` but no engine path drives it, so a sandbox with
+a live filesystem is not captured (`not_capturable`, `live_fs_checkpoint`). *(Since, reading taken: a capture drives it after the live
+mounts' unmounts and before the scratch disks': the guest unmounts each filesystem strictly (`unmount_filesystems`), the driver
+detaches its device, whose detach returns once the VMM no longer lists it (which it drops once the guest gave it up), so the guest
+reports nothing more; a run that goes on (a snapshot, a refusal, a failed pause) has each device attached again, its socket lent
+from the exporter's path, and the guest mount it again (`mount_filesystems`, `restore_reconcile`). A restore of the run's own
+checkpoint attaches each device to the restored VM, which holds none, and has the guest mount it. `live_fs_checkpoint` now refuses
+only a DAX window or a backend without hotplug and vhost-user (Firecracker). A detach whose rollback fails is `indeterminate`: the
+capture fails with that disposition and quarantines the sandbox with its VM held, as a capture in doubt does; the rollback lends each
+socket from the exporter's path as an attach does (it lent none before, so a rollback of a detached device always failed). **Still
+open**: whether the exporter's daemon outlives a paused VM's disconnect is the exporter's.)*
+
+## Found while building the startup checkpoint build on the node
+
+### What a startup build's disposition carries
+
+`templates:prepare-startup` answers `202` and the worker reads the build's outcome from `operations/{id}/disposition`, which has no
+field of its own for a startup build. **Reading taken**: the node answers the sealed checkpoint as `fork_source_sealed` (the capture
+is a fork source with no children): the build sandbox, its execution, `continuation: continued`, and the staged artifact's descriptor;
+the worker's reading of a seal takes `fork_source_sealed` or `pause_sealed` alike. The capture and the build sandbox's end journal
+operations derived from the build's, so a node that restarts has no disposition for the build, as the page says. The node keeps at
+most 4 builds at once (a fifth is refused `capacity_unavailable`, retryable), and answers an ended build from memory for an hour.
+
+### The parts of a startup build the node does not run yet
+
+- **Images as pmem.** A registered template's pull builds its VM with the images as read-only drives; the build boots it the same
+  way. Mapping the decoded images (or the devices that serve them) as pmem for the build, the hydration fill before a build over a
+  VMM that maps no served device, `build_fill_stall_secs`, and the refusal of `hydrate: false` there are not written. `hydrate` is
+  accepted and changes nothing yet.
+- **The backend's shed.** Where `template.startup_reclaim.steps` names steps, the page has the backend shed the guest's free pages
+  after the agent's steps (Firecracker's free page hinting run, Cloud Hypervisor's wait for its anonymous memory to hold). The driver
+  has no such call; the build runs the agent's steps and the stop only.
+- **The recorder.** The build captures its memory as an Image the VMM writes; the node does not encode it into a chain or serve it
+  as a memory device at build time (the publication encodes it later), so the condition of the record step does not hold and no
+  recorder runs: the chain has no recorded order.
+- **The role `build`.** Rows carry no role. A build sandbox's lifecycle is a kill at the build's budget plus 300 s, which bounds a
+  sandbox a restart forgot; the inventory does not end build sandboxes before the node serves.
+- **The request's class and memory compression.** The node does not check that it is of the class the request names (the API server
+  picked it by class); the publication encodes the memory with the node's `snapshot.memory_object_compression`.
+
+### The cell's side of startup checkpoints
+
+- **Which node builds.** The request's `class` is a sandbox class (the build's workload class), not a node class: the build's node
+  class is the class of the node the API server picks, and the artifact the build seals states it (the request to the node names
+  no class). **Reading taken**: the API server picks from its node table, which knows each node's restore format, CPU templates and
+  sold memory but not its free memory, its holdings of the template's bytes, its runtime or the origins it reads. It takes the node
+  that sells the most memory among those with room for the build's memory; "nearest the template's bytes, then most free memory"
+  waits for the table to carry the placement view's facts. A version that holds 8 classes builds only on a node of one of them,
+  else `invalid_request`; no node with a class or no room is `capacity_unavailable`.
+- **The build's start.** The build boots the version under its owner with the cell's default network, lifecycle and the create
+  ceiling as its budget; the firmware's one shape a runtime may name is not checked. The operation records no sandbox (the build
+  sandbox is not a tenant's sandbox) and completes at `artifact_ready`.
+- **A startup restore's version.** The latest version is read first, from the catalog; only when it has no ready checkpoint does
+  the API server list the versions the caller may read (at most 64 pages of 100) for the highest one that has. A missing checkpoint
+  under the create's guest network shape is `snapshot_not_ready`; no node of the table of any ready class is
+  `snapshot_not_restorable`. The class count is of the table's nodes, not of live placeable ones of the policy's virtualization
+  kind, and placement then takes a node of the class (CPU template and restore format family).
+
+### The cell's side of toolkits and exports
+
+- **The build's node.** Nodes state no capability for toolkit builds (a node builds where it keeps an artifact root and runs from
+  an absolute path). **Reading taken**: the API server sends the build to the node of its table that sells the most memory; a node
+  that cannot build answers `unsupported` and the operation fails at the worker's grace. The plan names the node, so a replay sends
+  the build to the node the first request picked, if it is still admitted.
+- **The key and the replay.** The request's identity holds no source key (`access_key_id`, `secret_access_key`,
+  `session_token`) and no query or fragment of the URL or the endpoint; the key goes only into the build sent to the node. The
+  worker cannot send the build again (no record keeps the key), so a send that fails is answered to the caller, whose retry under
+  the same key sends it again; the node answers the build its operation started. The build's deadline is the operation's
+  acceptance plus 300 s, so a replay names the same one.
+- **Defaults.** `extract` is `true` where the request does not name it (an archive is unpacked; a `file` ignores it); `owner` is
+  `0:0`; the host check compares the URL's (and the endpoint's) host, without user or port, to the allow list, case aside. A host
+  not on the list is `invalid_request`.
+- **A create's checks.** The path check covers the toolkit mounts, the export path and the live mounts; the version's mount
+  slots are checked by the node only. A create from a snapshot that names toolkit mounts or an export path is
+  `unsupported_combination`; a startup restore takes them (the checkpoint carries none). A take of warm stock carries them.
+- **Exports.** The API server resolves the toolkit (ready, the caller's) and relays the export to the owner; the key is checked
+  as a digest only: the node answers the same toolkit and name with the exports as they are, so a replay needs no journal.
+
+## Found while building the persistent root-disk checkpoint and the maintenance loop
+
+### A root served from a device has no chain document to encode over
+
+[node/disks/chains.md](../node/disks/chains.md#the-persistent-root-disk-checkpoint) links a device base's descriptor into
+the capture's hold and encodes the held chain over it. A descriptor names only the assembly digest of the chain the device
+serves. The node keeps no map from that digest to a chain document, so it cannot reference the served chain's layers.
+**Reading taken**: a root served from a device is refused (`unsupported`) before the guest is touched, wherever the VM's
+description names a delta drive the node can walk. Only a root over a file base is captured. Its base is linked into the
+hold, or copied across filesystems, and encoded as the chain's first layer under its content name. The publication store's
+index of encoded files reuses that layer at every later capture. A registered template's layers are therefore sent, not
+referenced. Naming them needs the template's chain document at capture time, which the frozen cut does not carry yet.
+
+### Smaller readings of the root-disk checkpoint
+
+- The chain's room is not checked before the freeze when the node cannot walk the root's current writer. The driver's cut
+  then refuses before it changes the disk, and the guest is resumed and thawed. A frozen guest is the cost, not a broken
+  chain.
+- The guest is not trimmed before the lock: the frozen cut owns no trim step yet.
+- A capture whose sandbox left the captured execution before its export can never install its head. It is released and
+  recorded `abandoned` with that reason, rather than retried forever as a capacity miss.
+- `rootfs_heads` revision 1 replaces a head of a lower execution by comparing execution IDs (UUIDv7, so time-ordered).
+- The backing's read record does not become the manifest's prefetch yet: the parent's hint stays (an image base has none).
+- No maintenance ledger exists on the node yet, so exports and compactions take no background charge. They run one at a
+  time on the maintenance thread.
+- Retirement removes only assigned-name objects that no head names and no unfinished cut still owns. A content-named object
+  may be another publication's, so its candidate row is dropped and the object stays.
+- A delta the guest wrote nothing to (a cut with no writes since the last one) encodes to a layer with no mapping, which the
+  chain format refuses. A publication now leaves such a delta out of the chain.
+- A publication past its depth ceiling folds its tail in the disk encoder. The publication store must hold every folded
+  layer whole. A tail that reaches an inherited layer the node does not hold is still refused as too large. A running
+  handoff's round does not yet prepare the fold with a slot reserved for the stop.
+
+## Found while lifting the small refusals of takes, restores and environment updates
+
+### A take's source policy, recording and protection
+
+[contracts/node-control.md](../contracts/node-control.md) gives a take `source_policy`, `diagnostics`, `memory_guard` and
+`replica_period_secs`, and [node/warm-stock.md](../node/warm-stock.md#the-take) validates the source policy without saying what stock
+satisfies it. **Reading taken**: stock is built from what the node holds (a template it holds, or a local checkpoint of one), so every
+source policy admits it; the take records the policy in the row's start. A take with a memory guard tells the guest after the owed
+`after_restore` hook and before an application restart; its replica period and its recording bind on the `running` commit, so the
+replica rounds and the diagnostics drain pick the run up as they do a create's. A row keeps no class, so a taken run's recording names
+`latency_sensitive`.
+
+### An archived restore that restarts the application
+
+[lifecycle/archive.md](../lifecycle/archive.md) admits `restart_application: true` with a guest profile that allows a template start.
+**Reading taken**: the node asks no profile ahead; the agent of a profile with no template start refuses the replacement, which fails
+the restore `start_failed` as a replacement that is not ready does. The application is replaced under the environment the restored memory
+holds, and the answer's `application_start` is `started`. A restore with `activation: pause` and `restart_application` is `invalid`: it
+runs no application to replace. The restore's recording is the request's `diagnostics`, else the restore spec's. The API server sends
+the stored resume's flag with each attempt and waits for the restart's bound.

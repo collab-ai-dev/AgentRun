@@ -10,7 +10,7 @@
 | Page | Holds |
 |---|---|
 | [register.md](register.md) | AgentRun's deviations from sandbox-lab, the API forms beyond sandbox-lab's, and the conflicts between the brief and the source |
-| [open-questions.md](open-questions.md) | What is left to a measurement or the team, what AgentRun does meanwhile, and the owner's choices settled as sandbox-lab's behavior |
+| [open-questions.md](open-questions.md) | What is left to a measurement or the team, what AgentRun does meanwhile, and the owner's choices settled as sandbox-lab's behavior; its parts by area hold the gaps each implementation step met |
 | [sentry.md](sentry.md) | The sentry, the address space switcher and the sentry's OCI runtime |
 | [storage.md](storage.md) | Local copy-on-write disks: the delta format, the engine in the VMM, chains, folds and roots |
 | [ublk.md](ublk.md) | The ublk devices the remote process serves |
