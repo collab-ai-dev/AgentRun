@@ -96,13 +96,17 @@ fn look(ctx: &ThreadContext, key: &Key, addr: u64, tid: u32, trylock: bool) -> L
             Err(_) => return Look::Done(Err(Errno::EFAULT)),
         }
     }
+    // A PI waiter of a private word counts in the waiter table too: a plain wake of the word is
+    // the sentry's to refuse.
+    let counted = ctx.space.futex_table().then(|| Arc::clone(&ctx.space));
     let waiter = Waiter::new(
         Arc::clone(&ctx.thread),
         *key,
         FUTEX_BITSET_MATCH_ANY,
-        None,
+        counted,
         tid,
     );
+    waiter.count(key);
     queues
         .entry(*key)
         .or_default()
@@ -186,6 +190,7 @@ pub(crate) fn unlock(ctx: &mut ThreadContext, addr: u64, private: bool) -> SysRe
                     }
                 }
                 table.pi_waiters.fetch_sub(1, Ordering::SeqCst);
+                w.uncount(&key);
                 w.pi.store(PI_HANDED, Ordering::SeqCst);
                 w.woken.store(true, Ordering::SeqCst);
             }
@@ -212,6 +217,7 @@ pub(crate) fn retry_one(kernel: &Kernel, key: &Key) {
         }
         if let Some(w) = &first {
             table.pi_waiters.fetch_sub(1, Ordering::SeqCst);
+            w.uncount(key);
             w.pi.store(PI_RETRY, Ordering::SeqCst);
             w.woken.store(true, Ordering::SeqCst);
         }

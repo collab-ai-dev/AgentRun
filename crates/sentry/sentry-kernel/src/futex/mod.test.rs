@@ -409,6 +409,8 @@ fn pi_locks_hand_over_and_a_word_takes_one_kind_of_call() {
             .is_some_and(|q| q.len() == 1)
     });
     assert_eq!(space.word(WORD), a_tid | FUTEX_WAITERS);
+    // The PI waiter counts in the waiter table: the switcher passes a plain wake on.
+    assert_eq!(space.futex_count(WORD), 1);
     // An ordinary wake of a word a PI waiter waits for answers EINVAL.
     assert_eq!(
         futex(&mut c, &[WORD, u64::from(FUTEX_WAKE) | PRIVATE, 1]),
@@ -418,6 +420,11 @@ fn pi_locks_hand_over_and_a_word_takes_one_kind_of_call() {
     let (r, mut b) = waiter.join().unwrap();
     assert_eq!(r, 0);
     assert_eq!(space.word(WORD) & FUTEX_TID_MASK, b_tid);
+    assert_eq!(
+        space.futex_count(WORD),
+        0,
+        "the handed waiter left the count"
+    );
     assert_eq!(futex(&mut b, &[WORD, unlock]), 0);
     assert_eq!(space.word(WORD), 0);
     // An owner that does not exist answers ESRCH.

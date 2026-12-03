@@ -264,9 +264,8 @@ pub fn dequeue(table: &Table, waiter: &Arc<Waiter>, pi: bool) -> bool {
         }
         if pi {
             table.pi_waiters.fetch_sub(1, Ordering::SeqCst);
-        } else {
-            waiter.uncount(&key);
         }
+        waiter.uncount(&key);
         return true;
     }
 }

@@ -633,6 +633,11 @@ fn tick(kernel: &Arc<Kernel>) {
 }
 
 fn tick_process(kernel: &Kernel, process: &Arc<Process>) {
+    // A tick fires only for a process that runs at it, as the kernel's tick looks at the task it
+    // interrupts: a process blocked in a call since it last ran hears of its time when it runs.
+    if !process.threads().iter().any(|t| t.in_application()) {
+        return;
+    }
     let (user, sys) = process_times(kernel, process);
     let total = user.saturating_add(sys);
     let mut sends = Vec::new();

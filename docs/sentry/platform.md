@@ -695,6 +695,9 @@ kept and the space has no table. Counting rules, for private futex keys of a cou
 
 3. A requeue adds 1 on the target slot before it moves the waiter, and subtracts 1 on the source after.
 
+4. A PI waiter counts too: it adds 1 when it queues, and its hand-over, retry or dequeue subtracts 1. A plain wake of a word a PI
+waiter waits for is then the sentry's, which answers `EINVAL`.
+
 A hash collision only costs an exit. A wait spins for 3 us before it parks, only with more than one CPU, and reads the clock every 8
 looks.
 

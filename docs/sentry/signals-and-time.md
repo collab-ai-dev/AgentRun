@@ -51,7 +51,8 @@ the IDs that its sender wrote: they are the sender's words, not sentry IDs.
 `SIGTTIN` and `SIGTTOU`; `SIGCONT` and `SIGKILL` raise the continue sequence, and when the process is stopping or stopped clear every
 "stop pending", set the state to running (`SIGKILL`) or continued (`SIGCONT`), and wake every thread; `SIGKILL` wakes the parent's
 waiters silently; `SIGCONT` tells the parent `CLD_CONTINUED` with status `SIGCONT` (from stopped) or `CLD_STOPPED` with status 0
-(from stopping).
+(from stopping). `SIGKILL` takes this step after step 5, once it waits in the queue: a stopped thread it wakes finds it there
+and does not return to the application.
 
 4. A process-directed signal that is ignored (`SIG_IGN`, or the default with an ignore or continue action, never `SIGKILL` or
 `SIGSTOP`), not blocked in every thread, and not traced is dropped and counts as sent. A thread-directed one is dropped when ignored,
@@ -631,7 +632,9 @@ fork). At each tick, for each watched process:
 
 1. A zombie leaves the watch.
 
-2. Read its usage. A process that did not run since the last tick fires nothing (the first tick only records).
+2. A process none of whose threads is in its application at the tick fires nothing, as the kernel's tick looks only at the task it
+interrupts: a process blocked in a call hears of its time once it runs. Read its usage. A process that did not run since the last
+tick fires nothing (the first tick only records).
 
 3. Each armed timer that expired fires with its missed count: virtual on user time (`SIGVTALRM`), profiling on user plus system time
 (`SIGPROF`), a POSIX CPU timer on its kind (the scheduling time is read only when a timer of that kind exists).

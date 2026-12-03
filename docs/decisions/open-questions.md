@@ -1992,6 +1992,19 @@ queue's owner and mode, size 80; an open of one is the queue's file (the access 
 line, and an unlink unlinks the queue. Its root is `01777`. A queue's file polls its eventfd, with `POLLRDNORM` and `POLLWRNORM`
 beside a ready `POLLIN` and `POLLOUT`. `CAP_DAC_READ_SEARCH` grants an open of a queue for reading.
 
+### The cost of a recursive bind's copies
+
+**Open**: a copy of a real directory mount takes a guest mount of its own (one broker copy each), so a recursive bind costs one host
+mount per mount below its source. gVisor's `MountTest.MaxRecursiveBind` doubles a tree 16 times (65,536 copies): Linux takes 0.35 s
+under TCG, the sentry more than 200 s, nearly all of it in the copies. Should a copy of a mount whose flags equal its source's share
+the source's guest mount (as an `ENODEV` copy shares the root), taking its own only when a remount changes its flags?
+
+### Delivery of a `SIGKILL` to a stopped process
+
+**Reading taken**: a `SIGKILL` waits in the queue before job control sets the process running and wakes its threads; a woken stopped
+thread found no `SIGKILL` yet and returned to the application (gVisor's `PidfdTest.WaitMultipleStates` saw `CLD_EXITED`). In Linux
+both happen under the signal lock.
+
 ## Found while building exports, toolkit mounts and live mounts in a guest
 
 ### The export server's reader of an image

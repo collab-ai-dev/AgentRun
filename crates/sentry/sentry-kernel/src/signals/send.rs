@@ -218,7 +218,11 @@ pub fn queue_process(
     if signo == 0 || signo > SIGMAX {
         return Ok(false);
     }
-    job_control(kernel, process, signo);
+    // A `SIGKILL` waits in the queue before job control wakes a stopped thread: the thread that
+    // wakes finds it.
+    if signo != SIGKILL {
+        job_control(kernel, process, signo);
+    }
     let threads = process.threads();
     if action_of(process, signo).ignores(signo)
         && !threads.iter().all(|t| blocks(t, signo))
@@ -231,6 +235,7 @@ pub fn queue_process(
     let host = kernel.host();
     super::signalfd::notify(process, &**host, signo);
     if signo == SIGKILL {
+        job_control(kernel, process, signo);
         for t in &threads {
             t.interrupt(&**host, kernel.log());
         }
@@ -268,7 +273,9 @@ pub fn queue_thread(
     if signo == 0 || signo > SIGMAX {
         return Ok(false);
     }
-    job_control(kernel, process, signo);
+    if signo != SIGKILL {
+        job_control(kernel, process, signo);
+    }
     if action_of(process, signo).ignores(signo)
         && !blocks(thread, signo)
         && (timer || !traced(thread))
@@ -280,6 +287,7 @@ pub fn queue_thread(
     let host = kernel.host();
     super::signalfd::notify(process, &**host, signo);
     if signo == SIGKILL {
+        job_control(kernel, process, signo);
         for t in process.threads() {
             t.interrupt(&**host, kernel.log());
         }

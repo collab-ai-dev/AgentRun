@@ -481,6 +481,10 @@ fn the_tick_runs_cpu_timers_and_the_cpu_limit() {
         .blocked
         .store(bit(SIGPROF) | bit(SIGXCPU) | bit(SIGUSR1), Ordering::SeqCst);
     world.host.set_cpu(4243, 0, 0);
+    // The thread runs in its application at each tick.
+    ctx.thread
+        .progress
+        .store(crate::task::thread::IN_APPLICATION, Ordering::SeqCst);
     // ITIMER_PROF of 10 ms; a POSIX timer on the process clock of 20 ms.
     let mut b = [0u8; 32];
     b[24..32].copy_from_slice(&10_000i64.to_ne_bytes());

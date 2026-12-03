@@ -732,6 +732,27 @@ fn a_stop_holds_the_process_until_sigcont_and_the_parent_hears() {
 }
 
 #[test]
+fn sigkill_ends_a_stopped_process_it_wakes() {
+    let world = World::new();
+    let mut child = world.context();
+    queue_process(&child, SIGSTOP);
+    let kernel = Arc::clone(&world.kernel);
+    let process = Arc::clone(&child.process);
+    let sender = std::thread::spawn(move || {
+        for _ in 0..5000 {
+            if process.state.lock().signals.stop == (Stop::Stopped { signo: SIGSTOP }) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        send_process(&kernel, &process, SigInfo::kernel(SIGKILL), false).unwrap();
+    });
+    deliver(&mut child);
+    sender.join().unwrap();
+    assert!(child.result.ends, "the woken thread finds the SIGKILL");
+}
+
+#[test]
 fn a_stop_signal_discards_sigcont_and_sigcont_discards_stops() {
     let world = World::new();
     let ctx = world.context();
