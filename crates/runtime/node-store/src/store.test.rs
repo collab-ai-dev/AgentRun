@@ -852,3 +852,50 @@ fn the_node_database_keeps_the_sequence_floor_across_a_reboot() {
     // above it.
     assert!(next.0 >= floor, "{next:?} below the stored floor {floor}");
 }
+
+#[test]
+fn a_probe_that_meets_a_held_lock_says_nothing_of_the_filesystem() {
+    use snafu::IntoError;
+    let failure = |code: i32| {
+        crate::error::SqliteSnafu {
+            database: "node".to_owned(),
+            what: "land the write probe",
+        }
+        .into_error(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(code),
+            None,
+        ))
+    };
+    assert_eq!(
+        super::probe_verdict(&failure(rusqlite::ffi::SQLITE_BUSY)),
+        None
+    );
+    assert_eq!(
+        super::probe_verdict(&failure(rusqlite::ffi::SQLITE_LOCKED)),
+        None
+    );
+    assert_eq!(
+        super::probe_verdict(&failure(rusqlite::ffi::SQLITE_READONLY)),
+        Some(DegradedReason::ReadOnly)
+    );
+    assert_eq!(
+        super::probe_verdict(&failure(rusqlite::ffi::SQLITE_FULL)),
+        Some(DegradedReason::Full)
+    );
+    // A refusal the store cannot name is read as the filesystem's.
+    assert_eq!(
+        super::probe_verdict(&failure(rusqlite::ffi::SQLITE_ERROR)),
+        Some(DegradedReason::Io)
+    );
+
+    // A probe while another connection holds the node database's write lock answers busy and
+    // leaves the store taking writes.
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let holder = rusqlite::Connection::open(fixture.config().node_path()).unwrap();
+    holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(store.write_probe(1), ProbeOutcome::Busy);
+    assert_eq!(store.degraded(), None);
+    holder.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(store.write_probe(2), ProbeOutcome::Landed);
+}

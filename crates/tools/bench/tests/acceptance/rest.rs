@@ -180,11 +180,11 @@ fn vectors() -> Vec<Scenario> {
             "(d), (e): a take whose caller leaves before and after the take's commit",
             v03_take,
         ),
-        Scenario::run(
+        Scenario::unbuilt(
             "v04.source-loss",
             "R1",
             "Source loss between selection and retention: retryable `artifact_unavailable`",
-            v04,
+            "the node builds no flat memory image catalog, so no restore plans a flat image for the disk guard to evict, issue 0025",
         ),
         Scenario::linux(
             "v05.partial-writes",
@@ -198,11 +198,11 @@ fn vectors() -> Vec<Scenario> {
             "Concurrent producers on a dirty record",
             "the dirty record is the VMM's, marked by a 4-queue drive of a running guest",
         ),
-        Scenario::run(
+        Scenario::unbuilt(
             "v07.reconcile-twice",
             "R1",
             "A reconcile called twice in one process keeps one catalog",
-            v07,
+            "the node builds no flat memory image catalog and so no reconcile of its image directories, issue 0025",
         ),
         Scenario::linux(
             "v08.relief-across-filesystems",
@@ -703,8 +703,342 @@ fn live_policy_update_refused() -> Outcome {
     Ok(())
 }
 
+/// The control store as a collector calls it, holding the collector at its `stall_at`-th tenure
+/// claim (a renewal before a delete batch) until it is resumed, as a delayed process would be.
+struct StalledStore {
+    inner: agentrun_cp_collector::HttpStore,
+    claims: std::sync::atomic::AtomicUsize,
+    stall_at: usize,
+    stalled: tokio::sync::Notify,
+    resume: tokio::sync::watch::Sender<bool>,
+}
+
+impl agentrun_cp_collector::ControlStore for StalledStore {
+    async fn claim_tenure(
+        &self,
+        name: &str,
+        claim: agentrun_internal_api::models::ReapLeaseClaim,
+    ) -> Result<agentrun_internal_api::models::ReapLease, agentrun_cp_collector::CallError> {
+        let n = self
+            .claims
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        // From its stall on, every claim of the collector waits: its renewals as well.
+        if n >= self.stall_at {
+            if n == self.stall_at {
+                self.stalled.notify_one();
+            }
+            let _ = self.resume.subscribe().wait_for(|resumed| *resumed).await;
+        }
+        self.inner.claim_tenure(name, claim).await
+    }
+
+    fn condemnations(
+        &self,
+        origin: &str,
+    ) -> impl std::future::Future<
+        Output = Result<
+            agentrun_internal_api::models::CondemnationList,
+            agentrun_cp_collector::CallError,
+        >,
+    > + Send {
+        self.inner.condemnations(origin)
+    }
+
+    fn reached(
+        &self,
+        origin: &str,
+        query: agentrun_internal_api::models::ObjectReachQuery,
+    ) -> impl std::future::Future<
+        Output = Result<
+            agentrun_internal_api::models::ObjectReachAnswer,
+            agentrun_cp_collector::CallError,
+        >,
+    > + Send {
+        self.inner.reached(origin, query)
+    }
+
+    fn record(
+        &self,
+        origin: &str,
+        request: agentrun_internal_api::models::CondemnationRecordRequest,
+    ) -> impl std::future::Future<
+        Output = Result<
+            agentrun_internal_api::models::Condemnation,
+            agentrun_cp_collector::CallError,
+        >,
+    > + Send {
+        self.inner.record(origin, request)
+    }
+
+    fn decide(
+        &self,
+        origin: &str,
+        condemnation: u64,
+        request: agentrun_internal_api::models::CondemnationDecisionRequest,
+    ) -> impl std::future::Future<
+        Output = Result<
+            agentrun_internal_api::models::Condemnation,
+            agentrun_cp_collector::CallError,
+        >,
+    > + Send {
+        self.inner.decide(origin, condemnation, request)
+    }
+
+    fn purge(
+        &self,
+        origin: &str,
+        condemnation: u64,
+        request: agentrun_internal_api::models::CondemnationPurgeRequest,
+    ) -> impl std::future::Future<
+        Output = Result<
+            agentrun_internal_api::models::Condemnation,
+            agentrun_cp_collector::CallError,
+        >,
+    > + Send {
+        self.inner.purge(origin, condemnation, request)
+    }
+
+    fn admitted_nodes(
+        &self,
+    ) -> impl std::future::Future<
+        Output = Result<Vec<agentrun_cp_collector::AdmittedNode>, agentrun_cp_collector::CallError>,
+    > + Send {
+        self.inner.admitted_nodes()
+    }
+}
+
+/// The copies under the cell origin's `objects/`, by their key.
+fn origin_copies(cell: &Cell) -> std::collections::BTreeSet<String> {
+    let root = cell.root.join("origin");
+    files_ending(&root.join("objects"), "")
+        .into_iter()
+        .filter_map(|path| {
+            path.strip_prefix(&root)
+                .ok()
+                .map(|key| key.to_string_lossy().into_owned())
+        })
+        .filter(|key| !key.contains(".tmp") && !key.contains("/."))
+        .collect()
+}
+
+/// The object a copy key stores: its name before the copy's suffix.
+fn object_of(key: &str) -> String {
+    let name = key.rsplit('/').next().unwrap_or(key);
+    name.rsplit_once('.')
+        .map_or(name, |(object, _)| object)
+        .to_owned()
+}
+
+/// A snapshot of `id` through the cell, answered once published: its artifact.
+async fn published_snapshot(
+    client: &agentrun_sdk::Client,
+    id: &agentrun_sdk::SandboxId,
+) -> Result<String, String> {
+    match client
+        .snapshot_sandbox(id, &model::<SnapshotRequest>(json!({}))?)
+        .await
+        .ctx("snapshot")?
+    {
+        SnapshotOutcome::Sealed(snapshot) => Ok(snapshot.artifact_id),
+        SnapshotOutcome::Accepted(operation) => {
+            let done = client
+                .wait_operation(
+                    &operation.operation_id,
+                    Duration::from_millis(200),
+                    Duration::from_secs(60),
+                )
+                .await
+                .ctx("the snapshot's operation")?;
+            let value = serde_json::to_value(&done).ctx("operation")?;
+            ensure!(
+                value["state"] == json!("succeeded"),
+                "the snapshot ends {}: {}",
+                value["state"],
+                value["error"]
+            );
+            value["result"]["artifact_id"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| format!("the snapshot names no artifact: {value}"))
+        }
+    }
+}
+
 fn delayed_collector_delete() -> Outcome {
-    Err("harness: needs two collectors with a stalled delete and a node's republication of the same object; the collectors and the publication path are not composed in this harness yet".to_owned())
+    use agentrun_cp_collector::{
+        CollectionSettings, Collector, HttpCaller, HttpNodes, HttpStore, Mode, NodeTokens,
+        RoundOutcome, SystemClock,
+    };
+    use std::sync::Arc;
+
+    let cell = cell(1, 1)?;
+    let client = cell.client(0)?;
+    let settings = CollectionSettings {
+        mode: Mode::Enforce,
+        interval_secs: 1,
+        lease_ttl_secs: 3,
+        min_object_age_secs: 0,
+        max_candidates: 10_000,
+        call_timeout_secs: 2,
+        delete_concurrency: 1,
+        node_concurrency: 4,
+    };
+    let caller = Arc::new(HttpCaller::new(
+        Some(cell.identity("api-0")?),
+        settings.call_timeout(),
+    ));
+    let store_url = format!("http://{}", cell.store.address);
+    let store_token = "store-collector-token-0123456789".to_owned();
+    let tokens = cell
+        .nodes
+        .iter()
+        .map(|node| format!("{0}={0}-control-token-0123456789", node.setup.name))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let origin_config =
+        agentrun_origin::OriginConfig::Filesystem(agentrun_origin::FilesystemConfig {
+            id: "origin-a".to_owned(),
+            root: cell.root.join("origin"),
+        });
+    let origin = || -> Result<agentrun_origin::Origin, String> {
+        let client = agentrun_origin::OriginClient::new(agentrun_origin::ClientSettings::default())
+            .map_err(|e| e.to_string())?;
+        agentrun_origin::Origin::open(&origin_config, &client).map_err(|e| e.to_string())
+    };
+    let nodes = || -> Result<Arc<HttpNodes>, String> {
+        Ok(Arc::new(HttpNodes::new(
+            Arc::clone(&caller),
+            NodeTokens::parse(&tokens).map_err(|e| e.to_string())?,
+        )))
+    };
+
+    // Object K: a snapshot's copies, released when the snapshot is deleted.
+    let id = cell.block_on(async { id_of(&create_running(&client).await?) })?;
+    let before = origin_copies(&cell);
+    let first = cell.block_on(published_snapshot(&client, &id))?;
+    let released: Vec<String> = origin_copies(&cell).difference(&before).cloned().collect();
+    ensure!(
+        released.len() >= 2,
+        "the snapshot stored {} copies, not two or more: {released:?}",
+        released.len()
+    );
+    cell.block_on(client.delete_snapshot(&first))
+        .ctx("delete the snapshot")?;
+
+    // C1 condemns and deletes one copy a batch; it stalls before its second batch.
+    let stalled = Arc::new(StalledStore {
+        inner: HttpStore::new(Arc::clone(&caller), &store_url, store_token.clone()),
+        claims: std::sync::atomic::AtomicUsize::new(0),
+        stall_at: 3,
+        stalled: tokio::sync::Notify::new(),
+        resume: tokio::sync::watch::channel(false).0,
+    });
+    let c1 = Arc::new(Collector::new(
+        "c1".to_owned(),
+        settings,
+        origin()?,
+        Arc::clone(&stalled),
+        nodes()?,
+        Arc::new(SystemClock),
+    ));
+    let running = {
+        let c1 = Arc::clone(&c1);
+        cell.runtime.spawn(async move { c1.round().await })
+    };
+    cell.block_on(async {
+        tokio::time::timeout(SETTLE, stalled.stalled.notified())
+            .await
+            .map_err(|_| "C1 never reached its second batch".to_owned())
+    })?;
+    let now = origin_copies(&cell);
+    let gone: Vec<&String> = released.iter().filter(|k| !now.contains(*k)).collect();
+    // The copies C1 had yet to delete: a delete of any of them could be in flight.
+    let pending: Vec<String> = released
+        .iter()
+        .filter(|k| now.contains(*k))
+        .cloned()
+        .collect();
+    ensure!(!gone.is_empty(), "C1's first batch deleted nothing");
+    ensure!(!pending.is_empty(), "C1's first batch took every copy");
+
+    // C2 takes the tenure past C1's lease, at a higher fence: it finishes C1's condemnation,
+    // deletes, purges and tells the nodes.
+    std::thread::sleep(Duration::from_secs(4));
+    let c2 = Collector::new(
+        "c2".to_owned(),
+        settings,
+        origin()?,
+        Arc::new(HttpStore::new(Arc::clone(&caller), &store_url, store_token)),
+        nodes()?,
+        Arc::new(SystemClock),
+    );
+    let report = cell.block_on(c2.round()).ctx("C2's round")?;
+    ensure!(
+        matches!(report.outcome, RoundOutcome::Purged { .. }) && report.fence > Some(1),
+        "C2's round: {report:?}"
+    );
+    let after = origin_copies(&cell);
+    let left: Vec<&String> = released.iter().filter(|k| after.contains(*k)).collect();
+    ensure!(left.is_empty(), "C2 left {left:?} in the origin");
+
+    // K is published again: the store refuses a reference to K.c1, so the node uploads K.c2.
+    // K is an object of both snapshots, one whose copy C1 had yet to delete when it stalled
+    // where there is one, else the one its first batch deleted.
+    let second = cell.block_on(published_snapshot(&client, &id))?;
+    let republished = origin_copies(&cell);
+    let (k1, k2) = pending
+        .iter()
+        .chain(gone.iter().copied())
+        .find_map(|k1| {
+            let object = object_of(k1);
+            republished
+                .iter()
+                .find(|key| object_of(key) == object)
+                .map(|k2| (k1.clone(), k2.clone()))
+        })
+        .ok_or_else(|| {
+            format!(
+                "the republication of {second} stored no object of {released:?} again: {republished:?}"
+            )
+        })?;
+    ensure!(k2 != k1, "the republication named the condemned copy {k1}");
+
+    // C1 wakes: its tenure is lost and it sends nothing more; a delete of K.c1 it had in
+    // flight lands now, removes nothing, and K.c2 stays.
+    stalled.resume.send_replace(true);
+    let late = cell
+        .block_on(running)
+        .map_err(|e| e.to_string())?
+        .ctx("C1's late round")?;
+    // Its renewals waited too, so by now the tenure may be C1's again under a fresh fence: the
+    // round's own fence is lost either way, and it deleted nothing past its first batch.
+    ensure!(
+        matches!(&late.outcome, RoundOutcome::TenureLost { fence, .. } if Some(*fence) > late.fence)
+            && late.deleted == 1,
+        "C1's late round: {late:?}"
+    );
+    let landed = cell
+        .block_on(origin()?.delete(&k1, None))
+        .map_err(|e| e.to_string())?;
+    ensure!(
+        landed == agentrun_origin::DeleteOutcome::Absent,
+        "C1's late delete of {k1} answered {landed:?}"
+    );
+    ensure!(
+        origin_copies(&cell).contains(&k2),
+        "the ready record's copy {k2} is gone"
+    );
+    let snapshot = cell
+        .block_on(client.get_snapshot(&second))
+        .ctx("the republished snapshot")?;
+    let snapshot = serde_json::to_value(&snapshot).ctx("snapshot")?;
+    ensure!(
+        snapshot["state"] == json!("ready"),
+        "the republished snapshot is {}",
+        snapshot["state"]
+    );
+    Ok(())
 }
 
 fn v01() -> Outcome {
@@ -807,8 +1141,133 @@ fn v01() -> Outcome {
     Ok(())
 }
 
+/// The rejection code of a reply, or its outcome's name.
+fn rejection_code(reply: &agentrun_placement_wire::placement::v1::CreateReply) -> String {
+    use agentrun_placement_wire::placement::v1::{RejectionCode, create_reply::Outcome};
+    match &reply.outcome {
+        Some(Outcome::Rejected(rejected)) => RejectionCode::try_from(rejected.code).map_or_else(
+            |_| format!("code {}", rejected.code),
+            |code| code.as_str_name().to_owned(),
+        ),
+        _ => outcome_name(reply),
+    }
+}
+
+/// V01 (e) to (g): the late requests a cell sends a managed node, through its placement service.
 fn v01_managed() -> Outcome {
-    Err("harness: (e) to (g) are node control verbs a cell sends (a late `not_after`, a redelivered create, a stale instance); this harness drives them only through the API servers, which never send them".to_owned())
+    use agentrun_cp_placement::client::CallOutcome;
+    use agentrun_placement_wire::placement::v1::{FailureClass, NodeErrorCode, create_reply};
+    let mut cell = Cell::new(&CellSetup {
+        nodes: 1,
+        replicas: 1,
+        admin: false,
+        ..CellSetup::default()
+    })?;
+    let client = cell.block_on(placement_client(&cell, 0))?;
+    let answered = |outcome: CallOutcome, what: &str| match outcome {
+        CallOutcome::Answered(reply) => Ok(reply),
+        CallOutcome::Unknown(error) => Err(format!("{what}: no answer: {error}")),
+    };
+    // (e) A create whose `not_after` passed at receipt: refused before any row.
+    let late = agentrun_identity::OperationId::new_create();
+    let mut request = try_create(&cell, 0, late)?;
+    request.not_after_unix_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ctx("the clock")?
+            .as_millis(),
+    )
+    .ctx("now")?
+        - 1_000;
+    let reply = answered(cell.block_on(client.try_create(request)), "(e)")?;
+    ensure!(
+        rejection_code(&reply) == "REJECTION_CODE_REQUEST_DEADLINE_EXCEEDED",
+        "(e) a late create answers {reply:?}"
+    );
+    let known = cell
+        .block_on(client.query_operation(late))
+        .ctx("(e) query")?;
+    ensure!(
+        known.as_ref().is_none_or(|reply| {
+            !matches!(
+                reply.outcome,
+                Some(create_reply::Outcome::Creating(_) | create_reply::Outcome::Ready(_))
+            )
+        }),
+        "(e) a late create left an attempt: {known:?}"
+    );
+    ensure!(cell.live_vmms() == 0, "(e) a late create started a VM");
+    // (g) A request that names another incarnation of the node: `stale_instance`.
+    let stale = agentrun_identity::OperationId::new_create();
+    let mut request = try_create(&cell, 0, stale)?;
+    request.instance_uid = "0190f000-aaaa-7bbb-8ccc-0dddeeeefff0".to_owned();
+    let reply = answered(cell.block_on(client.try_create(request)), "(g)")?;
+    ensure!(
+        rejection_code(&reply) == "REJECTION_CODE_NODE_INCARNATION_MISMATCH",
+        "(g) a create for another incarnation answers {reply:?}"
+    );
+    ensure!(cell.live_vmms() == 0, "(g) a stale create started a VM");
+    // (f) A create the control process's restart interrupted at `creating`: recovery ends its
+    // row and records its cancel; a redelivery is refused, and a query answers `failed`.
+    let held = cell.nodes[0].host.break_at("create", Edge::Entry, None);
+    let interrupted = agentrun_identity::OperationId::new_create();
+    let first = cell.block_on(client.try_create(try_create(&cell, 0, interrupted)?));
+    ensure!(
+        matches!(&first, CallOutcome::Answered(reply) if outcome_name(reply) == "creating"),
+        "(f) the create answers {first:?}"
+    );
+    ensure!(
+        held.wait_held(SETTLE),
+        "(f) the create never reached the driver"
+    );
+    // The dead process's thread stays held at the driver call: it never runs again.
+    cell.nodes[0].crash();
+    cell.nodes[0].start_control()?;
+    // The cell's placement worker dials the new process; a client of the harness dials anew.
+    let client = cell.block_on(placement_client(&cell, 0))?;
+    let again = answered(
+        cell.block_on(client.try_create(try_create(&cell, 0, interrupted)?)),
+        "(f) the redelivery",
+    )?;
+    ensure!(
+        !matches!(
+            again.outcome,
+            Some(create_reply::Outcome::Creating(_) | create_reply::Outcome::Ready(_))
+        ),
+        "(f) the redelivered create was accepted: {again:?}"
+    );
+    let queried = cell
+        .block_on(client.query_operation(interrupted))
+        .ctx("(f) query")?;
+    match queried.as_ref().and_then(|reply| reply.outcome.as_ref()) {
+        Some(create_reply::Outcome::Failed(failed)) => {
+            let class = FailureClass::try_from(failed.class).ok();
+            let code = NodeErrorCode::try_from(failed.code).ok();
+            ensure!(
+                matches!(
+                    (class, code),
+                    (
+                        Some(FailureClass::HostFault),
+                        Some(NodeErrorCode::Cancelled)
+                    ) | (
+                        Some(FailureClass::Ambiguous),
+                        Some(NodeErrorCode::Ambiguous)
+                    )
+                ),
+                "(f) the query answers failed {class:?} {code:?}, not host_fault/cancelled or ambiguous"
+            );
+        }
+        _ => {
+            return Err(format!(
+                "(f) a query of the interrupted create answers {queried:?}, not `failed`"
+            ));
+        }
+    }
+    ensure!(
+        cell.live_vmms() == 0,
+        "(f) the interrupted create left a VM"
+    );
+    Ok(())
 }
 
 /// The scheduler's client of a cell node's placement service, over the cell's mutual TLS.
@@ -1035,16 +1494,184 @@ fn v03() -> Outcome {
     Ok(())
 }
 
+/// Waits until the node holds idle warm stock and the cell's profile `name` counts it ready,
+/// and answers the node's idle stock.
+fn idle_stock(
+    cell: &Cell,
+    at: usize,
+    name: &str,
+) -> Result<Vec<agentrun_identity::SandboxId>, String> {
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let deadline = tokio::time::Instant::now() + SETTLE;
+        loop {
+            let profile = client
+                .get_warm_profile(name)
+                .await
+                .ctx("read the profile")?;
+            let value = serde_json::to_value(&profile).ctx("profile")?;
+            if value["frozen_ready"].as_u64().unwrap_or(0) >= 1 {
+                return Ok::<_, String>(());
+            }
+            ensure!(
+                tokio::time::Instant::now() < deadline,
+                "the profile holds no ready frozen stock: {value}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })?;
+    let engine = cell.nodes[at].control()?.engine().clone();
+    let mut idle = Vec::new();
+    crate::node::until("the node holds idle frozen stock", SETTLE, || {
+        idle = engine
+            .warm_index()
+            .list()
+            .into_iter()
+            .filter(|stock| stock.frozen && stock.claim.is_none() && stock.held_for_offer.is_none())
+            .map(|stock| stock.sandbox_id)
+            .collect();
+        !idle.is_empty()
+    })?;
+    Ok(idle)
+}
+
+/// The state of a sandbox's row at node `at`.
+fn row_state(cell: &Cell, at: usize, id: agentrun_identity::SandboxId) -> String {
+    cell.nodes[at].control().map_or_else(
+        |_| "no control process".to_owned(),
+        |control| {
+            control.engine().get(id).map_or_else(
+                |error| format!("unreadable: {error}"),
+                |view| view.state().short_name().to_owned(),
+            )
+        },
+    )
+}
+
+/// V03 (d), (e): the caller of a take leaves. (d) It leaves while the take stands between the
+/// exchange of step 4 and the commit of step 7 (its `after_restore` hook held): the take is not
+/// cancelled at its node, and the API server kills the sandbox it took. (e) It leaves after the
+/// take's answer: the sandbox is the caller's, and nothing ends it.
 fn v03_take() -> Outcome {
-    Err("harness: a take's caller leaving before and after take step 7 is an API server's caller; the cell's warm takes must work first, and the breakpoints at take steps 4 and 7 stand between commits".to_owned())
-}
+    let cell = Cell::new(&CellSetup {
+        nodes: 1,
+        replicas: 1,
+        admin_flags: [
+            "--warm-interval-secs",
+            "2",
+            "--warm-resolve-spread-secs",
+            "1",
+        ]
+        .map(str::to_owned)
+        .to_vec(),
+        ..CellSetup::default()
+    })?;
+    let client = cell.client(0)?;
+    cell.block_on(async {
+        let profile = model(json!({"source": {"kind": "boot", "template": crate::node::TEMPLATE}, "count": 1, "frozen_count": 1}))?;
+        client
+            .set_warm_profile("take-pool", &profile)
+            .await
+            .ctx("set a frozen warm profile")
+    })?;
+    let take: agentrun_sdk::models::CreateSandboxRequest = model(json!({
+        "source": {"kind": "boot", "template": crate::node::TEMPLATE},
+        "delivery": {"warm": "prefer"}
+    }))?;
+    let controls = std::sync::Arc::clone(&cell.nodes[0].workload.controls);
 
-fn v04() -> Outcome {
-    Err("harness: the eviction must land between a restore's plan and its lease, where no driver call or guest request stands; the simulated checkpoint has no flat memory image for the disk guard to evict".to_owned())
-}
+    // (d) The take stands at its `after_restore` hook, past the exchange; its caller leaves.
+    let stock = idle_stock(&cell, 0, "take-pool")?;
+    controls.hold_hook(HookPoint::AfterRestore);
+    let leaving = {
+        let client = client.clone();
+        let take = take.clone();
+        cell.runtime
+            .spawn(async move { client.create_sandbox(&take).await.map(|_| ()) })
+    };
+    if !controls.wait_hook_held(SETTLE) {
+        controls.release_hook();
+        let ran = controls.hooks_run.lock().clone();
+        let answer = cell.block_on(leaving);
+        let left = cell.nodes[0].control()?.engine().warm_index().list();
+        return Err(format!(
+            "(d) the take never ran its `after_restore` hook; the hooks run: {ran:?}; the create answered {answer:?}; stock {stock:?} then {left:?}"
+        ));
+    }
+    let taken = cell.nodes[0]
+        .control()?
+        .engine()
+        .warm_index()
+        .list()
+        .into_iter()
+        .find(|entry| stock.contains(&entry.sandbox_id) && entry.claim.is_some())
+        .map(|entry| entry.sandbox_id);
+    leaving.abort();
+    // The caller's connection closes before the take answers.
+    std::thread::sleep(Duration::from_millis(300));
+    controls.release_hook();
+    let taken = match taken {
+        Some(taken) => taken,
+        // The take had left the index at its exchange: the stock that is gone is the taken one.
+        None => {
+            let left: Vec<_> = cell.nodes[0]
+                .control()?
+                .engine()
+                .warm_index()
+                .list()
+                .into_iter()
+                .map(|entry| entry.sandbox_id)
+                .collect();
+            *stock
+                .iter()
+                .find(|id| !left.contains(id))
+                .ok_or("(d) no stock was taken")?
+        }
+    };
+    crate::node::until(
+        "(d) the API server kills the sandbox its gone caller's take took",
+        SETTLE,
+        || row_state(&cell, 0, taken) == "ended",
+    )
+    .map_err(|e| {
+        format!(
+            "{e}; the taken sandbox's row is `{}`",
+            row_state(&cell, 0, taken)
+        )
+    })?;
 
-fn v07() -> Outcome {
-    Err("harness: the image directories of a memory layer chain are written by captures of real guest memory; the simulated backend writes a placeholder, so no catalog of chains forms".to_owned())
+    // (e) A take whose answer came: its caller leaving afterwards ends nothing.
+    // A take is best effort: a create the stock did not serve (the cell's view of the stock
+    // lags its node's) is ended and asked again.
+    let mut taken = None;
+    for _ in 0..5 {
+        idle_stock(&cell, 0, "take-pool")?;
+        let answered = cell
+            .block_on(client.create_sandbox(&take))
+            .ctx("(e) a take")?;
+        let served = serde_json::to_value(answered.served_from).ctx("served_from")?;
+        let id = id_of(&answered)?;
+        if served == json!("warm") {
+            taken = Some(id);
+            break;
+        }
+        cell.block_on(client.delete_sandbox(&id))
+            .ctx("(e) end a create")?;
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    let id = taken.ok_or("(e) no create was served from warm stock")?;
+    drop(client);
+    std::thread::sleep(Duration::from_secs(3));
+    let owner = cell.client(0)?;
+    cell.block_on(async {
+        let read = owner.get_sandbox(&id).await.ctx("(e) get")?;
+        ensure!(
+            state(&read) == "running",
+            "(e) the taken sandbox answers `{}`",
+            state(&read)
+        );
+        Ok(())
+    })
 }
 
 fn v10b() -> Outcome {
@@ -1080,8 +1707,110 @@ fn v10b() -> Outcome {
     })
 }
 
+/// The test double that refuses the node database's writes: a connection of its own holding the
+/// database's write lock, so every write of the control process meets a busy database. Dropped,
+/// it gives the lock back.
+struct NodeDbLock {
+    _held: agentrun_node_store::testkit::HeldWriteLock,
+}
+
+impl NodeDbLock {
+    fn take(node: &Node) -> Result<NodeDbLock, String> {
+        let path = node.configuration.node.system_dir.join("node.sqlite");
+        agentrun_node_store::testkit::HeldWriteLock::take(&path)
+            .map(|held| NodeDbLock { _held: held })
+            .map_err(|e| format!("take the node database's write lock: {e}"))
+    }
+}
+
+/// V10 (c): a seal whose preparation fails after the capture: the node database refuses the
+/// checkpoint's record. The snapshot's sandbox runs on and its operation fails; the pause's run
+/// ends, its VMM gone.
 fn v10c() -> Outcome {
-    Err("harness: a test double that refuses one node database write is a seam of the node store the daemon does not expose; the store runs in the control process".to_owned())
+    let node = Node::standalone("node-a")?;
+    let client = node.client()?;
+    let id = node.block_on(async { id_of(&create_running(&client).await?) })?;
+    // The snapshot: its capture returns, then every node database write is refused.
+    let captured = node.host.break_at("snapshot", Edge::Return, None);
+    let snapshot = {
+        let client = client.clone();
+        node.runtime.spawn(async move {
+            client
+                .snapshot_sandbox(&id, &model::<SnapshotRequest>(json!({}))?)
+                .await
+                .map_err(|error| crate::steps::code_of(&error))
+        })
+    };
+    ensure!(
+        captured.wait_held(SETTLE),
+        "the snapshot never reached its capture"
+    );
+    let lock = NodeDbLock::take(&node)?;
+    captured.release();
+    let answer = node
+        .block_on(snapshot)
+        .map_err(|e| format!("the snapshot's task: {e}"))?;
+    drop(lock);
+    ensure!(
+        answer.is_err(),
+        "a snapshot whose seal preparation failed answered {answer:?}"
+    );
+    node.block_on(async {
+        let read = client
+            .get_sandbox(&id)
+            .await
+            .ctx("get after the snapshot")?;
+        ensure!(
+            state(&read) == "running",
+            "the snapshot's sandbox answers `{}`",
+            state(&read)
+        );
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
+        ensure!(code == 0, "the sandbox's exec answered {code}");
+        Ok(())
+    })?;
+    ensure!(
+        node.live_vmms() == 1,
+        "the snapshot's sandbox left {} VMMs",
+        node.live_vmms()
+    );
+    // The same for a pause: the seal fails after the VMM was checkpointed, so the run ends.
+    let captured = node.host.break_at("checkpoint", Edge::Return, None);
+    let pause = {
+        let client = client.clone();
+        node.runtime.spawn(async move {
+            client
+                .pause_sandbox(&id, &PauseRequest::default())
+                .await
+                .map_err(|error| crate::steps::code_of(&error))
+        })
+    };
+    ensure!(
+        captured.wait_held(SETTLE),
+        "the pause never reached its checkpoint"
+    );
+    let lock = NodeDbLock::take(&node)?;
+    captured.release();
+    let answer = node
+        .block_on(pause)
+        .map_err(|e| format!("the pause's task: {e}"))?;
+    drop(lock);
+    ensure!(
+        answer.is_err(),
+        "a pause whose seal preparation failed answered {answer:?}"
+    );
+    crate::node::until("the pause's VMM is gone", SETTLE, || node.live_vmms() == 0)?;
+    node.block_on(async {
+        let ended = until_state(&client, &id, &["ended", "gone"], SETTLE).await?;
+        if let Some(record) = ended {
+            ensure!(
+                state(&record) == "ended",
+                "the pause's sandbox answers `{}`",
+                state(&record)
+            );
+        }
+        Ok(())
+    })
 }
 
 /// V11: chain A selected and its artifact install failed once (the row stays `selected`); the
@@ -1193,12 +1922,728 @@ fn v11() -> Outcome {
     Ok(())
 }
 
-fn v12() -> Outcome {
-    Err("harness: (a) to (d) change a publication's files between its steps inside the remote process, and (e) is Firecracker's full snapshot mode".to_owned())
+/// The directories under `root` whose name contains `name` and that hold `file`.
+fn dirs_holding(root: &std::path::Path, name: &str, file: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().contains(name))
+                && path.join(file).is_file()
+            {
+                found.push(path.clone());
+            }
+            stack.push(path);
+        }
+    }
+    found
 }
 
+/// The files under `root` whose name ends with `suffix`.
+fn files_ending(root: &std::path::Path, suffix: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => stack.push(path),
+                Ok(_) if path.to_string_lossy().ends_with(suffix) => found.push(path),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// A publication step ordered of node `at`'s remote process as its control process orders one.
+fn order_step(
+    cell: &Cell,
+    at: usize,
+    fence: u64,
+    step: &agentrun_publication::PublicationStep,
+) -> Result<String, String> {
+    let socket = cell.nodes[at]
+        .configuration
+        .node
+        .run_dir
+        .join("remote.sock");
+    let channel = agentrun_node::subsystems::RemoteChannel::new(socket);
+    let value = serde_json::to_value(step).ctx("a step")?;
+    Ok(match channel.publish(fence, &value) {
+        Ok(outcome) => outcome.to_string(),
+        Err(error) => format!("refused: {error}"),
+    })
+}
+
+fn v12() -> Outcome {
+    use agentrun_publication::{
+        ArtifactRow, EncodeOrder, LayoutEntry, MemoryPlan, PublicationStep, SendOrder, StepClass,
+    };
+
+    let mut cell = cell(2, 1)?;
+    // A step the remote process does not answer is asked again after a second, not fifteen.
+    for at in 0..cell.nodes.len() {
+        cell.nodes[at].configuration.publication.retry_after_secs = 1;
+        cell.nodes[at].crash();
+        cell.nodes[at].start_control()?;
+    }
+    let client = cell.client(0)?;
+
+    // (e) Full captures on Firecracker are refused by the node's configuration, before any
+    // guest runs, naming the setting.
+    let mut firecracker = cell.nodes[0].configuration.clone();
+    firecracker.vmm.backend = Some(agentrun_node_config::Backend::Firecracker);
+    firecracker.vmm.firecracker.binary = Some("/opt/agentrun/firecracker".into());
+    firecracker.vmm.firecracker.kernel = Some("/opt/agentrun/vmlinux".into());
+    firecracker.network.native.enabled = true;
+    firecracker.network.native.net_uid = Some(990);
+    firecracker.network.native.control_uid = Some(0);
+    firecracker.network.native.marks = Some("0x10000-0x1ffff".into());
+    firecracker.network.native.claim_directory = Some("/run/agentrun-host".into());
+    let keys = |c: &agentrun_node_config::NodeConfiguration| -> Vec<String> {
+        match c.validate() {
+            Ok(()) => Vec::new(),
+            Err(error) => error.violations().iter().map(|v| v.key.clone()).collect(),
+        }
+    };
+    let before = keys(&firecracker);
+    firecracker.snapshot.mode = agentrun_node_config::SnapshotMode::Full;
+    let after = keys(&firecracker);
+    ensure!(
+        after
+            .iter()
+            .filter(|k| !before.contains(k))
+            .collect::<Vec<_>>()
+            == ["snapshot.mode"],
+        "(e) full on Firecracker is refused by {after:?} (before: {before:?})"
+    );
+
+    // (a) The closure's memory gains 4096 bytes between its seal and its `encode`.
+    let id = cell.block_on(async { id_of(&create_running(&client).await?) })?;
+    let at = busy_node(&cell).ok_or("no node runs the sandbox")?;
+    cell.nodes[at].stop_remote();
+    let key = agentrun_sdk::IdempotencyKey::parse("v12-a").ctx("key")?;
+    let request: PauseRequest = model(json!({"retention": "archived"}))?;
+    // The archive's operation is the pause's, whether the pause answered it (202) or the
+    // paused record (a pause that sealed before its answer).
+    cell.block_on(
+        client
+            .with_idempotency_key(key.clone())
+            .pause_sandbox(&id, &request),
+    )
+    .ctx("(a) an archived pause")?;
+    let sandbox =
+        agentrun_identity::SandboxId::parse(&id.to_string()).map_err(|e| e.to_string())?;
+    let operation =
+        agentrun_identity::OperationId::mutation(sandbox.tenant(), &id.to_string(), key.as_str())
+            .uuid()
+            .to_string();
+    let mut artifact = None;
+    crate::node::until("(a) the pause seals", SETTLE, || {
+        artifact = cell.nodes[at]
+            .control()
+            .ok()
+            .and_then(|c| c.engine().get(sandbox).ok())
+            .and_then(|row| row.checkpoint());
+        artifact.is_some()
+    })?;
+    let artifact = artifact.ok_or("(a) no checkpoint")?;
+    let dir = std::path::PathBuf::from(
+        cell.nodes[at]
+            .control()?
+            .engine()
+            .checkpoint_record(&artifact)
+            .map_err(|e| format!("(a) the checkpoint's record: {e}"))?
+            .directory,
+    );
+    let dir = &dir;
+    let memory = dir.join(agentrun_vmm_simulated::MEMORY_FILE);
+    {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&memory)
+            .ctx("(a) open the closure's memory")?;
+        file.write_all(&[0x5a; 4096]).ctx("(a) grow the memory")?;
+    }
+    cell.nodes[at].start_remote()?;
+    let done = cell
+        .block_on(client.wait_operation(
+            &operation,
+            Duration::from_millis(200),
+            Duration::from_secs(60),
+        ))
+        .map_err(|e| {
+            let status = cell.nodes[at]
+                .control()
+                .ok()
+                .map(|c| c.engine().publication_status(artifact));
+            format!("(a) the pause's operation: {e}; the job: {status:?}")
+        })?;
+    let done = serde_json::to_value(&done).ctx("operation")?;
+    ensure!(
+        done["state"] == json!("failed")
+            && done["error"]["code"] == json!("publication_failed")
+            && done["error"]["retryable"] == json!(false),
+        "(a) the archived pause ends {}: {}",
+        done["state"],
+        done["error"]
+    );
+    let status = cell.nodes[at]
+        .control()?
+        .engine()
+        .publication_status(artifact)
+        .map_err(|e| e.to_string())?;
+    if let Some(status) = &status {
+        ensure!(
+            status.phase == agentrun_node::JobPhase::Failed,
+            "(a) the job is {:?}, not failed",
+            status.phase
+        );
+    }
+    let read = cell.block_on(client.get_sandbox(&id)).ctx("(a) get")?;
+    ensure!(
+        state(&read) == "paused" && !read.archived,
+        "(a) after the failed archive the sandbox is `{}` (archived {})",
+        state(&read),
+        read.archived
+    );
+    ensure!(
+        files_ending(&cell.nodes[at].root, ".staging").is_empty(),
+        "(a) a laid-out closure was left staged"
+    );
+
+    // (b) An `encode` order whose plan disagrees with the artifact's row: a sealed plan of a
+    // chain the row does not name.
+    let row = ArtifactRow {
+        kind: agentrun_artifact_format::ArtifactKind::Snapshot,
+        parent: None,
+        template: crate::node::TEMPLATE.to_owned(),
+        agent_version: agentrun_artifact_format::AgentVersion { major: 1, minor: 2 },
+        checkpoint: dir.clone(),
+        manifest_file: agentrun_vmm_simulated::CHECKPOINT_FILE.to_owned(),
+        layout: vec![
+            LayoutEntry {
+                name: agentrun_vmm_simulated::CHECKPOINT_FILE.to_owned(),
+                size: 1,
+                media_type: "application/json".to_owned(),
+            },
+            LayoutEntry {
+                name: agentrun_vmm_simulated::MEMORY_FILE.to_owned(),
+                size: 1,
+                media_type: "application/octet-stream".to_owned(),
+            },
+        ],
+        memory_chain: None,
+        toolkits: None,
+    };
+    let disagreeing = PublicationStep::Encode(Box::new(EncodeOrder {
+        artifact_id: artifact,
+        operation_id: agentrun_identity::OperationId::new_create(),
+        artifact: Some(row),
+        memory: Some(MemoryPlan::Sealed {
+            file: agentrun_vmm_simulated::MEMORY_FILE.to_owned(),
+            chain: agentrun_identity::ChainIdentity::of_bytes(b"another chain"),
+        }),
+        disk: None,
+        tools: None,
+        class: StepClass::Background,
+    }));
+    let answered = order_step(&cell, at, 1_000_000, &disagreeing)?;
+    ensure!(
+        answered.contains("not the row's chain") && !answered.contains("\"encoded\""),
+        "(b) a plan that disagrees with its row answered {answered}"
+    );
+
+    // (c) A `send` naming a laid-out manifest other than the one `encode` answered: the
+    // publication of a snapshot, then a send of another manifest of its artifact.
+    let source = cell.block_on(async { id_of(&create_running(&client).await?) })?;
+    let accepted = cell
+        .block_on(client.snapshot_sandbox(&source, &model::<SnapshotRequest>(json!({}))?))
+        .ctx("(c) snapshot")?;
+    if let SnapshotOutcome::Accepted(operation) = accepted {
+        let done = cell
+            .block_on(client.wait_operation(
+                &operation.operation_id,
+                Duration::from_millis(200),
+                Duration::from_secs(60),
+            ))
+            .ctx("(c) the snapshot's operation")?;
+        let done = serde_json::to_value(&done).ctx("operation")?;
+        ensure!(
+            done["state"] == json!("succeeded"),
+            "(c) the snapshot ends {}: {}",
+            done["state"],
+            done["error"]
+        );
+    }
+    let encoded = (0..cell.nodes.len())
+        .flat_map(|n| {
+            files_ending(&cell.nodes[n].root, ".encoded.json")
+                .into_iter()
+                .map(move |f| (n, f))
+        })
+        .find(|(_, f)| !f.to_string_lossy().contains(&artifact.to_string()))
+        .ok_or("(c) no encoded publication is laid out")?;
+    let published = encoded
+        .1
+        .file_name()
+        .map(|n| {
+            n.to_string_lossy()
+                .trim_end_matches(".encoded.json")
+                .to_owned()
+        })
+        .unwrap_or_default();
+    let published =
+        agentrun_identity::ArtifactId::parse(&published).map_err(|e| format!("(c) {e}"))?;
+    let other = PublicationStep::Send(SendOrder {
+        artifact_id: published,
+        manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"another manifest"),
+        uploads: Default::default(),
+        peers_only: false,
+    });
+    let answered = order_step(&cell, encoded.0, 1_000_000, &other)?;
+    ensure!(
+        answered.contains("laid-out manifest") && !answered.contains("\"sent\""),
+        "(c) a send of another manifest answered {answered}"
+    );
+
+    // (d) A held capture whose rounds' record names another checkpoint: a migration of a
+    // running sandbox, its held capture taken, and the record beside its checkpoint naming
+    // another checkpoint's rounds. The seal refuses the capture: the sandbox does not move.
+    let moved = cell.block_on(async { id_of(&create_running(&client).await?) })?;
+    let source = owner_node(&cell, &moved).ok_or("(d) no node holds the sandbox")?;
+    let target = (source + 1) % cell.nodes.len();
+    let held = cell.nodes[source]
+        .host
+        .break_at("checkpoint_held", Edge::Return, None);
+    let answer = cell.migrate(&moved.to_string(), &cell.nodes[target].setup.name, "v12-d")?;
+    ensure!(
+        answer.status < 300,
+        "(d) a running migration is refused: {} {}",
+        answer.status,
+        answer.body
+    );
+    ensure!(
+        held.wait_held(SETTLE),
+        "(d) the migration never held the source's VM"
+    );
+    let staged = dirs_holding(
+        &cell.nodes[source].root,
+        ".tmp",
+        agentrun_vmm_simulated::CHECKPOINT_FILE,
+    );
+    let Some(staging) = staged.first() else {
+        held.release();
+        return Err("(d) the held capture is staged nowhere".to_owned());
+    };
+    let name = staging
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let checkpoint = name
+        .trim_start_matches('.')
+        .trim_end_matches(".tmp")
+        .to_owned();
+    let rounds = staging.with_file_name(format!(".{checkpoint}.rounds"));
+    std::fs::create_dir_all(&rounds).ctx("(d) the rounds' directory")?;
+    std::fs::write(
+        rounds.join("rounds.json"),
+        serde_json::to_vec(&json!({
+            "checkpoint": artifact.to_string(),
+            "rounds": 2,
+            "in_flight": false,
+            "memory_chain": agentrun_identity::ChainIdentity::of_bytes(b"other rounds").to_string(),
+        }))
+        .ctx("(d) a record")?,
+    )
+    .ctx("(d) write the rounds' record")?;
+    held.release();
+    crate::node::until("(d) the refused seal settles", SETTLE, || {
+        cell.nodes[source].control().is_ok_and(|control| {
+            let sandbox = agentrun_identity::SandboxId::parse(&moved.to_string());
+            sandbox.is_ok_and(|sandbox| {
+                control
+                    .engine()
+                    .get(sandbox)
+                    .is_ok_and(|view| view.state().short_name() != "pausing")
+            })
+        })
+    })?;
+    std::thread::sleep(Duration::from_secs(2));
+    let on_target = cell.nodes[target].control().is_ok_and(|control| {
+        agentrun_identity::SandboxId::parse(&moved.to_string()).is_ok_and(|sandbox| {
+            control
+                .engine()
+                .get(sandbox)
+                .is_ok_and(|view| view.state().short_name() != "ended")
+        })
+    });
+    ensure!(
+        !on_target,
+        "(d) the target runs the sandbox of a refused capture"
+    );
+    // A seal that fails ends the run, its VMM gone; nothing moved.
+    match cell.block_on(client.get_sandbox(&moved)) {
+        Ok(read) => ensure!(
+            state(&read) == "ended",
+            "(d) after the refused seal the sandbox is `{}`",
+            state(&read)
+        ),
+        Err(error) => ensure!(
+            crate::steps::code_of(&error) == "gone",
+            "(d) after the refused seal a get answers {error}"
+        ),
+    }
+    Ok(())
+}
+
+/// A placement channel of a scheduler of the harness to a cell node: the frames it sends, and
+/// the node's frames other than facts.
+struct PlacementChannel {
+    frames: tokio::sync::mpsc::Sender<agentrun_placement_wire::placement::v1::SchedulerFrame>,
+    replies: tonic::Streaming<agentrun_placement_wire::placement::v1::NodeFrame>,
+    sequence: u64,
+    scheduler: String,
+    node_id: String,
+    instance_uid: String,
+}
+
+impl PlacementChannel {
+    /// Opens the channel of a new scheduler instance and waits for its hello's answer.
+    async fn open(cell: &Cell, at: usize) -> Result<PlacementChannel, String> {
+        use agentrun_fact_wire::node::v1::StateSection;
+        use agentrun_placement_wire::placement::v1 as wire;
+        let client = placement_client(cell, at).await?;
+        let engine = cell.nodes[at].control()?.engine().clone();
+        let node_id = engine.identity().node_id().to_string();
+        let instance_uid = engine.identity().instance().to_string();
+        let scheduler = agentrun_identity::SchedulerInstanceId::new_v7().to_string();
+        let (frames, receiver) = tokio::sync::mpsc::channel(64);
+        let hello = wire::Hello {
+            version: Some(agentrun_placement_wire::PLACEMENT),
+            scheduler_instance_id: scheduler.clone(),
+            node_id: node_id.clone(),
+            instance_uid: instance_uid.clone(),
+            stream_epoch: 1,
+            sections: vec![StateSection::Totals as i32, StateSection::Tenants as i32],
+        };
+        frames
+            .send(wire::SchedulerFrame {
+                sequence: 1,
+                payload: Some(wire::scheduler_frame::Payload::Hello(hello)),
+            })
+            .await
+            .ctx("send the hello")?;
+        let replies = client
+            .open_channel(tonic::codegen::tokio_stream::wrappers::ReceiverStream::new(
+                receiver,
+            ))
+            .await
+            .ctx("open the placement channel")?;
+        let mut channel = PlacementChannel {
+            frames,
+            replies,
+            sequence: 1,
+            scheduler,
+            node_id,
+            instance_uid,
+        };
+        match channel.event().await? {
+            wire::node_frame::Payload::HelloAck(_) => Ok(channel),
+            other => Err(format!("the hello is answered {other:?}")),
+        }
+    }
+
+    async fn send(
+        &mut self,
+        payload: agentrun_placement_wire::placement::v1::scheduler_frame::Payload,
+    ) -> Outcome {
+        self.sequence += 1;
+        self.frames
+            .send(agentrun_placement_wire::placement::v1::SchedulerFrame {
+                sequence: self.sequence,
+                payload: Some(payload),
+            })
+            .await
+            .ctx("send a frame")
+    }
+
+    /// The next frame that is not a fact, within 10 s.
+    async fn event(
+        &mut self,
+    ) -> Result<agentrun_placement_wire::placement::v1::node_frame::Payload, String> {
+        use agentrun_placement_wire::placement::v1::node_frame::Payload;
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(10), self.replies.message())
+                .await
+                .map_err(|_| "no frame of the node within 10 s".to_owned())?
+                .ctx("the placement channel")?
+                .ok_or("the placement channel ended")?;
+            match frame.payload {
+                Some(Payload::Inventory(_) | Payload::State(_) | Payload::CompressedFact(_))
+                | None => {}
+                Some(other) => return Ok(other),
+            }
+        }
+    }
+
+    /// A ticket of `operation` at `generation` for the test template's shape.
+    fn ticket(
+        &self,
+        operation: agentrun_identity::OperationId,
+        generation: u64,
+        tenant: agentrun_identity::TenantId,
+    ) -> agentrun_placement_wire::placement::v1::WaitTicket {
+        use agentrun_fact_wire::node::v1 as facts;
+        let entry = |name: &str, quantity: u64| facts::ResourceEntry {
+            name: name.to_owned(),
+            quantity,
+        };
+        agentrun_placement_wire::placement::v1::WaitTicket {
+            ticket_id: agentrun_identity::Uuid::now_v7().to_string(),
+            operation_id: operation.to_string(),
+            node_id: self.node_id.clone(),
+            instance_uid: self.instance_uid.clone(),
+            scheduler_instance_id: self.scheduler.clone(),
+            resource_request: Some(facts::ResourceVector {
+                entries: vec![
+                    entry("disk", 1_024 << 20),
+                    entry("memory", 512 << 20),
+                    entry("sandbox", 1),
+                    entry("vcpu", 1_000),
+                ],
+            }),
+            generation,
+            domain_id: "default".to_owned(),
+            tenant_id: tenant.to_string(),
+            ..Default::default()
+        }
+    }
+}
+
+/// The node's live offers and whether committed plus offered fits its ceiling.
+fn offers_of(node: &Node) -> Result<(usize, bool), String> {
+    let view = node.control()?.engine().ledger_view();
+    let fits = view
+        .committed
+        .checked_add(&view.offered)
+        .is_some_and(|used| used.fits_within(&view.ceiling));
+    Ok((view.offers, fits))
+}
+
+/// V14: an old offer's late decline after its replacement frees nothing, and the new offer is
+/// redeemed; the variant where a higher generation's ticket replaces a live offer.
 fn v14() -> Outcome {
-    Err("harness: offers are placement-channel messages; driving an expired offer, a late decline and a redeem needs a placement client of the harness".to_owned())
+    use agentrun_placement_wire::placement::v1 as wire;
+    use wire::node_frame::Payload as Node;
+    use wire::scheduler_frame::Payload as Send;
+    let cell = Cell::new(&CellSetup {
+        nodes: 1,
+        replicas: 1,
+        admin: false,
+        ..CellSetup::default()
+    })?;
+    let tenant = cell.tenant.ok_or("no tenant")?;
+    let node = &cell.nodes[0];
+    cell.block_on(async {
+        let mut channel = PlacementChannel::open(&cell, 0).await?;
+        let operation = agentrun_identity::OperationId::new_create();
+        let ticket = channel.ticket(operation, 1, tenant);
+        channel.send(Send::EnqueueTicket(ticket)).await?;
+        let Node::TicketAck(_) = channel.event().await? else {
+            return Err("the ticket is not acknowledged".to_owned());
+        };
+        let Node::ReadyOffer(o1) = channel.event().await? else {
+            return Err("the ticket is not offered".to_owned());
+        };
+        ensure!(
+            (1_800..=2_200).contains(&o1.remaining_ttl_ms),
+            "o1's TTL is {} ms",
+            o1.remaining_ttl_ms
+        );
+        ensure!(offers_of(node)? == (1, true), "o1: {:?}", offers_of(node)?);
+        // o1 expires unredeemed: its room goes back once and its ticket waits again, then is
+        // offered anew (o2). A ticket of the operation sent again is answered as queued.
+        let o2 = loop {
+            match channel.event().await? {
+                Node::ReadyOffer(offer) if offer.offer_id != o1.offer_id => break offer,
+                Node::ReadyOffer(_) => {}
+                Node::TicketTerminated(ended) => {
+                    return Err(format!("the ticket ended at o1's expiry: {ended:?}"));
+                }
+                _ => {}
+            }
+        };
+        ensure!(
+            o2.operation_id == o1.operation_id,
+            "o2 names another operation"
+        );
+        let (offers, fits) = offers_of(node)?;
+        ensure!(
+            offers == 1 && fits,
+            "after o2 the node holds {offers} offers (fits: {fits})"
+        );
+        // The late decline of o1 frees nothing: o2 stays live.
+        channel
+            .send(Send::DeclineOffer(wire::OfferDisposition {
+                operation_id: operation.to_string(),
+                offer_id: o1.offer_id.clone(),
+            }))
+            .await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (offers, fits) = offers_of(node)?;
+        ensure!(
+            offers == 1 && fits,
+            "the late decline of o1 left {offers} offers (fits: {fits})"
+        );
+        // o2 is redeemed and never refused for the room it protects.
+        let client = placement_client(&cell, 0).await?;
+        let mut create = try_create(&cell, 0, operation)?;
+        create.scheduler_instance_id = channel.scheduler.clone();
+        let redeemed = client
+            .create_with_offer(wire::CreateWithOfferRequest {
+                version: None,
+                offer: Some(o2.clone()),
+                resource_request: create.resource_request.clone(),
+                workload: create.workload.clone(),
+                scheduler_instance_id: channel.scheduler.clone(),
+                budget_ms: create.budget_ms,
+                ..Default::default()
+            })
+            .await;
+        let agentrun_cp_placement::client::CallOutcome::Answered(reply) = redeemed else {
+            return Err(format!("the redeem of o2 had no answer: {redeemed:?}"));
+        };
+        ensure!(
+            matches!(
+                reply.outcome,
+                Some(
+                    wire::create_reply::Outcome::Creating(_)
+                        | wire::create_reply::Outcome::Ready(_)
+                )
+            ),
+            "the redeem of o2 answers {reply:?}"
+        );
+        let settled = loop {
+            if let Node::CreateSettled(settled) = channel.event().await? {
+                break settled;
+            }
+        };
+        ensure!(
+            matches!(settled.outcome, Some(wire::create_reply::Outcome::Ready(_))),
+            "the redeemed create settles {settled:?}"
+        );
+        let (offers, fits) = offers_of(node)?;
+        ensure!(
+            offers == 0 && fits,
+            "after the redeem {offers} offers stay (fits: {fits})"
+        );
+
+        // The variant: a ticket of generation 2 replaces the live offer of generation 1.
+        let operation = agentrun_identity::OperationId::new_create();
+        let ticket = channel.ticket(operation, 1, tenant);
+        channel.send(Send::EnqueueTicket(ticket)).await?;
+        let Node::TicketAck(_) = channel.event().await? else {
+            return Err("the variant's ticket is not acknowledged".to_owned());
+        };
+        let Node::ReadyOffer(old) = channel.event().await? else {
+            return Err("the variant's ticket is not offered".to_owned());
+        };
+        let ticket = channel.ticket(operation, 2, tenant);
+        channel.send(Send::EnqueueTicket(ticket)).await?;
+        let mut superseded = false;
+        let mut acknowledged = false;
+        let mut next = None;
+        while !(superseded && acknowledged && next.is_some()) {
+            match channel.event().await? {
+                Node::TicketTerminated(ended) => {
+                    ensure!(
+                        ended.reason == wire::TicketTerminalReason::GenerationSuperseded as i32,
+                        "generation 1's ticket ends {ended:?}"
+                    );
+                    superseded = true;
+                }
+                Node::TicketAck(_) => acknowledged = true,
+                Node::ReadyOffer(offer) => {
+                    ensure!(
+                        offer.generation == 2,
+                        "an offer of generation {} after the replacement",
+                        offer.generation
+                    );
+                    next = Some(offer);
+                }
+                other => return Err(format!("the replacement answers {other:?}")),
+            }
+        }
+        ensure!(
+            offers_of(node)? == (1, true),
+            "after the replacement: {:?}",
+            offers_of(node)?
+        );
+        // A late decline of the old offer leaves generation 2's ticket and offer.
+        channel
+            .send(Send::DeclineOffer(wire::OfferDisposition {
+                operation_id: operation.to_string(),
+                offer_id: old.offer_id.clone(),
+            }))
+            .await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        ensure!(
+            offers_of(node)? == (1, true),
+            "the old offer's late decline: {:?}",
+            offers_of(node)?
+        );
+        // A redeem of the old offer is refused; a replay of generation 1 is stale.
+        let refused = client
+            .create_with_offer(wire::CreateWithOfferRequest {
+                version: None,
+                offer: Some(old),
+                resource_request: create.resource_request.clone(),
+                workload: create.workload.clone(),
+                scheduler_instance_id: channel.scheduler.clone(),
+                budget_ms: create.budget_ms,
+                ..Default::default()
+            })
+            .await;
+        let agentrun_cp_placement::client::CallOutcome::Answered(reply) = refused else {
+            return Err(format!(
+                "the redeem of the old offer had no answer: {refused:?}"
+            ));
+        };
+        ensure!(
+            rejection_code(&reply) == "REJECTION_CODE_OFFER_INVALID_OR_EXPIRED",
+            "the redeem of the old offer answers {reply:?}"
+        );
+        let ticket = channel.ticket(operation, 1, tenant);
+        channel.send(Send::EnqueueTicket(ticket)).await?;
+        match channel.event().await? {
+            Node::TicketRejected(rejected) => ensure!(
+                rejected.code == wire::RejectionCode::StaleGeneration as i32,
+                "a replay of generation 1 is refused {rejected:?}"
+            ),
+            other => return Err(format!("a replay of generation 1 answers {other:?}")),
+        }
+        ensure!(
+            offers_of(node)? == (1, true),
+            "after the stale replay: {:?}",
+            offers_of(node)?
+        );
+        Ok(())
+    })
 }
 
 fn v15() -> Outcome {
@@ -1862,6 +3307,55 @@ fn template_registration() -> Outcome {
     })
 }
 
+/// The objects of the cell's origin.
+fn origin_objects(cell: &Cell) -> std::collections::BTreeSet<String> {
+    files_ending(&cell.root.join("origin"), "")
+        .into_iter()
+        .map(|path| path.display().to_string())
+        .collect()
+}
+
 fn closure_export_import() -> Outcome {
-    Err("harness: peer exports travel over the remote processes' peer transport between two nodes; the harness does not run remote processes yet".to_owned())
+    // A running sandbox moved by a migration: its source exports the closure to the target
+    // over the peer transport (the origin carries none of it), the target imports it into its
+    // own store and restores it locally. The simulated guest keeps its files beside its VMM,
+    // not in its memory, so the restore is checked by its run and its exec.
+    let cell = cell(2, 1)?;
+    let client = cell.client(0)?;
+    let id = cell.block_on(async { id_of(&create_running(&client).await?) })?;
+    let source = owner_node(&cell, &id).ok_or("no node holds the sandbox")?;
+    let target = (source + 1) % 2;
+    let before = origin_objects(&cell);
+    let answer = cell.migrate(&id.to_string(), &cell.nodes[target].setup.name, "f16")?;
+    ensure!(
+        answer.status < 300,
+        "a running migration is refused: {} {}",
+        answer.status,
+        answer.body
+    );
+    crate::node::until("the target holds the sandbox", SETTLE, || {
+        owner_node(&cell, &id) == Some(target)
+    })?;
+    cell.block_on(async {
+        until_state(&client, &id, &["running"], SETTLE).await?;
+        let (code, _) = exec(&client, &id, &["/bin/sh", "-c", "true"]).await?;
+        ensure!(code == 0, "the moved guest's exec answered {code}");
+        Ok(())
+    })?;
+    ensure!(
+        cell.nodes[source].live_vmms() == 0,
+        "the source still runs a VMM after the move"
+    );
+    let added: Vec<String> = origin_objects(&cell).difference(&before).cloned().collect();
+    ensure!(
+        added.is_empty(),
+        "the closure went through the origin: {added:?}"
+    );
+    // The target restored from its own copy: the closure's objects are in its store.
+    let imported = files_ending(&cell.nodes[target].root, "")
+        .into_iter()
+        .filter(|path| path.to_string_lossy().contains("published"))
+        .count();
+    ensure!(imported > 0, "the target's store holds nothing it imported");
+    Ok(())
 }

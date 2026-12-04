@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 agentrun-allocator.workspace = true
 agentrun-cp-derived = { workspace = true, features = ["redis"] }
+agentrun-domain.workspace = true
 agentrun-error.workspace = true
 agentrun-fact-wire.workspace = true
 agentrun-identity.workspace = true

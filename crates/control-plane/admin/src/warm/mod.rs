@@ -180,6 +180,26 @@ impl<P: Ports> std::fmt::Debug for WarmController<P> {
     }
 }
 
+/// The frozen key of a running key: the domain key's frozen form, else the running text and
+/// `:frozen`, as the API servers derive it.
+pub fn frozen_key(running: &str) -> String {
+    match agentrun_domain::WarmKey::parse(running).and_then(|key| key.frozen()) {
+        Ok(frozen) => frozen.as_str().to_owned(),
+        Err(_) => format!("{running}:frozen"),
+    }
+}
+
+/// The keys a profile keeps stock under, with the count of each: its running key and the
+/// frozen key of its `frozen_count` (at most its count).
+fn tiers(profile: &StoreWarmProfile, running: &str) -> [(String, u64); 2] {
+    let count = u64::from(profile.count);
+    let frozen = u64::from(profile.frozen_count.unwrap_or(0)).min(count);
+    [
+        (running.to_owned(), count - frozen),
+        (frozen_key(running), frozen),
+    ]
+}
+
 struct Profile<'a> {
     record: &'a StoreWarmProfile,
     key: KeyOf,
@@ -340,8 +360,14 @@ impl<P: Ports> WarmController<P> {
                     && mono.saturating_sub(r.at) < ttl
                     && p.last_failure.is_none()
                     && r.key.as_ref().is_some_and(|k| {
-                        let s = stock(&views, now_ms, &p.tenant_id, k);
-                        s.ready + s.creating >= u64::from(p.count)
+                        let held: u64 = tiers(p, k)
+                            .iter()
+                            .map(|(key, _)| {
+                                let s = stock(&views, now_ms, &p.tenant_id, key);
+                                s.ready + s.creating
+                            })
+                            .sum();
+                        held >= u64::from(p.count)
                     })
             });
             if !fresh {
@@ -412,29 +438,33 @@ impl<P: Ports> WarmController<P> {
         let mut planned: Vec<(Profile<'_>, plan::ProfilePlan)> = Vec::new();
         for p in &profiles {
             let id = (p.tenant_id.clone(), p.id.clone());
-            let Some(key) = state.resolutions.get(&id).and_then(|r| r.key.clone()) else {
+            let Some(running) = state.resolutions.get(&id).and_then(|r| r.key.clone()) else {
                 continue;
             };
-            named
-                .entry(p.tenant_id.clone())
-                .or_default()
-                .insert(key.clone());
-            let k = (p.tenant_id.clone(), key.clone());
-            let s: KeyStock = stock(&views, now_ms, &p.tenant_id, &key);
-            let pending = state.pending.get(&k).map_or(0, |l| l.len() as u64);
-            let short = s.ready + s.creating + pending < u64::from(p.count);
-            let rounds = state.short_rounds.entry(k.clone()).or_insert(0);
-            *rounds = if short { rounds.saturating_add(1) } else { 0 };
-            let inputs = ProfileInputs {
-                count: u64::from(p.count),
-                stock: s,
-                pending,
-                short_rounds: *rounds,
-                max_idle_age_secs: w.max_idle_age.as_secs(),
-                quota_blocked: state.quota_blocked.contains(&k),
-                max_creates: w.max_creates_per_profile,
-            };
-            planned.push((Profile { record: p, key: k }, plan_profile(inputs)));
+            // A profile keeps `count - frozen_count` running sandboxes under its running key and
+            // `frozen_count` local checkpoints under the frozen key.
+            for (key, count) in tiers(p, &running) {
+                named
+                    .entry(p.tenant_id.clone())
+                    .or_default()
+                    .insert(key.clone());
+                let k = (p.tenant_id.clone(), key.clone());
+                let s: KeyStock = stock(&views, now_ms, &p.tenant_id, &key);
+                let pending = state.pending.get(&k).map_or(0, |l| l.len() as u64);
+                let short = s.ready + s.creating + pending < count;
+                let rounds = state.short_rounds.entry(k.clone()).or_insert(0);
+                *rounds = if short { rounds.saturating_add(1) } else { 0 };
+                let inputs = ProfileInputs {
+                    count,
+                    stock: s,
+                    pending,
+                    short_rounds: *rounds,
+                    max_idle_age_secs: w.max_idle_age.as_secs(),
+                    quota_blocked: state.quota_blocked.contains(&k),
+                    max_creates: w.max_creates_per_profile,
+                };
+                planned.push((Profile { record: p, key: k }, plan_profile(inputs)));
+            }
         }
         let tenants: BTreeSet<String> = profiles.iter().map(|p| p.tenant_id.clone()).collect();
         let mut retire: Vec<KeyOf> = Vec::new();

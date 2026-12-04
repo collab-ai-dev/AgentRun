@@ -295,6 +295,76 @@ fn a_terminal_failure_ends_the_job_failed() {
 }
 
 #[test]
+fn a_publication_names_the_closure_as_its_seal_saw_it() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    let record = engine.checkpoint_record(&artifact).unwrap();
+    let sealed = record.layout.clone().expect("the seal keeps its layout");
+    assert!(!sealed.is_empty());
+    // A file of the closure grows after the seal.
+    let (grown, size) = sealed.last().cloned().unwrap();
+    let path = std::path::Path::new(&record.directory).join(&grown);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.extend_from_slice(&[0x5a; 4096]);
+    std::fs::write(&path, bytes).unwrap();
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    engine.turn_publication(artifact).unwrap();
+    let state = node.publisher.state.lock();
+    let encode = state.steps.first().unwrap();
+    let layout = encode["artifact"]["layout"].as_array().unwrap();
+    let entry = layout.iter().find(|e| e["name"] == grown.as_str()).unwrap();
+    assert_eq!(entry["size"], size, "the seal's length, not the grown one");
+}
+
+#[test]
+fn a_terminal_failure_aborts_the_uploads_its_sends_left_open() {
+    let node = FakeNode::new();
+    let engine = node.engine();
+    let artifact = snapshot(&node);
+    engine
+        .ensure_publication(order(artifact, OperationId::new_create()))
+        .unwrap();
+    let mut open = BTreeMap::new();
+    open.insert("objects/sha256:aa.copy".to_owned(), "upload-1".to_owned());
+    {
+        let mut state = node.publisher.state.lock();
+        state.outcomes.push(PublicationOutcome::Encoded {
+            content: agentrun_publication::EncodedContent {
+                manifest_digest: agentrun_identity::ContentDigest::of_bytes(b"m"),
+                manifest: "{}".to_owned(),
+                memory_chain: None,
+                rootfs_chain: None,
+                objects: 1,
+                bytes: 1,
+            },
+        });
+        state.outcomes.push(PublicationOutcome::Failed {
+            class: FailureClass::Retryable,
+            reason: "a part failed".to_owned(),
+            open: open.clone(),
+        });
+        state.outcomes.push(failed(FailureClass::Terminal));
+    }
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Sending
+    );
+    assert!(
+        node.publisher.state.lock().aborted.is_empty(),
+        "a retry resumes them"
+    );
+    node.clock.advance(30_000);
+    assert_eq!(
+        engine.turn_publication(artifact).unwrap().phase,
+        JobPhase::Failed
+    );
+    assert_eq!(node.publisher.state.lock().aborted, vec![open]);
+}
+
+#[test]
 fn a_cancel_ends_the_job_and_stops_its_step() {
     let node = FakeNode::new();
     let engine = node.engine();

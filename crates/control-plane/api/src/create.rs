@@ -319,8 +319,16 @@ impl CreateBoundary {
         caller: &TenantCaller,
         request: public::CreateSandboxRequest,
     ) -> Result<public::Sandbox> {
-        self.create_as(caller, request, warm::CreateMode::default())
-            .await
+        match self
+            .create_as(caller, request, warm::CreateMode::default())
+            .await?
+        {
+            Created::Sandbox(sandbox) => Ok(*sandbox),
+            Created::Stock(_) => Err(ApiError::refused(
+                PublicCode::Internal,
+                "a create that builds no stock answered stock",
+            )),
+        }
     }
 
     /// [`Self::create`] as `mode` says: an ordinary create (which takes stock first where it can),
@@ -330,7 +338,7 @@ impl CreateBoundary {
         caller: &TenantCaller,
         mut request: public::CreateSandboxRequest,
         mode: warm::CreateMode,
-    ) -> Result<public::Sandbox> {
+    ) -> Result<Created> {
         let received_ns = self.clock.monotonic_ns();
         let arrival_ms = self.clock.unix_ms();
         let timeout_secs = request
@@ -457,7 +465,7 @@ impl CreateBoundary {
                 )
                 .await
         {
-            return Ok(taken);
+            return Ok(Created::Sandbox(Box::new(taken)));
         }
         let place = PlaceRequest {
             operation,
@@ -480,7 +488,13 @@ impl CreateBoundary {
         let charge = self.quota.acquire(caller.tenant, &caller.policy).await?;
         let wait = Duration::from_millis(timeout_ms.saturating_sub(spent_ms));
         let why = match tokio::time::timeout(wait, self.placer.place(place)).await {
-            Ok(Ok(placed)) => return self.ready(placed, start.served_from),
+            // Stock is not a public sandbox: its build answers the ID it built.
+            Ok(Ok(placed)) if mode.warm.is_some() => return Ok(Created::Stock(placed.sandbox)),
+            Ok(Ok(placed)) => {
+                return self
+                    .ready(placed, start.served_from)
+                    .map(|sandbox| Created::Sandbox(Box::new(sandbox)));
+            }
             Ok(Err(why)) => why,
             // The step was dropped with its operation: what it dispatched is not known here, and
             // the charge waits for the next reconcile.
@@ -1339,6 +1353,14 @@ impl CreateBoundary {
         sandbox.ticket_expires_at = Some(ticket.expires_at_ms);
         Ok(sandbox)
     }
+}
+
+/// What a create made: a sandbox the caller is answered, or a sandbox of warm stock, which no
+/// tenant reads.
+#[derive(Debug)]
+enum Created {
+    Sandbox(Box<public::Sandbox>),
+    Stock(SandboxId),
 }
 
 struct ResolvedNetwork {

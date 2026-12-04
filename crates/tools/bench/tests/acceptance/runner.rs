@@ -23,6 +23,8 @@ pub enum Kind {
     Run(fn() -> Outcome),
     /// Needs a Linux/KVM host: what a mock here would not test of ours.
     NeedsLinux(&'static str),
+    /// Runs here once the part of the product it checks is built; the reason names its issue.
+    Unbuilt(&'static str),
 }
 
 /// One scenario of the catalog.
@@ -68,6 +70,22 @@ impl Scenario {
             release,
             title,
             kind: Kind::NeedsLinux(reason),
+            bound: Duration::ZERO,
+        }
+    }
+
+    /// A scenario that runs here but checks a part of the product not built yet.
+    pub const fn unbuilt(
+        id: &'static str,
+        release: &'static str,
+        title: &'static str,
+        reason: &'static str,
+    ) -> Scenario {
+        Scenario {
+            id,
+            release,
+            title,
+            kind: Kind::Unbuilt(reason),
             bound: Duration::ZERO,
         }
     }
@@ -229,11 +247,12 @@ fn write_scoreboard(path: &PathBuf, verdicts: &[Verdict]) -> std::io::Result<()>
     let mut text = String::from("{\n");
     text.push_str(&format!("  \"host\": {},\n", json_text(&host)));
     text.push_str(&format!(
-        "  \"counts\": {{\"pass\": {}, \"fail\": {}, \"needs-linux\": {}, \"sim-only\": {}}},\n",
+        "  \"counts\": {{\"pass\": {}, \"fail\": {}, \"needs-linux\": {}, \"sim-only\": {}, \"unbuilt\": {}}},\n",
         count("pass"),
         count("fail"),
         count("needs-linux"),
-        count("sim-only")
+        count("sim-only"),
+        count("unbuilt")
     ));
     text.push_str("  \"scenarios\": [\n");
     for (at, verdict) in verdicts.iter().enumerate() {
@@ -303,6 +322,14 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
                             reason: reason.to_owned(),
                             seconds: 0.0,
                         },
+                        Kind::Unbuilt(reason) => Verdict {
+                            id: scenario.id,
+                            release: scenario.release,
+                            title: scenario.title,
+                            status: "unbuilt",
+                            reason: reason.to_owned(),
+                            seconds: 0.0,
+                        },
                         Kind::Run(body) => run_one(&scenario, body),
                     };
                     let shown = match verdict.status {
@@ -311,6 +338,7 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
                         "sim-only" => {
                             format!("ignored, simulated backend only: {}", verdict.reason)
                         }
+                        "unbuilt" => format!("ignored, not built yet: {}", verdict.reason),
                         _ => format!("ignored, needs Linux/KVM: {}", verdict.reason),
                     };
                     let mut out = std::io::stdout().lock();
@@ -330,7 +358,7 @@ pub fn main(catalog: Vec<Scenario>) -> ! {
     let passed = verdicts.iter().filter(|v| v.status == "pass").count();
     let linux = verdicts
         .iter()
-        .filter(|v| v.status == "needs-linux" || v.status == "sim-only")
+        .filter(|v| matches!(v.status, "needs-linux" | "sim-only" | "unbuilt"))
         .count();
     if !failed.is_empty() {
         println!("\nfailures:\n");

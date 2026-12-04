@@ -237,3 +237,51 @@ async fn a_create_in_doubt_is_asked_about_for_the_replay_window_from_its_first_s
     }
     assert_eq!(asked(&rig), within, "not asked once its window passed");
 }
+
+#[tokio::test]
+async fn a_profile_keeps_its_frozen_count_under_the_frozen_key() {
+    let mut frozen = profile("p1", "tpl", 3);
+    frozen.frozen_count = Some(2);
+    let (rig, c) = rig_with(vec![frozen]).await;
+    stock_on_node(&rig, "k1", 0);
+    assert_eq!(c.round().await.unwrap().created, 0);
+    assert_eq!(c.round().await.unwrap().created, 3);
+    let creates = rig.api.state.lock().creates.clone();
+    let frozen_key = frozen_key("k1");
+    assert_eq!(frozen_key, "k1:frozen", "a key that is not a domain key");
+    assert_eq!(creates.iter().filter(|r| r.key == "k1").count(), 1);
+    assert_eq!(creates.iter().filter(|r| r.key == frozen_key).count(), 2);
+    // Frozen stock is not an orphan: nothing under the frozen key is retired.
+    let now = rig.clock.now_ms();
+    let mut v = view("n1", 1, now);
+    v.warm = vec![
+        holding("tenant01", "k1", 1, 0, Some(10)),
+        holding("tenant01", &frozen_key, 2, 0, Some(10)),
+    ];
+    rig.facts.state.lock().views = vec![v];
+    for _ in 0..3 {
+        let report = c.round().await.unwrap();
+        assert_eq!((report.created, report.killed), (0, 0));
+    }
+}
+
+#[test]
+fn the_frozen_key_of_a_domain_key_is_its_digest_form() {
+    let text = format!(
+        "boot:{}:none:1x512:native.1:latency_sensitive:l0123456789abcdef",
+        agentrun_identity::ArtifactId::new_v7(false, TenantId::parse("tenant01").unwrap())
+    );
+    let running = agentrun_domain::WarmKey::parse(&text).unwrap();
+    assert_eq!(
+        frozen_key(running.as_str()),
+        running.frozen().unwrap().as_str()
+    );
+    assert!(frozen_key(running.as_str()).starts_with("frozen:"));
+    // A frozen count above the count keeps no running stock.
+    let mut over = profile("p1", "tpl", 1);
+    over.frozen_count = Some(5);
+    assert_eq!(
+        tiers(&over, "k1"),
+        [("k1".to_owned(), 0), ("k1:frozen".to_owned(), 1)]
+    );
+}

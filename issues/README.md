@@ -146,3 +146,4 @@ GitHub be the record; do one or the other for all issues, not a mix.
 | [0022](test-infra/0022-mac-sleep-jumps-lima-wall-clock.md) | test-infra | The Mac sleeping makes the Lima VM's wall clock jump during long runs | open | p3 | none |
 | [0023](bug/0023-paused-handoff-target-recapture-over-memory-device.md) | bug | A paused handoff's target cannot pause a guest it restored over a memory device | closed | p1 | M8 |
 | [0024](bug/0024-vmm-hangs-on-ublk-release-after-remote-process-ends.md) | bug | A VMM restored over ublk devices hangs on exit once its remote process is gone; the devices stay | open | p2 | M8 |
+| [0025](feature/0025-flat-memory-image-catalog.md) | feature | The node builds no flat memory image catalog: no reconcile, lease or eviction of flat images | open | p2 | M2 |

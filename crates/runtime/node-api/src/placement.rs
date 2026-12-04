@@ -305,6 +305,48 @@ fn failed(
     }
 }
 
+/// What a query answers of a create whose row ended. A create a restart ended answers `failed`
+/// as its cancel record says: `host_fault`/`cancelled` where no VM of it was ever recorded,
+/// `ambiguous` where one was, since tenant code may have run. A create a cancel ended is
+/// refused `create_cancelled`; any other end failed at the host.
+fn ended_outcome(
+    operation: &str,
+    end_reason: Option<&str>,
+    restart_end: Option<agentrun_node_store::CancelEnd>,
+) -> wire::create_reply::Outcome {
+    use agentrun_node_store::CancelEnd;
+    let failed = |class: wire::FailureClass, code: wire::NodeErrorCode, detail: &str| {
+        wire::create_reply::Outcome::Failed(wire::CreateFailed {
+            class: class as i32,
+            code: code as i32,
+            phase: wire::RejectionPhase::DirectCreate as i32,
+            detail: detail.to_owned(),
+        })
+    };
+    match (end_reason, restart_end) {
+        (_, Some(CancelEnd::Cancelled)) => failed(
+            wire::FailureClass::HostFault,
+            wire::NodeErrorCode::Cancelled,
+            "a restart ended the create before any VM of it was recorded",
+        ),
+        (_, Some(CancelEnd::Ambiguous)) => failed(
+            wire::FailureClass::Ambiguous,
+            wire::NodeErrorCode::Ambiguous,
+            "a restart ended the create after a VM of it was recorded",
+        ),
+        (Some("cancelled"), None) => wire::create_reply::Outcome::Rejected(rejection(
+            operation,
+            &Refusal::new(RefusalCode::CreateCancelled, "cancelled"),
+            RefusalPhase::DirectCreate,
+        )),
+        _ => failed(
+            wire::FailureClass::HostFault,
+            wire::NodeErrorCode::VmmFailed,
+            "the create's row ended",
+        ),
+    }
+}
+
 fn indeterminate(operation: &str) -> wire::CreateReply {
     wire::CreateReply {
         operation_id: operation.to_owned(),
@@ -640,20 +682,16 @@ impl<D: Driver + 'static> PlacementServer<D> {
                             wire::create_reply::Outcome::Indeterminate(wire::CreateIndeterminate {})
                         }
                         NodeState::Ended => {
-                            if row.record.end_reason.as_deref() == Some("cancelled") {
-                                wire::create_reply::Outcome::Rejected(rejection(
-                                    &text,
-                                    &Refusal::new(RefusalCode::CreateCancelled, "cancelled"),
-                                    RefusalPhase::DirectCreate,
-                                ))
-                            } else {
-                                wire::create_reply::Outcome::Failed(wire::CreateFailed {
-                                    class: wire::FailureClass::HostFault as i32,
-                                    code: wire::NodeErrorCode::VmmFailed as i32,
-                                    phase: wire::RejectionPhase::DirectCreate as i32,
-                                    detail: "the create's row ended".to_owned(),
-                                })
-                            }
+                            let restart_end =
+                                if row.record.end_reason.as_deref() == Some("cancelled") {
+                                    shard
+                                        .read(|view| view.cancellation(&row.sandbox_id))
+                                        .context(StoreSnafu)?
+                                        .and_then(|cancel| cancel.ended)
+                                } else {
+                                    None
+                                };
+                            ended_outcome(&text, row.record.end_reason.as_deref(), restart_end)
                         }
                         _ => wire::create_reply::Outcome::Ready(wire::CreateAccepted {
                             record: serde_json::to_vec(&record).unwrap_or_default(),

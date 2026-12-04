@@ -139,6 +139,11 @@ pub struct CheckpointRecord {
     /// over their bases and its guest mounts again; none where it kept them or had none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratch: Option<Vec<agentrun_mounts::Declaration>>,
+    /// The closure's files as the seal saw them: each relative name and its length. A
+    /// publication lays out and checks the closure against them; none on a record written
+    /// before the seal kept them, whose closure is read as it lies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<Vec<(String, u64)>>,
 }
 
 /// What a lifecycle operation asked, as its journal entry keeps it: what recovery and a replay

@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# A database lock another process could hold, for harnesses that fail the store's writes.
+test-support = []
+
 [dependencies]
 agentrun-domain.workspace = true
 agentrun-error.workspace = true

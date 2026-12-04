@@ -246,3 +246,13 @@ part's device serves, is refused, and its memory stays a blob of the closure, as
   `capacity_unavailable`.
 - **Still open**: the round's part (placing each round's generation into a part under the base) is not built; the
   restore reads the fetched objects from the hydration store.
+
+## Found while running the remaining acceptance vectors on the simulated backend
+
+### What an ended job releases
+
+[artifacts/publication.md](../artifacts/publication.md) has a `terminal` failure release what the job uploaded. **Reading taken**: once a
+job ends `failed`, the node asks the remote process to abort the uploads that its sends left open. The remote process never releases a
+job's laid-out closure, its encoded record or its send plan, whether the job ended published, failed or cancelled. It has a release, but
+no request reaches it. **Meanwhile**: they stay in the node's publication store; nothing found here removes them. A wire request to release them is the
+missing piece.

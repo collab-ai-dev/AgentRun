@@ -73,7 +73,7 @@ impl<D: Driver + 'static> Engine<D> {
             ProbeOutcome::Failed(_) => {
                 core.fence.close(FenceReason::StoreDegraded);
             }
-            ProbeOutcome::Skipped => {}
+            ProbeOutcome::Skipped | ProbeOutcome::Busy => {}
         }
         report.probe = Some(probe);
         if core.store.degraded().is_none() {

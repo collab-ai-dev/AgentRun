@@ -10,8 +10,8 @@ use std::sync::Arc;
 use agentrun_cp_placement::client::{Keyring, NodeDialer, NodeTarget};
 use agentrun_cp_placement::engine::{Outcome, PlaceRequest, Reason, Unplaceable};
 pub use agentrun_cp_placement::worker::WarmHeld;
-use agentrun_cp_placement::worker::{Membership, PlacementWorker};
-use agentrun_identity::{InstanceId, TenantId};
+use agentrun_cp_placement::worker::{Membership, PlacementWorker, Strays};
+use agentrun_identity::{InstanceId, OperationId, SandboxId, TenantId};
 use agentrun_scheduling::{NodeKey, TenantTerms};
 
 use crate::error::{ApiError, Result};
@@ -102,6 +102,126 @@ impl Placer for NoPlacement {
 
     fn set_terms(&self, _tenant: TenantId, _terms: TenantTerms) -> Result<()> {
         Ok(())
+    }
+}
+
+/// The stray reaper: a ready sandbox an operation went on without (its caller left, or another
+/// attempt answered first) is killed at its node. Each kill is a task of its own that asks
+/// again with a backoff until the node answers, and gives up where the incarnation is no longer
+/// admitted, since its runs died with it.
+#[derive(Debug)]
+pub struct StrayReaper {
+    nodes: Arc<NodeTable>,
+    client: Arc<NodeClient>,
+    runtime: tokio::runtime::Handle,
+}
+
+/// How many times a stray's kill is asked before it is left to its TTL.
+pub const STRAY_KILL_ATTEMPTS: u32 = 8;
+
+impl StrayReaper {
+    /// The reaper over the node table and its control client, spawning on the current runtime.
+    pub fn new(nodes: Arc<NodeTable>, client: Arc<NodeClient>) -> Result<Self> {
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|_| ApiError::config("the stray reaper starts outside a runtime"))?;
+        Ok(StrayReaper {
+            nodes,
+            client,
+            runtime,
+        })
+    }
+
+    /// Kills `sandbox` at `node`: answered once the node answers the kill, or once the incarnation
+    /// is gone; `false` where every attempt went unanswered.
+    pub async fn kill(
+        nodes: &NodeTable,
+        client: &NodeClient,
+        node: &NodeKey,
+        operation: OperationId,
+        sandbox: SandboxId,
+        backoff: std::time::Duration,
+    ) -> bool {
+        let instance = node.incarnation.uuid();
+        let Ok(key) = agentrun_domain::IdempotencyKey::parse(&format!("stray-{operation}")) else {
+            return false;
+        };
+        let empty = serde_json::Map::new();
+        let Ok((_, mutation)) = crate::service::mutation(
+            sandbox.tenant(),
+            &sandbox,
+            agentrun_identity::DigestRoute::SandboxesKill,
+            &empty,
+            &key,
+        ) else {
+            return false;
+        };
+        let Ok(body) = crate::store::encode(
+            "kill",
+            &agentrun_internal_api::models::NodeKillRequest {
+                mutation,
+                run: None,
+            },
+        ) else {
+            return false;
+        };
+        let path = format!("/internal/v1/sandboxes/{sandbox}:kill");
+        let mut wait = backoff;
+        for _ in 0..STRAY_KILL_ATTEMPTS {
+            let Some(entry) = nodes
+                .view()
+                .incarnation(node.node_id.as_str(), &instance)
+                .cloned()
+            else {
+                tracing::info!(%node, %sandbox, "a stray's incarnation is gone; its run ended with it");
+                return true;
+            };
+            match client
+                .send(
+                    &entry,
+                    http::Method::POST,
+                    &path,
+                    Some(body.clone()),
+                    crate::nodes::VM_WORK,
+                )
+                .await
+            {
+                // An answer ends the reap: the kill landed, the run had ended already, or the
+                // node refuses for good.
+                Ok(reply) if !reply.status.is_server_error() => {
+                    tracing::info!(%node, %operation, %sandbox, status = %reply.status, "a stray sandbox is killed");
+                    return true;
+                }
+                Ok(reply) => {
+                    tracing::warn!(%node, %sandbox, status = %reply.status, "a stray's kill is refused for now");
+                }
+                Err(error) => {
+                    tracing::warn!(%node, %sandbox, %error, "a stray's kill went unanswered");
+                }
+            }
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(std::time::Duration::from_secs(2));
+        }
+        false
+    }
+}
+
+impl Strays for StrayReaper {
+    fn stray(&self, node: &NodeKey, operation: OperationId, sandbox: SandboxId) {
+        tracing::info!(%node, %operation, %sandbox, "a stray sandbox to kill");
+        let nodes = Arc::clone(&self.nodes);
+        let client = Arc::clone(&self.client);
+        let node = node.clone();
+        self.runtime.spawn(async move {
+            let _ = StrayReaper::kill(
+                &nodes,
+                &client,
+                &node,
+                operation,
+                sandbox,
+                std::time::Duration::from_millis(200),
+            )
+            .await;
+        });
     }
 }
 

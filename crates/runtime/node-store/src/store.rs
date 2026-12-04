@@ -79,6 +79,20 @@ pub enum ProbeOutcome {
     Skipped,
     /// A database refused the probe: the store refuses writes.
     Failed(DegradedReason),
+    /// A database's lock stayed held past the writer's wait: a busy database says nothing of
+    /// its filesystem, so the store's state stands.
+    Busy,
+}
+
+/// What a probe that did not land says of the store: nothing where it met a held lock, else the
+/// reason the store refuses writes.
+fn probe_verdict(error: &StoreError) -> Option<DegradedReason> {
+    if let StoreError::Sqlite { error, .. } = error
+        && backend::is_busy(error)
+    {
+        return None;
+    }
+    Some(error.degraded_reason().unwrap_or(DegradedReason::Io))
 }
 
 /// The checkpoints that live rows and sealing steps name.
@@ -665,7 +679,8 @@ impl NodeStore {
 
     /// The write probe of the lifecycle sweep: a write of every database. It is skipped while a
     /// start runs or within 100 ms of the last one, unless the last probe is more than 30 s
-    /// old, and never skipped while the store refuses writes. A probe that lands clears a
+    /// old, and never skipped while the store refuses writes. A probe that meets a held lock
+    /// changes nothing. A probe that lands clears a
     /// degraded store; one that fails degrades it.
     pub fn write_probe(&self, now_ms: i64) -> ProbeOutcome {
         let degraded = self.shared.degraded.reason();
@@ -694,7 +709,10 @@ impl NodeStore {
                     })
                 });
             if let Err(error) = landed {
-                let reason = error.degraded_reason().unwrap_or(DegradedReason::Io);
+                let Some(reason) = probe_verdict(&error) else {
+                    tracing::warn!(database = writer.name(), %error, "the write probe met a held lock");
+                    return ProbeOutcome::Busy;
+                };
                 self.shared.degraded.degrade(reason);
                 tracing::warn!(database = writer.name(), %error, "the write probe failed");
                 return ProbeOutcome::Failed(reason);

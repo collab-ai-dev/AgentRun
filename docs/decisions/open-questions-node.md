@@ -665,3 +665,45 @@ the restore `start_failed` as a replacement that is not ready does. The applicat
 holds, and the answer's `application_start` is `started`. A restore with `activation: pause` and `restart_application` is `invalid`: it
 runs no application to replace. The restore's recording is the request's `diagnostics`, else the restore spec's. The API server sends
 the stored resume's flag with each attempt and waits for the restart's bound.
+
+## Found while running the remaining acceptance vectors on the simulated backend
+
+### A write probe that meets a held lock
+
+The sweep's write probe of a degraded store met the database lock that another writer held, and counted the timeout as a filesystem
+failure. It then degraded a healthy store, and that refused the failure commit of a pause whose seal could not be prepared.
+**Reading taken**: a probe that meets a held lock says nothing about the filesystem. It answers busy and changes no mode, and the next
+sweep probes again. Only an I/O or space failure degrades the store.
+
+### A seal failure under a store that refuses its commit
+
+When a pause's seal cannot be prepared, the run ends, its VMM gone ([lifecycle/pause-resume.md](../lifecycle/pause-resume.md)). Where the
+store is truly degraded, the failure's own commit is refused too, and the row stays `pausing` with no VMM until a restart's inventory
+ends it. **Meanwhile**: as built. The inventory settles the row. A design answer would say whether such a row is ended in memory at
+once or waits for the inventory.
+
+### A create a restart ended in `creating`
+
+A placement query for a create whose attempt a control-process restart ended in `creating` answered `create_cancelled`, as a
+caller's cancel does. **Reading taken**: the answer follows the cancel record the restart wrote. A restart's cancel answers `failed`
+(`host_fault`, `cancelled`), an end of unknown outcome answers `failed` (`ambiguous`), and only a caller's cancel answers
+`create_cancelled`.
+
+### The seal's layout and a closure that changes after it
+
+[artifacts/publication.md](../artifacts/publication.md) checks the laid-out closure against "the seal's layout", but the node listed the
+checkpoint directory when the job was ensured. A file that grew after the seal was therefore taken as sealed. Its encode then failed the
+memory plan's own check and blocked the job for an operator. **Reading taken**: the checkpoint record keeps the closure's files and
+lengths at the seal, and the encode order carries them. A closure that changed since then fails `terminal`. A record written before
+the seal kept its layout is read as the directory lies.
+
+### A held capture refused by its rounds' record
+
+V12 (d) refuses the capture whose rounds' record names another checkpoint. **Reading taken**: this refusal is a seal failure like any
+other. The VM ends, the run ends and the migration does not commit. The guest does not run on, because the capture was taken and
+nothing names it.
+
+### Flat memory images
+
+The catalog of flat memory images ([node/memory/layers.md](../node/memory/layers.md#catalog)) is not built: there is no reconcile, lease,
+build or eviction of flat images. V04 and V07 are reported `unbuilt` until it exists (issue 0025).

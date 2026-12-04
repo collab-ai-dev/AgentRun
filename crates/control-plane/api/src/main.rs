@@ -174,7 +174,10 @@ async fn run(path: PathBuf, config: ServerConfig) -> Result<(), String> {
                 keyring: Arc::new(AdmittedTokens::new(Arc::clone(client))),
                 membership: Arc::new(TableMembership::new(Arc::clone(nodes))),
                 clock: Arc::new(WorkerClock),
-                strays: None,
+                strays: Some(Arc::new(agentrun_cp_api::placement::StrayReaper::new(
+                    Arc::clone(nodes),
+                    Arc::clone(client),
+                )?)),
             },
         )
         .map_err(|source| {

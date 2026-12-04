@@ -269,3 +269,53 @@ fn a_full_frames_queue_ends_the_channel() {
     assert!(!attached.push(payload()));
     assert!(attached.ended.load(Ordering::SeqCst));
 }
+
+#[test]
+fn a_create_a_restart_ended_answers_failed_as_its_cancel_record_says() {
+    use agentrun_node_store::CancelEnd;
+    let failed = |outcome: wire::create_reply::Outcome| match outcome {
+        wire::create_reply::Outcome::Failed(failed) => (
+            wire::FailureClass::try_from(failed.class).unwrap(),
+            wire::NodeErrorCode::try_from(failed.code).unwrap(),
+        ),
+        other => panic!("failed, not {other:?}"),
+    };
+    // No VM of the attempt was ever recorded: a host fault, cancelled.
+    assert_eq!(
+        failed(ended_outcome(
+            "op",
+            Some("cancelled"),
+            Some(CancelEnd::Cancelled)
+        )),
+        (
+            wire::FailureClass::HostFault,
+            wire::NodeErrorCode::Cancelled
+        )
+    );
+    // One was: tenant code may have run.
+    assert_eq!(
+        failed(ended_outcome(
+            "op",
+            Some("cancelled"),
+            Some(CancelEnd::Ambiguous)
+        )),
+        (
+            wire::FailureClass::Ambiguous,
+            wire::NodeErrorCode::Ambiguous
+        )
+    );
+    // A cancel the scheduler sent: refused cancelled, as its settle was.
+    let reply = wire::CreateReply {
+        operation_id: "op".to_owned(),
+        outcome: Some(ended_outcome("op", Some("cancelled"), None)),
+    };
+    assert_eq!(code(&reply), wire::RejectionCode::CreateCancelled);
+    // Any other end failed at the host.
+    assert_eq!(
+        failed(ended_outcome("op", Some("vmm_exited"), None)),
+        (
+            wire::FailureClass::HostFault,
+            wire::NodeErrorCode::VmmFailed
+        )
+    );
+}

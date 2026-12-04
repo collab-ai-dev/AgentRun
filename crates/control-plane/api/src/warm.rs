@@ -410,8 +410,11 @@ impl CreateBoundary {
                 },
             )
             .await?;
-        SandboxId::parse(&created.sandbox_id)
-            .map_err(|e| ApiError::refused(PublicCode::Internal, e.to_string()))
+        match created {
+            super::Created::Stock(sandbox) => Ok(sandbox),
+            super::Created::Sandbox(sandbox) => SandboxId::parse(&sandbox.sandbox_id)
+                .map_err(|e| ApiError::refused(PublicCode::Internal, e.to_string())),
+        }
     }
 
     /// `warm-stock:list`: the idle stock of `key` on every live node that reports any.
@@ -621,15 +624,15 @@ impl CreateBoundary {
             let Ok(body) = crate::store::encode("warm take", &take) else {
                 return None;
             };
-            let Ok(answer) = client
-                .verb::<internal::NodeTakeResponse>(
-                    &node,
-                    Method::POST,
-                    "/internal/v1/warm:take",
-                    Some(body),
-                    left,
-                )
-                .await
+            let Some(answer) = handed_over(
+                Arc::clone(&self.nodes),
+                Arc::clone(&client),
+                node.clone(),
+                operation,
+                body,
+                left,
+            )
+            .await
             else {
                 continue;
             };
@@ -659,6 +662,61 @@ impl CreateBoundary {
         }
         None
     }
+}
+
+/// Sends a take to its node on a task of its own, so the take outlives its caller: a take is never
+/// cancelled at its node, since from its exchange the sandbox is the caller's. Where the caller
+/// left before the answer came, nobody receives it, and the sandbox the take took is killed.
+async fn handed_over(
+    nodes: Arc<crate::nodes::NodeTable>,
+    client: Arc<NodeClient>,
+    node: Arc<crate::nodes::NodeEntry>,
+    operation: OperationId,
+    body: Vec<u8>,
+    left: Duration,
+) -> Option<crate::nodes::NodeAnswer<internal::NodeTakeResponse>> {
+    let (answer, received) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let Ok(taken) = client
+            .verb::<internal::NodeTakeResponse>(
+                &node,
+                Method::POST,
+                "/internal/v1/warm:take",
+                Some(body),
+                left,
+            )
+            .await
+        else {
+            return;
+        };
+        let Err(unreceived) = answer.send(taken) else {
+            return;
+        };
+        // The caller went away: what the take took is a stray of its operation.
+        let Some(sandbox) = unreceived
+            .body
+            .sandbox
+            .filter(|_| unreceived.body.outcome == internal::NodeTakeOutcome::Taken)
+            .and_then(|record| SandboxId::parse(&record.sandbox_id).ok())
+        else {
+            return;
+        };
+        let key = agentrun_scheduling::NodeKey::new(
+            node.node_id.clone(),
+            agentrun_identity::InstanceId::from_uuid(node.instance),
+        );
+        tracing::info!(%operation, %sandbox, "a take's caller went away; the sandbox it took is killed");
+        crate::placement::StrayReaper::kill(
+            &nodes,
+            &client,
+            &key,
+            operation,
+            sandbox,
+            Duration::from_millis(200),
+        )
+        .await;
+    });
+    received.await.ok()
 }
 
 fn kill_outcome(outcome: internal::NodeWarmKillOutcome) -> internal::WarmStockKillOutcome {

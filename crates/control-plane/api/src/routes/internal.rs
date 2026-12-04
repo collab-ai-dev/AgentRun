@@ -372,11 +372,13 @@ async fn archive_fail(Axum(s): Axum<State>, headers: HeaderMap, body: Bytes) -> 
     )
 }
 
-/// The error an archived pause's operation ends with, by the reason its archive failed.
+/// The error an archived pause's operation ends with, by the reason its archive failed. A
+/// publication that failed is not retryable: its closure changed or left the node, which no
+/// wait changes.
 fn archive_failure_error(request: &internal::ArchiveFailRequest) -> internal::InternalError {
     let (code, retryable) = match request.failure {
         internal::ArchiveFailure::PublicationFailed => {
-            (internal::InternalErrorCode::PublicationFailed, true)
+            (internal::InternalErrorCode::PublicationFailed, false)
         }
         internal::ArchiveFailure::Expired => (internal::InternalErrorCode::AttemptExpired, true),
         internal::ArchiveFailure::Resumed => {
@@ -929,3 +931,7 @@ async fn cancel_evacuation(
         .await,
     )
 }
+
+#[cfg(test)]
+#[path = "internal.test.rs"]
+mod tests;

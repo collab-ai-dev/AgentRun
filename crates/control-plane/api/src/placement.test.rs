@@ -65,3 +65,111 @@ async fn a_replica_with_no_placement_names_no_attempt() {
     assert!(why.attempts.is_empty());
     assert!(!NoPlacement.is_ready());
 }
+
+/// A table of node `nodea` (incarnation 1, tag `node0001`) and a client over `transport`.
+fn reaped(transport: &Arc<Scripted>) -> (Arc<NodeTable>, Arc<NodeClient>) {
+    let mut admissions = NodeAdmissions::new();
+    admissions.admit(
+        NodeId::parse("nodea").unwrap(),
+        agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
+        Arc::from("control-token-a-0123456789"),
+    );
+    let table = Arc::new(NodeTable::new());
+    table.install(
+        &agentrun_internal_api::models::NodeRegistrySnapshot {
+            revision: 1,
+            nodes: vec![crate::testkit::node_record(
+                "nodea",
+                agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1)),
+                "node0001",
+                "node-a.test:8443",
+            )],
+        },
+        &admissions,
+    );
+    let client = Arc::new(NodeClient::new(
+        Arc::clone(transport) as Arc<dyn crate::transport::PeerTransport>,
+        admissions,
+    ));
+    (table, client)
+}
+
+/// A create attempt's sandbox at `nodea`.
+fn stray_sandbox(operation: OperationId) -> SandboxId {
+    SandboxId::create_attempt(
+        TenantId::parse("t0a1b2c3").unwrap(),
+        operation,
+        InstanceId::from_uuid(agentrun_identity::Uuid::from_bytes(u128::to_be_bytes(1))),
+        agentrun_identity::NodeTag::parse("node0001").unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn a_stray_is_killed_at_its_node_under_its_operation() {
+    let transport = Arc::new(Scripted::default());
+    let (table, client) = reaped(&transport);
+    let operation = OperationId::new_create();
+    let sandbox = stray_sandbox(operation);
+    let path = format!("/internal/v1/sandboxes/{sandbox}:kill");
+    let origin = "https://node-a.test:8443";
+    transport.answer(origin, "POST", &path, 200, serde_json::json!({}));
+    let killed = StrayReaper::kill(
+        &table,
+        &client,
+        &key("nodea", 1),
+        operation,
+        sandbox,
+        std::time::Duration::from_millis(1),
+    )
+    .await;
+    assert!(killed);
+    assert_eq!(transport.count(origin, "POST", &path), 1);
+    let body = transport.last_body(origin, "POST", &path).unwrap();
+    assert_eq!(body["mutation"]["tenant_id"], "t0a1b2c3");
+    assert!(body["run"].is_null());
+
+    // A node that answers no one is asked again, then the stray is left to its TTL.
+    let unanswered = stray_sandbox(OperationId::new_create());
+    let path = format!("/internal/v1/sandboxes/{unanswered}:kill");
+    transport.answer(origin, "POST", &path, 503, serde_json::json!({}));
+    let killed = StrayReaper::kill(
+        &table,
+        &client,
+        &key("nodea", 1),
+        operation,
+        unanswered,
+        std::time::Duration::from_millis(1),
+    )
+    .await;
+    assert!(!killed);
+    assert_eq!(
+        transport.count(origin, "POST", &path),
+        STRAY_KILL_ATTEMPTS as usize
+    );
+}
+
+#[tokio::test]
+async fn a_stray_of_a_gone_incarnation_is_not_asked() {
+    let transport = Arc::new(Scripted::default());
+    let (table, client) = reaped(&transport);
+    let operation = OperationId::new_create();
+    let sandbox = stray_sandbox(operation);
+    let killed = StrayReaper::kill(
+        &table,
+        &client,
+        &key("nodea", 2),
+        operation,
+        sandbox,
+        std::time::Duration::from_millis(1),
+    )
+    .await;
+    assert!(killed, "its runs died with its incarnation");
+    assert_eq!(
+        transport.count(
+            "https://node-a.test:8443",
+            "POST",
+            &format!("/internal/v1/sandboxes/{sandbox}:kill")
+        ),
+        0
+    );
+}

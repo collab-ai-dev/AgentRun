@@ -140,6 +140,19 @@ pub(crate) fn checkpoint_record(
         memory_chain: None,
         toolkits: crate::entry::toolkits::captured_toolkits(entry),
         scratch: crate::entry::capture_mounts::dropped_scratch(entry, &captured.capture),
+        layout: sealed_layout(&captured.directory),
+    }
+}
+
+/// The files of a sealed closure, as its record keeps them; none where the directory does not
+/// list, whose publication then reads the closure as it lies.
+pub(crate) fn sealed_layout(directory: &std::path::Path) -> Option<Vec<(String, u64)>> {
+    match crate::entry::publish::closure_files(directory) {
+        Ok(files) => Some(files),
+        Err(error) => {
+            tracing::warn!(directory = %directory.display(), %error, "a sealed closure's files were not listed");
+            None
+        }
     }
 }
 

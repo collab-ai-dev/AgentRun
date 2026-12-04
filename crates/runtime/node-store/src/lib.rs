@@ -49,6 +49,8 @@ mod roster;
 mod sealing;
 mod shard;
 mod store;
+#[cfg(feature = "test-support")]
+pub mod testkit;
 mod writer;
 
 pub use activity::{ActiveStart, BackgroundPermit, BackgroundPermits, StartActivity};

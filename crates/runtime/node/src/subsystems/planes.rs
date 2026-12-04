@@ -531,6 +531,14 @@ pub trait Publication: Send + Sync {
         Ok(())
     }
 
+    /// Gives up the uploads a job that ended left open: each object key and its upload.
+    fn abort_uploads(
+        &self,
+        _uploads: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), BoxError> {
+        Ok(())
+    }
+
     /// Whether the publisher carries a running handoff's rounds: it encodes each round as one
     /// more generation of the memory chain named for the handoff's checkpoint, and the stop's
     /// capture over that chain. Where it does not, a handoff takes no round and its stop

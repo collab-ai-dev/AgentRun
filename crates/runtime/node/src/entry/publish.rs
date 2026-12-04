@@ -400,48 +400,12 @@ fn closure_row<D: Driver + 'static>(
     checkpoint: &crate::engine::CheckpointRecord,
 ) -> Result<ArtifactRow> {
     let directory = std::path::PathBuf::from(&checkpoint.directory);
-    let mut layout = Vec::new();
-    let mut pending = vec![directory.clone()];
-    while let Some(dir) = pending.pop() {
-        let entries = std::fs::read_dir(&dir).map_err(|error| EngineError::Io {
-            what: "list a checkpoint's files",
-            path: dir.clone(),
-            error,
-            location: snafu::location!(),
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|error| EngineError::Io {
-                what: "list a checkpoint's files",
-                path: dir.clone(),
-                error,
-                location: snafu::location!(),
-            })?;
-            let path = entry.path();
-            let meta = std::fs::metadata(&path).map_err(|error| EngineError::Io {
-                what: "read a checkpoint file's size",
-                path: path.clone(),
-                error,
-                location: snafu::location!(),
-            })?;
-            if meta.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            if !meta.is_file() {
-                continue;
-            }
-            let Ok(relative) = path.strip_prefix(&directory) else {
-                continue;
-            };
-            let name = relative
-                .components()
-                .map(|part| part.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join("/");
-            layout.push((name, meta.len()));
-        }
-    }
-    layout.sort();
+    // The seal's layout, which the publication checks the closure against: a file that changed
+    // since then fails the publication for good.
+    let layout = match &checkpoint.layout {
+        Some(layout) => layout.clone(),
+        None => closure_files(&directory)?,
+    };
     let manifest_file = core
         .driver
         .checkpoint_manifest_file()
@@ -494,6 +458,54 @@ fn closure_row<D: Driver + 'static>(
             .transpose()
             .map_err(|error| EngineError::invalid(format!("a checkpoint's toolkits: {error}")))?,
     })
+}
+
+/// The files of a closure directory: each `/`-separated relative name and its length, by name.
+pub(crate) fn closure_files(directory: &std::path::Path) -> Result<Vec<(String, u64)>> {
+    let directory = directory.to_path_buf();
+    let mut layout = Vec::new();
+    let mut pending = vec![directory.clone()];
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|error| EngineError::Io {
+            what: "list a checkpoint's files",
+            path: dir.clone(),
+            error,
+            location: snafu::location!(),
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|error| EngineError::Io {
+                what: "list a checkpoint's files",
+                path: dir.clone(),
+                error,
+                location: snafu::location!(),
+            })?;
+            let path = entry.path();
+            let meta = std::fs::metadata(&path).map_err(|error| EngineError::Io {
+                what: "read a checkpoint file's size",
+                path: path.clone(),
+                error,
+                location: snafu::location!(),
+            })?;
+            if meta.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(&directory) else {
+                continue;
+            };
+            let name = relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            layout.push((name, meta.len()));
+        }
+    }
+    layout.sort();
+    Ok(layout)
 }
 
 /// The memory's encode plan of a checkpoint whose memory the backend holds whole as one image:
@@ -1085,6 +1097,15 @@ impl<D: Driver + 'static> Engine<D> {
         kp::kp_pj3(&operation);
         if recorded && let Err(error) = core.publication.acknowledge(artifact, fence) {
             tracing::debug!(%artifact, fence, %error, "a step's outcome was not forgotten");
+        }
+        // A job that failed for good releases what its sends left open: no step will finish
+        // those uploads.
+        if recorded
+            && moved.phase == JobPhase::Failed
+            && !moved.record.uploads.is_empty()
+            && let Err(error) = core.publication.abort_uploads(&moved.record.uploads)
+        {
+            tracing::warn!(%artifact, %error, "a failed job's open uploads were not aborted");
         }
         Ok(recorded)
     }

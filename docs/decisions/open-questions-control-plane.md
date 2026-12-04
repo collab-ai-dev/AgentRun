@@ -138,3 +138,34 @@ bound unpacked are refused. The tar stream then passes the child's filter as any
 at its endpoint (another scheme is refused), listed with ListObjectsV2 page by page, each request signed with SigV4 where the source carries
 a key; the prefix's own marker and keys ending in `/` are no entries, a key outside the prefix refuses the listing, the listed sizes and the
 count are checked against 64 MiB and 65,536 entries before any object is read, and an object that is not its listed size is refused.
+
+## Found while running the remaining acceptance vectors on the simulated backend
+
+### Frozen stock in the warm controller
+
+A profile's `frozen_count` was stored but never planned, so the controller built every sandbox as running stock. **Reading taken**: a
+profile keeps `count - frozen_count` running sandboxes under its running key and `frozen_count` local checkpoints under the frozen key.
+The frozen key is the domain key's frozen form, or the running text with `:frozen`, as the API servers derive it. Both keys are the
+profile's, so neither is retired as an orphan. A `frozen_count` above `count` is taken as `count`. A warm build of stock now answers
+the stock's ID. It used to read the stock's record through the public conversion, which refuses a warm record.
+
+### Strays and a take whose caller left
+
+Placement emitted strays (a ready sandbox an operation went on without), but nothing killed them. **Reading taken**: each API replica
+reaps its own strays. It kills the sandbox at its node under the idempotency key `stray-<operation>`, asks up to 8 times with a backoff
+doubling to 2 s, and stops once the incarnation is no longer admitted. Its runs died with it. A take is sent to its node on a task of
+its own, so a caller that leaves does not cancel it at the node. Where nobody receives the answer, the sandbox it took is killed the same
+way (V03 (d)). V03 (e) reads "after step 7" as after the take's answer: a caller that leaves after it ends nothing.
+
+### The failure of an archived pause
+
+The operation of an archived pause whose publication failed ended `publication_failed` as retryable. **Reading taken**: it is not
+retryable, as [contracts/errors.md](../contracts/errors.md) states. The node names `publication_failed` for every attempt whose
+publication did not publish (failed, cancelled or lost), because the archive failure has no value for a passing cause. A design answer
+would add one (`artifact_unavailable`), which is a wire change.
+
+### The delayed collector's touches
+
+V19 expects `agentrun_condemned_object_touches_total` to stay 0 on every node. The node exports no such counter, so the harness checks
+the copies and the records instead: K.c1 is gone, the late delete answers absent, and K.c2 backs the ready record. **Meanwhile**: no
+counter. It belongs to the node's handling of held condemnations.

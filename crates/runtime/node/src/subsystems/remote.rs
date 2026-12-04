@@ -1048,6 +1048,15 @@ impl Publication for RemotePublication {
             .cancel_publication(artifact, fence)
             .map_err(BoxError::new)
     }
+
+    fn abort_uploads(
+        &self,
+        uploads: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), BoxError> {
+        self.channel
+            .abort_uploads(uploads.clone())
+            .map_err(BoxError::new)
+    }
 }
 
 #[cfg(test)]

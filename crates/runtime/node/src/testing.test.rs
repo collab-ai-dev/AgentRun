@@ -2541,6 +2541,8 @@ pub struct PublisherState {
     pub acknowledged: Vec<(ArtifactId, u64)>,
     /// Every cancel.
     pub cancelled: Vec<(ArtifactId, u64)>,
+    /// Every abort of open uploads.
+    pub aborted: Vec<std::collections::BTreeMap<String, String>>,
     /// Every step ordered, as its record.
     pub steps: Vec<serde_json::Value>,
     /// The publisher carries a running handoff's rounds.
@@ -2650,6 +2652,14 @@ impl crate::subsystems::Publication for FakePublisher {
 
     fn cancel(&self, artifact: ArtifactId, fence: u64) -> Result<(), BoxError> {
         self.state.lock().cancelled.push((artifact, fence));
+        Ok(())
+    }
+
+    fn abort_uploads(
+        &self,
+        uploads: &std::collections::BTreeMap<String, String>,
+    ) -> Result<(), BoxError> {
+        self.state.lock().aborted.push(uploads.clone());
         Ok(())
     }
 
