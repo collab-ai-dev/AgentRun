@@ -130,7 +130,12 @@ struct Inner {
     workload: Mutex<Option<Arc<dyn GuestWorkload>>>,
     /// The pages each next round copies, by VM (none: any VM), oldest first.
     round_pages: Mutex<Vec<(Option<BackendId>, u64)>>,
+    /// The bytes in use of the host's filesystems, as a scenario filled them.
+    disk_used: Mutex<Option<u64>>,
 }
+
+/// The size of each filesystem of the simulated host: 1 TiB.
+pub const SIM_DISK_BYTES: u64 = 1 << 40;
 
 /// Which edge of a driver call a [`Breakpoint`] stops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,6 +288,19 @@ impl SimHost {
         if let Some(breakpoint) = hit {
             breakpoint.stop_here();
         }
+    }
+
+    /// Fills each filesystem of the host to `used` bytes of its [`SIM_DISK_BYTES`], as a filler
+    /// file would; none empties them again.
+    pub fn fill_disk(&self, used: Option<u64>) {
+        *self.inner.disk_used.lock() = used.map(|used| used.min(SIM_DISK_BYTES));
+    }
+
+    /// A filesystem of the host, as its measurement reads it: its size and the bytes still
+    /// available. The host's filesystems are empty until a scenario fills them.
+    pub fn disk(&self) -> (u64, u64) {
+        let used = self.inner.disk_used.lock().unwrap_or(0);
+        (SIM_DISK_BYTES, SIM_DISK_BYTES - used)
     }
 
     /// Scripts the pages the next rounds copy, one value a round, for one VM or (none) any: the

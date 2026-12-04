@@ -14,6 +14,7 @@ use agentrun_capability::{
     Access, CapabilityKind, HostCapabilities, HostCapability, PathAccess, ProbeContext,
     ProbeSource, Process, Setting,
 };
+use agentrun_node::flat::{DiskMeter, DiskReading};
 use agentrun_node_config::{Backend as Configured, Choice, GuestProfile, NodeConfiguration};
 use agentrun_vmm_cloud_hypervisor::CloudHypervisorDriver;
 use agentrun_vmm_cloud_hypervisor::features::BinaryVersion;
@@ -524,6 +525,37 @@ pub trait Backend: Driver + Sized + 'static {
     /// Runs the start-up proofs that boot a VM, and tells the driver what they found. A proof
     /// that fails leaves its feature off; the node starts either way.
     fn run_start_proofs(&self, _configuration: &NodeConfiguration) {}
+
+    /// The disk guard's measurement of the host's filesystems: one `statvfs` each.
+    fn disk_meter(&self) -> Arc<dyn DiskMeter> {
+        Arc::new(Statvfs)
+    }
+}
+
+/// The measurement of a host's filesystem: one `statvfs`, counting as available only what an
+/// unprivileged writer may still take.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Statvfs;
+
+impl DiskMeter for Statvfs {
+    fn measure(&self, dir: &Path) -> Option<DiskReading> {
+        let stat = rustix::fs::statvfs(dir).ok()?;
+        Some(DiskReading {
+            size: stat.f_blocks.saturating_mul(stat.f_frsize),
+            available: stat.f_bavail.saturating_mul(stat.f_frsize),
+        })
+    }
+}
+
+/// The simulated host's filesystems, as a scenario filled them.
+#[derive(Clone, Debug)]
+struct SimDisks(SimHost);
+
+impl DiskMeter for SimDisks {
+    fn measure(&self, _dir: &Path) -> Option<DiskReading> {
+        let (size, available) = self.0.disk();
+        Some(DiskReading { size, available })
+    }
 }
 
 impl Backend for SimBackend {
@@ -542,6 +574,10 @@ impl Backend for SimBackend {
             SimHost::shared(&inputs.configuration.node.system_dir),
         )
         .map_err(boxed("compose the simulated backend"))
+    }
+
+    fn disk_meter(&self) -> Arc<dyn DiskMeter> {
+        Arc::new(SimDisks(self.host().clone()))
     }
 }
 

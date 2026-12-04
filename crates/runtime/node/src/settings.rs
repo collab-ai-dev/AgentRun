@@ -173,6 +173,8 @@ pub struct EngineSettings {
     /// The persistent root-disk checkpoints: their backlog's bounds, the maintenance loop's
     /// period and how their layers are stored.
     pub rootfs: crate::entry::RootfsSettings,
+    /// `capacity.disk.evict_above` and `evict_to`: the disk guard's watermarks.
+    pub disk_watermarks: crate::flat::DiskWatermarks,
 }
 
 /// The diagnostics store and its drain: what the store keeps, how often the guests that asked
@@ -281,6 +283,7 @@ impl EngineSettings {
             memory_object_compression: agentrun_publication::Compression::MEMORY_DEFAULT,
             startup_build: crate::entry::StartupBuildSettings::default(),
             rootfs: crate::entry::RootfsSettings::default(),
+            disk_watermarks: crate::flat::DiskWatermarks::default(),
         }
     }
 
@@ -323,6 +326,10 @@ impl EngineSettings {
         settings.publication_deadline = Duration::from_secs(lifecycle.publication_deadline_secs);
         settings.kept_copy_max_age = Duration::from_secs(lifecycle.kept_copy_max_age_secs);
         settings.reclaim_step_budget = Duration::from_millis(control.reclaim.step_budget_ms.max(1));
+        settings.disk_watermarks = crate::flat::DiskWatermarks {
+            evict_above_ppm: ppm(capacity.disk.evict_above),
+            evict_to_ppm: ppm(capacity.disk.evict_to),
+        };
         settings.startup_build =
             crate::entry::StartupBuildSettings::from_config(control.template, control.reclaim)?;
         let overhead = Overhead {
@@ -399,6 +406,12 @@ impl EngineSettings {
     pub fn unrecorded_kills_dir(&self) -> PathBuf {
         self.run_dir.join("unrecorded-kills")
     }
+}
+
+/// A share of a filesystem in millionths; the node file's check keeps it in (0, 1].
+fn ppm(share: f64) -> u64 {
+    // The clamp keeps the value in [0, 1e6]: the cast loses nothing.
+    (share.clamp(0.0, 1.0) * 1_000_000.0).round() as u64
 }
 
 fn count(places: u32) -> usize {

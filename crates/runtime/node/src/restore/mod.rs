@@ -155,6 +155,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
             input.checkpoint,
             &saved,
             process.id(),
+            guard.mapped(),
         )
         .map_err(|error| {
             not_started(Core::<D>::subsystem(
@@ -260,8 +261,7 @@ pub(crate) fn restore_vm<D: Driver + 'static>(
         }
     };
     // A VM may exist from here: the VMM's launch keeps what the start held until it exits.
-    let (lease, reservation) = guard.hand_over();
-    core.launched(input.sandbox, input.generation, &vm, lease, reservation);
+    core.launched(input.sandbox, input.generation, &vm, guard.hand_over());
     let live = LiveVm {
         backend_id: vm.backend_id(),
         generation: input.generation,

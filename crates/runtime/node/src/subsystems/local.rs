@@ -923,6 +923,7 @@ impl LocalAssembly {
         generation: ExecutionGeneration,
         checkpoint: &Path,
         saved: &VmDescription,
+        memory: Option<&crate::flat::MappedImage>,
     ) -> Result<LaidOutRestore, BoxError> {
         let served = ServedClosure::read(checkpoint)?;
         let spec = self.lay_out_disks(
@@ -944,6 +945,28 @@ impl LocalAssembly {
             None => None,
         };
         let name = hold_name(checkpoint)?;
+        // A flat memory image of the checkpoint's whole chain is its memory: the run links it,
+        // so the image's inode stays while the VMM maps it, and stands on it as on an image.
+        if let Some(mapped) = memory {
+            let image = vm.file(&mapped.link_name());
+            link_file(&mapped.image, &image)?;
+            let layered = if self.settings.layered_memory {
+                Some(self.stand_on_image(vm.path(), &image)?)
+            } else {
+                None
+            };
+            if let Some(layered) = layered {
+                self.layered.lock().insert((sandbox, generation.0), layered);
+            }
+            return Ok(LaidOutRestore {
+                spec,
+                memory: RestoreMemory {
+                    image,
+                    lineage: Vec::new(),
+                },
+                mode: RestoreMode::Mmap,
+            });
+        }
         let hold = Hold::open(&self.root, &name).ok();
         let image = checkpoint.join(&self.settings.memory_file);
         let mut layered = None;
@@ -1969,9 +1992,10 @@ impl StartAssembly for LocalAssembly {
         checkpoint: &Path,
         saved: &VmDescription,
         process: Option<BackendId>,
+        memory: Option<&crate::flat::MappedImage>,
     ) -> Result<LaidOutRestore, BoxError> {
         let vm = self.fresh_run(sandbox, generation, process)?;
-        let laid = self.lay_out_restore_in(&vm, sandbox, generation, checkpoint, saved);
+        let laid = self.lay_out_restore_in(&vm, sandbox, generation, checkpoint, saved, memory);
         if laid.is_err() {
             self.layered.lock().remove(&(sandbox, generation.0));
             if let Some(served) = &self.served {
@@ -2026,6 +2050,14 @@ impl StartAssembly for LocalAssembly {
             served.release(backend_id);
         }
         self.release_backend(sandbox, backend_id)
+    }
+
+    fn mapped_image(&self, backend_id: BackendId) -> Option<crate::flat::ImageId> {
+        let dir = self.root.vms().join(backend_id.to_string());
+        fs::read_dir(dir).ok()?.find_map(|item| {
+            let name = item.ok()?.file_name();
+            crate::flat::MappedImage::linked(name.to_str()?)
+        })
     }
 
     fn launched(&self, sandbox: SandboxId, generation: ExecutionGeneration, backend_id: BackendId) {

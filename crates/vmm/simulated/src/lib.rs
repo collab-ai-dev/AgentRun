@@ -30,5 +30,5 @@ pub use fault::Fault;
 pub use guest::{
     AGENT_PORT, AgentBehavior, FORWARD_PORT, GuestWorkload, SIMULATED_AGENT, SimulatedGuest,
 };
-pub use host::{Breakpoint, Edge, SimEvent, SimHost, VmState};
+pub use host::{Breakpoint, Edge, SIM_DISK_BYTES, SimEvent, SimHost, VmState};
 pub use rounds::{JOURNAL_DIR, ROUND_MEMORY_FILE, ROUND_SET_FILE};

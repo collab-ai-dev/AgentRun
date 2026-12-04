@@ -19,6 +19,9 @@
 //!   restore path sits above them, the entry points above restore, recovery on top.
 //! - The egress worker supervisor ([`egress`]): groups, assignment, versions and spares, the
 //!   processes started through the binary's launcher.
+//! - The flat memory catalog ([`flat`]): the images a restore maps as its memory with no device,
+//!   reconciled once at the restart, leased for each VMM that maps one, and evicted by the disk
+//!   guard on the lifecycle sweep.
 
 #![forbid(unsafe_code)]
 
@@ -28,6 +31,7 @@ pub mod egress;
 mod engine;
 mod entry;
 mod error;
+pub mod flat;
 mod kp;
 mod metrics;
 mod placement;

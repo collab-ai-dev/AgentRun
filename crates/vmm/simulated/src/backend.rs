@@ -1168,7 +1168,7 @@ impl Driver for SimBackend {
     }
 
     fn describe_snapshot(&self, dir: &Path) -> Result<Option<SnapshotDescription>> {
-        match checkpoint::read(dir) {
+        let described = match checkpoint::read(dir) {
             Ok(Some(checkpoint)) => Ok(Some(SnapshotDescription {
                 format_key: checkpoint.format_key,
                 description: checkpoint.description,
@@ -1181,7 +1181,9 @@ impl Driver for SimBackend {
                 Disposition::NotApplied,
                 error,
             )),
-        }
+        };
+        self.host.reach("describe_snapshot", Edge::Return, None);
+        described
     }
 
     fn memory_image(&self, dir: &Path) -> Result<Option<MemoryImageLayout>> {

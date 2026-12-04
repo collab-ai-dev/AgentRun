@@ -50,6 +50,8 @@ pub struct SweepReport {
     pub history: Option<HistoryReport>,
     /// Locks forgotten.
     pub locks_pruned: usize,
+    /// The disk guard's pass over the flat memory images.
+    pub disk: crate::flat::DiskGuardReport,
 }
 
 impl<D: Driver + 'static> Engine<D> {
@@ -89,6 +91,7 @@ impl<D: Driver + 'static> Engine<D> {
         report.own_pause_failures = failures;
         report.orphans_removed = self.remove_orphans();
         report.kept_copies_removed = self.remove_kept_copies();
+        report.disk = self.guard_disk();
         match core.store.history_pass(now) {
             Ok(history) => report.history = Some(history),
             Err(error) => tracing::warn!(%error, "history retention failed"),

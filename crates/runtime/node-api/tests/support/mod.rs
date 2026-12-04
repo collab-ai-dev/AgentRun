@@ -1033,6 +1033,7 @@ impl StartAssembly for FakeAssembly {
         checkpoint: &Path,
         saved: &VmDescription,
         _process: Option<BackendId>,
+        _memory: Option<&agentrun_node::flat::MappedImage>,
     ) -> Result<LaidOutRestore, BoxError> {
         Ok(LaidOutRestore {
             spec: saved.spec().clone(),

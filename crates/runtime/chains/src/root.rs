@@ -1,5 +1,8 @@
 //! Data directories, their delta roots, and the directories under a delta root.
 //!
+//! A data directory also holds `flat-memory/`, the image directories of its flat memory images,
+//! and `retained-bases/`, the file bases pins retain.
+//!
 //! | Directory | Holds |
 //! |---|---|
 //! | `vms/<backend id>/` | One VM's chain directory: its writers, its bases' names, a link of each sealed delta of its chains, their indexes and folds |
@@ -49,6 +52,14 @@ impl DataDirectory {
     pub fn retained_bases(&self) -> Result<PathBuf> {
         let path = self.path.join("retained-bases");
         create_dir(&path, 0o700)?;
+        Ok(path)
+    }
+
+    /// The directory of the flat memory images, `flat-memory/`, created if absent: one image
+    /// directory each, which every VMM restoring from it reads through a hard link.
+    pub fn flat_memory(&self) -> Result<PathBuf> {
+        let path = self.path.join("flat-memory");
+        create_dir(&path, 0o755)?;
         Ok(path)
     }
 }

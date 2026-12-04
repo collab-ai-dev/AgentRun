@@ -705,5 +705,25 @@ nothing names it.
 
 ### Flat memory images
 
-The catalog of flat memory images ([node/memory/layers.md](../node/memory/layers.md#catalog)) is not built: there is no reconcile, lease,
-build or eviction of flat images. V04 and V07 are reported `unbuilt` until it exists (issue 0025).
+The catalog of flat memory images ([node/memory/layers.md](../node/memory/layers.md#catalog)) is built: its reconcile, offers, leases,
+installs and the disk guard's eviction of idle images. V04 and V07 run on the simulated backend. Nothing builds an image yet: the
+settling loop's build ([node/memory/layers.md](../node/memory/layers.md#build)) and the driver's read-ahead of `read_first` are not
+built (issue 0026). **Readings taken**, each for the restore's speed and the node's density where the design leaves the choice:
+
+- A generation is named by its objects (`owned`, `zero`, and `data` and its index where it has them). An entry lists its chain's
+generations so, and an image serves a chain whose generations start with its own.
+- An image ID is a UUIDv7, its 32 lowercase hex digits the directory's name. A build stages under `flat-memory/staging/`, which the
+reconcile never touches. A removal renames the directory to `<image id>.gone` under the catalog's lock and deletes it after, so a
+lease never meets a half-removed image. The next reconcile removes a name a crash left between the two steps.
+- The reconcile runs in the inventory phase, after the adoption of the executions that survived and before the node serves. An
+adopted execution's lease counts as a holder.
+- A restore plans a flat image only where an offered image holds its checkpoint's whole chain. An image of a prefix needs a filled
+copy of the newer generations, which no restore lays out yet. Such a restore maps the checkpoint's own memory, as before.
+- A local resume and a create from a checkpoint plan first, then describe the checkpoint, then take the lease just before the launch
+admission. A lease that finds its image gone fails the start `artifact_unavailable` (retryable), with the operation `not_applied`.
+- The run links the image into its VM's chain directory as `flat-memory-<image id>`, and stands on that link as on an image. The
+launch keeps the lease until the VMM exits; it gives the lease back after the run's layout, so an image no longer offered goes with
+its last run. A restart takes the lease again for an adopted VMM from that link's name.
+- The disk guard measures each filesystem that holds a catalog once a sweep and evicts above `evict_above` toward `evict_to`, of
+flat images only. No distribution asks for an image yet, so every image is unasked, and the least recently leased goes first. The
+simulated host's filesystems are a model a scenario fills: a developer's full disk never evicts a test's images.

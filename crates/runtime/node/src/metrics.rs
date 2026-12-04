@@ -79,6 +79,19 @@ pub struct EngineMetrics {
     pub launch_release_waiting: Gauge,
     /// Launches admitted on the launch ledger.
     pub launch_plans: Gauge,
+    /// Leases of flat memory images held by executions that map them.
+    pub flat_memory_leases: Gauge,
+    /// Flat memory images installed into the catalog.
+    pub flat_memory_installed_total: Counter,
+    /// The bytes on disk of the flat memory images installed.
+    pub flat_memory_installed_bytes_total: Counter,
+    /// Flat memory images the disk guard evicted.
+    pub flat_memory_evicted_total: Counter,
+    /// The bytes on disk of the flat memory images evicted.
+    pub flat_memory_evicted_bytes_total: Counter,
+    /// Restores of a checkpoint with a chain that found no flat memory image of it: none
+    /// offered at the plan, or the planned one gone at the lease.
+    pub flat_memory_misses_total: Counter,
 }
 
 impl std::fmt::Debug for EngineMetrics {

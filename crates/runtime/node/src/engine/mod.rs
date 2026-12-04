@@ -148,6 +148,8 @@ pub struct EngineParts<D: Driver> {
     pub archives: Arc<dyn ArchiveAuthority>,
     /// The sampler's first reading of host memory.
     pub memory: MemoryReading,
+    /// The disk guard's measurement of the filesystems that hold node data.
+    pub disk: Arc<dyn crate::flat::DiskMeter>,
 }
 
 impl<D: Driver> EngineParts<D> {
@@ -180,6 +182,7 @@ impl<D: Driver> EngineParts<D> {
                 available_bytes: u64::MAX / 2,
                 stall_centipercent: 0,
             },
+            disk: Arc::new(crate::flat::Unmeasured),
         }
     }
 }
@@ -242,6 +245,10 @@ pub(crate) struct Core<D: Driver> {
     /// The VMs held paused at a running handoff's stop, the room held for inbound moves, and
     /// the replica rounds.
     pub(crate) mobility: crate::entry::handoff::Mobility<D::Vm>,
+    /// The flat memory catalog.
+    pub(crate) flat: Arc<crate::flat::FlatCatalog>,
+    /// The disk guard's measurement.
+    pub(crate) disk: Arc<dyn crate::flat::DiskMeter>,
 }
 
 /// The control process's engine. Cloning it shares it.
@@ -299,6 +306,7 @@ impl<D: Driver + 'static> Engine<D> {
             remote,
             archives,
             memory,
+            disk,
         } = parts;
         if store.ledger().with_book(|_: &mut EngineBook| ()).is_none() {
             return Err(EngineError::invalid(
@@ -355,7 +363,10 @@ impl<D: Driver + 'static> Engine<D> {
         }
         let started_ms = clock.now_ms();
         let lanes = Lanes::new(settings.lanes);
+        let flat = crate::flat::FlatCatalog::open(std::slice::from_ref(&settings.data_dir))?;
         let core = Core {
+            flat,
+            disk,
             launch_ledger: Mutex::new(LaunchLedger::new(facts)),
             host_memory,
             pressure: Mutex::new(pressure),
@@ -411,6 +422,26 @@ impl<D: Driver + 'static> Engine<D> {
     /// The settings.
     pub fn settings(&self) -> &EngineSettings {
         &self.core.settings
+    }
+
+    /// The flat memory catalog.
+    pub fn flat_memory(&self) -> &Arc<crate::flat::FlatCatalog> {
+        &self.core.flat
+    }
+
+    /// One pass of the disk guard over the flat memory images: each filesystem above
+    /// `capacity.disk.evict_above` gives up idle images toward `capacity.disk.evict_to`. The
+    /// lifecycle sweep runs it.
+    pub fn guard_disk(&self) -> crate::flat::DiskGuardReport {
+        let core = &self.core;
+        if !core.flat.reconciled() {
+            return crate::flat::DiskGuardReport::default();
+        }
+        crate::flat::guard(
+            &core.flat,
+            core.disk.as_ref(),
+            core.settings.disk_watermarks,
+        )
     }
 
     /// The node store.
@@ -924,17 +955,22 @@ impl<D: Driver + 'static> Core<D> {
         sandbox: SandboxId,
         generation: ExecutionGeneration,
         vm: &D::Vm,
-        lease: Option<LaunchLease>,
-        reservation: Option<MemoryReservation>,
+        handover: guards::Handover,
     ) {
         let backend_id = vm.backend_id();
         self.assembly.launched(sandbox, generation, backend_id);
+        let guards::Handover {
+            lease,
+            reservation,
+            flat,
+        } = handover;
         self.live.launched(
             backend_id,
             Launch {
                 sandbox,
                 lease,
                 reservation,
+                flat,
                 exited: false,
                 sealing: false,
             },
@@ -983,6 +1019,84 @@ impl<D: Driver + 'static> Core<D> {
                 %error,
                 "a launch's layout was not released"
             );
+        }
+        // The image goes back after the run's link of it: an image no longer offered goes with
+        // its last lease.
+        drop(launch.flat.take());
+    }
+
+    /// What an adopted VMM's launch holds: the lease of the flat memory image its run links,
+    /// taken again for the VMM this process did not start.
+    pub(crate) fn adopted(&self, backend_id: BackendId) -> guards::Handover {
+        guards::Handover {
+            flat: self
+                .assembly
+                .mapped_image(backend_id)
+                .map(|id| self.flat.adopt(id)),
+            ..guards::Handover::default()
+        }
+    }
+
+    /// The flat memory image a restore of a checkpoint whose memory chain is `chain` maps with
+    /// no device: the offered image of the whole chain, where the node holds one. None leaves
+    /// the restore to the checkpoint's own memory.
+    pub(crate) fn plan_flat(
+        &self,
+        chain: Option<agentrun_identity::ChainIdentity>,
+    ) -> Option<crate::flat::Offer> {
+        let chain = chain?;
+        let offer = self
+            .flat
+            .offers_any()
+            .then(|| self.offer_of(chain))
+            .flatten();
+        if offer.is_none() {
+            METRICS.flat_memory_misses_total.inc();
+        }
+        offer
+    }
+
+    /// The offered image of the whole chain `chain`, read from its document in the publication
+    /// store.
+    fn offer_of(&self, chain: agentrun_identity::ChainIdentity) -> Option<crate::flat::Offer> {
+        let name = agentrun_artifact_format::ObjectName::Content(
+            agentrun_identity::ObjectDigest::from_bytes(*chain.as_bytes()),
+        );
+        let path = self
+            .settings
+            .data_dir
+            .join("published")
+            .join("objects")
+            .join(name.to_string());
+        let bytes = std::fs::read(&path).ok()?;
+        let document = agentrun_artifact_format::MemoryChainDocument::decode(&bytes).ok()?;
+        if document.identity() != chain {
+            return None;
+        }
+        let generations = crate::flat::GenerationNames::of_chain(&document);
+        self.flat
+            .offer(&generations)
+            .filter(|offer| offer.generations == generations.len())
+    }
+
+    /// Takes the lease of the image a restore's plan chose, before the start's admission. An
+    /// image gone since the plan fails the start, retryable, and the start tries no other source.
+    pub(crate) fn lease_flat(
+        &self,
+        offer: &crate::flat::Offer,
+    ) -> Result<(crate::flat::FlatLease, crate::flat::MappedImage)> {
+        match self.flat.lease(offer.id) {
+            Some(lease) => Ok((lease, crate::flat::MappedImage::of(offer))),
+            None => {
+                METRICS.flat_memory_misses_total.inc();
+                Err(EngineError::ArtifactUnavailable {
+                    what: format!(
+                        "the flat memory image {} the restore chose is gone",
+                        offer.id
+                    ),
+                    location: snafu::location!(),
+                })
+            }
         }
     }
 

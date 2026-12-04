@@ -183,7 +183,9 @@ pub trait StartAssembly: Send + Sync {
     ) -> Result<VmSpec, BoxError>;
 
     /// Lays out a restore of the checkpoint in `checkpoint` (whose VM was `saved`) for one run
-    /// of `sandbox`, into the chain directory of `process` where the start took one.
+    /// of `sandbox`, into the chain directory of `process` where the start took one. Where
+    /// `memory` names a flat memory image, the run links it and maps it as the guest's memory in
+    /// place of the checkpoint's own.
     fn lay_out_restore(
         &self,
         sandbox: SandboxId,
@@ -191,7 +193,13 @@ pub trait StartAssembly: Send + Sync {
         checkpoint: &Path,
         saved: &VmDescription,
         process: Option<BackendId>,
+        memory: Option<&crate::flat::MappedImage>,
     ) -> Result<LaidOutRestore, BoxError>;
+
+    /// The flat memory image the run of the VMM `backend_id` links, where its start mapped one.
+    fn mapped_image(&self, _backend_id: BackendId) -> Option<crate::flat::ImageId> {
+        None
+    }
 
     /// Lays out a cold boot of the checkpoint of the disks alone in `checkpoint` for one run of
     /// `sandbox`: `saved` is the checkpoint's VM at the boot's size, and the answer the VM the

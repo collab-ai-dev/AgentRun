@@ -19,6 +19,13 @@ fn a_delta_root_has_its_directories_and_their_modes() {
         assert_eq!(meta.permissions().mode() & 0o777, mode, "{name}");
     }
     assert!(data.retained_bases().unwrap().is_dir());
+    let flat = data.flat_memory().unwrap();
+    assert_eq!(flat, dir.path().join("data/flat-memory"));
+    assert_eq!(
+        fs::metadata(&flat).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(data.flat_memory().unwrap(), flat);
     // Opening again finds what exists.
     let again = data.delta_root().unwrap();
     assert_eq!(again, root);

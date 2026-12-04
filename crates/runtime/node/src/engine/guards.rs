@@ -9,14 +9,27 @@ use agentrun_vmm_driver::Driver;
 use parking_lot::{Condvar, Mutex};
 
 use crate::engine::Core;
+use crate::flat::{FlatLease, MappedImage};
 use crate::metrics::METRICS;
 
-/// What a start holds before its VM may exist: its launch ledger lease and its host memory
-/// reservation.
+/// What a start holds before its VM may exist: its launch ledger lease, its host memory
+/// reservation, and the lease of the flat memory image it maps.
 pub struct StartGuard<'a, D: Driver + 'static> {
     core: &'a Core<D>,
     lease: Option<LaunchLease>,
     reservation: Option<MemoryReservation>,
+    flat: Option<(FlatLease, MappedImage)>,
+}
+
+/// What a start's guard hands its VMM's launch, which keeps it until the VMM exits.
+#[derive(Debug, Default)]
+pub(crate) struct Handover {
+    /// The launch ledger lease.
+    pub(crate) lease: Option<LaunchLease>,
+    /// The host memory reservation.
+    pub(crate) reservation: Option<MemoryReservation>,
+    /// The lease of the flat memory image the VMM maps.
+    pub(crate) flat: Option<FlatLease>,
 }
 
 impl<'a, D: Driver + 'static> StartGuard<'a, D> {
@@ -25,7 +38,18 @@ impl<'a, D: Driver + 'static> StartGuard<'a, D> {
             core,
             lease: None,
             reservation: None,
+            flat: None,
         }
+    }
+
+    /// Holds the lease of the flat memory image the start maps.
+    pub(crate) fn hold_flat(&mut self, lease: FlatLease, image: MappedImage) {
+        self.flat = Some((lease, image));
+    }
+
+    /// The flat memory image the start maps, under the lease it holds.
+    pub(crate) fn mapped(&self) -> Option<&MappedImage> {
+        self.flat.as_ref().map(|(_, image)| image)
     }
 
     /// Holds a launch ledger lease.
@@ -43,8 +67,12 @@ impl<'a, D: Driver + 'static> StartGuard<'a, D> {
     }
 
     /// The consuming handover once a VM may exist: the VMM's launch keeps what the guard held.
-    pub(crate) fn hand_over(mut self) -> (Option<LaunchLease>, Option<MemoryReservation>) {
-        (self.lease.take(), self.reservation.take())
+    pub(crate) fn hand_over(mut self) -> Handover {
+        Handover {
+            lease: self.lease.take(),
+            reservation: self.reservation.take(),
+            flat: self.flat.take().map(|(lease, _)| lease),
+        }
     }
 }
 
@@ -64,6 +92,7 @@ impl<D: Driver + 'static> std::fmt::Debug for StartGuard<'_, D> {
         f.debug_struct("StartGuard")
             .field("lease", &self.lease)
             .field("reservation", &self.reservation)
+            .field("flat", &self.flat)
             .finish()
     }
 }

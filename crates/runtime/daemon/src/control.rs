@@ -1022,7 +1022,9 @@ impl<B: Backend> ControlProcess<B> {
         // The node encodes a running handoff's rounds into its own publication store.
         let rounds = RoundEncoder::of(&settings);
         let published_store = settings.data_dir.join("published");
+        let disk = driver.disk_meter();
         let mut parts = EngineParts::new(settings, store, driver, node_identity, guest, assembly);
+        parts.disk = disk;
         // The host's memory as it stands now: the first admission reads no placeholder.
         if let Some(reading) = std::fs::read_to_string("/proc/meminfo")
             .ok()

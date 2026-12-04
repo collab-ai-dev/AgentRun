@@ -233,6 +233,14 @@ impl<D: Driver + 'static> Engine<D> {
             return Err(EngineError::conflict(sandbox, entry.state, "resume"));
         };
         let directory = PathBuf::from(&snapshot.directory);
+        // The plan of the checkpoint's memory: a flat image of its whole chain where the node
+        // holds one, leased before the admission.
+        let flat = core.plan_flat(
+            snapshot
+                .memory_chain
+                .as_ref()
+                .and_then(|section| crate::entry::encode::identity_of(section.value())),
+        );
         let Some(saved) = describe(core, &directory) else {
             return Err(EngineError::conflict(sandbox, entry.state, "resume"));
         };
@@ -269,6 +277,15 @@ impl<D: Driver + 'static> Engine<D> {
             PlanStart::Restore
         };
         let mut guard = StartGuard::new(core);
+        if let Some(offer) = flat.as_ref().filter(|_| !cold) {
+            match core.lease_flat(offer) {
+                Ok((lease, image)) => guard.hold_flat(lease, image),
+                Err(error) => {
+                    refuse_before_commit(core, &operation, &error)?;
+                    return Err(error);
+                }
+            }
+        }
         let planned = core
             .plan_launch_of(start, size.mem_mib(), entry.record.network.is_some())
             .and_then(|lease| {

@@ -24,6 +24,8 @@ pub enum Kind {
     /// Needs a Linux/KVM host: what a mock here would not test of ours.
     NeedsLinux(&'static str),
     /// Runs here once the part of the product it checks is built; the reason names its issue.
+    /// Every scenario of the catalog runs today; the kind stays for the next one that cannot.
+    #[allow(dead_code)]
     Unbuilt(&'static str),
 }
 
@@ -75,6 +77,7 @@ impl Scenario {
     }
 
     /// A scenario that runs here but checks a part of the product not built yet.
+    #[allow(dead_code)]
     pub const fn unbuilt(
         id: &'static str,
         release: &'static str,

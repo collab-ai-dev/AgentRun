@@ -3,9 +3,11 @@ id: 25
 title: "The node builds no flat memory image catalog: no reconcile, lease or eviction of flat images"
 type: feature
 labels: [type/feature, area/node, area/harness, priority/p2]
-status: open
+status: closed
 opened: 2026-12-04
 milestone: M2
+closed: 2026-12-04
+resolution: fixed in the commit after 4ecd1b4 (catalog, plan and lease, disk guard); the build is issue 0026
 ---
 
 ## Summary
@@ -63,13 +65,44 @@ which the design counts on for warm restores.
 
 ## Acceptance criteria
 
-- [ ] `v07.reconcile-twice` runs on the simulated backend and passes, including the variant with
+- [x] `v07.reconcile-twice` runs on the simulated backend and passes, including the variant with
       I1 held and incomplete.
-- [ ] `v04.source-loss` runs on the simulated backend and passes: the start fails retryable
+- [x] `v04.source-loss` runs on the simulated backend and passes: the start fails retryable
       `artifact_unavailable`, with no fallback in that attempt, and the lease and the eviction
       never both succeed.
-- [ ] Both scenarios move from `Scenario::unbuilt` to `Scenario::run` in
+- [x] Both scenarios move from `Scenario::unbuilt` to `Scenario::run` in
       `crates/tools/bench/tests/acceptance/rest.rs`.
+
+## Resolution
+
+The node's flat memory catalog is `crates/runtime/node/src/flat/`:
+
+- `entry.rs`: the image directory and its entry (`FlatEntry`): the chain's identity and
+  generations, the image ID, the image's length and file identity, and `read_first`
+  (`read_first_of`). An entry is complete when its image is the file it names, read only.
+- `reconcile.rs`: reads every entry under every root before it decides, then applies the five
+  rules in image ID order, whatever the listing order.
+- `catalog.rs` (`FlatCatalog`): the reconcile, once in the catalog's life (a second call answers
+  `ran: false`); offers by the longest generation prefix; leases; adoption of a restart's leases
+  before the reconcile; installs of a staged image; eviction. A lease and an eviction take the
+  catalog's one lock.
+- `disk.rs`: the disk guard's step (`guard`) over each filesystem that holds a root, through a
+  `DiskMeter`: `statvfs` on a host, the simulated host's model on the simulated backend.
+
+The engine reconciles in recovery's inventory, after adoption (`InventoryReport::flat_memory`).
+A local resume and a create from a checkpoint plan an image of the checkpoint's whole chain
+(`Core::plan_flat`) and lease it before admission (`Core::lease_flat`). A gone image fails the
+start retryable `artifact_unavailable`, with no other source tried. The start guard hands the lease
+to the VMM's launch, which gives it back after the VMM exits. The run links the image into its VM
+directory, and a restart takes the lease again from that link (`StartAssembly::mapped_image`). The
+lifecycle sweep runs the disk guard (`Engine::guard_disk`).
+
+Tests: the unit tests beside each module, and `v04.source-loss` and `v07.reconcile-twice` (with
+its held and incomplete variant) on the simulated backend.
+
+Not built here: the settling loop's build of images and the driver's read-ahead of
+`read_first` (issue 0026). The readings taken are in `docs/decisions/open-questions-node.md`,
+section "Flat memory images".
 
 ## References
 

@@ -868,8 +868,7 @@ impl<D: Driver + 'static> Engine<D> {
             }
         };
         kp::kp_cr3(&operation);
-        let (lease, reservation) = guard.hand_over();
-        core.launched(sandbox, generation, &vm, lease, reservation);
+        core.launched(sandbox, generation, &vm, guard.hand_over());
         let live = LiveVm {
             backend_id: vm.backend_id(),
             generation,
@@ -927,6 +926,14 @@ impl<D: Driver + 'static> Engine<D> {
             _ => options,
         };
         let directory = std::path::PathBuf::from(&checkpoint.directory);
+        // The plan of the checkpoint's memory: a flat image of its whole chain where the node
+        // holds one, leased before the admission.
+        let flat = core.plan_flat(
+            checkpoint
+                .memory_chain
+                .as_ref()
+                .and_then(crate::entry::encode::identity_of),
+        );
         let Some(saved) = crate::restore::describe(core, &directory) else {
             return Err(EngineError::ArtifactUnavailable {
                 what: format!("the files of checkpoint {artifact_id} are gone"),
@@ -1006,6 +1013,10 @@ impl<D: Driver + 'static> Engine<D> {
         record.after_restore_owed = warm.is_some() && checkpoint.after_restore;
         let _building = self.reserve_warm(request, &record, warm)?;
         let mut guard = StartGuard::new(core);
+        if let Some(offer) = &flat {
+            let (lease, image) = core.lease_flat(offer)?;
+            guard.hold_flat(lease, image);
+        }
         guard.hold_lease(
             core.plan_launch_of(
                 PlanStart::Restore,

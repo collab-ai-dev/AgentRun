@@ -618,8 +618,7 @@ pub(crate) fn cold_boot_vm<D: Driver + 'static>(
         }
     };
     // A VM may exist from here: the VMM's launch keeps what the start held until it exits.
-    let (lease, reservation) = guard.hand_over();
-    core.launched(sandbox, generation, &vm, lease, reservation);
+    core.launched(sandbox, generation, &vm, guard.hand_over());
     let live = LiveVm {
         backend_id: vm.backend_id(),
         generation,

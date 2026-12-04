@@ -61,6 +61,8 @@ pub struct InventoryReport {
     pub gone_removed: usize,
     /// Operations whose sandbox is gone, recorded.
     pub orphan_operations: usize,
+    /// The flat memory catalog's reconcile.
+    pub flat_memory: crate::flat::ReconcileReport,
 }
 
 /// What the settling phase found.
@@ -113,6 +115,9 @@ impl<D: Driver + 'static> Engine<D> {
             }
         }
         let deferred = self.inventory(&mut report)?;
+        // The flat memory catalog is rebuilt from its files once every adopted execution took
+        // the lease of the image it maps, and before anything is offered, built or evicted.
+        report.flat_memory = core.flat.reconcile();
         // Attachments of a sandbox whose row ended or went while nothing tore them down.
         for sandbox in core.mounts.holders() {
             let orphaned = core
@@ -362,8 +367,12 @@ impl<D: Driver + 'static> Engine<D> {
 
     /// Files an adopted VMM for its row and watches its exit.
     fn hold(&self, sandbox: SandboxId, live: LiveVm<D::Vm>, report: &mut InventoryReport) {
-        self.core
-            .launched(sandbox, live.generation, &live.vm, None, None);
+        self.core.launched(
+            sandbox,
+            live.generation,
+            &live.vm,
+            self.core.adopted(live.backend_id),
+        );
         self.core.live.file(sandbox, live);
         report.adopted += 1;
     }
@@ -559,7 +568,12 @@ impl<D: Driver + 'static> Engine<D> {
                     if let Some(vm) = vm
                         && let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation)
                     {
-                        core.launched(sandbox, live.generation, &live.vm, None, None);
+                        core.launched(
+                            sandbox,
+                            live.generation,
+                            &live.vm,
+                            core.adopted(live.backend_id),
+                        );
                         core.live.file(sandbox, live);
                     }
                     self.fail_operation(&operation, Disposition::NotApplied)?;
@@ -601,7 +615,12 @@ impl<D: Driver + 'static> Engine<D> {
                         // guest never received its environment and application, so nothing
                         // finalizes it.
                         if let Some(live) = self.adopt(&vm, generation) {
-                            core.launched(sandbox, live.generation, &live.vm, None, None);
+                            core.launched(
+                                sandbox,
+                                live.generation,
+                                &live.vm,
+                                core.adopted(live.backend_id),
+                            );
                             core.live.file(sandbox, live);
                         }
                         self.quarantine(entry, Some(vm.backend_id), Some(&operation), report)
@@ -617,7 +636,12 @@ impl<D: Driver + 'static> Engine<D> {
                         };
                         // The restored VM survived: the restore is finalized, and settling
                         // asks its guest.
-                        core.launched(sandbox, live.generation, &live.vm, None, None);
+                        core.launched(
+                            sandbox,
+                            live.generation,
+                            &live.vm,
+                            core.adopted(live.backend_id),
+                        );
                         report.adopted += 1;
                         let execution = ExecutionId::of_local_resume(operation.operation_id);
                         let draft = advance(&operation.to_draft(), OperationPhase::Restoring);
@@ -665,7 +689,12 @@ impl<D: Driver + 'static> Engine<D> {
                 if let Some(vm) = vm
                     && let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation)
                 {
-                    core.launched(sandbox, live.generation, &live.vm, None, None);
+                    core.launched(
+                        sandbox,
+                        live.generation,
+                        &live.vm,
+                        core.adopted(live.backend_id),
+                    );
                     core.live.file(sandbox, live);
                 }
                 let draft = operation.to_draft();
@@ -714,7 +743,12 @@ impl<D: Driver + 'static> Engine<D> {
                 if let Some(vm) = vm
                     && let Some(live) = self.adopt(&vm, vm.manifest.owner_lease.generation)
                 {
-                    core.launched(sandbox, live.generation, &live.vm, None, None);
+                    core.launched(
+                        sandbox,
+                        live.generation,
+                        &live.vm,
+                        core.adopted(live.backend_id),
+                    );
                     core.live.file(sandbox, live);
                 }
                 Ok(())
